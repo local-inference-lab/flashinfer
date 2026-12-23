@@ -1226,3 +1226,208 @@ def test_trellismx_pre_ffn_router_partials_smallm_overflow_guard(experts: int, m
     )
     assert torch.equal(p8_packed_a.view(torch.uint8), ref_a.view(torch.uint8))
     assert torch.equal(p8_scale_flat.view(torch.uint8), ref_s.view(torch.uint8))
+
+
+@pytest.mark.parametrize("m,shared_inter", [(4, 576), (16, 256)])
+def test_trellismx_shared_expert_pre_and_post_parity_tp1(m: int, shared_inter: int):
+    """Verify TrellisMX PreFfn (shared FC1 + SwiGLU) and PostFfn (shared Down + epilogue) with shared_inter > 0."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+
+    hidden_size = 5120
+    experts = 32
+    top_k = 6
+    local_groups = 2
+    rank_dim = 1024
+    group_width = 4096
+    max_tokens = 16
+    gen = torch.Generator(device=device)
+    gen.manual_seed(2400 + m + shared_inter)
+
+    attn_out = (
+        torch.randn((m, local_groups * group_width), generator=gen, device=device)
+        * 0.15
+    ).to(torch.bfloat16)
+    positions = torch.randint(
+        0, 64, (m,), generator=gen, device=device, dtype=torch.int64
+    )
+    cos_sin = (
+        torch.randn((128, 64), generator=gen, device=device, dtype=torch.float32) * 0.5
+    )
+    wo_a_w_l, wo_a_s_l = [], []
+    for _ in range(local_groups):
+        qw, sw, _ = _quantize_mxfp8_linear_weight(
+            torch.randn((rank_dim, group_width), generator=gen, device=device) * 0.04
+        )
+        wo_a_w_l.append(qw)
+        wo_a_s_l.append(sw)
+    wo_a_w = torch.stack(wo_a_w_l, dim=0).contiguous()
+    wo_a_s = torch.stack(wo_a_s_l, dim=0).contiguous()
+    wo_b_w, wo_b_s, _ = _quantize_mxfp8_linear_weight(
+        torch.randn(
+            (hidden_size, local_groups * rank_dim), generator=gen, device=device
+        )
+        * 0.04
+    )
+    resid_in = (
+        torch.randn((m, 4, hidden_size), generator=gen, device=device) * 0.2
+    ).to(torch.bfloat16)
+    attn_fn = torch.randn((24, 4 * hidden_size), generator=gen, device=device) * 0.04
+    attn_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    attn_bias = torch.randn((24,), generator=gen, device=device) * 0.1
+    ffn_norm_w = (
+        1.0 + torch.randn((hidden_size,), generator=gen, device=device) * 0.1
+    ).to(torch.bfloat16)
+    ffn_fn = torch.randn((24, 4 * hidden_size), generator=gen, device=device) * 0.04
+    ffn_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    ffn_bias = torch.randn((24,), generator=gen, device=device) * 0.1
+    next_norm_w = (
+        1.0 + torch.randn((hidden_size,), generator=gen, device=device) * 0.1
+    ).to(torch.bfloat16)
+    router_w = (
+        torch.randn((experts, hidden_size), generator=gen, device=device) * 0.04
+    ).to(torch.bfloat16)
+    correction_bias = torch.randn((experts,), generator=gen, device=device) * 0.05
+    sh_gu_w, sh_gu_s, sh_gu_dq = _quantize_mxfp8_linear_weight(
+        torch.randn((2 * shared_inter, hidden_size), generator=gen, device=device)
+        * 0.05
+    )
+    sh_dn_w, sh_dn_s, sh_dn_dq = _quantize_mxfp8_linear_weight(
+        torch.randn((hidden_size, shared_inter), generator=gen, device=device) * 0.05
+    )
+    gu_suh, dn_svh = _make_random_p8_signs(
+        hidden_size=hidden_size, device=device, seed=2500 + m
+    )
+
+    pre = compile_trellismx_decode_pre_ffn(
+        0,
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=shared_inter,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+    )
+    post = compile_trellismx_decode_post_ffn(
+        0,
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        shared_inter=shared_inter,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    assert pre.layout == post.layout
+    scratch = torch.empty((pre.layout.total_bytes,), dtype=torch.uint8, device=device)
+    init_trellismx_decode_scratch(scratch, pre.layout)
+    p8_packed_a = torch.zeros((m, hidden_size), dtype=torch.uint8, device=device)
+    p8_scale_flat = torch.zeros(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+
+    topk_w, topk_ids = pre(
+        attn_out=attn_out,
+        resid_in=resid_in,
+        wo_a_w=wo_a_w,
+        wo_a_s=wo_a_s,
+        wo_b_w=wo_b_w,
+        wo_b_s=wo_b_s,
+        attn_fn=attn_fn,
+        attn_scale=attn_scale,
+        attn_bias=attn_bias,
+        ffn_norm_w=ffn_norm_w,
+        router_w=router_w,
+        gate_up_suh=gu_suh,
+        p8_packed_a=p8_packed_a,
+        p8_scale_flat=p8_scale_flat,
+        scratch=scratch,
+        positions=positions,
+        cos_sin=cos_sin,
+        correction_bias=correction_bias,
+        sh_gu_w=sh_gu_w,
+        sh_gu_s=sh_gu_s,
+    )
+    # Synthetic Stage-2 routed output [m, top_k, hidden_size] in FP32.
+    route_output = (
+        torch.randn(
+            (m, top_k, hidden_size), generator=gen, device=device, dtype=torch.float32
+        )
+        * 0.1
+    )
+    resid_out = torch.empty_like(resid_in)
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    post(
+        route_output=route_output,
+        down_svh=dn_svh,
+        resid_out=resid_out,
+        scratch=scratch,
+        rows=m,
+        sh_down_w=sh_dn_w,
+        sh_down_s=sh_dn_s,
+        ffn_fn=ffn_fn,
+        ffn_scale=ffn_scale,
+        ffn_bias=ffn_bias,
+        next_norm_w=next_norm_w,
+        next_y_norm=next_y_norm,
+        next_pre_mix=next_pre_mix,
+    )
+    torch.cuda.synchronize(device)
+
+    # Exact reference from PreFfn's y_ffn_norm & post-attn resid_mid (stored in scratch).
+    # Note: PreFfn stores shared_inter in packed MXFP8 (fp8 + ue8m0) layout for PostFfn's
+    # MXFP8 QMMA shared-down kernel, so verify end-to-end PreFfn+PostFfn parity on
+    # resid_out and next_y_norm (plus verify shared-expert contribution is non-trivial).
+    y_norm = (
+        scratch.narrow(0, pre.layout.y_ffn_norm_off, m * hidden_size * 2)
+        .view(torch.bfloat16)
+        .reshape(m, hidden_size)
+    )
+    gate_ref = y_norm.float() @ sh_gu_dq[:shared_inter].float().T
+    up_ref = y_norm.float() @ sh_gu_dq[shared_inter:].float().T
+    sh_inter_ref = torch.nn.functional.silu(gate_ref) * up_ref
+    sh_down_ref = sh_inter_ref @ sh_dn_dq.float().T
+    routed_h = _p8_route_reduce_ref(
+        route_output, dn_svh, topk_ids, topk_w, fp16_route_output=False
+    )
+    mlp_ref = routed_h + sh_down_ref
+    # Ensure shared-expert signal is non-trivial so a zeroed shared path would fail cosine parity.
+    assert sh_down_ref.norm().item() > 0.25 * routed_h.norm().item()
+    resid_mid = (
+        scratch.narrow(0, pre.layout.resid_mid_off, m * 4 * hidden_size * 2)
+        .view(torch.bfloat16)
+        .reshape(m, 4, hidden_size)
+    )
+    ffn_pre, ffn_post, ffn_comb = mhc_fn_sinkhorn_reference(
+        resid_mid, ffn_fn, ffn_scale, ffn_bias
+    )
+    post_ref = mhc_post_contract_norm_reference(
+        mlp_ref.to(torch.bfloat16),
+        resid_mid,
+        ffn_post,
+        ffn_comb,
+        ffn_pre,
+        next_norm_w,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    _assert_close_cos(
+        resid_out.float(),
+        post_ref["resid_out"].float(),
+        label=f"TrellisMX PostFfn resid_out M={m} sh={shared_inter}",
+        min_cos=0.994,
+    )
+    _assert_close_cos(
+        next_y_norm.float(),
+        post_ref["y_norm"].float(),
+        label=f"TrellisMX PostFfn next_y_norm M={m} sh={shared_inter}",
+        min_cos=0.994,
+    )

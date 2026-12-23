@@ -639,3 +639,104 @@ def test_decode_public_contracts_and_preparation():
     assert (
         get_compiled_w4a8_weight_pack(sentinel) == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
     )
+
+    # Verify fail-closed validation on unsupported shared_inter % 64 != 0 shapes.
+    from b12x.decode._ops import _resolve_channel_ipc_kwargs
+    from b12x.decode._preparation import PreparedDecodeState
+    from b12x.decode._tuning import DecodeLayerConfig, TUNING
+
+    for bad_sh in (-64, 32, 96, 224, 288):
+        bad_q = DecodeLayerQuery(
+            backend="w4a8",
+            hidden_size=5120,
+            inter_local=576,
+            experts=32,
+            top_k=6,
+            local_groups=2,
+            rank_dim=1024,
+            group_width=4096,
+            shared_inter=bad_sh,
+            world_size=1,
+            max_tokens=16,
+        )
+        with pytest.raises(ValueError, match="shared_inter"):
+            TUNING.validate_query(bad_q, None)
+        with pytest.raises(ValueError, match="shared_inter"):
+            W4A8DecodeLayerKernel(
+                hidden_size=5120,
+                inter_local=576,
+                shared_inter=bad_sh,
+                world_size=1,
+                max_tokens=16,
+            )
+        with pytest.raises(ValueError, match="shared_inter"):
+            TrellisMXPreFfnKernel(
+                hidden_size=5120,
+                shared_inter=bad_sh,
+                world_size=1,
+                max_tokens=16,
+            )
+        with pytest.raises(ValueError, match="shared_inter"):
+            TrellisMXPostFfnKernel(
+                hidden_size=5120,
+                shared_inter=bad_sh,
+                world_size=1,
+                max_tokens=16,
+            )
+
+    # Verify Plan.invocation isolates num_banks & slot_bias, and TUNING validates transport/use_pdl.
+    p_b1 = decode.plan_decode_layer(
+        backend="w4a8", world_size=2, rank=0, max_tokens=16, num_banks=1
+    )
+    p_b2 = decode.plan_decode_layer(
+        backend="w4a8", world_size=2, rank=0, max_tokens=16, num_banks=2
+    )
+    assert p_b1.invocation != p_b2.invocation
+    assert p_b1.invocation["num_banks"] == 1
+    assert p_b2.invocation["num_banks"] == 2
+
+    q_tp2 = DecodeLayerQuery(backend="w4a8", world_size=2, rank=0, max_tokens=16)
+    for bad_t in ("bypass", "auto"):
+        with pytest.raises(ValueError, match="transport"):
+            TUNING.validate_config(
+                q_tp2, DecodeLayerConfig(transport=bad_t, use_pdl=True), None
+            )
+    cfg_no_pdl = DecodeLayerConfig(transport="oneshot", use_pdl=False)
+    TUNING.validate_config(q_tp2, cfg_no_pdl, None)
+    p_no_pdl = decode.plan_decode_layer(q_tp2, override=cfg_no_pdl)
+    assert p_no_pdl.override == cfg_no_pdl
+
+    # Verify _resolve_channel_ipc_kwargs rejects compiled num_banks mismatch against 2-bank channel.
+    fake_chan = types.SimpleNamespace(
+        _peer_table_ptrs=types.SimpleNamespace(data_ptr=lambda: 0x1000),
+        _signal_table_ptrs=types.SimpleNamespace(data_ptr=lambda: 0x2000),
+        _device_slot_selection=True,
+        _graph_slot_bias=0,
+        _eager_slot=0,
+        shard_bytes=16 * 5120 * 2 * 4,
+        region_bytes=16 * 5120 * 2 * 4 * 2,
+    )
+    # Build a minimal channel object accepted by decode_channel_sentinel_params via monkeypatch-free stub:
+    from b12x.decode import _ops as decode_ops
+
+    orig_sentinel = decode_ops.decode_channel_sentinel_params
+    try:
+        decode_ops.decode_channel_sentinel_params = lambda _ch: (
+            0x1000,
+            0x2000,
+            16 * 5120 // 8 * 4,
+            16 * 5120 // 8 * 8,
+            False,
+            0,
+        )
+        bad_state = PreparedDecodeState(
+            query=q_tp2,
+            config=DecodeLayerConfig(transport="oneshot", use_pdl=True),
+            layout=_build_layout(q_tp2),
+            runner=types.SimpleNamespace(kernel=types.SimpleNamespace(num_banks=1)),
+            post_runner=None,
+        )
+        with pytest.raises(ValueError, match="num_banks"):
+            _resolve_channel_ipc_kwargs(bad_state, fake_chan, dual_ar=True)
+    finally:
+        decode_ops.decode_channel_sentinel_params = orig_sentinel

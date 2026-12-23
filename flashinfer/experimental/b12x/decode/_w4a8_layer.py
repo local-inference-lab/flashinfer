@@ -240,7 +240,6 @@ from ._wo_router import (
     router_fast_gemv_topk_cta,
     router_gemv_topk_cta,
     router_midm_smem_cta,
-    router_topk_4warp_prekey_row_cta,
     router_topk_4warp_single_row_cta,
     router_topk_multiwarp_row_cta,
     router_topk_single_row_warp,
@@ -421,7 +420,7 @@ def w4a8_decode_split_k_params(
         and (int(hidden_size) % 64 == 0)
         and (int(max_tokens) <= 128)
     )
-    sh_n_step = 32 if (int(shared_inter) > 0 and int(shared_inter) % 32 == 0) else 16
+    sh_n_step = 32 if int(shared_inter) > 0 else 16
     if (
         is_small_m
         and ((4 * int(hidden_size)) % 80 == 0)
@@ -498,7 +497,9 @@ def configure_l2_persistence(
     Pins up to ``max_persist_bytes`` (default 32 MiB of GB202's 128 MiB L2)
     covering ``arena`` with ``CU_ACCESS_PROPERTY_PERSISTING`` so streaming
     ``L2::evict_first`` weights never evict hot activations, routing tables, or
-    Lamport scratch. Returns True on success, False if unsupported on host/driver.
+    Lamport scratch. Used by downstream recipe wrappers (e.g.
+    ``PreparedPersistentDecodeLayer._ensure_l2_persistence``). Returns True on
+    success, False if unsupported on host/driver.
     """
     if not arena.is_cuda or arena.numel() == 0:
         return False
@@ -4858,6 +4859,10 @@ class W4A8DecodeLayerKernel:
             raise ValueError(
                 f"max_tokens must be in [1, {GB202_MID_M_MAX_TOKENS}], got {max_tokens}"
             )
+        if shared_inter < 0 or (shared_inter > 0 and shared_inter % 64 != 0):
+            raise ValueError(
+                f"shared_inter must be 0 or a multiple of 64 >= 64, got {shared_inter}"
+            )
 
         self.hidden_size = int(hidden_size)
         self.num_tiles = self.hidden_size // TILE_COLS
@@ -4921,10 +4926,7 @@ class W4A8DecodeLayerKernel:
         can_n32_wo = (self.rank_dim % 128 == 0) and (self.group_width % 128 == 0)
         self.use_mxfp8_wo_a = False
         self.use_mxfp8_wo_b = can_n32_wo
-        self.use_mxfp8_sh_down = self.has_shared_expert and (
-            self.shared_inter % 32 == 0
-        )
-        self.sh_n_step = 32 if self.use_mxfp8_sh_down else 16
+        self.use_mxfp8_sh_down = self.has_shared_expert
         self.use_smallm_n32_wo_a = self.is_small_m and can_n32_wo
         self.use_smallm_smem_wo_b = self.is_small_m and self.use_mxfp8_wo_b
         self.use_midm_mxfp8_wo_a = (
@@ -5038,13 +5040,6 @@ class W4A8DecodeLayerKernel:
         )
         # Align each stage to 256 B.
         self.stage_stride = ((self.stage_bytes + 255) // 256) * 256
-        self.csf_bounds_bytes = (
-            ((max(self.k_slices_fc1, self.k_slices_fc2) * 8 + 8 + 255) // 256) * 256
-            if self.csf_inline
-            else 0
-        )
-        # 2 sets of CSF bounds (up + gate in FC1, half0 + half1 in N256 FC2).
-        self.csf_total_bounds = 2 * self.csf_bounds_bytes
         lpt_bytes = (2 * self.experts + self.max_tokens + 16 + 2 * self.max_pairs) * 4
         wo_partials_bytes = (2 * self.num_warps * 128) * 4  # Gate+Up shared partials
 
@@ -5054,13 +5049,12 @@ class W4A8DecodeLayerKernel:
             self.w4a8_stages = 1
             small_payload = max(3 * 4352 + 1024, 8192, lpt_bytes, wo_partials_bytes)
             small_payload = ((small_payload + 255) // 256) * 256
-            self.csf_bounds_offset = small_payload
             self.ctrl_offset = small_payload
         else:
             preferred_stages = 4
             chosen_stages = 2
             for cand_st in (preferred_stages, 3, 2):
-                cand_ctrl = cand_st * self.stage_stride + self.csf_total_bounds
+                cand_ctrl = cand_st * self.stage_stride
                 cand_min = max(
                     cand_ctrl + 1152, lpt_bytes + 1152, wo_partials_bytes + 1152
                 )
@@ -5069,7 +5063,6 @@ class W4A8DecodeLayerKernel:
                     chosen_stages = cand_st
                     break
             self.w4a8_stages = chosen_stages
-            self.csf_bounds_offset = self.w4a8_stages * self.stage_stride
             min_midm_payload = (3 * 8448 + 4 * 512 * 4) if self.use_mxfp8_sh_down else 0
             if (
                 self.use_midm_mxfp8_wo_a
@@ -5081,7 +5074,7 @@ class W4A8DecodeLayerKernel:
                 )
             min_midm_payload = ((min_midm_payload + 255) // 256) * 256
             self.ctrl_offset = max(
-                self.csf_bounds_offset + self.csf_total_bounds, min_midm_payload
+                self.w4a8_stages * self.stage_stride, min_midm_payload
             )
         # Control union tail (flags + SMEM pair_ids/tok_ids [32 x Int32 = 128B each] + 64-entry reg dedup).
         self.pair_smem_off = self.ctrl_offset + 64
@@ -5162,7 +5155,7 @@ class W4A8DecodeLayerKernel:
 
         # Scalar accumulators (avoid rmem local-stack allocation!):
         # - SmallM (4 warps, max_group_rows<=8): each warp computes up/gate half -> 8 regs.
-        # - MidM   (8 warps, max_group_rows<=32): 16-row zero-spill chunks (m_off=0,16)
+        # - MidM   (8 warps, max_group_rows<=16): single zero-spill 16-row pass
         #   with L2::evict_last weight reuse -> 16 regs TOTAL (STACK<=48, 0 spills)!
         u0_0, u0_1, u0_2, u0_3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
         g0_0, g0_1, g0_2, g0_3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
@@ -9789,7 +9782,7 @@ class W4A8DecodeLayerKernel:
         smem_base: Int32,
         expert: Int32,
         tile_t: Int32,
-        group_count: Int32,  # 1..32
+        group_count: Int32,  # 1..16
         pair_ids_smem: Int32,
         tid: Int32,
     ) -> None:
@@ -9798,8 +9791,8 @@ class W4A8DecodeLayerKernel:
         Warps 0..3 own sub_n128=0 (cols 0..127), Warps 4..7 own sub_n128=1 (cols 128..255).
         Each warp owns 32 contiguous rows (BOTH sub_frag 0 and 1 -> 100% of every LDG.E.128 used,
         0 duplicate loads, 2x fewer CSF decodes, 2x fewer P4 tasks & tile_arrive atomics!).
-        Zero-spill 16-row outer chunk loop (m_off = 0, 16) with L2::evict_last weight reuse
-        keeps STACK <= 48 while serving up to 32 tokens/expert in a single CTA!
+        Zero-spill 16-row pass with L2::evict_last weight reuse keeps STACK <= 48 while
+        serving up to 16 tokens/expert in a single CTA!
         """
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
@@ -13785,7 +13778,6 @@ class W4A8DecodeLayerKernel:
             can_4warp_tk and (self.router_split_k > 1) and (self.experts % 16 == 0)
         )
         # Inline Zero-Wakeup Half-Warp Compressed Top-K (1-5 u64 regs/lane, 0 spills, 0 bar.sync, 0 ext wakeup!).
-        ext_par_tk = cutlass.Boolean(False)
         tk_cta_cap = (
             cutlass.max(
                 Int32(router_ctas),
@@ -13807,13 +13799,9 @@ class W4A8DecodeLayerKernel:
         )
         r_tk_lim = cutlass.max(eff_r_ctas, n_tk_ctas)
         min_p2_keep = (
-            (eff_r_ctas + rows)
-            if ext_par_tk
-            else (
-                r_tk_lim
-                if (use_fast_router or const_expr(not self.is_small_m))
-                else n_tk_ctas
-            )
+            r_tk_lim
+            if (use_fast_router or const_expr(not self.is_small_m))
+            else n_tk_ctas
         )
         avail_after_r = grid_ctas - min_p2_keep - fn1_ctas_p2
         p2_fn1_only_after_r = (
@@ -13886,7 +13874,6 @@ class W4A8DecodeLayerKernel:
                 else (rows >= Int32(2))
             )
         )
-        p3_shd_safe_p2 = cutlass.Boolean(False)
         p3_fast_ctas_p2 = (
             (grid_ctas - fn1_ctas_p2)
             if p2_fn1_only_after_r
@@ -13902,10 +13889,8 @@ class W4A8DecodeLayerKernel:
         )
         if tid == Int32(0):
             smem_flag[12] = p3_fast_ctas_p2
-            smem_flag[13] = (
-                (Int32(1) if p2_did_sh_flag else Int32(0))
-                | (Int32(2) if p2_did_fn1_flag else Int32(0))
-                | (Int32(8) if p3_shd_safe_p2 else Int32(0))
+            smem_flag[13] = (Int32(1) if p2_did_sh_flag else Int32(0)) | (
+                Int32(2) if p2_did_fn1_flag else Int32(0)
             )
         cute.arch.sync_threads()
 
@@ -14294,7 +14279,6 @@ class W4A8DecodeLayerKernel:
                                 use_parallel_prekey=use_par_pk,
                                 padded_counters=True,
                                 max_fast_rows=8,
-                                ext_multi_row_topk=ext_par_tk,
                             )
                         elif const_expr(self.use_midm_smem_x_router):
                             router_midm_smem_x_n16_cta(
@@ -14392,7 +14376,6 @@ class W4A8DecodeLayerKernel:
                                     use_parallel_prekey=use_par_pk,
                                     padded_counters=True,
                                     max_fast_rows=8,
-                                    ext_multi_row_topk=ext_par_tk,
                                 )
                             else:
                                 router_midm_smem_cta(
@@ -14714,82 +14697,6 @@ class W4A8DecodeLayerKernel:
                                     + Int64(layout.ffn_dag_ctrl_off + 4 * 128),
                                     (smem_flag[8] + Int32(1)),
                                 )
-            elif (
-                const_expr(use_par_pk_p2)
-                and ext_par_tk
-                and (cta >= eff_r_ctas and cta < eff_r_ctas + rows)
-            ):
-                # Parallel multi-CTA 4-warp cooperative Top-K (1 pass across ALL M=2..8 rows, 6 regs/thr!).
-                if tid == Int32(0):
-                    _spin_wait_eq_i32(r_done_addr_p2, (smem_flag[8] + Int32(1)))
-                cute.arch.sync_threads()
-                r_pk_off_ext = layout.router_partials_off + align_up(
-                    max(r_n_blocks * 128, ((self.experts + 31) // 32) * 256)
-                    * self.router_split_k
-                    * ((self.max_tokens + 7) // 8)
-                    * 4,
-                    256,
-                )
-                router_topk_4warp_prekey_row_cta(
-                    _sptr(work_ptr, Uint8, r_pk_off_ext),
-                    _flat(_sptr(work_ptr, Float32, layout.router_logits_off), 28),
-                    _flat(_sptr(work_ptr, Float32, layout.topk_logits_off), 24),
-                    _flat(_sptr(work_ptr, Int32, layout.topk_ids_off), 24),
-                    _flat(_sptr(work_ptr, Float32, layout.topk_weights_off), 24),
-                    _flat(load_arg_ptr(args_ptr, W4A8_ARG_NUM_VALID, Int32, 4), 8),
-                    smem_base,
-                    cta - eff_r_ctas,
-                    tid,
-                    routed_scaling_factor,
-                    experts=self.experts,
-                    top_k=self.top_k,
-                    score_func=self.score_func,
-                    renormalize=self.renormalize,
-                    has_valid_tokens=self.has_valid_tokens,
-                    max_fast_rows=8,
-                )
-                cute.arch.sync_threads()
-                if tid == Int32(0):
-                    ext_tk_cnt = Int64(scratch_ptr.toint()) + Int64(
-                        layout.ffn_dag_ctrl_off + 10 * 128
-                    )
-                    prev_etk = _atomic_add_release_gpu_i32(ext_tk_cnt, Int32(1))
-                    if prev_etk == rows - Int32(1):
-                        _st_relaxed_gpu_i32(ext_tk_cnt, Int32(0))
-                        fence_acq_rel_gpu()
-                        smem_flag[0] = Int32(1)
-                    else:
-                        smem_flag[0] = Int32(0)
-                cute.arch.sync_threads()
-                if smem_flag[0] != Int32(0):
-                    if use_reg_rt_p2:
-                        self._publish_reg_route_table_cta(
-                            _flat(_sptr(work_ptr, Int32, layout.topk_ids_off), 24),
-                            _flat(_sptr(work_ptr, Uint32, layout.route_meta_off), 24),
-                            smem_base,
-                            reg_eid_smem_p2,
-                            reg_mask_smem_p2,
-                            reg_mask_hi_smem_p2,
-                            smem_flag,
-                            rows * Int32(self.top_k),
-                            tid,
-                        )
-                    if tid == Int32(0):
-                        _st_relaxed_gpu_i32(
-                            Int64(scratch_ptr.toint())
-                            + Int64(layout.ffn_dag_ctrl_off + 11 * 128),
-                            Int32(0),
-                        )
-                        _st_relaxed_gpu_i32(
-                            Int64(scratch_ptr.toint())
-                            + Int64(layout.ffn_dag_ctrl_off + 12 * 128),
-                            Int32(0),
-                        )
-                        st_global_release_i32(
-                            Int64(scratch_ptr.toint())
-                            + Int64(layout.ffn_dag_ctrl_off + 4 * 128),
-                            (smem_flag[8] + Int32(1)),
-                        )
             elif (
                 const_expr(self.has_shared_expert and self.is_small_m)
                 and p2_runs_sh_inline
@@ -15502,12 +15409,6 @@ class W4A8DecodeLayerKernel:
         p3_fast_ctas = smem_flag[12]
         p2_did_sh = (smem_flag[13] & Int32(1)) != Int32(0)
         p2_did_fn1 = (smem_flag[13] & Int32(2)) != Int32(0)
-        p3_shd_front = (
-            ((smem_flag[13] & Int32(8)) != Int32(0))
-            if const_expr(self.has_shared_expert)
-            else cutlass.Boolean(False)
-        )
-        use_fc1_n32 = cutlass.Boolean(False)
         fc1_n_tiles = Int32(self.n_n64_tiles)
         total_fc1_base = num_groups * fc1_n_tiles
         p3_fn1_tasks = (
@@ -15528,10 +15429,8 @@ class W4A8DecodeLayerKernel:
         eff_fc1_sk = Int32(1)
         if const_expr(self.fc1_max_split_k > 1):
             if (
-                (not use_fc1_n32)
-                and (const_expr(self.is_small_m) or rows <= Int32(8))
-                and total_fc1_base > Int32(0)
-            ):
+                const_expr(self.is_small_m) or rows <= Int32(8)
+            ) and total_fc1_base > Int32(0):
                 grid_eff_fc1 = grid_ctas - p3_fn1_tasks - p3_sh_fc1_tasks
                 if grid_eff_fc1 < Int32(64):
                     grid_eff_fc1 = Int32(64)
@@ -15581,19 +15480,13 @@ class W4A8DecodeLayerKernel:
         # Run ShDown in P3 AFTER FC1 whenever ShFC1 already ran in P2 and fits in Wave 0 (zero P3 spill!).
         use_p3_sh_down = (
             (
-                p3_shd_front
-                or (
-                    p2_did_sh
-                    and (const_expr(self.is_small_m) or rows <= Int32(8))
-                    and (total_fc1_base > Int32(0))
-                    and (grid_ctas >= Int32(256))
-                    and (
-                        (
-                            total_fc1_tasks + p3_fn1_tasks + Int32(self.num_tiles * 4)
-                            <= grid_ctas
-                        )
-                        or use_fc1_n32
-                    )
+                p2_did_sh
+                and (const_expr(self.is_small_m) or rows <= Int32(8))
+                and (total_fc1_base > Int32(0))
+                and (grid_ctas >= Int32(256))
+                and (
+                    total_fc1_tasks + p3_fn1_tasks + Int32(self.num_tiles * 4)
+                    <= grid_ctas
                 )
             )
             if const_expr(self.has_shared_expert)
@@ -15605,8 +15498,6 @@ class W4A8DecodeLayerKernel:
         cute.arch.sync_threads()
         p3_sh_n32 = (
             use_p3_sh_down
-            and (not p3_shd_front)
-            and (not use_fc1_n32)
             and (
                 total_fc1_tasks + p3_fn1_tasks + Int32(self.num_tiles * 8) <= grid_ctas
             )
@@ -15650,20 +15541,14 @@ class W4A8DecodeLayerKernel:
                 p3_i = smem_flag[3]
             while p3_i < total_p3_tasks:
                 is_sh_down_t = use_p3_sh_down and (
-                    (p3_i < p3_sh_down_tasks)
-                    if p3_shd_front
-                    else (p3_i >= (p3_fn1_tasks + p3_sh_fc1_tasks + total_fc1_tasks))
+                    p3_i >= (p3_fn1_tasks + p3_sh_fc1_tasks + total_fc1_tasks)
                 )
                 is_fn1_t = (not p2_did_fn1) and (p3_i < p3_fn1_tasks)
                 is_sh_fc1_t = (not p2_did_sh) and (
                     p3_i >= p3_fn1_tasks and p3_i < p3_fn1_tasks + p3_sh_fc1_tasks
                 )
                 if const_expr(self.has_shared_expert) and is_sh_down_t:
-                    sh_i = (
-                        p3_i
-                        if p3_shd_front
-                        else (p3_i - p3_fn1_tasks - p3_sh_fc1_tasks - total_fc1_tasks)
-                    )
+                    sh_i = p3_i - p3_fn1_tasks - p3_sh_fc1_tasks - total_fc1_tasks
                     sh_tile = sh_i // p3_sh_subs
                     sh_sub = sh_i % p3_sh_subs
                     if tid == Int32(0):
@@ -15947,11 +15832,7 @@ class W4A8DecodeLayerKernel:
                                     (smem_flag[8] + Int32(1)),
                                 )
                 else:
-                    fc1_i = (
-                        (p3_i - p3_sh_down_tasks)
-                        if p3_shd_front
-                        else (p3_i - p3_fn1_tasks - p3_sh_fc1_tasks)
-                    )
+                    fc1_i = p3_i - p3_fn1_tasks - p3_sh_fc1_tasks
                     base_task = fc1_i // eff_fc1_sk
                     k_sp = fc1_i % eff_fc1_sk
                     g_idx = base_task // fc1_n_tiles
@@ -18500,7 +18381,7 @@ def _compile_w4a8_decode_cubin(
             *fake_args,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 99, key
+                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 100, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
@@ -18720,16 +18601,25 @@ def compile_w4a8_decode_layer(
             if measured_bpsm is not None:
                 bundle.measured_bpsm = measured_bpsm
                 run.measured_blocks_per_sm = measured_bpsm
+        if measured_bpsm == 0:
+            raise RuntimeError(
+                "W4A8DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
+            )
+        if (
+            measured_bpsm is None
+            and torch.cuda.is_initialized()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                "W4A8DecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
+                "call load_programs() or run one eager warmup launch before capturing"
+            )
         active_sms = get_active_sm_count(ordinal, stream=stream)
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
             else 1
         )
-        if measured_bpsm == 0:
-            raise RuntimeError(
-                "W4A8DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
-            )
         grid_ctas = max(1, int(active_sms) * int(bpsm))
         eff_wo_groups = (
             kernel.local_groups if active_wo_groups is None else int(active_wo_groups)
@@ -18815,9 +18705,21 @@ def compile_w4a8_decode_layer(
             ),
         )
 
+    def _refresh_measured_bpsm() -> int | None:
+        if not torch.cuda.is_initialized():
+            return bundle.measured_bpsm
+        bpsm_q = query_persistent_blocks_per_sm(
+            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+        )
+        if bpsm_q is not None:
+            bundle.measured_bpsm = bpsm_q
+            run.measured_blocks_per_sm = bpsm_q
+        return bundle.measured_bpsm
+
     run.kernel = kernel
     run.layout = layout
     run.measured_blocks_per_sm = measured_bpsm
+    run._refresh_measured_bpsm = _refresh_measured_bpsm
     run.weight_pack = resolved_pack
     tag_compiled_w4a8_weight_pack(run, resolved_pack)
     return attach_programs(run, compiled)

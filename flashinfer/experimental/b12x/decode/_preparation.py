@@ -40,7 +40,7 @@ class PreparedDecodeState:
 def _resolve_transport(
     query: DecodeLayerQuery, config: DecodeLayerConfig
 ) -> tuple[str, str]:
-    override = None if config.transport in ("auto", "bypass") else config.transport
+    override = None if config.transport == "bypass" else config.transport
     return resolve_tile_ar_transport(
         query.max_tokens,
         query.world_size,
@@ -254,6 +254,7 @@ def plan_decode_layer(
     device_slot_selection: bool = True,
     slot_bias: int = 0,
     num_banks: int = LAMPORT_NUM_BANKS,
+    override: DecodeLayerConfig | None = None,
     **query_kwargs,
 ) -> Plan:
     """Declare a side-effect-free ``b12x.preparation.Plan`` for a persistent decode layer."""
@@ -263,6 +264,7 @@ def plan_decode_layer(
         raise TypeError(
             "pass either a DecodeLayerQuery or keyword query fields, not both"
         )
+    eff_slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
     layout = _build_layout(query)
 
     def _compile_jobs(config: DecodeLayerConfig, _device) -> tuple[CompileJob, ...]:
@@ -340,7 +342,11 @@ def plan_decode_layer(
                     num_banks=num_banks,
                 ),
             )
-            load_programs(pre, post)
+            load_programs((pre, post))
+            if hasattr(pre, "_refresh_measured_bpsm"):
+                pre._refresh_measured_bpsm()
+            if hasattr(post, "_refresh_measured_bpsm"):
+                post._refresh_measured_bpsm()
             return PreparedDecodeState(
                 query=query,
                 config=cfg,
@@ -359,6 +365,8 @@ def plan_decode_layer(
             ),
         )
         load_programs(runner)
+        if hasattr(runner, "_refresh_measured_bpsm"):
+            runner._refresh_measured_bpsm()
         return PreparedDecodeState(
             query=query,
             config=cfg,
@@ -370,6 +378,12 @@ def plan_decode_layer(
     return Plan(
         contract=TUNING,
         query=query,
+        invocation={
+            "num_banks": int(num_banks),
+            "device_slot_selection": bool(device_slot_selection),
+            "slot_bias": eff_slot_bias,
+        },
+        override=override,
         _compile_jobs=_compile_jobs,
         _memory_requirements=_memory_requirements,
         _materialize=_materialize,

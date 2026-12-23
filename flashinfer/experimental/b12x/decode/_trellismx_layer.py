@@ -633,7 +633,7 @@ def trellismx_decode_split_k_params(
     grid_cap = 564 if is_small_m else 376
     can_n32_wo = (int(rank_dim) % 128 == 0) and (int(group_width) % 128 == 0)
     wo_n_step = 32 if ((not is_small_m) or (is_small_m and can_n32_wo)) else 16
-    sh_n_step = 32 if (int(shared_inter) > 0 and int(shared_inter) % 32 == 0) else 16
+    sh_n_step = 32 if int(shared_inter) > 0 else 16
     fn_ctas = _fn_ctas_for_hidden(hidden_size)
     wo_a_sk = _wo_a_split_k(
         local_groups,
@@ -887,6 +887,10 @@ class TrellisMXPreFfnKernel:
             raise ValueError(
                 f"max_tokens must be in [1, {GB202_MID_M_MAX_TOKENS}], got {max_tokens}"
             )
+        if shared_inter < 0 or (shared_inter > 0 and shared_inter % 64 != 0):
+            raise ValueError(
+                f"shared_inter must be 0 or a multiple of 64 >= 64, got {shared_inter}"
+            )
         self.hidden_size = int(hidden_size)
         self.num_tiles = self.hidden_size // TILE_COLS
         self.num_h512 = self.hidden_size // _H512_CHUNK
@@ -941,10 +945,8 @@ class TrellisMXPreFfnKernel:
         self.use_mxfp8_wo_b = can_n32_wo
         self.use_smallm_n32_wo_a = self.is_small_m and can_n32_wo
         self.use_smallm_smem_wo_b = self.is_small_m and self.use_mxfp8_wo_b
-        self.use_mxfp8_sh_down = self.has_shared_expert and (
-            self.shared_inter % 32 == 0
-        )
-        self.sh_n_step = 32 if self.use_mxfp8_sh_down else 16
+        self.use_mxfp8_sh_down = self.has_shared_expert
+        self.sh_n_step = 32 if self.has_shared_expert else 16
         self.fn_ctas = _fn_ctas_for_hidden(self.hidden_size)
         self.wo_a_split_k, self.router_split_k, self.sh_fc1_split_k = (
             trellismx_decode_split_k_params(
@@ -2933,6 +2935,10 @@ class TrellisMXPostFfnKernel:
             raise ValueError(
                 f"max_tokens must be in [1, {GB202_MID_M_MAX_TOKENS}], got {max_tokens}"
             )
+        if shared_inter < 0 or (shared_inter > 0 and shared_inter % 64 != 0):
+            raise ValueError(
+                f"shared_inter must be 0 or a multiple of 64 >= 64, got {shared_inter}"
+            )
         self.hidden_size = int(hidden_size)
         self.num_tiles = self.hidden_size // TILE_COLS
         self.num_h512 = self.hidden_size // _H512_CHUNK
@@ -2971,9 +2977,7 @@ class TrellisMXPostFfnKernel:
         self.max_rregcount = (
             GB202_SMALL_M_MAX_REGS if self.is_small_m else GB202_MID_M_MAX_REGS
         )
-        self.use_mxfp8_sh_down = self.has_shared_expert and (
-            self.shared_inter % 32 == 0
-        )
+        self.use_mxfp8_sh_down = self.has_shared_expert
         self.fn_ctas = _fn_ctas_for_hidden(self.hidden_size)
         # Union SMEM (must strictly clear payload + 256 B smem_flag control tail):
         #   SmallM: max(_shared_expert_down_n64_mxfp8_cta 6,912 B,
@@ -4772,16 +4776,25 @@ def compile_trellismx_decode_pre_ffn(
             if measured_bpsm is not None:
                 bundle.measured_bpsm = measured_bpsm
                 run.measured_blocks_per_sm = measured_bpsm
-        active_sms = get_active_sm_count(ordinal, stream=stream)
-        bpsm = (
-            min(kernel.target_ctas_per_sm, measured_bpsm)
-            if (measured_bpsm and measured_bpsm > 0)
-            else 1
-        )
         if measured_bpsm == 0:
             raise RuntimeError(
                 "TrellisMXPreFfnKernel reported 0 active blocks/SM; refusing persistent launch"
             )
+        if (
+            measured_bpsm is None
+            and torch.cuda.is_initialized()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                "TrellisMXPreFfnKernel occupancy is unmeasured during CUDA graph capture; "
+                "call load_programs() or run one eager warmup launch before capturing"
+            )
+        active_sms = get_active_sm_count(ordinal, stream=stream)
+        bpsm = (
+            min(kernel.target_ctas_per_sm, measured_bpsm)
+            if (measured_bpsm is not None and measured_bpsm > 0)
+            else 1
+        )
         grid_ctas = max(1, int(active_sms) * int(bpsm))
         eff_wo = (
             kernel.local_groups if active_wo_groups is None else int(active_wo_groups)
@@ -4856,9 +4869,21 @@ def compile_trellismx_decode_pre_ffn(
         )
         return topk_weights, topk_ids
 
+    def _refresh_measured_bpsm() -> int | None:
+        if not torch.cuda.is_initialized():
+            return bundle.measured_bpsm
+        bpsm_q = query_persistent_blocks_per_sm(
+            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+        )
+        if bpsm_q is not None:
+            bundle.measured_bpsm = bpsm_q
+            run.measured_blocks_per_sm = bpsm_q
+        return bundle.measured_bpsm
+
     run.kernel = kernel
     run.layout = layout
     run.measured_blocks_per_sm = measured_bpsm
+    run._refresh_measured_bpsm = _refresh_measured_bpsm
     return attach_programs(run, compiled)
 
 
@@ -5098,16 +5123,25 @@ def compile_trellismx_decode_post_ffn(
             if measured_bpsm is not None:
                 bundle.measured_bpsm = measured_bpsm
                 run.measured_blocks_per_sm = measured_bpsm
-        active_sms = get_active_sm_count(ordinal, stream=stream)
-        bpsm = (
-            min(kernel.target_ctas_per_sm, measured_bpsm)
-            if (measured_bpsm and measured_bpsm > 0)
-            else 1
-        )
         if measured_bpsm == 0:
             raise RuntimeError(
                 "TrellisMXPostFfnKernel reported 0 active blocks/SM; refusing persistent launch"
             )
+        if (
+            measured_bpsm is None
+            and torch.cuda.is_initialized()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                "TrellisMXPostFfnKernel occupancy is unmeasured during CUDA graph capture; "
+                "call load_programs() or run one eager warmup launch before capturing"
+            )
+        active_sms = get_active_sm_count(ordinal, stream=stream)
+        bpsm = (
+            min(kernel.target_ctas_per_sm, measured_bpsm)
+            if (measured_bpsm is not None and measured_bpsm > 0)
+            else 1
+        )
         grid_ctas = max(1, int(active_sms) * int(bpsm))
         fb = int(scratch.data_ptr()) + int(layout.wo_tmp_off)
         fb_pre_mix = int(scratch.data_ptr()) + int(layout.attn_pre_off)
@@ -5156,9 +5190,21 @@ def compile_trellismx_decode_post_ffn(
             ),
         )
 
+    def _refresh_measured_bpsm() -> int | None:
+        if not torch.cuda.is_initialized():
+            return bundle.measured_bpsm
+        bpsm_q = query_persistent_blocks_per_sm(
+            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+        )
+        if bpsm_q is not None:
+            bundle.measured_bpsm = bpsm_q
+            run.measured_blocks_per_sm = bpsm_q
+        return bundle.measured_bpsm
+
     run.kernel = kernel
     run.layout = layout
     run.measured_blocks_per_sm = measured_bpsm
+    run._refresh_measured_bpsm = _refresh_measured_bpsm
     return attach_programs(run, compiled)
 
 

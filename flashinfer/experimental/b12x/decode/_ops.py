@@ -34,9 +34,7 @@ def _cached_tile_ar_geometry(
         max_tokens,
         world_size,
         wire_mode=wire_mode,
-        transport_override=(
-            None if config_transport in ("auto", "bypass") else config_transport
-        ),
+        transport_override=(None if config_transport == "bypass" else config_transport),
     )
     num_banks, bank_stride, ag_off = tile_ar_bank_geometry(
         max_tokens,
@@ -69,17 +67,33 @@ def _resolve_channel_ipc_kwargs(
         state.query.wire_mode,
         state.config.transport,
     )
-    if (not dev_slot) and dual_ar and bank_stride == 0:
+    compiled_num_banks = int(state.runner.kernel.num_banks)
+    if state.post_runner is not None:
+        post_num_banks = int(state.post_runner.kernel.num_banks)
+        if post_num_banks != compiled_num_banks:
+            raise ValueError(
+                f"compiled TrellisMX pre/post num_banks mismatch: {compiled_num_banks} vs {post_num_banks}"
+            )
+    if bank_stride > 0 and compiled_num_banks != num_banks:
+        raise ValueError(
+            f"compiled decode plan num_banks={compiled_num_banks} does not match "
+            f"runtime PCIe Lamport channel num_banks={num_banks} (shard_packs={shard_packs})"
+        )
+    if (not dev_slot) and dual_ar and (bank_stride == 0 or compiled_num_banks < 2):
         raise ValueError(
             "eager single-launch dual-AR W4A8 decode requires multi-bank PCIe Lamport "
-            "capacity (bank_stride_packs > 0) to prevent Attn-AR / MLP-AR buffer aliasing; "
-            "allocate a larger PCIeOneshotAllReduce buffer or capture inside a CUDA graph"
+            "capacity (num_banks >= 2 and bank_stride_packs > 0) to prevent Attn-AR / MLP-AR "
+            "buffer aliasing; allocate a larger PCIeOneshotAllReduce buffer or capture inside a CUDA graph"
         )
-    if state.config.use_pdl and num_banks < LAMPORT_NUM_BANKS and bank_stride == 0:
+    if state.config.use_pdl and (
+        compiled_num_banks < LAMPORT_NUM_BANKS
+        or (num_banks < LAMPORT_NUM_BANKS and bank_stride == 0)
+    ):
         raise ValueError(
             f"PDL-enabled decode expects {LAMPORT_NUM_BANKS}-bank PCIe Lamport separation "
-            f"(got num_banks={num_banks}, shard_packs={shard_packs}); enlarge the "
-            "PCIeOneshotAllReduce buffer or disable use_pdl"
+            f"(got compiled num_banks={compiled_num_banks}, channel num_banks={num_banks}, "
+            f"shard_packs={shard_packs}); enlarge the PCIeOneshotAllReduce buffer or disable use_pdl "
+            "via DecodeLayerConfig(use_pdl=False)"
         )
     ipc_kwargs = {
         "peer_table_address": peer_tbl,

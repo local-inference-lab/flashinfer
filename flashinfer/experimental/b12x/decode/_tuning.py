@@ -58,7 +58,7 @@ class DecodeLayerQuery:
 class DecodeLayerConfig:
     """Tunable execution policy for SM120 persistent decode layers."""
 
-    transport: str = "auto"  # "bypass" | "oneshot" | "rsag"
+    transport: str = "bypass"  # "bypass" | "oneshot" | "rsag"
     use_pdl: bool = True
 
 
@@ -103,6 +103,12 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         )
     if query.max_tokens <= 0 or query.max_tokens > 128:
         raise ValueError(f"max_tokens must be in [1, 128], got {query.max_tokens}")
+    if query.shared_inter < 0 or (
+        query.shared_inter > 0 and query.shared_inter % 64 != 0
+    ):
+        raise ValueError(
+            f"shared_inter must be 0 or a multiple of 64 >= 64, got {query.shared_inter}"
+        )
     if query.backend == "trellismx_p8" and not query.has_attn_fn:
         raise ValueError("trellismx_p8 backend requires has_attn_fn=True")
 
@@ -112,23 +118,28 @@ def _validate_config(
 ) -> None:
     if not isinstance(config, DecodeLayerConfig):
         raise TypeError("config must be DecodeLayerConfig")
-    if config.transport not in ("bypass", "oneshot", "rsag", "auto"):
-        raise ValueError(f"invalid decode transport {config.transport!r}")
-    if query.world_size == 1 and config.transport not in ("bypass", "auto"):
-        raise ValueError("world_size==1 requires transport='bypass'")
+    valid_transports = _parameters(query)["transport"]
+    if config.transport not in valid_transports:
+        raise ValueError(
+            f"invalid decode transport {config.transport!r} for world_size={query.world_size}; "
+            f"expected one of {valid_transports}"
+        )
+    if not isinstance(config.use_pdl, bool):
+        raise TypeError("config.use_pdl must be bool")
 
 
 def _parameters(query: DecodeLayerQuery, _device=None) -> dict[str, tuple[object, ...]]:
     transports = ("bypass",) if query.world_size == 1 else ("oneshot", "rsag")
     return {
         "transport": transports,
+        "use_pdl": (True, False),
     }
 
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=22,
-    config_schema_version=22,
+    query_schema_version=23,
+    config_schema_version=23,
     query_fields=frozenset(DecodeLayerQuery.__dataclass_fields__),
     config_fields=frozenset(DecodeLayerConfig.__dataclass_fields__),
     encode_query=_encode_query,
@@ -139,7 +150,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     knobs=(
         Knob(name="transport", values=None, binding=ParameterBinding.COMPILE),
-        Knob(name="use_pdl", values=(True,), binding=ParameterBinding.COMPILE),
+        Knob(name="use_pdl", values=(True, False), binding=ParameterBinding.COMPILE),
     ),
     parameters=_parameters,
 )
