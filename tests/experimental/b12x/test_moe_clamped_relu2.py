@@ -2424,9 +2424,22 @@ def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
             csf_inline_scales=True,
         )
 
-    assert not _csf_default_config(_make_query(16), base_cfg, sm121).csf_inline_phase2
-    assert _csf_default_config(_make_query(24), base_cfg, sm121).csf_inline_phase2
-    assert _csf_default_config(_make_query(1024), base_cfg, sm121).csf_inline_phase2
+    # SM121 now enables full Phase-1+Phase-2 inline CSF for dynamic clamped_relu2
+    # once token count crosses the SM121 inline band, while keeping Phase-2-only
+    # eligible when csf_inline_scales is explicitly disabled.
+    from b12x.moe.fused_moe._tuning import _csf_inline_eligible, _csf_inline_phase2_eligible
+
+    assert _csf_inline_eligible(_make_query(24), base_cfg)
+    assert _csf_inline_phase2_eligible(_make_query(24), base_cfg)
+    cfg_sm121_16 = _csf_default_config(_make_query(16), base_cfg, sm121)
+    assert cfg_sm121_16.csf_inline_scales
+    assert not cfg_sm121_16.csf_inline_phase2
+    cfg_sm121_24 = _csf_default_config(_make_query(24), base_cfg, sm121)
+    assert cfg_sm121_24.csf_inline_scales
+    assert not cfg_sm121_24.csf_inline_phase2
+    cfg_sm121_1024 = _csf_default_config(_make_query(1024), base_cfg, sm121)
+    assert cfg_sm121_1024.csf_inline_scales
+    assert not cfg_sm121_1024.csf_inline_phase2
 
     # SM120 non-compact clamped_relu2 defaults stay on csf_inline_phase2=False
     # so wide-prefill autotune pruning never locks out False.
