@@ -508,3 +508,59 @@ def test_plan_uses_split_materialized_dynamic_public_facade(monkeypatch):
     # 6. Unsupported input raises TypeError.
     with pytest.raises(TypeError, match="expects a prepared Plan"):
         fused_moe.plan_uses_split_materialized_dynamic(object())
+
+
+def test_decode_public_contracts_and_preparation():
+    import b12x
+    from b12x import decode
+    from b12x.moe._shared.kernels.w4a8.weights import (
+        W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        get_compiled_w4a8_weight_pack,
+        tag_compiled_w4a8_weight_pack,
+    )
+    from b12x.preparation import CompileJob, Plan, plan_compile_jobs
+    from b12x.preparation.catalog import get_tuning_contract
+
+    assert b12x.find_op("moe.decode") is decode.META
+    assert decode.SUPPORTS_PERSISTENT_W4A8_DECODE is True
+    assert decode.SUPPORTS_PERSISTENT_TRELLISMX_P8_DECODE is True
+    assert decode.SUPPORTS_TP3_RANK2_ZERO_PAD_SKIP is True
+    assert decode.GB202_SMALL_M_SMEM_LIMIT <= 33_109
+    assert decode.GB202_MID_M_SMEM_LIMIT <= 50_176
+
+    contract = get_tuning_contract("moe.decode")
+    assert contract is decode.TUNING
+
+    # Verify both TP4 (I_local=576, n64_tail) and TP3 (I_local=768, G=3) W4A8 + P8 plans!
+    for world_size, inter_local, local_groups, backend in (
+        (4, 576, 2, "w4a8"),
+        (3, 768, 3, "w4a8"),
+        (4, 576, 2, "trellismx_p8"),
+        (3, 768, 3, "trellismx_p8"),
+    ):
+        plan = decode.plan_decode_layer(
+            backend=backend,
+            world_size=world_size,
+            rank=world_size - 1,
+            hidden_size=5120,
+            inter_local=inter_local,
+            experts=384,
+            top_k=6,
+            local_groups=local_groups,
+            rank_dim=1024,
+            group_width=4096,
+            max_tokens=16,
+            weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        )
+        assert isinstance(plan, Plan)
+        cfg = plan.contract.default_config(plan.query, None)
+        jobs = plan_compile_jobs(plan, cfg, None)
+        assert len(jobs) >= 1
+        assert all(isinstance(j, CompileJob) for j in jobs)
+
+    # Verify W4A8 weight-pack tagging helper contract.
+    sentinel = types.SimpleNamespace()
+    tag_compiled_w4a8_weight_pack(sentinel, W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT)
+    assert (
+        get_compiled_w4a8_weight_pack(sentinel) == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+    )
