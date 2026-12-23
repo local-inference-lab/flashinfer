@@ -264,6 +264,7 @@ def plan_decode_layer(
         raise TypeError(
             "pass either a DecodeLayerQuery or keyword query fields, not both"
         )
+    TUNING.validate_query(query, None)
     eff_slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
     layout = _build_layout(query)
 

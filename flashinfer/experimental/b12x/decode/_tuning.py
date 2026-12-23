@@ -113,12 +113,35 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         raise ValueError(
             f"shared_inter must be 0 or a multiple of 64 >= 64, got {query.shared_inter}"
         )
+    if query.backend != "w4a8_ffn":
+        if query.local_groups <= 0:
+            raise ValueError(f"local_groups must be >= 1, got {query.local_groups}")
+        if query.rank_dim < 128 or query.rank_dim % 128 != 0:
+            raise ValueError(
+                f"rank_dim must be a positive multiple of 128, got {query.rank_dim}"
+            )
+        if query.group_width < 128 or query.group_width % 128 != 0:
+            raise ValueError(
+                f"group_width must be a positive multiple of 128, got {query.group_width}"
+            )
+        if query.fuse_inv_rope and query.group_width % 512 != 0:
+            raise ValueError(
+                f"fuse_inv_rope=True requires group_width % 512 == 0, got {query.group_width}"
+            )
     if query.backend == "trellismx_p8" and query.hidden_size % 512 != 0:
         raise ValueError(
             f"trellismx_p8 backend requires hidden_size % 512 == 0, got {query.hidden_size}"
         )
     if query.backend == "trellismx_p8" and not query.has_attn_fn:
         raise ValueError("trellismx_p8 backend requires has_attn_fn=True")
+    if query.backend == "trellismx_p8":
+        if query.p8_input_mode not in ("1plane", "rp2"):
+            raise ValueError(f"unsupported p8_input_mode {query.p8_input_mode!r}")
+        if query.p8_input_mode == "rp2" and query.rp2_stride < query.max_tokens:
+            raise ValueError(
+                f"p8_input_mode='rp2' requires rp2_stride >= max_tokens ({query.max_tokens}) "
+                f"to avoid plane overlap, got {query.rp2_stride}"
+            )
 
 
 def _validate_config(

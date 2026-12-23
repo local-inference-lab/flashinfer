@@ -1015,6 +1015,12 @@ class TileAllReduceKernel:
             )
         if wire_mode not in _SUPPORTED_WIRE_MODES:
             raise ValueError(f"invalid wire_mode {wire_mode!r}")
+        threads_i = int(threads)
+        if threads_i < 32 or threads_i > 1024 or threads_i % 32 != 0:
+            raise ValueError(
+                f"TileAllReduceKernel requires threads to be a positive multiple of 32 "
+                f"in [32, 1024], got {threads_i}"
+            )
         self.hidden_size = int(hidden_size)
         self.num_tiles = self.hidden_size // TILE_COLS
         self.world_size = int(world_size)
@@ -1024,7 +1030,7 @@ class TileAllReduceKernel:
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
         self.num_banks = int(num_banks)
-        self.threads = int(threads)
+        self.threads = threads_i
         self.warps = self.threads // 32
 
     @cute.jit

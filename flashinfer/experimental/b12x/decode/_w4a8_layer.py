@@ -243,7 +243,6 @@ from ._wo_router import (
     router_topk_4warp_single_row_cta,
     router_topk_multiwarp_row_cta,
     router_topk_single_row_warp,
-    wo_a_fast_gemv_cta,
     wo_a_midm_smem_cta,
     wo_a_smallm_n32_cta,
     wo_a_tile_cta,
@@ -4863,6 +4862,22 @@ class W4A8DecodeLayerKernel:
             raise ValueError(
                 f"shared_inter must be 0 or a multiple of 64 >= 64, got {shared_inter}"
             )
+        if not ffn_only:
+            if int(local_groups) <= 0:
+                raise ValueError(f"local_groups must be >= 1, got {local_groups}")
+            if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
+                raise ValueError(
+                    f"rank_dim must be a positive multiple of 128, got {rank_dim}"
+                )
+            if int(group_width) < 128 or int(group_width) % 128 != 0:
+                raise ValueError(
+                    f"group_width must be a positive multiple of 128, got {group_width}"
+                )
+            if fuse_inv_rope and int(group_width) % int(head_dim) != 0:
+                raise ValueError(
+                    f"fuse_inv_rope=True requires group_width % head_dim ({head_dim}) == 0, "
+                    f"got {group_width}"
+                )
 
         self.hidden_size = int(hidden_size)
         self.num_tiles = self.hidden_size // TILE_COLS
@@ -11826,24 +11841,8 @@ class W4A8DecodeLayerKernel:
             wo_n_blocks = self.local_groups * (self.rank_dim // wo_n_step)
             wo_total_tasks = wo_n_blocks * self.wo_a_split_k
             fn0_ctas_eff = self.fn_ctas if self.has_attn_fn else 0
-            wo_fast_rpw = (
-                1
-                if (self.local_groups * (self.rank_dim // 4) + fn0_ctas_eff <= 564)
-                else 2
-            )
-            wo_fast_n_per_cta = 4 * wo_fast_rpw
-            wo_fast_tasks = self.local_groups * (self.rank_dim // wo_fast_n_per_cta)
-            can_fast_wo_a = False
-            use_fast_wo_a = (
-                (rows <= Int32(4))
-                and (grid_ctas_p0 >= Int32(wo_fast_tasks + fn0_ctas_eff))
-                if const_expr(can_fast_wo_a)
-                else cutlass.Boolean(False)
-            )
             eff_wo_sk_p0 = Int32(self.wo_a_split_k)
-            eff_woa_tasks = (
-                Int32(wo_fast_tasks) if use_fast_wo_a else Int32(wo_total_tasks)
-            )
+            eff_woa_tasks = Int32(wo_total_tasks)
             if const_expr(self.use_midm_mxfp8_wo_a):
                 active_wo_blocks = active_wo_groups * Int32(self.rank_dim // 32)
                 eff_woa_tasks = active_wo_blocks * eff_wo_sk_p0
@@ -11962,11 +11961,7 @@ class W4A8DecodeLayerKernel:
             is_decoupled_fn0 = decouple_attn_fn and (cta >= fn0_cta_base)
 
             # Store P0->P1 scalar controls in smem_flag[4..7, 12..14] -> 0 live prologue regs (0B lmem!).
-            p0_wo_prods_init = (
-                active_wo_groups * Int32(self.rank_dim // wo_fast_n_per_cta)
-                if use_fast_wo_a
-                else active_wo_groups * Int32(self.rank_dim // wo_n_step)
-            )
+            p0_wo_prods_init = active_wo_groups * Int32(self.rank_dim // wo_n_step)
             p0_prods_init = p0_wo_prods_init + (
                 Int32(0) if decouple_attn_fn else fn_prods_p0
             )
@@ -11974,7 +11969,6 @@ class W4A8DecodeLayerKernel:
                 split_p0
                 and overlap_attn_ar_p0
                 and (decouple_attn_fn or const_expr(not self.has_attn_fn))
-                and (not use_fast_wo_a)
                 and const_expr(
                     (self.local_groups <= 8) and ((self.rank_dim % 128) == 0)
                 )
@@ -12040,17 +12034,22 @@ class W4A8DecodeLayerKernel:
                 (cta < eff_woa_tasks) or (smem_flag[6] == Int32(0))
             )
             if do_wo_a:
-                if const_expr(can_fast_wo_a):
-                    if use_fast_wo_a:
-                        wo_a_fast_gemv_cta(
+                t_wo = cta
+                while t_wo < eff_woa_tasks:
+                    if const_expr(self.is_small_m and self.use_smallm_n32_wo_a):
+                        wo_a_smallm_n32_cta(
                             load_arg_ptr(args_ptr, W4A8_ARG_ATTN_OUT, BFloat16),
                             _flat(load_arg_ptr(args_ptr, W4A8_ARG_POSITIONS, Int64, 8)),
                             load_arg_ptr(args_ptr, W4A8_ARG_COS_SIN, Float32),
                             load_arg_ptr(args_ptr, W4A8_ARG_WO_A_W, Uint8),
                             load_arg_ptr(args_ptr, W4A8_ARG_WO_A_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                            smem_partials,
-                            cta,
+                            _sptr(work_ptr, Float32, layout.wo_splitk_off),
+                            _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
+                            smem_base,
+                            smem_flag,
+                            t_wo // eff_wo_sk_p0,
+                            t_wo % eff_wo_sk_p0,
                             tid,
                             rows,
                             active_wo_groups,
@@ -12058,177 +12057,135 @@ class W4A8DecodeLayerKernel:
                             local_groups=self.local_groups,
                             rank_dim=self.rank_dim,
                             group_width=self.group_width,
+                            max_split_k=max(self.wo_a_split_k, 8),
+                            fuse_inv_rope=self.fuse_inv_rope,
+                            max_tokens=self.max_tokens,
+                            head_dim=self.head_dim,
+                            nope_dim=self.nope_dim,
+                            rope_dim=self.rope_dim,
+                            flag_stride_bytes=128,
+                            eff_split_k=eff_wo_sk_p0,
+                            use_mxfp8_mma=self.use_mxfp8_wo_a,
+                            emit_mxfp8_out=self.use_mxfp8_wo_b,
+                        )
+                    elif const_expr(self.is_small_m):
+                        wo_a_tile_cta(
+                            load_arg_ptr(args_ptr, W4A8_ARG_ATTN_OUT, BFloat16),
+                            _flat(load_arg_ptr(args_ptr, W4A8_ARG_POSITIONS, Int64, 8)),
+                            load_arg_ptr(args_ptr, W4A8_ARG_COS_SIN, Float32),
+                            load_arg_ptr(args_ptr, W4A8_ARG_WO_A_W, Uint8),
+                            load_arg_ptr(args_ptr, W4A8_ARG_WO_A_S, Uint8),
+                            _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
+                            _sptr(work_ptr, Float32, layout.wo_splitk_off),
+                            _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
+                            smem_partials,
+                            smem_flag,
+                            t_wo // Int32(self.wo_a_split_k),
+                            t_wo % Int32(self.wo_a_split_k),
+                            tid,
+                            rows,
+                            active_wo_groups,
+                            load_arg_i64(args_ptr, W4A8_ARG_COS_SIN_STRIDE),
+                            local_groups=self.local_groups,
+                            rank_dim=self.rank_dim,
+                            group_width=self.group_width,
+                            split_k=self.wo_a_split_k,
+                            num_warps=self.num_warps,
                             fuse_inv_rope=self.fuse_inv_rope,
                             head_dim=self.head_dim,
                             nope_dim=self.nope_dim,
                             rope_dim=self.rope_dim,
-                            rows_per_warp=wo_fast_rpw,
+                            mt_group=2,
+                            flag_stride_bytes=128,
                         )
-                        if cta < active_wo_groups * Int32(
-                            self.rank_dim // wo_fast_n_per_cta
-                        ):
-                            is_p0_prod = cutlass.Boolean(True)
-                if not use_fast_wo_a:
-                    t_wo = cta
-                    while t_wo < eff_woa_tasks:
-                        if const_expr(self.is_small_m and self.use_smallm_n32_wo_a):
-                            wo_a_smallm_n32_cta(
-                                load_arg_ptr(args_ptr, W4A8_ARG_ATTN_OUT, BFloat16),
-                                _flat(
-                                    load_arg_ptr(args_ptr, W4A8_ARG_POSITIONS, Int64, 8)
-                                ),
-                                load_arg_ptr(args_ptr, W4A8_ARG_COS_SIN, Float32),
-                                load_arg_ptr(args_ptr, W4A8_ARG_WO_A_W, Uint8),
-                                load_arg_ptr(args_ptr, W4A8_ARG_WO_A_S, Uint8),
-                                _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                _sptr(work_ptr, Float32, layout.wo_splitk_off),
-                                _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
-                                smem_base,
-                                smem_flag,
-                                t_wo // eff_wo_sk_p0,
-                                t_wo % eff_wo_sk_p0,
-                                tid,
-                                rows,
-                                active_wo_groups,
-                                load_arg_i64(args_ptr, W4A8_ARG_COS_SIN_STRIDE),
-                                local_groups=self.local_groups,
-                                rank_dim=self.rank_dim,
-                                group_width=self.group_width,
-                                max_split_k=max(self.wo_a_split_k, 8),
-                                fuse_inv_rope=self.fuse_inv_rope,
-                                max_tokens=self.max_tokens,
-                                head_dim=self.head_dim,
-                                nope_dim=self.nope_dim,
-                                rope_dim=self.rope_dim,
-                                flag_stride_bytes=128,
-                                eff_split_k=eff_wo_sk_p0,
-                                use_mxfp8_mma=self.use_mxfp8_wo_a,
-                                emit_mxfp8_out=self.use_mxfp8_wo_b,
-                            )
-                        elif const_expr(self.is_small_m):
-                            wo_a_tile_cta(
-                                load_arg_ptr(args_ptr, W4A8_ARG_ATTN_OUT, BFloat16),
-                                _flat(
-                                    load_arg_ptr(args_ptr, W4A8_ARG_POSITIONS, Int64, 8)
-                                ),
-                                load_arg_ptr(args_ptr, W4A8_ARG_COS_SIN, Float32),
-                                load_arg_ptr(args_ptr, W4A8_ARG_WO_A_W, Uint8),
-                                load_arg_ptr(args_ptr, W4A8_ARG_WO_A_S, Uint8),
-                                _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                _sptr(work_ptr, Float32, layout.wo_splitk_off),
-                                _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
-                                smem_partials,
-                                smem_flag,
-                                t_wo // Int32(self.wo_a_split_k),
-                                t_wo % Int32(self.wo_a_split_k),
-                                tid,
-                                rows,
-                                active_wo_groups,
-                                load_arg_i64(args_ptr, W4A8_ARG_COS_SIN_STRIDE),
-                                local_groups=self.local_groups,
-                                rank_dim=self.rank_dim,
-                                group_width=self.group_width,
-                                split_k=self.wo_a_split_k,
-                                num_warps=self.num_warps,
-                                fuse_inv_rope=self.fuse_inv_rope,
-                                head_dim=self.head_dim,
-                                nope_dim=self.nope_dim,
-                                rope_dim=self.rope_dim,
-                                mt_group=2,
-                                flag_stride_bytes=128,
-                            )
-                        elif const_expr(self.use_midm_mxfp8_wo_a):
-                            woa_xfp8_off_w = layout.fc2_routes_off
-                            woa_xsf_off_w = woa_xfp8_off_w + align_up(
-                                self.max_tokens * self.local_groups * self.group_width,
-                                SCRATCH_ALIGN_BYTES,
-                            )
-                            wo_a_midm_mxfp8_cta(
-                                _sptr(work_ptr, Uint8, woa_xfp8_off_w),
-                                _sptr(work_ptr, Uint8, woa_xsf_off_w),
-                                load_arg_ptr(args_ptr, W4A8_ARG_WO_A_W, Uint8),
-                                load_arg_ptr(args_ptr, W4A8_ARG_WO_A_S, Uint8),
-                                _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                _sptr(work_ptr, Float32, layout.wo_splitk_off),
-                                _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
-                                smem_base,
-                                smem_flag,
-                                t_wo // eff_wo_sk_p0,
-                                t_wo % eff_wo_sk_p0,
-                                tid,
-                                rows,
-                                active_wo_groups,
-                                local_groups=self.local_groups,
-                                rank_dim=self.rank_dim,
-                                group_width=self.group_width,
-                                split_k=self.wo_a_split_k,
-                                max_tokens=self.max_tokens,
-                                flag_stride_bytes=128,
-                                eff_split_k=eff_wo_sk_p0,
-                                emit_mxfp8_out=self.use_mxfp8_wo_b,
-                            )
-                        else:
-                            wo_a_midm_smem_cta(
-                                load_arg_ptr(args_ptr, W4A8_ARG_ATTN_OUT, BFloat16),
-                                _flat(
-                                    load_arg_ptr(args_ptr, W4A8_ARG_POSITIONS, Int64, 8)
-                                ),
-                                load_arg_ptr(args_ptr, W4A8_ARG_COS_SIN, Float32),
-                                load_arg_ptr(args_ptr, W4A8_ARG_WO_A_W, Uint8),
-                                load_arg_ptr(args_ptr, W4A8_ARG_WO_A_S, Uint8),
-                                _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                _sptr(work_ptr, Float32, layout.wo_splitk_off),
-                                _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
-                                smem_base,
-                                smem_flag,
-                                t_wo // eff_wo_sk_p0,
-                                t_wo % eff_wo_sk_p0,
-                                tid,
-                                rows,
-                                active_wo_groups,
-                                load_arg_i64(args_ptr, W4A8_ARG_COS_SIN_STRIDE),
-                                local_groups=self.local_groups,
-                                rank_dim=self.rank_dim,
-                                group_width=self.group_width,
-                                split_k=self.wo_a_split_k,
-                                fuse_inv_rope=self.fuse_inv_rope,
-                                max_tokens=self.max_tokens,
-                                head_dim=self.head_dim,
-                                nope_dim=self.nope_dim,
-                                rope_dim=self.rope_dim,
-                                flag_stride_bytes=128,
-                                eff_split_k=eff_wo_sk_p0,
-                                use_mxfp8_mma=self.use_mxfp8_wo_a,
-                                emit_mxfp8_out=self.use_mxfp8_wo_b,
-                            )
-                        if smem_flag[0] != Int32(0):
-                            if smem_flag[6] == Int32(2):
-                                if tid == Int32(0):
-                                    n_blk_pg = Int32(self.rank_dim // wo_n_step)
-                                    g_done = (t_wo // eff_wo_sk_p0) // n_blk_pg
-                                    gc_addr = (
+                    elif const_expr(self.use_midm_mxfp8_wo_a):
+                        woa_xfp8_off_w = layout.fc2_routes_off
+                        woa_xsf_off_w = woa_xfp8_off_w + align_up(
+                            self.max_tokens * self.local_groups * self.group_width,
+                            SCRATCH_ALIGN_BYTES,
+                        )
+                        wo_a_midm_mxfp8_cta(
+                            _sptr(work_ptr, Uint8, woa_xfp8_off_w),
+                            _sptr(work_ptr, Uint8, woa_xsf_off_w),
+                            load_arg_ptr(args_ptr, W4A8_ARG_WO_A_W, Uint8),
+                            load_arg_ptr(args_ptr, W4A8_ARG_WO_A_S, Uint8),
+                            _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
+                            _sptr(work_ptr, Float32, layout.wo_splitk_off),
+                            _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
+                            smem_base,
+                            smem_flag,
+                            t_wo // eff_wo_sk_p0,
+                            t_wo % eff_wo_sk_p0,
+                            tid,
+                            rows,
+                            active_wo_groups,
+                            local_groups=self.local_groups,
+                            rank_dim=self.rank_dim,
+                            group_width=self.group_width,
+                            split_k=self.wo_a_split_k,
+                            max_tokens=self.max_tokens,
+                            flag_stride_bytes=128,
+                            eff_split_k=eff_wo_sk_p0,
+                            emit_mxfp8_out=self.use_mxfp8_wo_b,
+                        )
+                    else:
+                        wo_a_midm_smem_cta(
+                            load_arg_ptr(args_ptr, W4A8_ARG_ATTN_OUT, BFloat16),
+                            _flat(load_arg_ptr(args_ptr, W4A8_ARG_POSITIONS, Int64, 8)),
+                            load_arg_ptr(args_ptr, W4A8_ARG_COS_SIN, Float32),
+                            load_arg_ptr(args_ptr, W4A8_ARG_WO_A_W, Uint8),
+                            load_arg_ptr(args_ptr, W4A8_ARG_WO_A_S, Uint8),
+                            _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
+                            _sptr(work_ptr, Float32, layout.wo_splitk_off),
+                            _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
+                            smem_base,
+                            smem_flag,
+                            t_wo // eff_wo_sk_p0,
+                            t_wo % eff_wo_sk_p0,
+                            tid,
+                            rows,
+                            active_wo_groups,
+                            load_arg_i64(args_ptr, W4A8_ARG_COS_SIN_STRIDE),
+                            local_groups=self.local_groups,
+                            rank_dim=self.rank_dim,
+                            group_width=self.group_width,
+                            split_k=self.wo_a_split_k,
+                            fuse_inv_rope=self.fuse_inv_rope,
+                            max_tokens=self.max_tokens,
+                            head_dim=self.head_dim,
+                            nope_dim=self.nope_dim,
+                            rope_dim=self.rope_dim,
+                            flag_stride_bytes=128,
+                            eff_split_k=eff_wo_sk_p0,
+                            use_mxfp8_mma=self.use_mxfp8_wo_a,
+                            emit_mxfp8_out=self.use_mxfp8_wo_b,
+                        )
+                    if smem_flag[0] != Int32(0):
+                        if smem_flag[6] == Int32(2):
+                            if tid == Int32(0):
+                                n_blk_pg = Int32(self.rank_dim // wo_n_step)
+                                g_done = (t_wo // eff_wo_sk_p0) // n_blk_pg
+                                gc_addr = (
+                                    Int64(scratch_ptr.toint())
+                                    + Int64(layout.sync_tree_off)
+                                    + Int64(g_done) * Int64(128)
+                                )
+                                prev_g = _atomic_add_acq_rel_gpu_i32(gc_addr, Int32(1))
+                                if prev_g == n_blk_pg - Int32(1):
+                                    _st_relaxed_gpu_i32(gc_addr, Int32(0))
+                                    st_global_release_i32(
                                         Int64(scratch_ptr.toint())
-                                        + Int64(layout.sync_tree_off)
-                                        + Int64(g_done) * Int64(128)
+                                        + Int64(layout.sync_tree_off + 8 * 128)
+                                        + Int64(g_done) * Int64(128),
+                                        smem_flag[8] + Int32(1),
                                     )
-                                    prev_g = _atomic_add_acq_rel_gpu_i32(
-                                        gc_addr, Int32(1)
-                                    )
-                                    if prev_g == n_blk_pg - Int32(1):
-                                        _st_relaxed_gpu_i32(gc_addr, Int32(0))
-                                        st_global_release_i32(
-                                            Int64(scratch_ptr.toint())
-                                            + Int64(layout.sync_tree_off + 8 * 128)
-                                            + Int64(g_done) * Int64(128),
-                                            smem_flag[8] + Int32(1),
-                                        )
-                            else:
-                                is_p0_prod = cutlass.Boolean(True)
-                        t_wo = (
-                            eff_woa_tasks
-                            if (smem_flag[6] != Int32(0))
-                            else (t_wo + smem_flag[15])
-                        )
+                        else:
+                            is_p0_prod = cutlass.Boolean(True)
+                    t_wo = (
+                        eff_woa_tasks
+                        if (smem_flag[6] != Int32(0))
+                        else (t_wo + smem_flag[15])
+                    )
 
             if const_expr(self.has_attn_fn):
                 split_p0_f = smem_flag[6] != Int32(0)
@@ -18373,7 +18330,7 @@ def _compile_w4a8_decode_cubin(
             *fake_args,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 102, key
+                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 103, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
@@ -18565,6 +18522,16 @@ def compile_w4a8_decode_layer(
         if m > kernel.max_tokens:
             raise ValueError(
                 f"batch size {m} exceeds compiled W4A8 decode capacity {kernel.max_tokens}"
+            )
+        if kernel.world_size > 1 and (
+            int(peer_table_address) <= 0
+            or int(signal_table_address) <= 0
+            or int(shard_packs) <= 0
+            or int(region_packs) <= 0
+        ):
+            raise ValueError(
+                "W4A8DecodeLayerKernel with world_size > 1 requires positive "
+                "peer_table_address, signal_table_address, shard_packs, and region_packs"
             )
         if work_scratch is None:
             if scratch.numel() * scratch.element_size() < layout.total_bytes:

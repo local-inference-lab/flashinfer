@@ -71,6 +71,9 @@ def is_supported(
     hidden_size: int = 5120,
     inter_local: int = 576,
     shared_inter: int = 0,
+    local_groups: int = 2,
+    rank_dim: int = 1024,
+    group_width: int = 4096,
     world_size: int = 4,
     max_tokens: int = 16,
     backend: str | None = None,
@@ -78,7 +81,9 @@ def is_supported(
     """Return True when SM120+ persistent decode megakernels support this configuration.
 
     W4A8 backends require ``hidden_size % 256 == 0``; ``backend="trellismx_p8"``
-    additionally requires ``hidden_size % 512 == 0``.
+    additionally requires ``hidden_size % 512 == 0``. Full-layer backends require
+    ``local_groups >= 1``, ``rank_dim >= 128`` (``% 128 == 0``), and
+    ``group_width >= 128`` (``% 128 == 0``).
     """
     if device is None:
         if not torch.cuda.is_available():
@@ -96,12 +101,20 @@ def is_supported(
     h = int(hidden_size)
     h_align = 512 if backend == "trellismx_p8" else TILE_COLS
     sh = int(shared_inter)
+    wo_ok = backend == "w4a8_ffn" or (
+        int(local_groups) >= 1
+        and int(rank_dim) >= 128
+        and int(rank_dim) % 128 == 0
+        and int(group_width) >= 128
+        and int(group_width) % 128 == 0
+    )
     return (
         h > 0
         and h % h_align == 0
         and int(inter_local) >= 64
         and int(inter_local) % 64 == 0
         and (sh == 0 or (sh >= 64 and sh % 64 == 0))
+        and wo_ok
         and int(world_size) in (1, 2, 3, 4)
         and 1 <= int(max_tokens) <= GB202_MID_M_MAX_TOKENS
     )

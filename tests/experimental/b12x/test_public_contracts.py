@@ -708,6 +708,9 @@ def test_decode_public_contracts_and_preparation():
 
     # Verify _resolve_channel_ipc_kwargs rejects compiled num_banks mismatch against 2-bank channel.
     fake_chan = types.SimpleNamespace(
+        device=torch.device("cpu"),
+        world_size=2,
+        rank=0,
         _peer_table_ptrs=types.SimpleNamespace(data_ptr=lambda: 0x1000),
         _signal_table_ptrs=types.SimpleNamespace(data_ptr=lambda: 0x2000),
         _device_slot_selection=True,
@@ -766,6 +769,8 @@ def test_decode_public_contracts_and_preparation():
     )
     fake_channel = types.SimpleNamespace(
         device=torch.device("cpu"),
+        world_size=2,
+        rank=0,
         _ptr=1,
         _ext=types.SimpleNamespace(_state=lambda _ptr: fake_ch_state),
     )
@@ -862,7 +867,9 @@ def test_decode_public_contracts_and_preparation():
         tmx_calls: list[tuple[str, dict[str, object]]] = []
 
         class _TmxPreRunner:
-            kernel = types.SimpleNamespace(num_banks=3, max_tokens=4)
+            kernel = types.SimpleNamespace(
+                num_banks=3, max_tokens=4, p8_input_mode="1plane", rp2_stride=0
+            )
             layout = types.SimpleNamespace(total_bytes=16)
 
             def __call__(self, **kw):
@@ -870,27 +877,43 @@ def test_decode_public_contracts_and_preparation():
                 return (torch.empty((2, 6)), torch.empty((2, 6), dtype=torch.int32))
 
         class _TmxPostRunner:
-            kernel = types.SimpleNamespace(num_banks=3, max_tokens=4)
+            kernel = types.SimpleNamespace(
+                num_banks=3, max_tokens=4, fp16_route_output=False
+            )
             layout = types.SimpleNamespace(total_bytes=16)
 
             def __call__(self, **kw):
                 tmx_calls.append(("post", kw))
 
-        fake_p8_moe = types.SimpleNamespace(
-            scratch_views=lambda m, sc, config=None: {
+        p8_view_meta = {
+            "supports_prepacked_input": True,
+            "p8_input_mode": "1plane",
+            "rp2_stride": 0,
+            "fp16_route_output": False,
+        }
+        p8_stage2_calls: list[int] = []
+
+        def _fake_scratch_views(m, sc, config=None):
+            if m == 0:
+                raise ValueError("select_arm does not accept zero rows")
+            return {
                 "gate_up_suh": None,
                 "packed_a": None,
                 "scale_flat": None,
                 "down_svh": None,
-            },
-            run_routed_fc1_fc2=lambda tw,
-            ti,
-            scratch=None,
-            config=None,
-            prepacked_input=True: (
-                None,
-                None,
-            ),
+                **p8_view_meta,
+            }
+
+        def _fake_run_routed(tw, ti, scratch=None, config=None, prepacked_input=True):
+            p8_stage2_calls.append(int(tw.shape[0]))
+            return (
+                torch.empty((int(tw.shape[0]), 6, 5120), dtype=torch.float32),
+                bool(p8_view_meta["fp16_route_output"]),
+            )
+
+        fake_p8_moe = types.SimpleNamespace(
+            scratch_views=_fake_scratch_views,
+            run_routed_fc1_fc2=_fake_run_routed,
         )
         tmx_state = PreparedDecodeState(
             query=q_tmx,
@@ -945,6 +968,165 @@ def test_decode_public_contracts_and_preparation():
         assert tmx_calls[0][1]["peer_table_address"] == 0x1000
         assert tmx_calls[1][0] == "post"
         assert tmx_calls[1][1]["peer_table_address"] == 0x2000
+
+        # 6) Empty TrellisMX batch (m == 0) is a clean no-op: never touches scratch_views,
+        #    runners, or channel eager_slot.
+        prev_calls = len(tmx_calls)
+        prev_s2 = len(p8_stage2_calls)
+        decode_ops.run_trellismx_decode_layer(
+            tmx_plan,
+            p8_moe=fake_p8_moe,
+            p8_scratch=torch.empty(16, dtype=torch.uint8),
+            scratch=torch.empty(16, dtype=torch.uint8),
+            resid_in=torch.empty((0, 4, 5120)),
+            resid_out=torch.empty((0, 4, 5120)),
+            channel=fake_channel,
+            pre_kwargs={},
+            post_kwargs={},
+        )
+        assert fake_ch_state.eager_slot == 2
+        assert len(tmx_calls) == prev_calls
+        assert len(p8_stage2_calls) == prev_s2
+
+        # 7) P8 metadata mismatches (fp16_route_output, p8_input_mode, rp2_stride,
+        #    supports_prepacked_input) reject BEFORE Stage 1 launches or mutates eager_slot.
+        for field, bad_val, match in (
+            ("fp16_route_output", True, "fp16_route_output"),
+            ("p8_input_mode", "rp2", "p8_input_mode"),
+            ("rp2_stride", 192, "rp2_stride"),
+            (
+                "supports_prepacked_input",
+                False,
+                "supports_prepacked_input|prepacked_input",
+            ),
+        ):
+            orig_val = p8_view_meta[field]
+            try:
+                p8_view_meta[field] = bad_val
+                with pytest.raises(ValueError, match=match):
+                    decode_ops.run_trellismx_decode_layer(
+                        tmx_plan,
+                        p8_moe=fake_p8_moe,
+                        p8_scratch=torch.empty(16, dtype=torch.uint8),
+                        scratch=torch.empty(16, dtype=torch.uint8),
+                        resid_in=torch.empty((2, 4, 5120)),
+                        resid_out=torch.empty((2, 4, 5120)),
+                        channel=fake_channel,
+                        pre_kwargs={},
+                        post_kwargs={},
+                    )
+                assert fake_ch_state.eager_slot == 2
+                assert len(tmx_calls) == prev_calls
+            finally:
+                p8_view_meta[field] = orig_val
+
+        # 8) Multi-GPU IPC validation: missing channel without raw IPC, mismatched
+        #    world_size/rank/device, and conflicting TrellisMX streams fail before launch.
+        with pytest.raises(ValueError, match="raw IPC"):
+            decode_ops.run_w4a8_decode_layer(
+                fake_plan,
+                scratch=torch.empty(16, dtype=torch.uint8),
+                resid_in=torch.empty((2, 4, 5120)),
+                channel=None,
+            )
+        with pytest.raises(ValueError, match="raw IPC"):
+            decode_ops.run_trellismx_decode_layer(
+                tmx_plan,
+                p8_moe=fake_p8_moe,
+                p8_scratch=torch.empty(16, dtype=torch.uint8),
+                scratch=torch.empty(16, dtype=torch.uint8),
+                resid_in=torch.empty((2, 4, 5120)),
+                resid_out=torch.empty((2, 4, 5120)),
+                channel=None,
+                pre_kwargs={},
+                post_kwargs={},
+            )
+        bad_ws_ch = types.SimpleNamespace(
+            device=torch.device("cpu"),
+            world_size=4,
+            rank=0,
+            _ptr=1,
+            _ext=fake_channel._ext,
+        )
+        bad_rank_ch = types.SimpleNamespace(
+            device=torch.device("cpu"),
+            world_size=2,
+            rank=1,
+            _ptr=1,
+            _ext=fake_channel._ext,
+        )
+        bad_dev_ch = types.SimpleNamespace(
+            device=torch.device("cuda", 0),
+            world_size=2,
+            rank=0,
+            _ptr=1,
+            _ext=fake_channel._ext,
+        )
+        for bad_ch, pat in (
+            (bad_ws_ch, "world_size"),
+            (bad_rank_ch, "rank"),
+            (bad_dev_ch, "device"),
+        ):
+            with pytest.raises(ValueError, match=pat):
+                decode_ops.run_w4a8_decode_layer(
+                    fake_plan,
+                    scratch=torch.empty(16, dtype=torch.uint8),
+                    resid_in=torch.empty((2, 4, 5120)),
+                    channel=bad_ch,
+                )
+            with pytest.raises(ValueError, match=pat):
+                decode_ops.run_trellismx_decode_layer(
+                    tmx_plan,
+                    p8_moe=fake_p8_moe,
+                    p8_scratch=torch.empty(16, dtype=torch.uint8),
+                    scratch=torch.empty(16, dtype=torch.uint8),
+                    resid_in=torch.empty((2, 4, 5120)),
+                    resid_out=torch.empty((2, 4, 5120)),
+                    channel=bad_ch,
+                    pre_kwargs={},
+                    post_kwargs={},
+                )
+        with pytest.raises(ValueError, match="conflicting streams"):
+            decode_ops.run_trellismx_decode_layer(
+                tmx_plan,
+                p8_moe=fake_p8_moe,
+                p8_scratch=torch.empty(16, dtype=torch.uint8),
+                scratch=torch.empty(16, dtype=torch.uint8),
+                resid_in=torch.empty((2, 4, 5120)),
+                resid_out=torch.empty((2, 4, 5120)),
+                channel=fake_channel,
+                pre_kwargs={"stream": 101},
+                post_kwargs={"stream": 202},
+            )
+        with pytest.raises(ValueError, match="only in pre_kwargs"):
+            decode_ops.run_trellismx_decode_layer(
+                tmx_plan,
+                p8_moe=fake_p8_moe,
+                p8_scratch=torch.empty(16, dtype=torch.uint8),
+                scratch=torch.empty(16, dtype=torch.uint8),
+                resid_in=torch.empty((2, 4, 5120)),
+                resid_out=torch.empty((2, 4, 5120)),
+                channel=fake_channel,
+                pre_kwargs={"stream": 101},
+                post_kwargs={},
+            )
+        assert fake_ch_state.eager_slot == 2
+        assert len(tmx_calls) == prev_calls
+        # Unified stream= propagates cleanly to both pre and post runners.
+        decode_ops.run_trellismx_decode_layer(
+            tmx_plan,
+            p8_moe=fake_p8_moe,
+            p8_scratch=torch.empty(16, dtype=torch.uint8),
+            scratch=torch.empty(16, dtype=torch.uint8),
+            resid_in=torch.empty((2, 4, 5120)),
+            resid_out=torch.empty((2, 4, 5120)),
+            channel=fake_channel,
+            stream=303,
+            pre_kwargs={},
+            post_kwargs={},
+        )
+        assert tmx_calls[-2][1]["stream"] == 303
+        assert tmx_calls[-1][1]["stream"] == 303
     finally:
         pcie_oneshot._is_current_stream_capturing = orig_is_capturing
 
@@ -977,7 +1159,8 @@ def test_decode_public_contracts_and_preparation():
     finally:
         torch.cuda.get_device_capability = orig_get_cap
 
-    # TileAllReduceKernel fails closed on bypass with world_size > 1 and non-bypass with world_size == 1.
+    # TileAllReduceKernel fails closed on bypass with world_size > 1, non-bypass with
+    # world_size == 1, and non-warp-aligned / out-of-range thread counts.
     with pytest.raises(ValueError, match="transport='bypass'"):
         decode.TileAllReduceKernel(
             hidden_size=5120, world_size=2, rank=0, transport="bypass"
@@ -986,6 +1169,74 @@ def test_decode_public_contracts_and_preparation():
         decode.TileAllReduceKernel(
             hidden_size=5120, world_size=1, rank=0, transport="oneshot"
         )
+    for bad_threads in (0, 16, 48, 2048):
+        with pytest.raises(ValueError, match="multiple of 32"):
+            decode.TileAllReduceKernel(
+                hidden_size=5120,
+                world_size=1,
+                rank=0,
+                transport="bypass",
+                threads=bad_threads,
+            )
+
+    # WO projection dimensions & RP2 plane-overlap checks fail closed in planning and direct compilation.
+    for bad_kw, match in (
+        ({"group_width": 576, "fuse_inv_rope": False, "max_tokens": 32}, "group_width"),
+        ({"rank_dim": 96, "fuse_inv_rope": False, "max_tokens": 32}, "rank_dim"),
+        ({"rank_dim": 192, "fuse_inv_rope": False, "max_tokens": 32}, "rank_dim"),
+        (
+            {"group_width": 640, "fuse_inv_rope": True, "max_tokens": 32},
+            "fuse_inv_rope",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            decode.plan_decode_layer(backend="w4a8", world_size=1, rank=0, **bad_kw)
+        with pytest.raises(ValueError, match=match):
+            decode.W4A8DecodeLayerKernel(
+                world_size=1, rank=0, transport="bypass", **bad_kw
+            )
+        with pytest.raises(ValueError, match=match):
+            decode.TrellisMXPreFfnKernel(
+                world_size=1, rank=0, transport="bypass", **bad_kw
+            )
+    assert (
+        decode.is_supported(
+            torch.device("cuda", 0), group_width=576, rank_dim=1024, backend="w4a8"
+        )
+        is False
+        if torch.cuda.is_available()
+        else True
+    )
+    # Valid non-256 multiple of 128 (group_width=640, fuse_inv_rope=False) is accepted.
+    decode.W4A8DecodeLayerKernel(
+        world_size=1,
+        rank=0,
+        transport="bypass",
+        max_tokens=32,
+        rank_dim=1024,
+        group_width=640,
+        fuse_inv_rope=False,
+    )
+    # RP2 overlapping stride rejected in both planning and direct TrellisMXPreFfnKernel.
+    for bad_rp2 in (0, 8):
+        with pytest.raises(ValueError, match="rp2_stride"):
+            decode.plan_decode_layer(
+                backend="trellismx_p8",
+                world_size=1,
+                rank=0,
+                max_tokens=16,
+                p8_input_mode="rp2",
+                rp2_stride=bad_rp2,
+            )
+        with pytest.raises(ValueError, match="rp2_stride"):
+            decode.TrellisMXPreFfnKernel(
+                world_size=1,
+                rank=0,
+                transport="bypass",
+                max_tokens=16,
+                p8_input_mode="rp2",
+                rp2_stride=bad_rp2,
+            )
 
     # TrellisMX plan & scratch layout fail closed on hidden_size % 512 != 0.
     with pytest.raises(ValueError, match="512"):

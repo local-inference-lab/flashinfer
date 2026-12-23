@@ -1431,3 +1431,231 @@ def test_trellismx_shared_expert_pre_and_post_parity_tp1(m: int, shared_inter: i
         label=f"TrellisMX PostFfn next_y_norm M={m} sh={shared_inter}",
         min_cos=0.994,
     )
+
+
+def test_trellismx_prepared_api_non_current_stream_and_metadata_guards() -> None:
+    """Verify run_trellismx_decode_layer unifies non-current stream, guards P8 metadata, and skips m=0."""
+    _require_sm120()
+    from b12x.decode import (
+        DecodeLayerConfig,
+        DecodeLayerQuery,
+        plan_decode_layer,
+        run_trellismx_decode_layer,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    hidden_size, experts, top_k = 5120, 32, 6
+    local_groups, rank_dim, group_width, max_tokens, m = 2, 1024, 4096, 16, 4
+    gen = torch.Generator(device=device)
+    gen.manual_seed(20261225)
+
+    attn_out = (
+        torch.randn((m, local_groups * group_width), generator=gen, device=device)
+        * 0.15
+    ).to(torch.bfloat16)
+    positions = torch.randint(
+        0, 64, (m,), generator=gen, device=device, dtype=torch.int64
+    )
+    cos_sin = (
+        torch.randn((128, 64), generator=gen, device=device, dtype=torch.float32) * 0.5
+    )
+    wo_a_w_l, wo_a_s_l = [], []
+    for _ in range(local_groups):
+        qw, sw, _ = _quantize_mxfp8_linear_weight(
+            torch.randn((rank_dim, group_width), generator=gen, device=device) * 0.04
+        )
+        wo_a_w_l.append(qw)
+        wo_a_s_l.append(sw)
+    wo_a_w = torch.stack(wo_a_w_l, dim=0).contiguous()
+    wo_a_s = torch.stack(wo_a_s_l, dim=0).contiguous()
+    wo_b_w, wo_b_s, _ = _quantize_mxfp8_linear_weight(
+        torch.randn(
+            (hidden_size, local_groups * rank_dim), generator=gen, device=device
+        )
+        * 0.04
+    )
+    resid_in = (
+        torch.randn((m, 4, hidden_size), generator=gen, device=device) * 0.2
+    ).to(torch.bfloat16)
+    attn_fn = torch.randn((24, 4 * hidden_size), generator=gen, device=device) * 0.04
+    attn_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    attn_bias = torch.randn((24,), generator=gen, device=device) * 0.1
+    ffn_norm_w = (
+        1.0 + torch.randn((hidden_size,), generator=gen, device=device) * 0.1
+    ).to(torch.bfloat16)
+    ffn_fn = torch.randn((24, 4 * hidden_size), generator=gen, device=device) * 0.04
+    ffn_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    ffn_bias = torch.randn((24,), generator=gen, device=device) * 0.1
+    next_norm_w = (
+        1.0 + torch.randn((hidden_size,), generator=gen, device=device) * 0.1
+    ).to(torch.bfloat16)
+    router_w = (
+        torch.randn((experts, hidden_size), generator=gen, device=device) * 0.04
+    ).to(torch.bfloat16)
+    correction_bias = torch.randn((experts,), generator=gen, device=device) * 0.05
+    gu_suh, dn_svh = _make_random_p8_signs(
+        hidden_size=hidden_size, device=device, seed=2601
+    )
+    p8_packed_a = torch.empty(
+        (max_tokens, hidden_size), dtype=torch.uint8, device=device
+    )
+    p8_scale_flat = torch.empty(
+        (max_tokens, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    route_fp32 = (
+        torch.randn(
+            (m, top_k, hidden_size), generator=gen, device=device, dtype=torch.float32
+        )
+        * 0.1
+    )
+
+    query = DecodeLayerQuery(
+        backend="trellismx_p8",
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        p8_input_mode="1plane",
+        rp2_stride=0,
+        fp16_route_output=False,
+    )
+    plan = plan_decode_layer(
+        query, override=DecodeLayerConfig(transport="bypass", use_pdl=False)
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="trellismx-stream-and-guards",
+                    prepare_call=lambda _state: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        session.freeze()
+        state = plan._prepared.state
+        scratch = torch.empty(
+            (state.layout.total_bytes,), dtype=torch.uint8, device=device
+        )
+        init_trellismx_decode_scratch(scratch, state.layout)
+        p8_scratch = torch.empty((16,), dtype=torch.uint8, device=device)
+        resid_out = torch.empty_like(resid_in)
+        next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+        next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+
+        stage2_streams: list[int] = []
+        stage2_fp16 = {"value": False}
+
+        class _StreamCheckingP8:
+            def scratch_views(self, tokens, _sc, config=None):
+                assert tokens > 0, "m=0 must return before scratch_views"
+                return {
+                    "packed_a": p8_packed_a,
+                    "scale_flat": p8_scale_flat,
+                    "route_output": route_fp32,
+                    "fp16_route_output": stage2_fp16["value"],
+                    "p8_input_mode": "1plane",
+                    "rp2_stride": 0,
+                    "supports_prepacked_input": True,
+                    "gate_up_suh": gu_suh,
+                    "down_svh": dn_svh,
+                }
+
+            def run_routed_fc1_fc2(
+                self,
+                topk_weights,
+                topk_ids,
+                *,
+                scratch,
+                config=None,
+                prepacked_input=True,
+            ):
+                stage2_streams.append(
+                    int(torch.cuda.current_stream(device).cuda_stream)
+                )
+                # Touch Stage-1 outputs on the active stream to confirm stream ordering.
+                out = route_fp32 + (topk_weights.sum() * 0.0)
+                return out, stage2_fp16["value"]
+
+        p8_stub = _StreamCheckingP8()
+        pre_kw = dict(
+            attn_out=attn_out,
+            wo_a_w=wo_a_w,
+            wo_a_s=wo_a_s,
+            wo_b_w=wo_b_w,
+            wo_b_s=wo_b_s,
+            attn_fn=attn_fn,
+            attn_scale=attn_scale,
+            attn_bias=attn_bias,
+            ffn_norm_w=ffn_norm_w,
+            router_w=router_w,
+            positions=positions,
+            cos_sin=cos_sin,
+            correction_bias=correction_bias,
+        )
+        post_kw = dict(
+            ffn_fn=ffn_fn,
+            ffn_scale=ffn_scale,
+            ffn_bias=ffn_bias,
+            next_norm_w=next_norm_w,
+            next_y_norm=next_y_norm,
+            next_pre_mix=next_pre_mix,
+        )
+
+        # 1) Empty batch (m == 0) is a clean no-op and never invokes scratch_views(0, ...).
+        run_trellismx_decode_layer(
+            plan,
+            p8_moe=p8_stub,
+            p8_scratch=p8_scratch,
+            scratch=scratch,
+            resid_in=resid_in[:0],
+            resid_out=resid_out[:0],
+            pre_kwargs=pre_kw,
+            post_kwargs=post_kw,
+        )
+        assert stage2_streams == []
+
+        # 2) Live fp16_route_output mismatch rejects before Stage 1 launches.
+        stage2_fp16["value"] = True
+        with pytest.raises(ValueError, match="fp16_route_output"):
+            run_trellismx_decode_layer(
+                plan,
+                p8_moe=p8_stub,
+                p8_scratch=p8_scratch,
+                scratch=scratch,
+                resid_in=resid_in,
+                resid_out=resid_out,
+                pre_kwargs=pre_kw,
+                post_kwargs=post_kw,
+            )
+        assert stage2_streams == []
+        stage2_fp16["value"] = False
+
+        # 3) Non-current nonblocking stream runs all 3 stages on that exact stream with finite output.
+        nonblocking_stream = torch.cuda.Stream(device=device)
+        torch.cuda.synchronize(device)
+        run_trellismx_decode_layer(
+            plan,
+            p8_moe=p8_stub,
+            p8_scratch=p8_scratch,
+            scratch=scratch,
+            resid_in=resid_in,
+            resid_out=resid_out,
+            stream=nonblocking_stream,
+            pre_kwargs=pre_kw,
+            post_kwargs=post_kw,
+        )
+        nonblocking_stream.synchronize()
+        assert stage2_streams == [int(nonblocking_stream.cuda_stream)]
+        assert torch.isfinite(resid_out).all()
+        assert torch.isfinite(next_y_norm).all()
+        assert resid_out.float().abs().max().item() > 1e-2

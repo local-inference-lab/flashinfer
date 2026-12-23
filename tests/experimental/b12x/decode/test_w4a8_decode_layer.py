@@ -387,10 +387,12 @@ def _full_layer_fp32_reference(
     write_stream_mean: bool,
     fuse_inv_rope: bool,
     ffn_only: bool,
+    max_tokens: int | None = None,
 ) -> dict[str, torch.Tensor | None]:
     """Exact end-to-end FP32 reference for TP1/TP2/TP3/TP4 W4A8 decode layer."""
     world_size = len(w13_deq_all)
     m = resid_in.shape[0]
+    cap = m if max_tokens is None else int(max_tokens)
     device = resid_in.device
 
     if not ffn_only:
@@ -413,12 +415,12 @@ def _full_layer_fp32_reference(
                 (m, local_groups, rank_dim), dtype=torch.float32, device=device
             )
             use_mxfp8_wo_a_ref = (
-                (m > 16)
+                (cap > 16)
                 and (rank_dim % 32 == 0)
                 and (group_width % 256 == 0)
-                and (m <= 128)
+                and (cap <= 128)
             )
-            use_mxfp8_wo_b_ref = (rank_dim % 32 == 0) and (group_width % 128 == 0)
+            use_mxfp8_wo_b_ref = (rank_dim % 128 == 0) and (group_width % 128 == 0)
             for g in range(ag):
                 ao_g = (
                     _quantize_mxfp8_activations_ref(ao_rot[:, g, :])
@@ -965,6 +967,7 @@ def test_w4a8_decode_tp1_full_layer_regimes(m: int, weight_pack: str):
         write_stream_mean=True,
         fuse_inv_rope=True,
         ffn_only=False,
+        max_tokens=max_tokens,
     )
     _assert_close_cos(
         resid_out, ref["resid_out"], label=f"TP1 M={m} {weight_pack} resid_out"
@@ -1182,6 +1185,7 @@ def test_w4a8_epilogues_csf_n64_tail_and_draft_tp1(
         write_stream_mean=write_stream_mean,
         fuse_inv_rope=True,
         ffn_only=ffn_only,
+        max_tokens=16,
     )
     valid_m = (
         int(d["num_valid_tokens"].item()) if d["num_valid_tokens"] is not None else m
@@ -1354,6 +1358,7 @@ def test_w4a8_midm_csf_m64_e384_parity_tp1(inter_local: int, experts: int):
         write_stream_mean=False,
         fuse_inv_rope=True,
         ffn_only=False,
+        max_tokens=64,
     )
     _assert_close_cos(
         resid_out, ref["resid_out"], label=f"MidM CSF I={inter_local} resid_out"
@@ -1806,6 +1811,7 @@ def _w4a8_tp_worker(
                     write_stream_mean=False,
                     fuse_inv_rope=True,
                     ffn_only=False,
+                    max_tokens=max_tokens,
                 )
                 _assert_close_cos(
                     resid_out,
@@ -2121,6 +2127,7 @@ def test_w4a8_dynamic_valid_rows_cudagraph_replay_tp1(
                 write_stream_mean=False,
                 fuse_inv_rope=True,
                 ffn_only=False,
+                max_tokens=m,
             )
             _assert_close_cos(
                 resid_out[:v], ref["resid_out"][:v], label=f"dyn m={m} v={v} resid_out"
@@ -2614,6 +2621,7 @@ def test_w4a8_decode_smallm_inline_sh_no_epc2_fn1_regression():
         write_stream_mean=False,
         fuse_inv_rope=True,
         ffn_only=False,
+        max_tokens=16,
     )
     runner(**call_kw)
     torch.cuda.synchronize(device)
@@ -2648,3 +2656,189 @@ def test_w4a8_decode_smallm_inline_sh_no_epc2_fn1_regression():
     )
     assert fn1_arr_after == 0, f"fn1_arrive_off drifted after replays: {fn1_arr_after}"
     g.reset()
+
+
+@pytest.mark.parametrize(
+    "m,max_tokens,group_width,fuse_inv_rope,tail_only",
+    [
+        # MidM WO-A fallback (group_width=640 -> 640 % 256 != 0 -> wo_a_midm_smem_cta)
+        # with signal strictly in the final K128 tile [512..639].
+        (32, 32, 640, False, True),
+        # Small live batch (m=8) executed on a MidM plan (max_tokens=32): exercises
+        # capacity-aligned MXFP8 WO-A reference vs live-row heuristic.
+        (8, 32, 4096, True, False),
+    ],
+)
+def test_w4a8_decode_midm_tail_k128_and_small_live_batch_regression(
+    m: int,
+    max_tokens: int,
+    group_width: int,
+    fuse_inv_rope: bool,
+    tail_only: bool,
+) -> None:
+    """Verify MidM WO-A tail K128 coverage (wo_a_midm_smem_cta) and small live batch on MidM plan."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    hidden_size, inter_local, experts, top_k = 5120, 576, 384, 6
+    local_groups, rank_dim, shared_inter = 2, 1024, 0
+    data = _build_synthetic_layer_inputs(
+        rank=0,
+        world_size=1,
+        m=m,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=shared_inter,
+        weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        csf_inline=False,
+        device=device,
+    )
+    if tail_only:
+        # Put ALL nonzero WO-A input signal strictly in columns [512..639] of each group
+        # so any dropped trailing tile produces an all-zero WO-A contribution.
+        ao_view = data["attn_out"].view(m, local_groups, group_width)
+        ao_view[:, :, :512].zero_()
+        ao_view[:, :, 512:].mul_(3.0)
+        data["resid_in"].zero_()
+
+    runner = compile_w4a8_decode_layer(
+        0,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=shared_inter,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        transport="bypass",
+        wire_mode="bf16",
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+        has_attn_fn=True,
+        run_ffn_fn=True,
+        write_stream_mean=False,
+        has_token_scale=False,
+        fuse_inv_rope=fuse_inv_rope,
+    )
+    if tail_only:
+        assert not runner.kernel.is_small_m
+        assert not runner.kernel.use_midm_mxfp8_wo_a
+    else:
+        assert not runner.kernel.is_small_m
+        assert runner.kernel.use_midm_mxfp8_wo_a
+
+    scratch = torch.empty(
+        (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+    )
+    init_w4a8_decode_scratch(scratch, runner.layout)
+    resid_out = torch.empty_like(data["resid_in"])
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    next_y_fp8 = torch.empty((m, hidden_size), dtype=torch.uint8, device=device)
+    next_y_sf_rows = torch.empty(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    next_y_sf_mma = torch.empty((128 * 160,), dtype=torch.uint8, device=device)
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+
+    runner(
+        attn_out=data["attn_out"],
+        resid_in=data["resid_in"],
+        wo_a_w=data["wo_a_w"],
+        wo_a_s=data["wo_a_s"],
+        wo_b_w=data["wo_b_w"],
+        wo_b_s=data["wo_b_s"],
+        attn_fn=data["attn_fn"],
+        attn_scale=data["attn_scale"],
+        attn_bias=data["attn_bias"],
+        ffn_norm_w=data["ffn_norm_w"],
+        router_w=data["router_w"],
+        w13_rp=data["w13_rp"],
+        w13_sfb=data["w13_sfb"],
+        alpha13=data["alpha13"],
+        w2_rp=data["w2_rp"],
+        w2_sfb=data["w2_sfb"],
+        alpha2=data["alpha2"],
+        resid_out=resid_out,
+        scratch=scratch,
+        positions=data["positions"],
+        cos_sin=data["cos_sin"],
+        ffn_fn=data["ffn_fn"],
+        ffn_scale=data["ffn_scale"],
+        ffn_bias=data["ffn_bias"],
+        next_norm_w=data["next_norm_w"],
+        correction_bias=data["correction_bias"],
+        next_y_norm=next_y_norm,
+        next_y_fp8=next_y_fp8,
+        next_y_sf_rows=next_y_sf_rows,
+        next_y_sf_mma=next_y_sf_mma,
+        next_pre_mix=next_pre_mix,
+    )
+    torch.cuda.synchronize(device)
+    ref = _full_layer_fp32_reference(
+        attn_outs_all=[data["attn_out"]],
+        positions=data["positions"],
+        cos_sin=data["cos_sin"],
+        wo_a_deq_all=[data["wo_a_deq"]],
+        wo_b_deq_all=[data["wo_b_deq"]],
+        active_wo_groups_all=[local_groups],
+        resid_in=data["resid_in"],
+        attn_fn=data["attn_fn"],
+        attn_scale=data["attn_scale"],
+        attn_bias=data["attn_bias"],
+        ffn_norm_w=data["ffn_norm_w"],
+        token_scale=None,
+        ffn_fn=data["ffn_fn"],
+        ffn_scale=data["ffn_scale"],
+        ffn_bias=data["ffn_bias"],
+        ffn_post_in=None,
+        ffn_comb_in=None,
+        next_norm_w=data["next_norm_w"],
+        router_w=data["router_w"],
+        correction_bias=data["correction_bias"],
+        image_bias=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        w13_deq_all=[data["w13_deq"]],
+        alpha13=data["alpha13"],
+        w2_deq_all=[data["w2_deq"]],
+        alpha2=data["alpha2"],
+        sh_gu_deq_all=None,
+        sh_down_deq_all=None,
+        hidden_size=hidden_size,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        top_k=top_k,
+        score_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+        run_ffn_fn=True,
+        write_stream_mean=False,
+        fuse_inv_rope=fuse_inv_rope,
+        ffn_only=False,
+        max_tokens=max_tokens,
+    )
+    if tail_only:
+        assert ref["resid_out"].float().abs().max().item() > 1e-2
+        assert resid_out.float().abs().max().item() > 1e-2
+    _assert_close_cos(
+        resid_out,
+        ref["resid_out"],
+        label=f"midm_reg resid_out M={m} gw={group_width}",
+        min_cos=0.998,
+    )
+    _assert_close_cos(
+        next_y_norm,
+        ref["next_y_norm"],
+        label=f"midm_reg next_y_norm M={m} gw={group_width}",
+        min_cos=0.998,
+    )

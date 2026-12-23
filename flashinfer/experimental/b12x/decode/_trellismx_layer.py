@@ -206,7 +206,6 @@ from ._wo_router import (
     router_midm_smem_cta,
     router_topk_4warp_single_row_cta,
     router_topk_single_row_warp,
-    wo_a_fast_gemv_cta,
     wo_a_midm_smem_cta,
     wo_a_smallm_n32_cta,
     wo_a_tile_cta,
@@ -691,6 +690,10 @@ def compute_trellismx_decode_scratch_layout(
         raise ValueError(
             f"TrellisMX decode requires hidden_size to be a positive multiple of {_H512_CHUNK}, got {h}"
         )
+    if int(local_groups) <= 0:
+        raise ValueError(f"local_groups must be >= 1, got {local_groups}")
+    if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
+        raise ValueError(f"rank_dim must be a positive multiple of 128, got {rank_dim}")
     num_tiles = h // TILE_COLS
     num_h512 = h // _H512_CHUNK
     fn_ctas = _fn_ctas_for_hidden(h)
@@ -890,6 +893,26 @@ class TrellisMXPreFfnKernel:
         if not 1 <= max_tokens <= GB202_MID_M_MAX_TOKENS:
             raise ValueError(
                 f"max_tokens must be in [1, {GB202_MID_M_MAX_TOKENS}], got {max_tokens}"
+            )
+        if p8_input_mode == "rp2" and int(rp2_stride) < int(max_tokens):
+            raise ValueError(
+                f"p8_input_mode='rp2' requires rp2_stride >= max_tokens ({max_tokens}) "
+                f"to avoid plane overlap, got {rp2_stride}"
+            )
+        if int(local_groups) <= 0:
+            raise ValueError(f"local_groups must be >= 1, got {local_groups}")
+        if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
+            raise ValueError(
+                f"rank_dim must be a positive multiple of 128, got {rank_dim}"
+            )
+        if int(group_width) < 128 or int(group_width) % 128 != 0:
+            raise ValueError(
+                f"group_width must be a positive multiple of 128, got {group_width}"
+            )
+        if fuse_inv_rope and int(group_width) % int(head_dim) != 0:
+            raise ValueError(
+                f"fuse_inv_rope=True requires group_width % head_dim ({head_dim}) == 0, "
+                f"got {group_width}"
             )
         if shared_inter < 0 or (shared_inter > 0 and shared_inter % 64 != 0):
             raise ValueError(
@@ -2939,6 +2962,12 @@ class TrellisMXPostFfnKernel:
             raise ValueError(
                 f"max_tokens must be in [1, {GB202_MID_M_MAX_TOKENS}], got {max_tokens}"
             )
+        if int(local_groups) <= 0:
+            raise ValueError(f"local_groups must be >= 1, got {local_groups}")
+        if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
+            raise ValueError(
+                f"rank_dim must be a positive multiple of 128, got {rank_dim}"
+            )
         if shared_inter < 0 or (shared_inter > 0 and shared_inter % 64 != 0):
             raise ValueError(
                 f"shared_inter must be 0 or a multiple of 64 >= 64, got {shared_inter}"
@@ -4772,6 +4801,25 @@ def compile_trellismx_decode_pre_ffn(
                 f"TrellisMXPreFfnKernel scratch buffer too small: {scratch_bytes} B < "
                 f"required {layout.total_bytes} B"
             )
+        if kernel.world_size > 1 and (
+            int(peer_table_address) <= 0
+            or int(signal_table_address) <= 0
+            or int(shard_packs) <= 0
+            or int(region_packs) <= 0
+        ):
+            raise ValueError(
+                "TrellisMXPreFfnKernel with world_size > 1 requires positive "
+                "peer_table_address, signal_table_address, shard_packs, and region_packs"
+            )
+        if kernel.p8_input_mode == "rp2":
+            req_pa_bytes = (int(kernel.rp2_stride) + m) * int(kernel.hidden_size)
+            pa_bytes = p8_packed_a.numel() * p8_packed_a.element_size()
+            if pa_bytes < req_pa_bytes:
+                raise ValueError(
+                    f"TrellisMXPreFfnKernel RP2 p8_packed_a buffer too small: "
+                    f"{pa_bytes} B < required {req_pa_bytes} B "
+                    f"(rp2_stride={kernel.rp2_stride}, rows={m})"
+                )
         measured_bpsm = bundle.measured_bpsm
         if measured_bpsm is None and torch.cuda.is_initialized():
             measured_bpsm = query_persistent_blocks_per_sm(
@@ -5118,6 +5166,29 @@ def compile_trellismx_decode_post_ffn(
             raise ValueError(
                 f"TrellisMXPostFfnKernel scratch buffer too small: {scratch_bytes} B < "
                 f"required {layout.total_bytes} B"
+            )
+        if kernel.world_size > 1 and (
+            int(peer_table_address) <= 0
+            or int(signal_table_address) <= 0
+            or int(shard_packs) <= 0
+            or int(region_packs) <= 0
+        ):
+            raise ValueError(
+                "TrellisMXPostFfnKernel with world_size > 1 requires positive "
+                "peer_table_address, signal_table_address, shard_packs, and region_packs"
+            )
+        route_bytes = route_output.numel() * route_output.element_size()
+        req_route_bytes = (
+            m
+            * int(kernel.top_k)
+            * int(kernel.hidden_size)
+            * (2 if kernel.fp16_route_output else 4)
+        )
+        if route_bytes < req_route_bytes:
+            raise ValueError(
+                f"TrellisMXPostFfnKernel route_output buffer too small for "
+                f"fp16_route_output={kernel.fp16_route_output}: "
+                f"{route_bytes} B < required {req_route_bytes} B"
             )
         measured_bpsm = bundle.measured_bpsm
         if measured_bpsm is None and torch.cuda.is_initialized():
