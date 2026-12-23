@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -113,18 +114,57 @@ def test_paged_nvfp4_kv_streaming_gpu_parity_cudagraph_and_sass(monkeypatch, tmp
     cuobjdump = _find_cuobjdump()
     device = torch.device("cuda:0")
 
-    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
-    b12x_compiler.clear_compile_cache()
-    paged_nvfp4.clear_caches()
+    def _audit_case_dir(case_dir: Path, expect_dynamic_hint: bool) -> None:
+        if cuobjdump is None:
+            return
+        found = 0
+        for obj_path in sorted(case_dir.rglob("*.o")):
+            for idx, cubin in enumerate(_extract_em_cuda_cubins(obj_path)):
+                cubin_path = case_dir / f"{obj_path.stem}_{idx}.cubin"
+                cubin_path.write_bytes(cubin)
+                sass = subprocess.check_output(
+                    [cuobjdump, "--dump-sass", str(cubin_path)], text=True
+                )
+                if "PagedNVFP4PrefillKernel" not in sass:
+                    continue
+                found += 1
+                res = subprocess.check_output(
+                    [cuobjdump, "--dump-resource-usage", str(cubin_path)], text=True
+                )
+                assert "STACK:0" in res, res
+                ldg128 = [l for l in sass.splitlines() if "LDG.E.128.CONSTANT" in l]
+                ldg_sf = [l for l in sass.splitlines() if "LDG.E.CONSTANT" in l]
+                stg = [l for l in sass.splitlines() if "STG.E" in l]
+                d128 = set(re.findall(r"desc\[(UR\w+)\]", "\n".join(ldg128)))
+                dsf = set(re.findall(r"desc\[(UR\w+)\]", "\n".join(ldg_sf)))
+                dstg = set(re.findall(r"desc\[(UR\w+)\]", "\n".join(stg)))
+                assert d128 and dsf and dstg
+                assert dsf == dstg
+                if expect_dynamic_hint:
+                    # NVFP4 payload loads use the dynamic L2::cache_hint descriptor,
+                    # strictly disjoint from the default descriptor used by scales/stores.
+                    assert d128.isdisjoint(dsf | dstg), (d128, dsf, dstg)
+                else:
+                    # allow_stream_kv=False keeps payload loads on the default descriptor.
+                    assert d128 == dsf == dstg, (d128, dsf, dstg)
+        assert found == 1, (
+            f"Expected 1 PagedNVFP4PrefillKernel cubin in {case_dir}, got {found}"
+        )
+
     try:
         torch.manual_seed(731)
-        # 1. Single-Q-tile extend (stream_kv=True) + CUDAGraph replay.
-        for qo, kv, hq, hkv, D in (
-            (4, 512, 32, 4, 128),
-            (64, 256, 32, 4, 128),
-            (4, 256, 16, 4, 256),
-            (4, 256, 64, 4, 128),
+        for tag, qo, kv, hq, hkv, D, expect_hint in (
+            ("d128_ext", 4, 512, 32, 4, 128, True),
+            ("d128_pre", 64, 256, 32, 4, 128, True),
+            ("d256_ext", 4, 256, 16, 4, 256, True),
+            ("d128_hg2", 4, 256, 64, 4, 128, False),
         ):
+            case_dir = tmp_path / tag
+            case_dir.mkdir()
+            monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(case_dir))
+            b12x_compiler.clear_compile_cache()
+            paged_nvfp4.clear_caches()
+
             B, P = 2, 64
             T = B * qo
             npr = (kv + P - 1) // P
@@ -195,7 +235,7 @@ def test_paged_nvfp4_kv_streaming_gpu_parity_cudagraph_and_sass(monkeypatch, tmp
             ref = _reference_attention(q, k_bf16, v_bf16, pt, seqlens, cu_q)
             torch.testing.assert_close(out.float(), ref.float(), atol=8e-2, rtol=5e-2)
 
-            if qo == 4 and D == 128:
+            if tag == "d128_ext":
                 out_graph = torch.full_like(q, float("nan"))
                 bind_g = paged_nvfp4.bind(
                     pl,
@@ -217,28 +257,7 @@ def test_paged_nvfp4_kv_streaming_gpu_parity_cudagraph_and_sass(monkeypatch, tmp
                 torch.cuda.synchronize()
                 assert torch.equal(out_graph, out)
 
-        # 2. SASS & resource usage audit.
-        if cuobjdump is not None:
-            found_prefill = 0
-            for obj_path in sorted(tmp_path.rglob("*.o")):
-                for idx, cubin in enumerate(_extract_em_cuda_cubins(obj_path)):
-                    cubin_path = tmp_path / f"{obj_path.stem}_{idx}.cubin"
-                    cubin_path.write_bytes(cubin)
-                    sass = subprocess.check_output(
-                        [cuobjdump, "--dump-sass", str(cubin_path)], text=True
-                    )
-                    if "PagedNVFP4PrefillKernel" not in sass:
-                        continue
-                    found_prefill += 1
-                    res = subprocess.check_output(
-                        [cuobjdump, "--dump-resource-usage", str(cubin_path)], text=True
-                    )
-                    assert "STACK:0" in res, res
-                    assert "LDG.E.128.CONSTANT" in sass
-                    assert "desc[" in sass
-            assert found_prefill >= 2, (
-                f"Expected >=2 paged_nvfp4 prefill cubins, got {found_prefill}"
-            )
+            _audit_case_dir(case_dir, expect_dynamic_hint=expect_hint)
     finally:
         b12x_compiler.clear_compile_cache()
         paged_nvfp4.clear_caches()
