@@ -293,6 +293,8 @@ def prepare_csf_block_weights(
             and mode is ActivationMode.A8
             and plan.activation.nonlinearity == "clamped_relu2"
             and n % 128 == 0
+            and outputs[0].is_cuda
+            and torch.cuda.get_device_capability(outputs[0].device) == (12, 1)
         )
     )
     impl_plan = replace(prepared._impl.plan, csf_inline_scales=allow_inline)

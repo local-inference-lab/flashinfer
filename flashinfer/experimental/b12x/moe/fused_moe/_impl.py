@@ -4992,7 +4992,11 @@ def _heuristic_moe_decode_config(
         and query.output_layout == "token"
         and (
             query.num_tokens < 4096
-            or (capability == (12, 0) and query.csf_inline_scales)
+            or (
+                capability == (12, 0)
+                and query.csf_inline_scales
+                and query.activation != CLAMPED_RELU2
+            )
         )
         and _dynamic_external_route_plan_supported(
             quant_mode=query.quant_mode,
