@@ -14,6 +14,8 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
@@ -22,6 +24,43 @@ from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.utils.device import current_cuda_stream
 
 from ._cute_kernels import _add, _fake_pointer, _numeric_type, _pointer
+
+
+@dsl_user_op
+def _ld_global_cs_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    """Coherent 32-bit streaming global load (ld.global.cs.f32)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_cs_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
+    """Coherent 32-bit streaming global store (st.global.cs.f32)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class _Verify:
@@ -147,8 +186,11 @@ class _Verify:
                     + row.to(Int64) * self.strides[8]
                 )
                 s = cute.make_rmem_tensor((16,), Float32)
+                state_row_addr = Int64(state.toint()) + base * Int64(4)
                 for j in cutlass.range_constexpr(16):
-                    s[j] = Float32(state[base + Int64(key_lane + j * 8)])
+                    s[j] = _ld_global_cs_f32(
+                        state_row_addr + Int64((key_lane + j * 8) * 4)
+                    )
                 values = cute.make_rmem_tensor((self.window,), Float32)
                 betas = cute.make_rmem_tensor((self.window,), Float32)
                 for pos in cutlass.range_constexpr(self.window):
@@ -390,10 +432,12 @@ class _Commit:
                 + row.to(Int64) * self.state_row_stride
             )
             s = cute.make_rmem_tensor((16,), Float32)
+            state_base_addr = Int64(state.toint())
+            src_row_addr = state_base_addr + (source * state_stride + head_row) * Int64(
+                4
+            )
             for j in cutlass.range_constexpr(16):
-                s[j] = Float32(
-                    state[source * state_stride + head_row + Int64(key_lane + j * 8)]
-                )
+                s[j] = _ld_global_cs_f32(src_row_addr + Int64((key_lane + j * 8) * 4))
             smem = cutlass.utils.SmemAllocator()
             vectors = smem.allocate_tensor(
                 Float32, cute.make_layout((2, 128), stride=(128, 1)), byte_alignment=16
@@ -432,15 +476,19 @@ class _Commit:
                         vectors[0, k]
                     )
                 if boundary != self.null and pos + 1 == boundary_length:
+                    bnd_row_addr = state_base_addr + (
+                        boundary * state_stride + head_row
+                    ) * Int64(4)
                     for j in cutlass.range_constexpr(16):
-                        state[
-                            boundary * state_stride + head_row + Int64(key_lane + j * 8)
-                        ] = s[j]
+                        _st_global_cs_f32(
+                            bnd_row_addr + Int64((key_lane + j * 8) * 4), s[j]
+                        )
                 cute.arch.sync_threads()
+            dst_row_addr = state_base_addr + (
+                destination * state_stride + head_row
+            ) * Int64(4)
             for j in cutlass.range_constexpr(16):
-                state[
-                    destination * state_stride + head_row + Int64(key_lane + j * 8)
-                ] = s[j]
+                _st_global_cs_f32(dst_row_addr + Int64((key_lane + j * 8) * 4), s[j])
 
 
 def compile_recovery(query, config):
@@ -489,7 +537,7 @@ def compile_recovery(query, config):
         Float32(-5.0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_decode.kda_verify_records", 2, key
+            "sequence.gdn_decode.kda_verify_records", 3, key
         ),
     )
     ctypes = (Int64,) * 6 + (a_type, bias_type, index_type) + (Int32,) * 4
@@ -502,7 +550,7 @@ def compile_recovery(query, config):
         Float32(-5.0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_decode.kda_commit_records", 1, key
+            "sequence.gdn_decode.kda_commit_records", 2, key
         ),
     )
 
