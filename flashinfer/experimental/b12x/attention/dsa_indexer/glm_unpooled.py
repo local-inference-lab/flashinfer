@@ -42,6 +42,7 @@ from b12x.preparation import (
 )
 from b12x.preparation.types import plan_from_handle, require_prepared
 
+from .._shared.mrope import compute_mrope_axes, pack_mrope_axes_mask
 from ._glm_pool_kernels import _fwht128, _write_pool
 
 INDEX_HEAD_DIM = 128
@@ -49,40 +50,6 @@ INDEX_ROPE_DIM = 64
 INDEX_PAGE_SIZE = 64
 FP8_E4M3_MAX = 448.0
 GLM54_MROPE_SECTION: tuple[int, int, int] = (8, 12, 12)
-
-
-def compute_mrope_axes(mrope_section: tuple[int, int, int]) -> tuple[int, ...]:
-    """Return the per-pair MRoPE axis schedule using round-robin exhaustion skip."""
-    if (
-        not isinstance(mrope_section, (tuple, list))
-        or len(mrope_section) != 3
-        or any(type(section) is not int or section <= 0 for section in mrope_section)
-    ):
-        raise ValueError("mrope_section must contain three positive integers")
-    remaining = list(mrope_section)
-    total = sum(remaining)
-    if total > 32:
-        raise ValueError(
-            f"mrope_section sum {total} exceeds 64-bit packed axis capacity (32 pairs)"
-        )
-    axes: list[int] = []
-    for pair in range(total):
-        axis = pair % 3
-        while remaining[axis] == 0:
-            axis = (axis + 1) % 3
-        axes.append(axis)
-        remaining[axis] -= 1
-    return tuple(axes)
-
-
-def pack_mrope_axes_mask(mrope_section: tuple[int, int, int]) -> int:
-    """Pack a three-axis MRoPE pair schedule into a 64-bit integer (2 bits per pair)."""
-    mask = 0
-    for pair, axis in enumerate(compute_mrope_axes(mrope_section)):
-        mask |= (axis & 0x3) << (2 * pair)
-    return mask
-
-
 GLM54_MROPE_AXES_MASK: int = pack_mrope_axes_mask(GLM54_MROPE_SECTION)
 
 
@@ -1127,8 +1094,10 @@ def prepare_unpooled_queries(
     Each output weight receives ``weights * q_scales * weight_scale``, where
     ``weight_scale`` defaults to ``(num_heads * head_dim) ** -0.5`` (exact
     ``1 / 64`` for 32 heads of width 128). Pass ``weights_out=None`` (or
-    ``weights_out=weights``) to update ``weights`` in place, or a distinct
-    ``weights_out`` buffer for non-destructive CUDA graph replay.
+    ``weights_out=weights``) to update ``weights`` in place (safe inside CUDA
+    graphs when ``weights`` is freshly produced upstream in the same graph), or
+    pass a distinct ``weights_out`` buffer when ``weights`` is a static graph
+    input reused across replays.
     """
     if weights_out is None or weights_out is weights:
         _prepare_queries_inplace_op(

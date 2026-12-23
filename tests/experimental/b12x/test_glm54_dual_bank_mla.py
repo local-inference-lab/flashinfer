@@ -21,6 +21,7 @@ from b12x.attention.sparse_mla._scratch import (
     B12XSparseMLAScratchCaps,
     plan_sparse_mla_scratch,
 )
+from b12x.attention.sparse_mla._tuning import TUNING, SparseMlaConfig
 from b12x.preparation import PreparationSession, PreparedCall
 
 from .conftest import require_b12x as require_sm120
@@ -370,14 +371,34 @@ def test_sparse_mla_query_distinguishes_dual_bank_and_extra_page_size() -> None:
         )
     )
 
+    p_dual_256 = sparse_mla.plan(
+        sparse_mla.Caps(
+            device="cpu",
+            num_q_heads=8,
+            max_q_rows=4,
+            max_width=2048,
+            softmax_scale=_GLM_SM_SCALE,
+            kv_dtype=torch.uint8,
+            model_type=ModelType.GLM_NSA,
+            has_extra_cache=True,
+            max_extra_width=256,
+            extra_page_size=64,
+        )
+    )
+
     assert p_single.query.operation == "attention"
     assert p_single.query.cache_layout == "paged"
+    assert p_single.query.max_extra_width == 0
     assert p_dual_64.query.operation == "dual_attention"
     assert p_dual_64.query.cache_layout == "paged_dual_p64"
+    assert p_dual_64.query.max_extra_width == 128
     assert p_dual_16.query.operation == "dual_attention"
     assert p_dual_16.query.cache_layout == "paged_dual_p16"
+    assert p_dual_256.query.max_extra_width == 256
     assert p_single.query != p_dual_64.query
     assert p_dual_64.query != p_dual_16.query
+    assert p_dual_64.query != p_dual_256.query
+    assert TUNING.encode_query(p_dual_64.query) != TUNING.encode_query(p_dual_256.query)
 
 
 def test_scratch_binding_validates_dual_bank_contracts() -> None:
@@ -1856,10 +1877,17 @@ def test_glm54_dual_bank_default_benchmark_call_cpu_contract():
 
 
 @torch.no_grad()
-def test_glm54_dual_bank_default_benchmark_call_autotune():
-    """Verify PreparationSession(autotune=True) uses Plan._benchmark_call for dual-bank GLM_NSA."""
+def test_glm54_dual_bank_default_benchmark_call_autotune(tmp_path, monkeypatch):
+    """Verify PreparationSession(autotune=True) races dual-bank splits via Plan._benchmark_call."""
+    import weakref
+
+    import b12x.attention.sparse_mla._preparation as sparse_mla_prep
+
     require_sm120()
     device = torch.device("cuda:0")
+    monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
+    monkeypatch.delenv("B12X_AUTOTUNE_EFFORT", raising=False)
+
     rows, heads, main_width, extra_width = 4, 16, 128, 128
     attn_plan = sparse_mla.plan(
         sparse_mla.Caps(
@@ -1884,6 +1912,19 @@ def test_glm54_dual_bank_default_benchmark_call_autotune():
         )
     )
     assert attn_plan._benchmark_call is not None
+
+    fixture_builds = 0
+    orig_make_fixture = sparse_mla_prep._make_sparse_mla_benchmark_fixture
+
+    def _counting_make_fixture(*args, **kwargs):
+        nonlocal fixture_builds
+        fixture_builds += 1
+        return orig_make_fixture(*args, **kwargs)
+
+    monkeypatch.setattr(
+        sparse_mla_prep, "_make_sparse_mla_benchmark_fixture", _counting_make_fixture
+    )
+
     (spec,) = attn_plan.scratch_specs()
     scratch = torch.zeros(spec.shape, dtype=spec.dtype, device=device)
     q = torch.zeros((rows, heads, 576), dtype=torch.bfloat16, device=device)
@@ -1893,7 +1934,15 @@ def test_glm54_dual_bank_default_benchmark_call_autotune():
     extra_selected = torch.zeros((rows, extra_width), dtype=torch.int32, device=device)
     lengths = torch.zeros((rows,), dtype=torch.int32, device=device)
 
-    with PreparationSession(device=device, autotune=True, compile_workers=0) as session:
+    with PreparationSession(
+        device=device,
+        autotune=True,
+        compile_workers=0,
+        cache_dir=tmp_path,
+        rounds=2,
+    ) as session:
+        candidates = list(TUNING.choices(attn_plan.query, session.device.identity))
+        assert len(candidates) > 1
 
         def prepare_attn(st):
             rt = st.bind(
@@ -1912,7 +1961,41 @@ def test_glm54_dual_bank_default_benchmark_call_autotune():
                 owners=(rt,),
             )
 
-        session.prepare(
-            (attn_plan.request(name="dual-autotune", prepare_call=prepare_attn),)
+        result = session.prepare(
+            (
+                attn_plan.request(
+                    name="dual-autotune",
+                    prepare_call=prepare_attn,
+                    retain_benchmark_call=True,
+                ),
+            )
         )
+        assert fixture_builds >= 1
+        assert attn_plan.selection.source == "tuned"
+        assert isinstance(attn_plan.selection.config, SparseMlaConfig)
+        assert type(attn_plan.selection.config.num_splits) is int
+        assert 1 <= attn_plan.selection.config.num_splits <= 4
+        assert attn_plan.selection.config.dsv4_heads_per_block is None
+        assert not q.count_nonzero()
+        assert not main_cache.count_nonzero()
+        assert not extra_cache.count_nonzero()
+        assert not lengths.count_nonzero()
+
+        bench = result.benchmark_calls["dual-autotune"]
+        try:
+            bench.produce()
+            bench_out = bench.invoke()
+            if isinstance(bench_out, tuple):
+                bench_out = bench_out[0]
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(bench_out.float()).all()
+            assert bench_out.abs().max().item() > 0
+            out_ref = weakref.ref(bench_out)
+            del bench_out
+        finally:
+            result.close()
+        assert bench.output is None
+        assert out_ref() is None
+        with pytest.raises(RuntimeError, match="closed"):
+            bench.run()
         session.freeze()

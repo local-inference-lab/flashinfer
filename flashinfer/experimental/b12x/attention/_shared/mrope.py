@@ -374,6 +374,193 @@ def _select_heads_per_cta(num_tokens: int, num_q_heads: int, num_k_heads: int) -
     return min(4, max_heads) if max_heads >= 16 else 1
 
 
+def _normalize_3d_layout(
+    tensor: torch.Tensor,
+) -> tuple[int, int, int, int, int, int]:
+    """Return ``(base_bytes, tokens, row_stride_bytes, heads, head_stride_bytes, width_bytes)``."""
+    elem_bytes = tensor.element_size()
+    tokens = int(tensor.shape[0])
+    if tensor.ndim == 3:
+        heads = int(tensor.shape[1])
+        head_stride = int(tensor.stride(1))
+    else:
+        heads = 1
+        head_stride = 0
+    row_stride = int(tensor.stride(0))
+    width = int(tensor.shape[-1])
+    return (
+        int(tensor.data_ptr()),
+        tokens,
+        row_stride * elem_bytes if tokens > 1 else 0,
+        heads,
+        head_stride * elem_bytes if heads > 1 else 0,
+        width * elem_bytes,
+    )
+
+
+def _bounding_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    start = int(tensor.data_ptr())
+    if tensor.numel() == 0:
+        return start, start
+    span_elems = 1 + sum(
+        (int(size) - 1) * int(stride)
+        for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+    )
+    return start, start + span_elems * tensor.element_size()
+
+
+def _check_output_no_self_overlap(tensor: torch.Tensor, name: str) -> None:
+    """Reject output views whose distinct (token, head) elements overlap in storage."""
+    if int(tensor.shape[0]) == 0:
+        return
+    _base, tokens, rs_b, heads, hs_b, w_b = _normalize_3d_layout(tensor)
+    if rs_b < 0 or hs_b < 0:
+        raise ValueError(f"{name} must have non-negative strides")
+    if tokens > 1 and rs_b < w_b:
+        raise ValueError(
+            f"{name} must not self-overlap across tokens "
+            f"(row stride {rs_b} bytes < width {w_b} bytes)"
+        )
+    if heads > 1 and hs_b < w_b:
+        raise ValueError(
+            f"{name} must not self-overlap across heads "
+            f"(head stride {hs_b} bytes < width {w_b} bytes)"
+        )
+    if tokens > 1 and heads > 1:
+        small_s, small_n, big_s = (
+            (rs_b, tokens, hs_b) if rs_b <= hs_b else (hs_b, heads, rs_b)
+        )
+        if big_s < (small_n - 1) * small_s + w_b:
+            raise ValueError(f"{name} must not self-overlap across tokens and heads")
+
+
+def _same_tensor_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a is b:
+        return True
+    if a.dtype != b.dtype:
+        return False
+    return _normalize_3d_layout(a) == _normalize_3d_layout(b)
+
+
+def _axis_intervals_disjoint(
+    rel_bytes: int,
+    count_a: int,
+    stride_a: int,
+    count_b: int,
+    stride_b: int,
+    width_bytes: int,
+) -> bool:
+    """Return True if ``{i * stride_a + [0, width)}`` and ``{rel + j * stride_b + [0, width)}`` are disjoint."""
+    a_hi = (count_a - 1) * stride_a + width_bytes
+    b_lo = rel_bytes
+    b_hi = rel_bytes + (count_b - 1) * stride_b + width_bytes
+    if a_hi <= b_lo or b_hi <= 0:
+        return True
+    if count_a == 1 and count_b == 1:
+        return False
+    if count_a == 1 and stride_b >= width_bytes:
+        stride = stride_b
+        k_lo, k_hi = 0, count_b - 1
+    elif count_b == 1 and stride_a >= width_bytes:
+        stride = stride_a
+        k_lo, k_hi = -(count_a - 1), 0
+    elif stride_a == stride_b and stride_a >= width_bytes:
+        stride = stride_a
+        k_lo, k_hi = -(count_a - 1), count_b - 1
+    else:
+        return False
+    k0 = (-rel_bytes) // stride
+    for k in (k0, k0 + 1):
+        if k_lo <= k <= k_hi:
+            diff = rel_bytes + k * stride
+            if -width_bytes < diff < width_bytes:
+                return False
+    return True
+
+
+def _rotary_tensors_disjoint(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when all addressed byte intervals of ``a`` and ``b`` are disjoint."""
+    if a.numel() == 0 or b.numel() == 0:
+        return True
+    base_a, n_a, rs_a, h_a, hs_a, w_a = _normalize_3d_layout(a)
+    base_b, n_b, rs_b, h_b, hs_b, w_b = _normalize_3d_layout(b)
+    if w_a != w_b or rs_a < 0 or hs_a < 0 or rs_b < 0 or hs_b < 0:
+        return False
+    row_span_a = (h_a - 1) * hs_a + w_a
+    row_span_b = (h_b - 1) * hs_b + w_b
+    a_hi = base_a + (n_a - 1) * rs_a + row_span_a
+    b_hi = base_b + (n_b - 1) * rs_b + row_span_b
+    if a_hi <= base_b or b_hi <= base_a:
+        return True
+    offset = base_b - base_a
+    if n_a == 1 and n_b == 1:
+        return _axis_intervals_disjoint(offset, h_a, hs_a, h_b, hs_b, w_a)
+    if n_a == n_b and rs_a == rs_b and rs_a >= max(row_span_a, row_span_b):
+        k0 = (-offset) // rs_a
+        for k in (k0, k0 + 1):
+            if -(n_a - 1) <= k <= n_b - 1:
+                if not _axis_intervals_disjoint(
+                    offset + k * rs_a, h_a, hs_a, h_b, hs_b, w_a
+                ):
+                    return False
+        return True
+    col_span_a = (n_a - 1) * rs_a + w_a
+    col_span_b = (n_b - 1) * rs_b + w_b
+    if h_a > 1 and h_b > 1 and hs_a == hs_b and hs_a >= max(col_span_a, col_span_b):
+        k0 = (-offset) // hs_a
+        for k in (k0, k0 + 1):
+            if -(h_a - 1) <= k <= h_b - 1:
+                if not _axis_intervals_disjoint(
+                    offset + k * hs_a, n_a, rs_a, n_b, rs_b, w_a
+                ):
+                    return False
+        return True
+    return False
+
+
+def _validate_mrope_aliasing(
+    q_rot: torch.Tensor,
+    q_out: torch.Tensor,
+    k_rot: torch.Tensor | None,
+    k_out: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    inv_freq: torch.Tensor,
+) -> None:
+    """Reject partial overlap, cross Q/K overlap, or self-overlapping outputs."""
+    if int(q_rot.shape[0]) == 0:
+        return
+    _check_output_no_self_overlap(q_out, "q_out")
+    if not _same_tensor_layout(q_rot, q_out) and not _rotary_tensors_disjoint(
+        q_rot, q_out
+    ):
+        raise ValueError("q_rot and q_out must not partially overlap")
+
+    q_out_span = _bounding_byte_span(q_out)
+    for aux_name, aux in (("position_ids", position_ids), ("inv_freq", inv_freq)):
+        aux_span = _bounding_byte_span(aux)
+        if q_out_span[0] < aux_span[1] and aux_span[0] < q_out_span[1]:
+            raise ValueError(f"q_out and {aux_name} must not overlap")
+
+    if k_rot is not None:
+        assert k_out is not None
+        _check_output_no_self_overlap(k_out, "k_out")
+        if not _same_tensor_layout(k_rot, k_out) and not _rotary_tensors_disjoint(
+            k_rot, k_out
+        ):
+            raise ValueError("k_rot and k_out must not partially overlap")
+        if not _rotary_tensors_disjoint(q_out, k_rot):
+            raise ValueError("q_out and k_rot must not overlap")
+        if not _rotary_tensors_disjoint(k_out, q_rot):
+            raise ValueError("k_out and q_rot must not overlap")
+        if not _rotary_tensors_disjoint(q_out, k_out):
+            raise ValueError("q_out and k_out must not overlap")
+        k_out_span = _bounding_byte_span(k_out)
+        for aux_name, aux in (("position_ids", position_ids), ("inv_freq", inv_freq)):
+            aux_span = _bounding_byte_span(aux)
+            if k_out_span[0] < aux_span[1] and aux_span[0] < k_out_span[1]:
+                raise ValueError(f"k_out and {aux_name} must not overlap")
+
+
 def _validate_and_unpack_operands(
     q_rot: torch.Tensor,
     k_rot: torch.Tensor | None,
@@ -542,6 +729,8 @@ def _validate_and_unpack_operands(
         axes_mask = pack_mrope_axes_mask(sections)
     else:
         axes_mask = 0
+
+    _validate_mrope_aliasing(q_rot, q_out, k_rot, k_out, position_ids, inv_freq)
 
     return (
         num_tokens,

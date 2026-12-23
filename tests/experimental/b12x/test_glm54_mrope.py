@@ -15,6 +15,7 @@ from b12x.attention._shared.mrope import (
     MRoPEQuery,
     PreparedMRoPE,
     _mrope_qk_kernel,
+    _validate_mrope_aliasing,
     apply_interleaved_mrope_qk,
     compute_inv_freq,
     compute_mrope_axes,
@@ -771,3 +772,179 @@ def test_glm54_mrope_indexer_hadamard_equivalence():
 
     torch.testing.assert_close(q_had, q_had_ref, atol=0.0, rtol=0.0)
     torch.testing.assert_close(k_had, k_had_ref, atol=0.0, rtol=0.0)
+
+
+def test_glm54_mrope_aliasing_validation_cpu():
+    """Verify exact in-place and disjoint strided/fused-QKV slices pass while overlaps fail."""
+    tokens, q_heads, k_heads, rope_dim = 8, 16, 4, 64
+    pos = torch.arange(tokens, dtype=torch.int64)
+    inv_freq = compute_inv_freq(rope_dim, DEFAULT_ROPE_THETA)
+
+    # Exact in-place (same object and distinct identical view) and separate buffers.
+    q_buf = torch.empty(tokens, q_heads, 192, dtype=torch.bfloat16)
+    k_buf = torch.empty(tokens, k_heads, 192, dtype=torch.bfloat16)
+    _validate_mrope_aliasing(
+        q_buf[..., 64:128], q_buf[..., 64:128], None, None, pos, inv_freq
+    )
+    _validate_mrope_aliasing(
+        q_buf[..., 64:128],
+        q_buf[..., 64:128].view_as(q_buf[..., 64:128]),
+        k_buf[..., 64:128],
+        k_buf[..., 64:128],
+        pos,
+        inv_freq,
+    )
+    # Disjoint feature slices in the same backing buffer.
+    _validate_mrope_aliasing(
+        q_buf[..., 0:64], q_buf[..., 64:128], None, None, pos, inv_freq
+    )
+    # Fused QKV buffer with interleaved Q and K heads per token (3D and 2D K).
+    qkv = torch.empty(tokens, q_heads + k_heads, 256, dtype=torch.bfloat16)
+    _validate_mrope_aliasing(
+        qkv[:, :q_heads, 192:256],
+        qkv[:, :q_heads, 192:256],
+        qkv[:, q_heads:, 192:256],
+        qkv[:, q_heads:, 192:256],
+        pos,
+        inv_freq,
+    )
+    qkv_flat = torch.empty(tokens, q_heads * 256 + 576, dtype=torch.bfloat16)
+    q_from_flat = qkv_flat[:, : q_heads * 256].view(tokens, q_heads, 256)[..., 192:]
+    k_from_flat = qkv_flat[:, q_heads * 256 :][..., 512:]
+    _validate_mrope_aliasing(
+        q_from_flat, q_from_flat, k_from_flat, k_from_flat, pos, inv_freq
+    )
+    # Head-major transposed disjoint slices.
+    hm = torch.empty(q_heads, tokens, 128, dtype=torch.bfloat16).transpose(0, 1)
+    _validate_mrope_aliasing(hm[..., :64], hm[..., 64:128], None, None, pos, inv_freq)
+    # Zero tokens is a no-op.
+    empty_q = torch.empty(0, q_heads, rope_dim, dtype=torch.bfloat16)
+    _validate_mrope_aliasing(empty_q, empty_q, None, None, pos[:0], inv_freq)
+
+    # Partial overlap in feature dimension (q_rot vs q_out, k_rot vs k_out).
+    with pytest.raises(ValueError, match="q_rot and q_out"):
+        _validate_mrope_aliasing(
+            q_buf[..., 64:128], q_buf[..., 65:129], None, None, pos, inv_freq
+        )
+    with pytest.raises(ValueError, match="k_rot and k_out"):
+        _validate_mrope_aliasing(
+            q_buf[..., :64],
+            q_buf[..., :64],
+            k_buf[..., 64:128],
+            k_buf[..., 65:129],
+            pos,
+            inv_freq,
+        )
+
+    # Partial overlap in head and token dimensions.
+    with pytest.raises(ValueError, match="q_rot and q_out"):
+        _validate_mrope_aliasing(
+            q_buf[:, 0:8, :64], q_buf[:, 4:12, :64], None, None, pos, inv_freq
+        )
+    with pytest.raises(ValueError, match="q_rot and q_out"):
+        _validate_mrope_aliasing(
+            q_buf[0:4, :, :64], q_buf[2:6, :, :64], None, None, pos[:4], inv_freq
+        )
+
+    # Cross Q/K overlaps (including exact overlap across Q and K CTAs).
+    with pytest.raises(ValueError, match="q_out and k_rot"):
+        _validate_mrope_aliasing(
+            qkv[:, :q_heads, :64],
+            qkv[:, 2 : 2 + q_heads, 192:256],
+            qkv[:, q_heads:, 192:256],
+            torch.empty(tokens, k_heads, 64, dtype=torch.bfloat16),
+            pos,
+            inv_freq,
+        )
+    with pytest.raises(ValueError, match="k_out and q_rot"):
+        _validate_mrope_aliasing(
+            qkv[:, :q_heads, 192:256],
+            torch.empty(tokens, q_heads, 64, dtype=torch.bfloat16),
+            qkv[:, q_heads:, :64],
+            qkv[:, :k_heads, 192:256],
+            pos,
+            inv_freq,
+        )
+    with pytest.raises(ValueError, match="q_out and k_out"):
+        shared_dst = torch.empty(tokens, k_heads, 64, dtype=torch.bfloat16)
+        _validate_mrope_aliasing(
+            q_buf[:, :k_heads, :64],
+            shared_dst,
+            k_buf[:, :k_heads, :64],
+            shared_dst,
+            pos,
+            inv_freq,
+        )
+    with pytest.raises(ValueError, match="q_out and k_rot"):
+        _validate_mrope_aliasing(
+            q_buf[:, :k_heads, :64],
+            q_buf[:, :k_heads, :64],
+            q_buf[:, :k_heads, :64],
+            q_buf[:, :k_heads, :64],
+            pos,
+            inv_freq,
+        )
+
+    # Self-overlapping output views (broadcast / overlapping strides).
+    with pytest.raises(ValueError, match="self-overlap"):
+        _validate_mrope_aliasing(
+            q_buf[..., :64],
+            torch.empty(1, q_heads, 64, dtype=torch.bfloat16).expand(
+                tokens, q_heads, 64
+            ),
+            None,
+            None,
+            pos,
+            inv_freq,
+        )
+    with pytest.raises(ValueError, match="self-overlap"):
+        _validate_mrope_aliasing(
+            q_buf[..., :64],
+            torch.empty(tokens, 1, 64, dtype=torch.bfloat16).expand(
+                tokens, q_heads, 64
+            ),
+            None,
+            None,
+            pos,
+            inv_freq,
+        )
+
+    # Output overlapping inv_freq.
+    fp32_buf = torch.empty(tokens, 1, 64, dtype=torch.float32)
+    with pytest.raises(ValueError, match="inv_freq"):
+        _validate_mrope_aliasing(
+            torch.empty(tokens, 1, 64, dtype=torch.float32),
+            fp32_buf,
+            None,
+            None,
+            pos,
+            fp32_buf[0, 0, :32],
+        )
+
+
+def test_glm54_mrope_aliasing_guards_and_fused_qkv_cuda():
+    """Verify CUDA dispatch rejects partial overlap and executes fused-QKV slices cleanly."""
+    device = _require_cuda()
+    tokens, q_heads, k_heads = 16, 8, 2
+    inv_freq = compute_inv_freq(DEFAULT_ROPE_DIM, DEFAULT_ROPE_THETA, device=device)
+    pos = _make_multimodal_positions(tokens, device=device)
+
+    buf = torch.randn(tokens, q_heads, 192, device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="q_rot and q_out"):
+        apply_interleaved_mrope_qk(
+            buf[..., 64:128], None, pos, inv_freq, q_out=buf[..., 65:129]
+        )
+
+    qkv = torch.randn(
+        tokens, q_heads + k_heads, 256, device=device, dtype=torch.bfloat16
+    )
+    q_ref, k_ref = _reference_glm54_mrope_qk(
+        qkv[:, :q_heads, 192:256], qkv[:, q_heads:, 192:256], pos, inv_freq
+    )
+    q_pass = qkv[:, :, :192].clone()
+    apply_interleaved_mrope_qk(
+        qkv[:, :q_heads, 192:256], qkv[:, q_heads:, 192:256], pos, inv_freq
+    )
+    torch.testing.assert_close(qkv[:, :, :192], q_pass, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(qkv[:, :q_heads, 192:256], q_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(qkv[:, q_heads:, 192:256], k_ref, atol=0.0, rtol=0.0)

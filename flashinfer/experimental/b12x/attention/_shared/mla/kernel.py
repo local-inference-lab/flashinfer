@@ -4177,7 +4177,7 @@ def prepare_unified_decode_launch(
         if native_glm_h8_override and not glm_h8_allowed:
             raise ValueError(
                 "native_glm_h8_override=True requires ModelType.GLM_NSA, "
-                "heads == 8, no indexed extra cache, and non-NVFP4 scale_format"
+                "heads == 8, and non-NVFP4 scale_format"
             )
         native_glm_h8 = bool(native_glm_h8_override)
     else:

@@ -298,7 +298,9 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
         raw_splits_env = env_num_splits_override()
         forced_num_splits_env = raw_splits_env if raw_splits_env > 0 else None
         num_chunks = max(
-            1, (int(caps.max_width) + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW
+            1,
+            (int(caps.max_width) + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW
+            + (int(caps.max_extra_width) + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW,
         )
         if (
             int(caps.model_type) == int(ModelType.DSV4)
@@ -334,6 +336,7 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
         operation=operation,
         slot_dtype=invocation.get("slot_dtype"),
         prefill_mg_enabled=prefill_mg_enabled,
+        max_extra_width=caps.max_extra_width,
         max_batch=caps.max_batch,
         max_kv_rows=caps.max_kv_rows,
         max_page_table_width=caps.max_page_table_width,
