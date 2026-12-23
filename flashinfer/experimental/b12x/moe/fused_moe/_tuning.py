@@ -2308,6 +2308,7 @@ def _csf_default_config(query, config, device):
         csf_inline_scales=bool(
             not prefill_full_inline_suppressed
             and not sm120_small_expert_expanded
+            and query.activation != CLAMPED_RELU2
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
