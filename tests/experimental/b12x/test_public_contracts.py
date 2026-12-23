@@ -752,5 +752,208 @@ def test_decode_public_contracts_and_preparation():
     with pytest.raises(TypeError):
         DecodeLayerConfig(use_pdl=False)  # type: ignore[call-arg]
 
-    # api.is_supported validates shared_inter % 64 == 0.
-    assert decode.is_supported(torch.device("cpu"), shared_inter=32) is False
+    # Eager PCIe state.eager_slot must NOT advance when launch validation fails or m == 0.
+    import b12x.comm.pcie.pcie_oneshot as pcie_oneshot
+
+    fake_ch_state = types.SimpleNamespace(
+        eager_tables=(0x1000, 0x2000),
+        eager_buffer_bytes=8 * 1024 * 1024,
+        signal_table_address=0x3000,
+        plain_payload_ready_region_packs=8 * 1024 * 1024 // 16,
+        device_slot_selection=False,
+        eager_slot=0,
+        slot_bias=0,
+    )
+    fake_channel = types.SimpleNamespace(
+        device=torch.device("cpu"),
+        _ptr=1,
+        _ext=types.SimpleNamespace(_state=lambda _ptr: fake_ch_state),
+    )
+    orig_is_capturing = pcie_oneshot._is_current_stream_capturing
+    try:
+        pcie_oneshot._is_current_stream_capturing = lambda _dev: False
+
+        # 1) Rejected bank mismatch does not mutate eager_slot.
+        with pytest.raises(ValueError, match="num_banks"):
+            _resolve_channel_ipc_kwargs(bad_state, fake_channel, dual_ar=True)
+        assert fake_ch_state.eager_slot == 0
+
+        # 2) Rejected conflicting caller IPC override or runner error does not mutate eager_slot.
+        calls: list[dict[str, object]] = []
+
+        def _fake_runner(**kw):
+            calls.append(kw)
+            if kw.get("fail_runner"):
+                raise ValueError("runner rejected launch")
+
+        class _CallableRunner:
+            kernel = types.SimpleNamespace(num_banks=3, max_tokens=4)
+            layout = types.SimpleNamespace(total_bytes=16)
+
+            def __call__(self, **kw):
+                return _fake_runner(**kw)
+
+        good_state = PreparedDecodeState(
+            query=q_tp2,
+            config=DecodeLayerConfig(transport="oneshot", use_pdl=False),
+            layout=_build_layout(q_tp2),
+            runner=_CallableRunner(),
+            post_runner=None,
+        )
+        fake_plan = decode.plan_decode_layer(q_tp2, override=cfg_no_pdl)
+        object.__setattr__(
+            fake_plan,
+            "_prepared",
+            types.SimpleNamespace(closed=False, state=good_state),
+        )
+        with pytest.raises(ValueError, match="conflicting with validated channel"):
+            decode_ops.run_w4a8_decode_layer(
+                fake_plan,
+                scratch=torch.empty(16, dtype=torch.uint8),
+                channel=fake_channel,
+                bank_stride_packs=0,
+            )
+        assert fake_ch_state.eager_slot == 0
+
+        with pytest.raises(ValueError, match="runner rejected launch"):
+            decode_ops.run_w4a8_decode_layer(
+                fake_plan,
+                scratch=torch.empty(16, dtype=torch.uint8),
+                channel=fake_channel,
+                resid_in=torch.empty((2, 4, 5120)),
+                fail_runner=True,
+            )
+        assert fake_ch_state.eager_slot == 0
+
+        # 3) Zero-token early return (m == 0) does not mutate eager_slot.
+        decode_ops.run_w4a8_decode_layer(
+            fake_plan,
+            scratch=torch.empty(16, dtype=torch.uint8),
+            channel=fake_channel,
+            resid_in=torch.empty((0, 4, 5120)),
+        )
+        assert fake_ch_state.eager_slot == 0
+
+        # 4) Successful non-empty eager launch advances eager_slot exactly once (slot 0 then slot 1).
+        decode_ops.run_w4a8_decode_layer(
+            fake_plan,
+            scratch=torch.empty(16, dtype=torch.uint8),
+            channel=fake_channel,
+            resid_in=torch.empty((2, 4, 5120)),
+        )
+        assert fake_ch_state.eager_slot == 1
+        assert calls[-1]["peer_table_address"] == 0x1000
+        decode_ops.run_w4a8_decode_layer(
+            fake_plan,
+            scratch=torch.empty(16, dtype=torch.uint8),
+            channel=fake_channel,
+            resid_in=torch.empty((2, 4, 5120)),
+        )
+        assert fake_ch_state.eager_slot == 2
+        assert calls[-1]["peer_table_address"] == 0x2000
+
+        # 5) TrellisMX 3-stage eager launch: rejected post_kwargs or rows>max_tokens leaves
+        #    eager_slot untouched; valid launch uses slot 0 (pre) and slot 1 (post) and commits +2.
+        fake_ch_state.eager_slot = 0
+        q_tmx = DecodeLayerQuery(
+            backend="trellismx_p8", world_size=2, rank=0, max_tokens=4
+        )
+        tmx_calls: list[tuple[str, dict[str, object]]] = []
+
+        class _TmxPreRunner:
+            kernel = types.SimpleNamespace(num_banks=3, max_tokens=4)
+            layout = types.SimpleNamespace(total_bytes=16)
+
+            def __call__(self, **kw):
+                tmx_calls.append(("pre", kw))
+                return (torch.empty((2, 6)), torch.empty((2, 6), dtype=torch.int32))
+
+        class _TmxPostRunner:
+            kernel = types.SimpleNamespace(num_banks=3, max_tokens=4)
+            layout = types.SimpleNamespace(total_bytes=16)
+
+            def __call__(self, **kw):
+                tmx_calls.append(("post", kw))
+
+        fake_p8_moe = types.SimpleNamespace(
+            scratch_views=lambda m, sc, config=None: {
+                "gate_up_suh": None,
+                "packed_a": None,
+                "scale_flat": None,
+                "down_svh": None,
+            },
+            run_routed_fc1_fc2=lambda tw,
+            ti,
+            scratch=None,
+            config=None,
+            prepacked_input=True: (
+                None,
+                None,
+            ),
+        )
+        tmx_state = PreparedDecodeState(
+            query=q_tmx,
+            config=DecodeLayerConfig(transport="oneshot", use_pdl=False),
+            layout=_build_layout(q_tmx),
+            runner=_TmxPreRunner(),
+            post_runner=_TmxPostRunner(),
+        )
+        tmx_plan = decode.plan_decode_layer(q_tmx, override=cfg_no_pdl)
+        object.__setattr__(
+            tmx_plan, "_prepared", types.SimpleNamespace(closed=False, state=tmx_state)
+        )
+        with pytest.raises(ValueError, match="conflicting with validated channel"):
+            decode_ops.run_trellismx_decode_layer(
+                tmx_plan,
+                p8_moe=fake_p8_moe,
+                p8_scratch=torch.empty(16, dtype=torch.uint8),
+                scratch=torch.empty(16, dtype=torch.uint8),
+                resid_in=torch.empty((2, 4, 5120)),
+                resid_out=torch.empty((2, 4, 5120)),
+                channel=fake_channel,
+                pre_kwargs={},
+                post_kwargs={"bank_stride_packs": 0},
+            )
+        assert fake_ch_state.eager_slot == 0
+        with pytest.raises(ValueError, match="exceeds compiled max_tokens"):
+            decode_ops.run_trellismx_decode_layer(
+                tmx_plan,
+                p8_moe=fake_p8_moe,
+                p8_scratch=torch.empty(16, dtype=torch.uint8),
+                scratch=torch.empty(16, dtype=torch.uint8),
+                resid_in=torch.empty((8, 4, 5120)),
+                resid_out=torch.empty((8, 4, 5120)),
+                channel=fake_channel,
+                pre_kwargs={},
+                post_kwargs={},
+            )
+        assert fake_ch_state.eager_slot == 0
+        decode_ops.run_trellismx_decode_layer(
+            tmx_plan,
+            p8_moe=fake_p8_moe,
+            p8_scratch=torch.empty(16, dtype=torch.uint8),
+            scratch=torch.empty(16, dtype=torch.uint8),
+            resid_in=torch.empty((2, 4, 5120)),
+            resid_out=torch.empty((2, 4, 5120)),
+            channel=fake_channel,
+            pre_kwargs={},
+            post_kwargs={},
+        )
+        assert fake_ch_state.eager_slot == 2
+        assert tmx_calls[0][0] == "pre"
+        assert tmx_calls[0][1]["peer_table_address"] == 0x1000
+        assert tmx_calls[1][0] == "post"
+        assert tmx_calls[1][1]["peer_table_address"] == 0x2000
+    finally:
+        pcie_oneshot._is_current_stream_capturing = orig_is_capturing
+
+    # api.is_supported validates shared_inter % 64 == 0 on SM120 CUDA devices (not CPU early-return).
+    orig_get_cap = torch.cuda.get_device_capability
+    try:
+        torch.cuda.get_device_capability = lambda _dev=None: (12, 0)
+        assert decode.is_supported(torch.device("cuda", 0), shared_inter=0) is True
+        assert decode.is_supported(torch.device("cuda", 0), shared_inter=32) is False
+        assert decode.is_supported(torch.device("cuda", 0), shared_inter=64) is True
+        assert decode.is_supported(torch.device("cuda", 0), shared_inter=96) is False
+    finally:
+        torch.cuda.get_device_capability = orig_get_cap

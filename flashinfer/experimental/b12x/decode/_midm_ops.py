@@ -88,7 +88,6 @@ def wo_a_inv_rope_quant_mxfp8_cta(
 
     blk = cta_id * Int32(64) + (tid >> Int32(2))
     stride = num_ctas * Int32(64)
-    did_any = blk < total_blks
     while blk < total_blks:
         row = blk // active_row_blks
         in_row = blk - row * active_row_blks

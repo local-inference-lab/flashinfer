@@ -12,11 +12,14 @@
 - 3-bank rotation (``epoch % 3``) inside each ``PCIeOneshotAllReduce`` slot
   synced via ``signal_ptrs[rank] + _LAMPORT_GRAPH_EPOCH_OFFSET`` (+20B).
 - Strictly predicates all P2P stores on ``m < M`` so unused rows remain ``0x0000``.
-- Modes:
+- Modes (see ``_oneshot_max_m_for_world_size``):
   * ``world_size == 1``: zero-copy bypass.
-  * ``M <= 12`` (1-shot): direct rotated tile push to peers.
-  * ``M > 12`` (2-shot): owner-routed RS+AG (``owner = tile_t % world_size``)
-    with disjoint RS and AG regions inside each bank.
+  * 1-shot (``oneshot``): direct rotated tile push to peers (default for
+    ``M <= 128`` at TP2, ``M <= 4`` attn / ``M <= 8`` mlp at TP3, and
+    ``M <= 2`` attn / ``M <= 8`` mlp at TP4; plan preparation uses attn
+    thresholds unless overridden via ``DecodeLayerConfig.transport``).
+  * 2-shot (``rsag``): owner-routed RS+AG (``owner = tile_t % world_size``)
+    with disjoint RS and AG regions inside each bank above the 1-shot threshold.
   * Opt-in ``wire_mode="hybrid_mxfp8_ag"`` (``M >= 32``): lossless BF16 RS +
     16B-aligned non-zero-sentinel E4M3/UE8M0 AG (272B vs 512B per 256-col tile,
     1.88x PCIe AG bandwidth reduction).
@@ -181,6 +184,82 @@ def tile_ar_bank_geometry(
         f"PCIe Lamport shard_packs ({sp}) is too small for max_tokens={m}, "
         f"hidden_size={h}, two_shot={two_shot} (need >= {bank_stride_packs} packs)"
     )
+
+
+def peek_decode_channel_sentinel_params(
+    channel,
+    *,
+    capturing: bool | None = None,
+    slot_offset: int = 0,
+) -> tuple[int, int, int, int, bool, int]:
+    """Read Lamport IPC parameters from a live ``PCIeOneshotAllReduce`` channel
+    without mutating ``state.eager_slot`` or freezing device-slot selection.
+
+    Pair with :func:`commit_decode_channel_eager_slots` after all host-side launch
+    validation has succeeded so rejected launches never desynchronize peer eager
+    slot parity.
+    """
+    from b12x.comm.pcie.pcie_oneshot import _is_current_stream_capturing
+
+    state = channel._ext._state(channel._ptr)
+    if state.eager_tables is None or state.eager_buffer_bytes is None:
+        raise ValueError(
+            "decode Lamport PCIe tile AllReduce requires staged PCIe eager buffers"
+        )
+    if state.plain_payload_ready_region_packs <= 0:
+        raise ValueError(
+            "PCIe oneshot channel does not have payload-ready Lamport sentinel storage"
+        )
+    is_capturing = (
+        _is_current_stream_capturing(channel.device)
+        if capturing is None
+        else bool(capturing)
+    )
+    eff_dev_slot = bool(state.device_slot_selection) or is_capturing
+    if eff_dev_slot:
+        peer_table_address = int(state.eager_tables[0])
+        slot_bias = (
+            int(state.slot_bias)
+            if state.device_slot_selection
+            else int(state.eager_slot)
+        ) & 1
+    else:
+        slot = (int(state.eager_slot) + int(slot_offset)) % 2
+        peer_table_address = int(state.eager_tables[slot])
+        slot_bias = 0
+    return (
+        peer_table_address,
+        int(state.signal_table_address),
+        int(state.eager_buffer_bytes) // 16,
+        int(state.plain_payload_ready_region_packs),
+        eff_dev_slot,
+        slot_bias,
+    )
+
+
+def commit_decode_channel_eager_slots(
+    channel,
+    *,
+    capturing: bool | None = None,
+    count: int = 1,
+) -> None:
+    """Commit device-slot capture freeze or advance ``state.eager_slot`` after launch."""
+    if not (hasattr(channel, "_ext") and hasattr(channel, "_ptr")):
+        return
+    from b12x.comm.pcie.pcie_oneshot import (
+        _enable_device_slot_selection,
+        _is_current_stream_capturing,
+    )
+
+    state = channel._ext._state(channel._ptr)
+    is_capturing = (
+        _is_current_stream_capturing(channel.device)
+        if capturing is None
+        else bool(capturing)
+    )
+    _enable_device_slot_selection(state, capturing=is_capturing)
+    if (not state.device_slot_selection) and count > 0:
+        state.eager_slot += int(count)
 
 
 def decode_channel_sentinel_params(

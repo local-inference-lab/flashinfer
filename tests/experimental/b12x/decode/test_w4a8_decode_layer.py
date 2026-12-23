@@ -415,7 +415,7 @@ def _full_layer_fp32_reference(
             use_mxfp8_wo_a_ref = (
                 (m > 16)
                 and (rank_dim % 32 == 0)
-                and (group_width % 128 == 0)
+                and (group_width % 256 == 0)
                 and (m <= 128)
             )
             use_mxfp8_wo_b_ref = (rank_dim % 32 == 0) and (group_width % 128 == 0)
@@ -2372,3 +2372,109 @@ def test_decode_ops_eager_and_slot_bias1_multi_gpu():
     if not q.empty():
         rank, tb = q.get()
         pytest.fail(f"eager/slot_bias=1 TP2 rank {rank} failed:\n{tb}")
+
+
+@pytest.mark.parametrize("m", [4, 32])
+def test_w4a8_decode_full_layer_multi_replay_cuda_graph(m: int):
+    """Regression: full-layer (ffn_only=False) W4A8 entry-arrival epoch barrier stays deadlock-free
+    and bit-identical across repeated CUDA-graph replays in SmallM and MidM regimes."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    hidden_size, inter_local, experts, top_k = 5120, 576, 64, 6
+    local_groups, rank_dim, group_width = 2, 1024, 4096
+    max_tokens = 16 if m <= 16 else 64
+    data = _build_synthetic_layer_inputs(
+        rank=0,
+        world_size=1,
+        m=m,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        csf_inline=False,
+        device=device,
+    )
+    runner = compile_w4a8_decode_layer(
+        0,
+        max_tokens=max_tokens,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    scratch = torch.empty(
+        (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+    )
+    init_w4a8_decode_scratch(scratch, runner.layout)
+    resid_out = torch.empty_like(data["resid_in"])
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    next_y_fp8 = torch.empty((m, hidden_size), dtype=torch.float8_e4m3fn, device=device)
+    next_y_sf_rows = torch.empty(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    next_y_sf_mma = torch.zeros(
+        (((m + 127) // 128) * 128, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+    call_kw = dict(
+        attn_out=data["attn_out"],
+        resid_in=data["resid_in"],
+        resid_out=resid_out,
+        w13_rp=data["w13_rp"],
+        w13_sfb=data["w13_sfb"],
+        alpha13=data["alpha13"],
+        w2_rp=data["w2_rp"],
+        w2_sfb=data["w2_sfb"],
+        alpha2=data["alpha2"],
+        router_w=data["router_w"],
+        scratch=scratch,
+        positions=data["positions"],
+        cos_sin=data["cos_sin"],
+        wo_a_w=data["wo_a_w"],
+        wo_a_s=data["wo_a_s"],
+        wo_b_w=data["wo_b_w"],
+        wo_b_s=data["wo_b_s"],
+        attn_fn=data["attn_fn"],
+        attn_scale=data["attn_scale"],
+        attn_bias=data["attn_bias"],
+        ffn_norm_w=data["ffn_norm_w"],
+        ffn_fn=data["ffn_fn"],
+        ffn_scale=data["ffn_scale"],
+        ffn_bias=data["ffn_bias"],
+        next_norm_w=data["next_norm_w"],
+        correction_bias=data["correction_bias"],
+        next_y_norm=next_y_norm,
+        next_y_fp8=next_y_fp8,
+        next_y_sf_rows=next_y_sf_rows,
+        next_y_sf_mma=next_y_sf_mma,
+        next_pre_mix=next_pre_mix,
+    )
+    runner(**call_kw)
+    torch.cuda.synchronize(device)
+    ref_resid = resid_out.clone()
+    ref_ynorm = next_y_norm.clone()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        runner(**call_kw)
+    for _ in range(32):
+        resid_out.zero_()
+        next_y_norm.zero_()
+        g.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(resid_out, ref_resid)
+    assert torch.equal(next_y_norm, ref_ynorm)
+    g.reset()
