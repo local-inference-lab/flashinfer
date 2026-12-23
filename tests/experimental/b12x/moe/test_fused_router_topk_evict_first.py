@@ -54,7 +54,7 @@ def test_fused_router_topk_streams_weights_with_pinned_evict_first_while_caching
 
     v8_seg = (
         ast.get_source_segment(
-            source, _find_func(tree, "_ld_global_nc_noalloc_evict_first_v8_b32_pinned")
+            source, _find_func(tree, "_ld_global_noalloc_evict_first_v8_b32_pinned")
         )
         or ""
     )
@@ -63,7 +63,7 @@ def test_fused_router_topk_streams_weights_with_pinned_evict_first_while_caching
 
     v4_seg = (
         ast.get_source_segment(
-            source, _find_func(tree, "_ld_global_nc_noalloc_evict_first_v4_u32_pinned")
+            source, _find_func(tree, "_ld_global_noalloc_evict_first_v4_u32_pinned")
         )
         or ""
     )
@@ -73,8 +73,8 @@ def test_fused_router_topk_streams_weights_with_pinned_evict_first_while_caching
 
     load_w8 = _find_func(tree, "_load_w8", class_name="FusedRouterTopKKernel")
     lw_calls = _called_names(load_w8)
-    assert "_ld_global_nc_noalloc_evict_first_v8_b32_pinned" in lw_calls
-    assert "_ld_global_nc_noalloc_evict_first_v4_u32_pinned" in lw_calls
+    assert "_ld_global_noalloc_evict_first_v8_b32_pinned" in lw_calls
+    assert "_ld_global_noalloc_evict_first_v4_u32_pinned" in lw_calls
 
     kernel_fn = _find_func(tree, "kernel", class_name="FusedRouterTopKKernel")
     k_calls = _called_names(kernel_fn)
@@ -87,6 +87,16 @@ def test_fused_router_topk_streams_weights_with_pinned_evict_first_while_caching
     mma_calls = _called_names(mma_fn)
     assert "ld_global_v4_u32" in mma_calls
     assert "ld_global_nc_v4_u32" in mma_calls
+
+
+def _require_sm12x_gpu():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    major, _minor = torch.cuda.get_device_capability()
+    if major < 12:
+        pytest.skip(f"SM12x required, got SM{major}")
+    return torch
 
 
 @pytest.mark.parametrize(
@@ -106,6 +116,7 @@ def test_fused_router_topk_compiled_sass_emits_v8_a32_and_v4_a16(
     min_v8: int,
     min_v4: int,
 ):
+    torch = _require_sm12x_gpu()
     from b12x._lib.compiler import clear_compile_cache
     from b12x.moe import _fused_router_topk as mod
     from b12x.testing.reference.helpers import require_b12x
@@ -119,12 +130,14 @@ def test_fused_router_topk_compiled_sass_emits_v8_a32_and_v4_a16(
     if cuobjdump is None:
         pytest.skip("cuobjdump not available")
 
+    if use_dsmem:
+        monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
     monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
     clear_compile_cache()
     mod.compile_fused_router_topk.cache_clear()
     try:
         mod.compile_fused_router_topk(
-            0,
+            torch.cuda.current_device(),
             hidden=hidden,
             experts=experts,
             top_k=8,
@@ -183,6 +196,7 @@ def test_fused_router_topk_compiled_sass_emits_v8_a32_and_v4_a16(
     ],
 )
 def test_fused_router_topk_a32_and_a16_slice_parity_and_cudagraph(
+    monkeypatch: pytest.MonkeyPatch,
     experts: int,
     hidden: int,
     rows: int,
@@ -190,13 +204,14 @@ def test_fused_router_topk_a32_and_a16_slice_parity_and_cudagraph(
     use_pdl: bool,
     use_dsmem: bool,
 ):
-    import torch
-
+    torch = _require_sm12x_gpu()
     from b12x.moe import _fused_router_topk as mod
     from b12x.moe._shared.routing import route_topk
     from b12x.testing.reference.helpers import require_b12x
 
     require_b12x()
+    if use_dsmem:
+        monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
     device = torch.device("cuda")
     torch.manual_seed(404 + experts + rows)
     x = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16) * 0.1
@@ -218,7 +233,7 @@ def test_fused_router_topk_a32_and_a16_slice_parity_and_cudagraph(
     counter = torch.zeros((n_tiles + 1,), device=device, dtype=torch.int32)
 
     runner = mod.compile_fused_router_topk(
-        0,
+        torch.cuda.current_device(),
         hidden=hidden,
         experts=experts,
         top_k=8,
@@ -277,26 +292,32 @@ def test_fused_router_topk_a32_and_a16_slice_parity_and_cudagraph(
     assert torch.equal(ti32, ref_ids)
     torch.testing.assert_close(tw32, ref_weights, rtol=1e-5, atol=1e-5)
 
-    # Capture and replay under CUDA graph.
-    rl_g = torch.full((rows, experts), float("nan"), device=device, dtype=torch.float32)
-    tl_g = torch.full((rows, 8), float("nan"), device=device, dtype=torch.float32)
-    ti_g = torch.full((rows, 8), -1, device=device, dtype=torch.int32)
-    tw_g = torch.full((rows, 8), float("nan"), device=device, dtype=torch.float32)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        runner(
-            x,
-            w_a32,
-            partials,
-            counter,
-            tl_g,
-            ti_g,
-            tw_g,
-            router_logits=rl_g,
-            correction_bias=cb,
+    # Capture and replay under CUDA graph for both a32 and a16 alignment paths.
+    for w_tensor, ref_rl, ref_ti, ref_tw in (
+        (w_a32, rl32, ti32, tw32),
+        (w_a16, rl16, ti16, tw16),
+    ):
+        rl_g = torch.full(
+            (rows, experts), float("nan"), device=device, dtype=torch.float32
         )
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(rl_g.view(torch.int32), rl32.view(torch.int32))
-    assert torch.equal(ti_g, ti32)
-    assert torch.equal(tw_g.view(torch.int32), tw32.view(torch.int32))
+        tl_g = torch.full((rows, 8), float("nan"), device=device, dtype=torch.float32)
+        ti_g = torch.full((rows, 8), -1, device=device, dtype=torch.int32)
+        tw_g = torch.full((rows, 8), float("nan"), device=device, dtype=torch.float32)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            runner(
+                x,
+                w_tensor,
+                partials,
+                counter,
+                tl_g,
+                ti_g,
+                tw_g,
+                router_logits=rl_g,
+                correction_bias=cb,
+            )
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(rl_g.view(torch.int32), ref_rl.view(torch.int32))
+        assert torch.equal(ti_g, ref_ti)
+        assert torch.equal(tw_g.view(torch.int32), ref_tw.view(torch.int32))

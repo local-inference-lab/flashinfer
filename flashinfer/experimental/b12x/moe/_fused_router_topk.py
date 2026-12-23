@@ -9,7 +9,9 @@ For decode, verify, and draft batches (``M <= 32``, ``H % 64 == 0``,
 
 1. Launches with SM120 PDL (``use_pdl=True``) and prefetches up to 2 K-chunks
    per warp of the immutable BF16 router weights directly into registers via
-   streaming ``ld.global.nc`` before ``griddepcontrol.wait``. On SM120 with
+   streaming ``ld.global.L1::no_allocate.L2::evict_first`` (256-bit on
+   32-byte-aligned weights, 128-bit fallback on 16-byte-aligned views) before
+   ``griddepcontrol.wait``. On SM120 with
    DSMEM clusters (``H=5120, E=384, split_k=4`` -> 96 CTAs in 24 4-CTA
    clusters, 10 warps/CTA, ``chunks_per_warp=2``), 100% of the 3.93 MB router
    weight matrix prefetches into registers over idle GDDR7 during the preceding
@@ -107,7 +109,7 @@ from ._fused_router_topk_tuning import (
 
 
 @dsl_user_op
-def _ld_global_nc_noalloc_evict_first_v8_b32_pinned(addr: Int64, *, loc=None, ip=None):
+def _ld_global_noalloc_evict_first_v8_b32_pinned(addr: Int64, *, loc=None, ip=None):
     """Side-effecting 256-bit streaming global load with L1::no_allocate and L2::evict_first.
 
     ``has_side_effects=True`` preserves instruction ordering across ``griddepcontrol.wait``
@@ -132,7 +134,7 @@ def _ld_global_nc_noalloc_evict_first_v8_b32_pinned(addr: Int64, *, loc=None, ip
 
 
 @dsl_user_op
-def _ld_global_nc_noalloc_evict_first_v4_u32_pinned(addr: Int64, *, loc=None, ip=None):
+def _ld_global_noalloc_evict_first_v4_u32_pinned(addr: Int64, *, loc=None, ip=None):
     """Side-effecting 128-bit streaming global load with L1::no_allocate and L2::evict_first."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
@@ -725,11 +727,9 @@ class FusedRouterTopKKernel:
     @cute.jit
     def _load_w8(self, addr: Int64):
         if cutlass.const_expr(self.w_aligned32):
-            return _ld_global_nc_noalloc_evict_first_v8_b32_pinned(addr)
-        w0, w1, w2, w3 = _ld_global_nc_noalloc_evict_first_v4_u32_pinned(addr)
-        w4, w5, w6, w7 = _ld_global_nc_noalloc_evict_first_v4_u32_pinned(
-            addr + Int64(16)
-        )
+            return _ld_global_noalloc_evict_first_v8_b32_pinned(addr)
+        w0, w1, w2, w3 = _ld_global_noalloc_evict_first_v4_u32_pinned(addr)
+        w4, w5, w6, w7 = _ld_global_noalloc_evict_first_v4_u32_pinned(addr + Int64(16))
         return (w0, w1, w2, w3, w4, w5, w6, w7)
 
     @cute.kernel
