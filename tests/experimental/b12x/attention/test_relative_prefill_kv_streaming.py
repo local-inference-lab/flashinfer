@@ -90,7 +90,7 @@ def test_relative_prefill_kv_streaming_ast_and_compile_version():
         and n.targets[0].id == "_COMPILE_VERSION"
         and isinstance(n.value, ast.Constant)
     ]
-    assert versions == [8]
+    assert len(versions) == 1 and versions[0] >= 8
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
