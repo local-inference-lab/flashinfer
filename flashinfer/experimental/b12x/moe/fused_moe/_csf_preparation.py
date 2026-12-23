@@ -288,6 +288,12 @@ def prepare_csf_block_weights(
         nvfp4
         or mode is ActivationMode.A16
         or is_gated_moe_activation(plan.activation.nonlinearity)
+        or (
+            not nvfp4
+            and mode is ActivationMode.A8
+            and plan.activation.nonlinearity == "clamped_relu2"
+            and n % 128 == 0
+        )
     )
     impl_plan = replace(prepared._impl.plan, csf_inline_scales=allow_inline)
     return replace(

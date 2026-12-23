@@ -3804,7 +3804,7 @@ def _w4a8_asym_csf_phase2_core_eligible(
     if (
         quant_mode != "w4a8_mx"
         or source_format != "fp4_e8m0_k32"
-        or activation not in ("silu", SITU)
+        or activation not in ("silu", SITU, "clamped_relu2")
         or tile_m is None
         or int(tile_m) not in {16, 32, 64, 128}
     ):

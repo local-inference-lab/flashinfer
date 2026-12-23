@@ -2336,3 +2336,97 @@ def test_cpu_dynamic_packed_input_shapes_ungated_n64():
     )
     assert gated_packed[1] == token_capacity
     assert gated_scale[0] == token_capacity
+
+
+def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
+    """Verify clamped_relu2 Phase-2 inline CSF eligibility, SM121 M>=24 threshold, and ungated sections=1."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from b12x.moe.fused_moe._impl import _w4a8_asym_csf_phase2_core_eligible
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeConfig,
+        MoeDecodeQuery,
+        _csf_default_config,
+    )
+    from b12x.preparation import FrozenMapping
+
+    for tile_m in (16, 32, 64, 128):
+        assert _w4a8_asym_csf_phase2_core_eligible(
+            quant_mode="w4a8_mx",
+            source_format="fp4_e8m0_k32",
+            activation=CLAMPED_RELU2,
+            tile_m=tile_m,
+            hidden_size=1536,
+            intermediate_size=2816,
+        )
+    assert not _w4a8_asym_csf_phase2_core_eligible(
+        quant_mode="w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        activation=CLAMPED_RELU2,
+        tile_m=16,
+        hidden_size=1408,  # not divisible by 256
+        intermediate_size=2816,
+    )
+    assert not _w4a8_asym_csf_phase2_core_eligible(
+        quant_mode="w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        activation=CLAMPED_RELU2,
+        tile_m=16,
+        hidden_size=1536,
+        intermediate_size=2848,  # not divisible by 64
+    )
+
+    sm121 = SimpleNamespace(compute_capability=(12, 1))
+    base_cfg = MoeDecodeConfig(
+        backend="dynamic",
+        dynamic_tile_m=16,
+        dynamic_route_mode="grouped",
+        route_planner="internal",
+        max_active_clusters=None,
+    )
+
+    def _make_query(num_tokens: int) -> MoeDecodeQuery:
+        return MoeDecodeQuery(
+            quant_mode="w4a8_mx",
+            quant_modes=("w4a8_mx",),
+            source_format="fp4_e8m0_k32",
+            activation=CLAMPED_RELU2,
+            io_dtype="bfloat16",
+            num_experts=512,
+            hidden_size=1536,
+            intermediate_size=2816,
+            top_k=10,
+            num_tokens=num_tokens,
+            routed_rows=num_tokens * 10,
+            route_num_experts=None,
+            route_logits_dtype=None,
+            apply_router_weight_on_input=False,
+            collect_activation_amax=False,
+            deterministic_output=False,
+            swiglu_limit=None,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            w13_layout="w13",
+            weight_layouts=("qmma_repacked",),
+            w4a16_weight_layout=None,
+            w4a16_scale_format=None,
+            w4a16_block_size_m=None,
+            fast_math=False,
+            numerical_recipe=None,
+            controls=FrozenMapping({"dynamic_w4a8_materialized": True, "dynamic_w4a8_repacked": True}),
+            relu2_clamp_scale=16.0,
+            csf_inline_scales=True,
+        )
+
+    assert not _csf_default_config(_make_query(16), base_cfg, sm121).csf_inline_phase2
+    assert _csf_default_config(_make_query(24), base_cfg, sm121).csf_inline_phase2
+    assert _csf_default_config(_make_query(1024), base_cfg, sm121).csf_inline_phase2
+
+    # Confirm ungated MoEDynamicKernelBackend computes sections = 1 rather than hardcoded 2.
+    kernel_src = (
+        Path(__file__).resolve().parents[3]
+        / "flashinfer/experimental/b12x/moe/_shared/kernels/dynamic/kernel.py"
+    ).read_text(encoding="utf-8")
+    assert "sections = 2 if self.is_gated else 1" in kernel_src
+    assert "n = w1_rows // 2 if self.is_gated else w1_rows" in kernel_src
