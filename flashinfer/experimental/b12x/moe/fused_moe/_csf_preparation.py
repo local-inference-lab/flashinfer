@@ -18,6 +18,7 @@ from b12x.moe._shared.kernels.activations import (
     normalize_w13_layout_for_activation,
 )
 from b12x.moe._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
+from .planning import _ungated_mxfp4_a8_csf_eligible
 from .weights import CsfBlockPlanes, Mxfp4CsfWeights, Nvfp4CsfWeights, PackedWeights
 
 
@@ -289,10 +290,13 @@ def prepare_csf_block_weights(
         or mode is ActivationMode.A16
         or is_gated_moe_activation(plan.activation.nonlinearity)
         or (
-            not nvfp4
-            and mode is ActivationMode.A8
-            and plan.activation.nonlinearity == "clamped_relu2"
-            and n % 128 == 0
+            _ungated_mxfp4_a8_csf_eligible(
+                nonlinearity=plan.activation.nonlinearity,
+                source_format="modelopt_nvfp4" if nvfp4 else "fp4_e8m0_k32",
+                mode=mode,
+                intermediate_size=n,
+                allowed_nonlinearities=("clamped_relu2",),
+            )
             and outputs[0].is_cuda
             and torch.cuda.get_device_capability(outputs[0].device) == (12, 1)
         )

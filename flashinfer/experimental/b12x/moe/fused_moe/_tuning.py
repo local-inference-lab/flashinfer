@@ -2175,7 +2175,10 @@ def _csf_default_config(query, config, device):
         or device.compute_capability not in {(12, 0), (12, 1)}
     ):
         return config
-    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+    from ._impl import (
+        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+        _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS,
+    )
 
     prefill_full_inline_suppressed = (
         device.compute_capability == (12, 0)
@@ -2227,7 +2230,7 @@ def _csf_default_config(query, config, device):
     if device.compute_capability == (12, 1):
         result = _sm121_csf_default_config(query, config)
         p2_min_tokens = (
-            24
+            _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS
             if query.activation == CLAMPED_RELU2
             else _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
         )
@@ -3180,7 +3183,10 @@ def _tuning_parameters(query, device):
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
     extra_values = dict(w4a16_values)
-    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+    from ._impl import (
+        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+        _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS,
+    )
 
     if not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
