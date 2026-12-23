@@ -37,7 +37,11 @@ from .._shared.mla.decode_policy import (
     env_glm_h8_native_enabled,
     env_num_splits_override,
 )
-from .._shared.mla.traits import ModelType, ScaleFormat
+from .._shared.mla.traits import (
+    NVFP4_LATENT_SCALE_OFFSET,
+    ModelType,
+    ScaleFormat,
+)
 from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
 
 
@@ -517,6 +521,8 @@ def _pack_sparse_mla_benchmark_kv_cache(
             .contiguous()
         )
 
+    traits = caps.cache_traits
+    assert traits is not None
     model_type = int(caps.model_type)
     scale_format = int(caps.scale_format)
     if model_type == int(ModelType.DSV4):
@@ -526,7 +532,7 @@ def _pack_sparse_mla_benchmark_kv_cache(
 
         k_nope = (
             torch.randn(
-                (cache_tokens, 448),
+                (cache_tokens, int(traits.d_nope)),
                 dtype=torch.bfloat16,
                 device=device,
                 generator=generator,
@@ -535,7 +541,7 @@ def _pack_sparse_mla_benchmark_kv_cache(
         )
         k_rope = (
             torch.randn(
-                (cache_tokens, 64),
+                (cache_tokens, int(traits.d_rope)),
                 dtype=torch.bfloat16,
                 device=device,
                 generator=generator,
@@ -558,7 +564,7 @@ def _pack_sparse_mla_benchmark_kv_cache(
 
         values = (
             torch.randn(
-                (cache_tokens, 512),
+                (cache_tokens, int(traits.d_nope)),
                 dtype=torch.bfloat16,
                 device=device,
                 generator=generator,
@@ -575,7 +581,7 @@ def _pack_sparse_mla_benchmark_kv_cache(
 
         k_nope = (
             torch.randn(
-                (cache_tokens, 512),
+                (cache_tokens, int(traits.d_nope)),
                 dtype=torch.bfloat16,
                 device=device,
                 generator=generator,
@@ -584,33 +590,36 @@ def _pack_sparse_mla_benchmark_kv_cache(
         )
         k_rope = (
             torch.randn(
-                (cache_tokens, 64),
+                (cache_tokens, int(traits.d_rope)),
                 dtype=torch.bfloat16,
                 device=device,
                 generator=generator,
             )
             * 0.25
-            if model_type == int(ModelType.GLM_NSA)
+            if int(traits.d_rope) > 0
             else None
         )
         packed = pack_mla_kv_cache_reference(k_nope, k_rope)
         return packed.reshape(num_pages, page_size, record_bytes).contiguous()
 
     if scale_format == int(ScaleFormat.NVFP4_E4M3):
+        nope_bytes = int(traits.d_nope) // 2
+        scale_end = int(traits.kv_smem_stride)
+        num_group_scales = scale_end - nope_bytes
         records = torch.zeros(
             (cache_tokens, record_bytes), dtype=torch.uint8, device=device
         )
-        records[:, :256] = torch.randint(
+        records[:, :nope_bytes] = torch.randint(
             0,
             256,
-            (cache_tokens, 256),
+            (cache_tokens, nope_bytes),
             dtype=torch.uint8,
             device=device,
             generator=generator,
         )
         group_scales = (
             torch.rand(
-                (cache_tokens, 32),
+                (cache_tokens, num_group_scales),
                 dtype=torch.float32,
                 device=device,
                 generator=generator,
@@ -618,22 +627,27 @@ def _pack_sparse_mla_benchmark_kv_cache(
             * 0.5
             + 0.25
         ).to(torch.float8_e4m3fn)
-        records[:, 256:288] = group_scales.view(torch.uint8)
+        records[:, nope_bytes:scale_end] = group_scales.view(torch.uint8)
         if caps.latent_scale_per_token:
             latent_scale = torch.full(
                 (cache_tokens, 1), 0.05, dtype=torch.float32, device=device
             )
-            records[:, 292:296] = latent_scale.view(torch.uint8)
-        if model_type == int(ModelType.GLM_NSA):
-            if caps.fp8_rope:
+            records[:, NVFP4_LATENT_SCALE_OFFSET : NVFP4_LATENT_SCALE_OFFSET + 4] = (
+                latent_scale.view(torch.uint8)
+            )
+        if int(traits.rope_payload_bytes) > 0:
+            rope_start = int(traits.rope_gmem_offset)
+            rope_end = rope_start + int(traits.rope_payload_bytes)
+            if traits.fp8_rope:
                 rope_scale = 0.05
-                records[:, 288:292] = torch.full(
+                rope_scale_start = int(traits.rope_scale_offset)
+                records[:, rope_scale_start : rope_scale_start + 4] = torch.full(
                     (cache_tokens, 1), rope_scale, dtype=torch.float32, device=device
                 ).view(torch.uint8)
                 rope_q = (
                     (
                         torch.randn(
-                            (cache_tokens, 64),
+                            (cache_tokens, int(traits.d_rope)),
                             dtype=torch.float32,
                             device=device,
                             generator=generator,
@@ -643,18 +657,18 @@ def _pack_sparse_mla_benchmark_kv_cache(
                     .clamp(-448.0, 448.0)
                     .to(torch.float8_e4m3fn)
                 )
-                records[:, 304:368] = rope_q.view(torch.uint8)
+                records[:, rope_start:rope_end] = rope_q.view(torch.uint8)
             else:
                 rope_bf16 = (
                     torch.randn(
-                        (cache_tokens, 64),
+                        (cache_tokens, int(traits.d_rope)),
                         dtype=torch.bfloat16,
                         device=device,
                         generator=generator,
                     )
                     * 0.25
                 )
-                records[:, 304:432] = rope_bf16.view(torch.uint8)
+                records[:, rope_start:rope_end] = rope_bf16.view(torch.uint8)
         return records.reshape(num_pages, page_size, record_bytes).contiguous()
 
     raise ValueError(
@@ -792,7 +806,7 @@ def plan(
     ] = weakref.WeakValueDictionary()
 
     def benchmark_call(state: _SparseMlaState) -> PreparedCall:
-        device = torch.device(getattr(state, "device", None) or state.caps.device)
+        device = torch.device(state.caps.device)
         specs = tuple(state.scratch_specs())
         scratch_key = tuple((tuple(spec.shape), spec.dtype) for spec in specs)
         fixture_key = (device, scratch_key)
@@ -825,6 +839,7 @@ def plan(
         out = (
             None if out_buf is None else out_buf[: caps.max_q_rows, : caps.num_q_heads]
         )
+        call_ref: weakref.ReferenceType[PreparedCall] | None = None
 
         def _run():
             current_fixture = fixture
@@ -847,14 +862,19 @@ def plan(
             nonlocal fixture, runtime
             fixture = None
             runtime = None
+            live_call = None if call_ref is None else call_ref()
+            if live_call is not None:
+                live_call.output = None
 
-        return PreparedCall(
+        call = PreparedCall(
             run=_run,
             output=out,
             produce=_produce,
             owners=(),
             close=_close,
         )
+        call_ref = weakref.ref(call)
+        return call
 
     return Plan(
         contract=TUNING,

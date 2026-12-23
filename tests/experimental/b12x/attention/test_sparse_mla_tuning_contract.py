@@ -10,7 +10,11 @@ import pytest
 import torch
 
 from b12x.attention import sparse_mla
-from b12x.attention._shared.mla.traits import ModelType, ScaleFormat
+from b12x.attention._shared.mla.traits import (
+    NVFP4_LATENT_SCALE_OFFSET,
+    ModelType,
+    ScaleFormat,
+)
 from b12x.attention.sparse_mla._preparation import (
     _sparse_mla_pdl_key,
     state as sparse_mla_state,
@@ -1257,7 +1261,6 @@ def test_plan_benchmark_call_shares_fixture_and_releases_on_close_or_gc() -> Non
     class _FakeState:
         def __init__(self) -> None:
             self.caps = caps
-            self.device = torch.device("cpu")
 
         def scratch_specs(self):
             return layout.scratch_specs()
@@ -1277,8 +1280,10 @@ def test_plan_benchmark_call_shares_fixture_and_releases_on_close_or_gc() -> Non
         assert call.owners == ()
         assert call.produce is not None
         assert call.close is not None
+        assert call.output is not None
         call.produce()
-        call.run()
+        call.invoke()
+        assert call.output is not None
 
     rt0, kv0, sink0 = seen_runs[0]
     q0, scratch0 = seen_binds[0]
@@ -1318,6 +1323,7 @@ def test_plan_benchmark_call_shares_fixture_and_releases_on_close_or_gc() -> Non
         )
         assert sink_i is sink0
 
+    out_refs = [weakref.ref(c.output) for c in calls]
     refs = [
         weakref.ref(t)
         for t in (
@@ -1332,35 +1338,44 @@ def test_plan_benchmark_call_shares_fixture_and_releases_on_close_or_gc() -> Non
     ]
     seen_runs.clear()
     seen_binds.clear()
-    del q0, scratch0, q_i, scratch_i, rt0, kv0, sink0, rt_i, kv_i, sink_i
+    del call, q0, scratch0, q_i, scratch_i, rt0, kv0, sink0, rt_i, kv_i, sink_i
 
     # Closing trial 0 twice is idempotent and keeps the shared fixture alive for trials 1 and 2.
     calls[0].close()
     calls[0].close()
+    assert calls[0].output is None
+    assert calls[1].output is not None and calls[2].output is not None
     with pytest.raises(RuntimeError, match="closed"):
         calls[0].run()
     with pytest.raises(RuntimeError, match="closed"):
         calls[0].produce()
     gc.collect()
+    assert out_refs[0]() is None
     assert all(ref() is not None for ref in refs)
 
     calls[1].produce()
-    calls[1].run()
+    calls[1].invoke()
+    out_refs[1] = weakref.ref(calls[1].output)
     seen_runs.clear()
     calls[1].close()
+    assert calls[1].output is None
     gc.collect()
+    assert out_refs[1]() is None
     assert all(ref() is not None for ref in refs)
 
     calls[2].close()
     calls[2].close()
-    del call, calls
+    assert calls[2].output is None
+    # Closing the final call releases the fixture and split-K scratch output even
+    # while closed PreparedCall wrappers remain referenced (e.g. PreparationResult.benchmark_calls).
     gc.collect()
-    assert all(ref() is None for ref in refs)
+    assert all(ref() is None for ref in (*refs, *out_refs))
+    del calls
 
-    # Dropping an unclosed PreparedCall still allows WeakValueDictionary + GC reclamation.
+    # Dropping an unclosed PreparedCall reclaims the fixture without a reference cycle.
     unclosed = decl._benchmark_call(fake_state)
     unclosed.produce()
-    unclosed.run()
+    unclosed.invoke()
     q_u, scratch_u = seen_binds[-1]
     rt_u, kv_u, sink_u = seen_runs[-1]
     unclosed_refs = [
@@ -1368,11 +1383,11 @@ def test_plan_benchmark_call_shares_fixture_and_releases_on_close_or_gc() -> Non
         weakref.ref(scratch_u),
         weakref.ref(kv_u),
         weakref.ref(sink_u),
+        weakref.ref(unclosed.output),
     ]
     seen_runs.clear()
     seen_binds.clear()
     del q_u, scratch_u, rt_u, kv_u, sink_u, unclosed
-    gc.collect()
     assert all(ref() is None for ref in unclosed_refs)
 
 
@@ -1497,7 +1512,6 @@ def test_plan_benchmark_call_valid_packed_fixtures_all_formats(
     class _FakeState:
         def __init__(self) -> None:
             self.caps = caps
-            self.device = torch.device("cpu")
 
         def scratch_specs(self):
             return layout.scratch_specs()
@@ -1514,7 +1528,7 @@ def test_plan_benchmark_call_valid_packed_fixtures_all_formats(
     call = decl._benchmark_call(_FakeState())
     try:
         call.produce()
-        call.run()
+        call.invoke()
         rt = captured["runtime"]
         kv = captured["kv_cache"]
         assert kv.shape == (3, 64, record_bytes)
@@ -1528,17 +1542,43 @@ def test_plan_benchmark_call_valid_packed_fixtures_all_formats(
         if scale_format == int(ScaleFormat.NVFP4_E4M3) and model_type != int(
             ModelType.DSV41
         ):
+            traits = caps.cache_traits
+            assert traits is not None
+            nope_bytes = int(traits.d_nope) // 2
+            scale_end = int(traits.kv_smem_stride)
             flat = kv.reshape(-1, record_bytes)
-            scales = flat[:, 256:288].contiguous().view(torch.float8_e4m3fn).float()
+            scales = (
+                flat[:, nope_bytes:scale_end]
+                .contiguous()
+                .view(torch.float8_e4m3fn)
+                .float()
+            )
             assert torch.isfinite(scales).all() and (scales > 0).all()
+            lscale_bytes = flat[
+                :, NVFP4_LATENT_SCALE_OFFSET : NVFP4_LATENT_SCALE_OFFSET + 4
+            ]
             if latent_scale_per_token:
-                lscale = flat[:, 292:296].contiguous().view(torch.float32)
+                lscale = lscale_bytes.contiguous().view(torch.float32)
                 assert torch.isfinite(lscale).all() and (lscale > 0).all()
-            if model_type == int(ModelType.GLM_NSA) and fp8_rope:
-                rscale = flat[:, 288:292].contiguous().view(torch.float32)
+            else:
+                assert lscale_bytes.count_nonzero().item() == 0
+            if int(traits.rope_scale_offset) >= 0:
+                rscale_start = int(traits.rope_scale_offset)
+                rscale = (
+                    flat[:, rscale_start : rscale_start + 4]
+                    .contiguous()
+                    .view(torch.float32)
+                )
                 assert torch.isfinite(rscale).all() and (rscale > 0).all()
+            else:
+                assert flat[:, scale_end : scale_end + 4].count_nonzero().item() == 0
+            if int(traits.rope_payload_bytes) > 0:
+                rope_start = int(traits.rope_gmem_offset)
+                rope_end = rope_start + int(traits.rope_payload_bytes)
+                assert flat[:, rope_start:rope_end].count_nonzero().item() > 0
     finally:
         call.close()
+        assert call.output is None
 
 
 # ---------------------------------------------------------------------------
@@ -1921,13 +1961,24 @@ def test_live_preparation_session_autotune_cuda(tmp_path, recipe: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "recipe", ["dsv4", "glm_next_fp8", "glm_next_nvfp4", "glm_nsa_fp8"]
+    "recipe",
+    [
+        "dsv4",
+        "dsv41",
+        "glm_next_fp8",
+        "glm_next_nvfp4",
+        "glm_nsa_fp8",
+        "glm_nsa_nvfp4_bf16_rope",
+        "glm_nsa_nvfp4_fp8_rope",
+    ],
 )
 @torch.inference_mode()
 def test_live_preparation_session_autotune_default_benchmark_call_cuda(
     tmp_path, recipe: str
 ) -> None:
     """Omitting benchmark_call uses Plan._benchmark_call with non-zero lengths, never zeroed prepare_call."""
+    import weakref
+
     device = require_b12x()
     rows, width = 2, 512
     ref_inputs = None
@@ -1947,6 +1998,24 @@ def test_live_preparation_session_autotune_default_benchmark_call_cuda(
             model_type=ModelType.DSV4,
             scale_format=ScaleFormat.UE8M0_BYTE,
             cache_record_bytes=record_bytes,
+            mode="decode",
+        )
+    elif recipe == "dsv41":
+        heads, head_dim, record_bytes = 16, 512, 528
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=512**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.DSV41,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            cache_record_bytes=record_bytes,
+            fp8_rope=False,
             mode="decode",
         )
     elif recipe == "glm_next_fp8":
@@ -1982,6 +2051,44 @@ def test_live_preparation_session_autotune_default_benchmark_call_cuda(
             model_type=ModelType.GLM_NEXT,
             scale_format=ScaleFormat.NVFP4_E4M3,
             cache_record_bytes=record_bytes,
+            latent_scale_per_token=True,
+            mode="decode",
+        )
+    elif recipe == "glm_nsa_nvfp4_bf16_rope":
+        heads, head_dim, record_bytes = 16, 576, 432
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=576**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.GLM_NSA,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            cache_record_bytes=record_bytes,
+            fp8_rope=False,
+            latent_scale_per_token=False,
+            mode="decode",
+        )
+    elif recipe == "glm_nsa_nvfp4_fp8_rope":
+        heads, head_dim, record_bytes = 16, 576, 368
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=576**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.GLM_NSA,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            cache_record_bytes=record_bytes,
+            fp8_rope=True,
             latent_scale_per_token=True,
             mode="decode",
         )
@@ -2028,6 +2135,7 @@ def test_live_preparation_session_autotune_default_benchmark_call_cuda(
             owners=(),
         )
 
+    req_name = f"default-bench-{recipe}"
     with PreparationSession(
         device=device,
         autotune=True,
@@ -2035,11 +2143,12 @@ def test_live_preparation_session_autotune_default_benchmark_call_cuda(
         cache_dir=tmp_path,
         rounds=2,
     ) as session:
-        session.prepare(
+        result = session.prepare(
             (
                 decl.request(
-                    name=f"default-bench-{recipe}",
+                    name=req_name,
                     prepare_call=zero_prepare_call,
+                    retain_benchmark_call=True,
                 ),
             )
         )
@@ -2049,18 +2158,25 @@ def test_live_preparation_session_autotune_default_benchmark_call_cuda(
         assert not zero_kv.count_nonzero()
         assert not zero_active_lens.count_nonzero()
 
-        # Verify default benchmark call executes non-zero finite attention work.
-        bench = decl._benchmark_call(decl.prepared.state)
+        # Verify retained default benchmark call executes non-zero finite
+        # attention work and clears its scratch-backed output on result.close().
+        bench = result.benchmark_calls[req_name]
         try:
             bench.produce()
-            bench_out = bench.run()
+            bench_out = bench.invoke()
             if isinstance(bench_out, tuple):
                 bench_out = bench_out[0]
             torch.cuda.synchronize(device)
             assert torch.isfinite(bench_out.float()).all()
             assert bench_out.abs().max().item() > 0
+            out_ref = weakref.ref(bench_out)
+            del bench_out
         finally:
-            bench.close()
+            result.close()
+        assert bench.output is None
+        assert out_ref() is None
+        with pytest.raises(RuntimeError, match="closed"):
+            bench.run()
 
         if ref_inputs is not None:
             q, kv_cache, selected, cache_lens, active_lens, _, ref = ref_inputs
