@@ -87,7 +87,7 @@ def _ld_global_l2_u32_pred(
             "  setp.ne.s32 p, $1, 0;\n"
             "  @p ld.global.L2::cache_hint.u32 $0, [$2], $3;\n"
             "}",
-            "=r,r,l,l",
+            "=&r,r,l,l",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -116,7 +116,7 @@ def _ld_global_l2_u16_pred(
             "  setp.ne.s32 p, $1, 0;\n"
             "  @p ld.global.L2::cache_hint.u16 $0, [$2], $3;\n"
             "}",
-            "=r,r,l,l",
+            "=&r,r,l,l",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,

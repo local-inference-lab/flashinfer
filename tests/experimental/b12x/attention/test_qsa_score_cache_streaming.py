@@ -59,12 +59,12 @@ def test_qsa_score_cache_streaming_source_contract() -> None:
         "_selp_l2_policy": ("selp.b64 $0, $2, $3, p;", "=l,r,l,l", False),
         "_ld_global_l2_u32_pred": (
             "@p ld.global.L2::cache_hint.u32 $0, [$2], $3;",
-            "=r,r,l,l",
+            "=&r,r,l,l",
             True,
         ),
         "_ld_global_l2_u16_pred": (
             "@p ld.global.L2::cache_hint.u16 $0, [$2], $3;",
-            "=r,r,l,l",
+            "=&r,r,l,l",
             True,
         ),
         "_ld_global_l2_u16": (
