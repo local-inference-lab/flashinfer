@@ -5,7 +5,16 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Int32, Int64, Uint32, Uint64, dsl_user_op
+from cutlass.cutlass_dsl import (
+    Int32,
+    Int64,
+    T,
+    Uint8,
+    Uint16,
+    Uint32,
+    Uint64,
+    dsl_user_op,
+)
 
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
 from b12x._lib.intrinsics.memory import (
@@ -18,6 +27,73 @@ from b12x._lib.intrinsics.quantization import (
     nrv2_fp4_word,
     nrv2_rescale_e4m3_mag,
 )
+
+
+@dsl_user_op
+def select_weight_l2_policy(stream_evict_first: Int32, *, loc=None, ip=None) -> Uint64:
+    """Return L2::evict_first policy when stream_evict_first != 0, else L2::evict_normal."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [Int32(stream_evict_first).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p; .reg .b64 ef; .reg .b64 en; "
+            "setp.ne.b32 p, $1, 0; "
+            "createpolicy.fractional.L2::evict_first.b64 ef, 1.0; "
+            "createpolicy.fractional.L2::evict_normal.b64 en, 1.0; "
+            "selp.b64 $0, ef, en, p; }",
+            "=l,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_l2_hint_u8(
+    addr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint8:
+    """8-bit read-only global load with L2 cache-policy hint (preserving L1)."""
+    val = llvm.inline_asm(
+        T.i32(),
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L2::cache_hint.u8 $0, [$1], $2;",
+        "=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint8(Uint32(val))
+
+
+@dsl_user_op
+def ld_global_nc_l2_hint_u16(
+    addr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint16:
+    """16-bit read-only global load with L2 cache-policy hint (preserving L1)."""
+    return Uint16(
+        llvm.inline_asm(
+            T.i16(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u16 $0, [$1], $2;",
+            "=h,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op

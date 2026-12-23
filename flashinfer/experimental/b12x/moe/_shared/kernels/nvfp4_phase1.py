@@ -35,17 +35,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import (
-    Int32,
-    Int64,
-    T,
-    Uint8,
-    Uint16,
-    Uint32,
-    Uint64,
-    dsl_user_op,
-)
+from cutlass.cutlass_dsl import Int32, Int64, Uint32, Uint64
 
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
@@ -89,6 +79,9 @@ from b12x.moe._shared.kernels._nrv2_helpers import (
     nrv_w2s_build_table,
     nrv_w2s_map_word,
     nrv_w2s_sfb,
+    ld_global_nc_l2_hint_u8,
+    ld_global_nc_l2_hint_u16,
+    select_weight_l2_policy,
     stage_nrv2_seed_block,
 )
 
@@ -137,74 +130,6 @@ def stage_nrv2_b_k64(
     if cutlass.const_expr(rescale_scales):
         mag = nrv2_rescale_e4m3_mag(mag, prefill_global)
     st_shared_u32(sfb_base + tid * Int32(4), mag * Uint32(0x01010101))
-
-
-@dsl_user_op
-def _select_weight_l2_policy(stream_evict_first: Int32, *, loc=None, ip=None) -> Uint64:
-    """Return L2::evict_first policy when stream_evict_first != 0, else L2::evict_normal."""
-    return Uint64(
-        llvm.inline_asm(
-            T.i64(),
-            [Int32(stream_evict_first).ir_value(loc=loc, ip=ip)],
-            "{ .reg .pred p; .reg .b64 ef; .reg .b64 en; "
-            "setp.ne.b32 p, $1, 0; "
-            "createpolicy.fractional.L2::evict_first.b64 ef, 1.0; "
-            "createpolicy.fractional.L2::evict_normal.b64 en, 1.0; "
-            "selp.b64 $0, ef, en, p; }",
-            "=l,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _ld_global_nc_l2_hint_u8(
-    addr: Int64, cache_policy: Uint64, *, loc=None, ip=None
-) -> Uint8:
-    """8-bit read-only global load with L2 cache-policy hint (preserving L1)."""
-    return Uint8(
-        llvm.inline_asm(
-            T.i8(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
-            ],
-            "ld.global.nc.L2::cache_hint.u8 $0, [$1], $2;",
-            "=c,l,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _ld_global_nc_l2_hint_u16(
-    addr: Int64, cache_policy: Uint64, *, loc=None, ip=None
-) -> Uint16:
-    """16-bit read-only global load with L2 cache-policy hint (preserving L1)."""
-    return Uint16(
-        llvm.inline_asm(
-            T.i16(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
-            ],
-            "ld.global.nc.L2::cache_hint.u16 $0, [$1], $2;",
-            "=h,l,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 class Nvfp4MaterializedPhase1Kernel:
@@ -597,12 +522,12 @@ class Nvfp4MaterializedPhase1Kernel:
                     + Int64(expert_idx) * Int64(self.csf13_code_bytes)
                 )
                 up_group = up_tile * Int32(self.csf13_col_groups) + k64_slice
-                up_base_u32 = _ld_global_nc_l2_hint_u8(
+                up_base_u32 = ld_global_nc_l2_hint_u8(
                     eid_bases
                     + Int64(up_tile * Int32(128) + lane32 * Int32(4) + quarter),
                     weight_l2_policy,
                 ).to(Uint32) * Uint32(0x01010101)
-                up_code16 = _ld_global_nc_l2_hint_u16(
+                up_code16 = ld_global_nc_l2_hint_u16(
                     eid_codes
                     + Int64(up_group) * Int64(256)
                     + Int64(lane32 * Int32(8) + quarter * Int32(2)),
@@ -621,15 +546,16 @@ class Nvfp4MaterializedPhase1Kernel:
                     offsets_off=self.csf13_offsets,
                     pages=self.csf13_pages,
                     prefixes=self.csf13_prefixes,
+                    cache_policy=weight_l2_policy,
                 )
                 if cutlass.const_expr(self.is_gated):
                     gt_group = gate_tile * Int32(self.csf13_col_groups) + k64_slice
-                    gt_base_u32 = _ld_global_nc_l2_hint_u8(
+                    gt_base_u32 = ld_global_nc_l2_hint_u8(
                         eid_bases
                         + Int64(gate_tile * Int32(128) + lane32 * Int32(4) + quarter),
                         weight_l2_policy,
                     ).to(Uint32) * Uint32(0x01010101)
-                    gt_code16 = _ld_global_nc_l2_hint_u16(
+                    gt_code16 = ld_global_nc_l2_hint_u16(
                         eid_codes
                         + Int64(gt_group) * Int64(256)
                         + Int64(lane32 * Int32(8) + quarter * Int32(2)),
@@ -648,6 +574,7 @@ class Nvfp4MaterializedPhase1Kernel:
                         offsets_off=self.csf13_offsets,
                         pages=self.csf13_pages,
                         prefixes=self.csf13_prefixes,
+                        cache_policy=weight_l2_policy,
                     )
                 else:
                     gt_first = Uint32(0)
@@ -659,11 +586,11 @@ class Nvfp4MaterializedPhase1Kernel:
                     entry = up_first.to(Int64) + Int64(tid)
                     end_i64 = up_end.to(Int64)
                     while entry < end_i64:
-                        p_u32 = _ld_global_nc_l2_hint_u16(
+                        p_u32 = ld_global_nc_l2_hint_u16(
                             pos_base + entry * Int64(2), weight_l2_policy
                         ).to(Uint32)
                         if p_u32 < Uint32(self.sfb_bytes):
-                            v_u8 = _ld_global_nc_l2_hint_u8(
+                            v_u8 = ld_global_nc_l2_hint_u8(
                                 val_base + entry, weight_l2_policy
                             )
                             st_shared_u8(up_sfb_base + p_u32.to(Int32), v_u8)
@@ -672,11 +599,11 @@ class Nvfp4MaterializedPhase1Kernel:
                         entry = gt_first.to(Int64) + Int64(tid)
                         end_i64 = gt_end.to(Int64)
                         while entry < end_i64:
-                            p_u32 = _ld_global_nc_l2_hint_u16(
+                            p_u32 = ld_global_nc_l2_hint_u16(
                                 pos_base + entry * Int64(2), weight_l2_policy
                             ).to(Uint32)
                             if p_u32 < Uint32(self.sfb_bytes):
-                                v_u8 = _ld_global_nc_l2_hint_u8(
+                                v_u8 = ld_global_nc_l2_hint_u8(
                                     val_base + entry, weight_l2_policy
                                 )
                                 st_shared_u8(gate_sfb_base + p_u32.to(Int32), v_u8)
@@ -1378,7 +1305,7 @@ class Nvfp4MaterializedPhase1Kernel:
                 exp_tiles = expert_tile_base[expert_idx + Int32(1)].to(
                     Int32
                 ) - expert_tile_base[expert_idx].to(Int32)
-                weight_l2_policy = _select_weight_l2_policy(
+                weight_l2_policy = select_weight_l2_policy(
                     (
                         (exp_tiles == Int32(1))
                         & (tile_valid_rows <= Int32(self.tile_m))
@@ -1537,7 +1464,7 @@ class Nvfp4MaterializedPhase1Kernel:
                     exp_tiles = expert_tile_base[expert_idx + Int32(1)].to(
                         Int32
                     ) - expert_tile_base[expert_idx].to(Int32)
-                    weight_l2_policy = _select_weight_l2_policy(
+                    weight_l2_policy = select_weight_l2_policy(
                         (
                             (exp_tiles == Int32(1))
                             & (tile_valid_rows <= Int32(self.tile_m))

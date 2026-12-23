@@ -11,18 +11,14 @@ import subprocess
 
 import pytest
 
-_KERNELS_DIR = (
-    pathlib.Path(__file__).resolve().parents[4]
-    / "flashinfer"
-    / "experimental"
-    / "b12x"
-    / "moe"
-    / "_shared"
-    / "kernels"
+_ROOT = (
+    pathlib.Path(__file__).resolve().parents[4] / "flashinfer" / "experimental" / "b12x"
 )
+_KERNELS_DIR = _ROOT / "moe" / "_shared" / "kernels"
 _P1_PATH = _KERNELS_DIR / "nvfp4_phase1.py"
 _P2_PATH = _KERNELS_DIR / "nvfp4_phase2.py"
 _NRV2_PATH = _KERNELS_DIR / "_nrv2_helpers.py"
+_CSF_BLOCKS_PATH = _ROOT / "_lib" / "quant" / "csf_blocks.py"
 
 
 def _func_node(tree: ast.AST, name: str) -> ast.FunctionDef:
@@ -46,53 +42,41 @@ def _call_names(node: ast.AST) -> set[str]:
 
 def test_nvfp4_phase_evict_first_source_contract() -> None:
     """Pure-CPU AST check (collectible without cutlass/triton/cuda)."""
-    for path in (_P1_PATH, _P2_PATH):
-        src = path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(path))
-
-        pol_src = (
-            ast.get_source_segment(src, _func_node(tree, "_select_weight_l2_policy"))
-            or ""
-        )
-        assert "createpolicy.fractional.L2::evict_first.b64" in pol_src
-        assert "createpolicy.fractional.L2::evict_normal.b64" in pol_src
-        assert "selp.b64" in pol_src
-
-        u8_src = (
-            ast.get_source_segment(src, _func_node(tree, "_ld_global_nc_l2_hint_u8"))
-            or ""
-        )
-        u16_src = (
-            ast.get_source_segment(src, _func_node(tree, "_ld_global_nc_l2_hint_u16"))
-            or ""
-        )
-        assert "ld.global.nc.L2::cache_hint.u8" in u8_src
-        assert "L1::no_allocate" not in u8_src
-        assert "ld.global.nc.L2::cache_hint.u16" in u16_src
-        assert "L1::no_allocate" not in u16_src
-
-        stage_fn = _func_node(tree, "_stage_slice")
-        calls = _call_names(stage_fn)
-        # Activations stay default-cached while weights, SFB, and CSF scales use L2 hints.
-        assert "cp_async4_shared_global" in calls
-        assert "cp_async_u32_shared_global" in calls
-        assert "cp_async4_shared_global_l2hint" in calls
-        assert "cp_async_u32_shared_global_l2hint" in calls
-        assert "_ld_global_nc_l2_hint_u8" in calls
-        assert "_ld_global_nc_l2_hint_u16" in calls
-        assert "ld_global_nc_u8" not in calls
-        assert "ld_global_nc_u16" not in calls
-
-        for kname in ("kernel", "kernel_direct_pool"):
-            k_calls = _call_names(_func_node(tree, kname))
-            assert "_select_weight_l2_policy" in k_calls
-
-    # Phase-2 must never import nvfp4_phase1 (source-closure isolation invariant).
-    p2_src = _P2_PATH.read_text(encoding="utf-8")
-    assert "nvfp4_phase1" not in p2_src
-
     nrv2_src = _NRV2_PATH.read_text(encoding="utf-8")
     nrv2_tree = ast.parse(nrv2_src, filename=str(_NRV2_PATH))
+
+    pol_src = (
+        ast.get_source_segment(
+            nrv2_src, _func_node(nrv2_tree, "select_weight_l2_policy")
+        )
+        or ""
+    )
+    assert "createpolicy.fractional.L2::evict_first.b64 ef, 1.0;" in pol_src
+    assert "createpolicy.fractional.L2::evict_normal.b64 en, 1.0;" in pol_src
+    assert "selp.b64 $0, ef, en, p;" in pol_src
+    assert "has_side_effects=False" in pol_src
+
+    u8_src = (
+        ast.get_source_segment(
+            nrv2_src, _func_node(nrv2_tree, "ld_global_nc_l2_hint_u8")
+        )
+        or ""
+    )
+    u16_src = (
+        ast.get_source_segment(
+            nrv2_src, _func_node(nrv2_tree, "ld_global_nc_l2_hint_u16")
+        )
+        or ""
+    )
+    assert "ld.global.nc.L2::cache_hint.u8" in u8_src
+    assert '"=r,l,l"' in u8_src
+    assert '"=c' not in u8_src
+    assert "L1::no_allocate" not in u8_src
+    assert "has_side_effects=True" in u8_src
+    assert "ld.global.nc.L2::cache_hint.u16" in u16_src
+    assert "L1::no_allocate" not in u16_src
+    assert "has_side_effects=True" in u16_src
+
     pred_src = (
         ast.get_source_segment(
             nrv2_src, _func_node(nrv2_tree, "_cp_async4_shared_global_pred_l2hint")
@@ -106,6 +90,47 @@ def test_nvfp4_phase_evict_first_source_contract() -> None:
     assert "cp_async_u32_shared_global_l2hint" in nrv2_stage_calls
     assert "cp_async4_shared_global_pred" not in nrv2_stage_calls
     assert "cp_async_u32_shared_global" not in nrv2_stage_calls
+
+    csf_src = _CSF_BLOCKS_PATH.read_text(encoding="utf-8")
+    csf_tree = ast.parse(csf_src, filename=str(_CSF_BLOCKS_PATH))
+    csf_bounds_src = (
+        ast.get_source_segment(csf_src, _func_node(csf_tree, "csf_group_bounds_nc"))
+        or ""
+    )
+    assert "cache_policy: Uint64 | None = None" in csf_bounds_src
+    assert "cutlass.const_expr(cache_policy is None)" in csf_bounds_src
+
+    for path in (_P1_PATH, _P2_PATH):
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(path))
+        stage_fn = _func_node(tree, "_stage_slice")
+        stage_src = ast.get_source_segment(src, stage_fn) or ""
+        calls = _call_names(stage_fn)
+        # Activations stay default-cached while weights, SFB, and CSF scales use L2 hints.
+        assert "cp_async4_shared_global" in calls
+        assert "cp_async_u32_shared_global" in calls
+        assert "cp_async4_shared_global_l2hint" in calls
+        assert "cp_async_u32_shared_global_l2hint" in calls
+        assert "ld_global_nc_l2_hint_u8" in calls
+        assert "ld_global_nc_l2_hint_u16" in calls
+        assert "ld_global_nc_u8" not in calls
+        assert "ld_global_nc_u16" not in calls
+        assert "cache_policy=weight_l2_policy" in stage_src
+
+        # Both standard and direct-pool kernels compute exp_tiles and select
+        # L2::evict_first iff the expert spans a single M-tile (<= tile_m rows).
+        for kname in ("kernel", "kernel_direct_pool"):
+            k_fn = _func_node(tree, kname)
+            k_src = ast.get_source_segment(src, k_fn) or ""
+            assert "select_weight_l2_policy" in _call_names(k_fn)
+            assert "expert_tile_base[expert_idx + Int32(1)]" in k_src
+            assert "expert_tile_base[expert_idx]" in k_src
+            assert "(exp_tiles == Int32(1))" in k_src
+            assert "(tile_valid_rows <= Int32(self.tile_m))" in k_src
+
+    # Phase-2 must never import nvfp4_phase1 (source-closure isolation invariant).
+    p2_src = _P2_PATH.read_text(encoding="utf-8")
+    assert "nvfp4_phase1" not in p2_src
 
 
 def _require_sm12x_gpu():
@@ -122,7 +147,7 @@ def _require_sm12x_gpu():
 def test_nvfp4_phase_sass_and_zero_spill(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, nrv2: bool
 ) -> None:
-    """Verify compiled Phase-1 and Phase-2 cubins have STACK:0 and distinct weight L2 policy."""
+    """Verify compiled Phase-1 and Phase-2 cubins have STACK:0 and distinct L2 policy."""
     torch = _require_sm12x_gpu()
     import cutlass
     import cutlass.cute as cute
@@ -245,12 +270,11 @@ def test_nvfp4_phase_sass_and_zero_spill(
                     [cuobjdump, "--dump-sass", str(cubin_path)], text=True
                 )
                 assert "LDGSTS.E.BYPASS" in sass
-                # Activation cp.async uses the default descriptor while weight/SFB
-                # cp.async uses the dynamic L2 cache-policy descriptor in a distinct UR.
-                desc_urs = set(re.findall(r"LDGSTS\..*desc\[(UR\d+)\]", sass))
+                # Activation cp.async and policy-hinted weight/SFB cp.async use
+                # distinct descriptors (URn or URZ).
+                desc_urs = set(re.findall(r"LDGSTS\..*desc\[(UR(?:\d+|Z))\]", sass))
                 assert len(desc_urs) >= 2, (
-                    f"Expected >=2 distinct LDGSTS desc[UR] registers (default A + policy B), "
-                    f"got {desc_urs} in {obj.name}"
+                    f"Expected >=2 distinct LDGSTS desc[UR] registers, got {desc_urs}"
                 )
         assert cubin_count >= 2
     finally:
@@ -275,6 +299,7 @@ def test_nvfp4_phase_dynamic_policy_gpu_parity_and_graph(
     from b12x.moe._shared.kernels.reference import compare_to_reference
     from tests.experimental.b12x.moe.test_nvfp4_phase_kernels import (
         _allocate_intermediate,
+        _bf16_output_bound,
         _build_domain,
         _compile_phase1,
         _compile_phase2,
@@ -295,20 +320,25 @@ def test_nvfp4_phase_dynamic_policy_gpu_parity_and_graph(
     p1 = _compile_phase1(domain, spec_name=f"tests.nvfp4_phase_evict_first.p1.{mode}")
     p2 = _compile_phase2(domain, spec_name=f"tests.nvfp4_phase_evict_first.p2.{mode}")
     ones = torch.ones(E, dtype=torch.float32, device="cuda")
+    bound = _bf16_output_bound(domain["oracle"])
 
     inter = _allocate_intermediate(domain)
     out = torch.zeros((m, K), dtype=torch.bfloat16, device="cuda")
     _launch_phase1(p1, domain, inter, ones, ones)
-    _launch_phase2(p2, domain, inter, out, ones)
+    _launch_phase2(p2, domain, inter, ones, out)
     torch.cuda.synchronize()
-    compare_to_reference(out, domain["oracle"])
+    assert out.abs().sum().item() > 0, "eager Phase-2 produced all zeros"
+    metrics = compare_to_reference(out.float(), domain["oracle"])
+    assert metrics.cos > 0.9999, metrics
+    assert metrics.max_abs <= bound, (metrics, bound)
+    assert metrics.rmse <= bound, (metrics, bound)
 
     inter_g = _allocate_intermediate(domain)
     out_g = torch.zeros((m, K), dtype=torch.bfloat16, device="cuda")
     s = torch.cuda.Stream()
     with torch.cuda.stream(s):
         _launch_phase1(p1, domain, inter_g, ones, ones)
-        _launch_phase2(p2, domain, inter_g, out_g, ones)
+        _launch_phase2(p2, domain, inter_g, ones, out_g)
     torch.cuda.synchronize()
 
     inter_g.zero_()
@@ -316,8 +346,13 @@ def test_nvfp4_phase_dynamic_policy_gpu_parity_and_graph(
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g, stream=s):
         _launch_phase1(p1, domain, inter_g, ones, ones)
-        _launch_phase2(p2, domain, inter_g, out_g, ones)
+        _launch_phase2(p2, domain, inter_g, ones, out_g)
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(inter, inter_g)
-    compare_to_reference(out_g, domain["oracle"])
+    assert out_g.abs().sum().item() > 0, "CUDA-graph Phase-2 produced all zeros"
+    metrics_g = compare_to_reference(out_g.float(), domain["oracle"])
+    assert metrics_g.cos > 0.9999, metrics_g
+    assert metrics_g.max_abs <= bound, (metrics_g, bound)
+    assert metrics_g.rmse <= bound, (metrics_g, bound)
+    assert (out_g.float() - out.float()).abs().max().item() <= bound
