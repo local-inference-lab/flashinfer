@@ -952,6 +952,10 @@ class TrellisMXPreFfnKernel:
         self.swiglu_limit = 0.0 if swiglu_limit is None else float(swiglu_limit)
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
+        if int(num_banks) < 1:
+            raise ValueError(
+                f"TrellisMXPreFfnKernel requires num_banks >= 1, got {num_banks}"
+            )
         self.num_banks = int(num_banks)
         self.use_pdl = bool(use_pdl)
 
@@ -3002,6 +3006,10 @@ class TrellisMXPostFfnKernel:
         self.emit_next_mxfp8 = bool(emit_next_mxfp8)
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
+        if int(num_banks) < 1:
+            raise ValueError(
+                f"TrellisMXPostFfnKernel requires num_banks >= 1, got {num_banks}"
+            )
         self.num_banks = int(num_banks)
         self.use_pdl = bool(use_pdl)
 
@@ -4664,6 +4672,55 @@ def _compile_trellismx_decode_pre_ffn_cubin(
     return attach_programs(bundle, compiled)
 
 
+def _validate_contiguous_output_buffer(
+    tensor: torch.Tensor,
+    *,
+    name: str,
+    required_bytes: int,
+    align_bytes: int = 1,
+    label: str,
+) -> None:
+    """Validate a flat contiguous output buffer has distinct writable storage and alignment."""
+    req = int(required_bytes)
+    if req <= 0:
+        return
+    if not tensor.is_contiguous():
+        raise ValueError(
+            f"{label} {name} must be contiguous (non-expanded, unit-stride) "
+            "for raw pointer writes"
+        )
+    elem_bytes = int(tensor.element_size())
+    logical_bytes = int(tensor.numel()) * elem_bytes
+    if logical_bytes < req:
+        raise ValueError(
+            f"{label} {name} buffer too small: {logical_bytes} B < required {req} B"
+        )
+    ptr = int(tensor.data_ptr())
+    if ptr <= 0:
+        raise ValueError(f"{label} {name} has null data pointer")
+    if align_bytes > 1 and (ptr % int(align_bytes)) != 0:
+        raise ValueError(
+            f"{label} {name} data_ptr ({hex(ptr)}) must be {align_bytes}-byte aligned"
+        )
+    storage = tensor.untyped_storage()
+    storage_nbytes = int(storage.nbytes())
+    offset_bytes = int(tensor.storage_offset()) * elem_bytes
+    avail_bytes = storage_nbytes - offset_bytes
+    if offset_bytes < 0 or avail_bytes < req:
+        raise ValueError(
+            f"{label} {name} backing storage too small from storage_offset: "
+            f"{avail_bytes} B < required {req} B"
+        )
+    storage_base = int(storage.data_ptr())
+    if storage_base > 0 and (
+        ptr < storage_base or (ptr - storage_base) + req > storage_nbytes
+    ):
+        raise ValueError(
+            f"{label} {name} data_ptr range exceeds backing storage "
+            f"({storage_nbytes} B)"
+        )
+
+
 @program_cache(scope="preparation")
 def compile_trellismx_decode_pre_ffn(
     ordinal: int,
@@ -4858,26 +4915,32 @@ def compile_trellismx_decode_pre_ffn(
             bank_stride_packs=bank_stride_packs,
             ag_off_packs=ag_off_packs,
             slot_mode=eff_slot_mode,
+            dual_ar=False,
+            use_pdl=kernel.use_pdl,
         )
         req_p8_rows = (
             (int(kernel.rp2_stride) + m) if kernel.p8_input_mode == "rp2" else m
         )
+        p8_label = (
+            f"TrellisMXPreFfnKernel {kernel.p8_input_mode} "
+            f"(rp2_stride={kernel.rp2_stride}, rows={m})"
+        )
         req_pa_bytes = req_p8_rows * int(kernel.hidden_size)
-        pa_bytes = p8_packed_a.numel() * p8_packed_a.element_size()
-        if pa_bytes < req_pa_bytes:
-            raise ValueError(
-                f"TrellisMXPreFfnKernel {kernel.p8_input_mode} p8_packed_a buffer too small: "
-                f"{pa_bytes} B < required {req_pa_bytes} B "
-                f"(rp2_stride={kernel.rp2_stride}, rows={m})"
-            )
+        _validate_contiguous_output_buffer(
+            p8_packed_a,
+            name="p8_packed_a",
+            required_bytes=req_pa_bytes,
+            align_bytes=4,
+            label=p8_label,
+        )
         req_sf_bytes = req_p8_rows * (int(kernel.hidden_size) // 32)
-        sf_bytes = p8_scale_flat.numel() * p8_scale_flat.element_size()
-        if sf_bytes < req_sf_bytes:
-            raise ValueError(
-                f"TrellisMXPreFfnKernel {kernel.p8_input_mode} p8_scale_flat buffer too small: "
-                f"{sf_bytes} B < required {req_sf_bytes} B "
-                f"(rp2_stride={kernel.rp2_stride}, rows={m})"
-            )
+        _validate_contiguous_output_buffer(
+            p8_scale_flat,
+            name="p8_scale_flat",
+            required_bytes=req_sf_bytes,
+            align_bytes=1,
+            label=p8_label,
+        )
         measured_bpsm = bundle.measured_bpsm
         if measured_bpsm is None and torch.cuda.is_initialized():
             measured_bpsm = query_persistent_blocks_per_sm(
@@ -4890,16 +4953,27 @@ def compile_trellismx_decode_pre_ffn(
             raise RuntimeError(
                 "TrellisMXPreFfnKernel reported 0 active blocks/SM; refusing persistent launch"
             )
-        if (
-            measured_bpsm is None
-            and torch.cuda.is_initialized()
-            and torch.cuda.is_current_stream_capturing()
-        ):
-            raise RuntimeError(
-                "TrellisMXPreFfnKernel occupancy is unmeasured during CUDA graph capture; "
-                "call load_programs() or run one eager warmup launch before capturing"
-            )
-        active_sms = get_active_sm_count(ordinal, stream=stream)
+        target_dev = (
+            resid_in.device
+            if resid_in.device.type == "cuda"
+            else torch.device("cuda", ordinal)
+        )
+        eff_stream = stream
+        if eff_stream is None and torch.cuda.is_initialized():
+            eff_stream = torch.cuda.current_stream(target_dev)
+        if measured_bpsm is None and torch.cuda.is_initialized():
+            with torch.cuda.device(target_dev):
+                if isinstance(eff_stream, torch.cuda.Stream):
+                    with torch.cuda.stream(eff_stream):
+                        capturing_now = torch.cuda.is_current_stream_capturing()
+                else:
+                    capturing_now = torch.cuda.is_current_stream_capturing()
+            if capturing_now:
+                raise RuntimeError(
+                    "TrellisMXPreFfnKernel occupancy is unmeasured during CUDA graph capture; "
+                    "call load_programs() or run one eager warmup launch before capturing"
+                )
+        active_sms = get_active_sm_count(ordinal, stream=eff_stream)
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
@@ -4913,7 +4987,9 @@ def compile_trellismx_decode_pre_ffn(
             int(cos_sin.stride(0)) if cos_sin is not None and cos_sin.ndim >= 2 else 0
         )
         fb = int(scratch.data_ptr()) + int(layout.wo_tmp_off)
-        stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
+        stream_int = (
+            eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
+        )
         ptr_addrs = (
             int(peer_table_address),
             int(signal_table_address),
@@ -5304,6 +5380,8 @@ def compile_trellismx_decode_post_ffn(
             bank_stride_packs=bank_stride_packs,
             ag_off_packs=ag_off_packs,
             slot_mode=eff_slot_mode,
+            dual_ar=False,
+            use_pdl=kernel.use_pdl,
         )
         route_bytes = route_output.numel() * route_output.element_size()
         req_route_bytes = (
@@ -5330,16 +5408,27 @@ def compile_trellismx_decode_post_ffn(
             raise RuntimeError(
                 "TrellisMXPostFfnKernel reported 0 active blocks/SM; refusing persistent launch"
             )
-        if (
-            measured_bpsm is None
-            and torch.cuda.is_initialized()
-            and torch.cuda.is_current_stream_capturing()
-        ):
-            raise RuntimeError(
-                "TrellisMXPostFfnKernel occupancy is unmeasured during CUDA graph capture; "
-                "call load_programs() or run one eager warmup launch before capturing"
-            )
-        active_sms = get_active_sm_count(ordinal, stream=stream)
+        target_dev = (
+            resid_out.device
+            if resid_out.device.type == "cuda"
+            else torch.device("cuda", ordinal)
+        )
+        eff_stream = stream
+        if eff_stream is None and torch.cuda.is_initialized():
+            eff_stream = torch.cuda.current_stream(target_dev)
+        if measured_bpsm is None and torch.cuda.is_initialized():
+            with torch.cuda.device(target_dev):
+                if isinstance(eff_stream, torch.cuda.Stream):
+                    with torch.cuda.stream(eff_stream):
+                        capturing_now = torch.cuda.is_current_stream_capturing()
+                else:
+                    capturing_now = torch.cuda.is_current_stream_capturing()
+            if capturing_now:
+                raise RuntimeError(
+                    "TrellisMXPostFfnKernel occupancy is unmeasured during CUDA graph capture; "
+                    "call load_programs() or run one eager warmup launch before capturing"
+                )
+        active_sms = get_active_sm_count(ordinal, stream=eff_stream)
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
@@ -5348,7 +5437,9 @@ def compile_trellismx_decode_post_ffn(
         grid_ctas = max(1, int(active_sms) * int(bpsm))
         fb = int(scratch.data_ptr()) + int(layout.wo_tmp_off)
         fb_pre_mix = int(scratch.data_ptr()) + int(layout.attn_pre_off)
-        stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
+        stream_int = (
+            eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
+        )
         ptr_addrs = (
             int(peer_table_address),
             int(signal_table_address),

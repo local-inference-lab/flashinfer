@@ -87,6 +87,7 @@ HYBRID_AG_PACKS_PER_TILE = 17  # 16 x 16B E4M3 (256B) + 1 x 16B scales+magic (16
 _LAMPORT_EPOCH_ROLLOVER = 0xFFFFFFFC
 _SUPPORTED_WORLD_SIZES = (1, 2, 3, 4)
 _SUPPORTED_WIRE_MODES = ("bf16", "hybrid_mxfp8_ag")
+MAX_DECODE_EXPERTS = 65536  # 16-bit router top-k ID packing limit (IDs 0..65535)
 
 
 def _oneshot_max_m_for_world_size(world_size: int, kind: str = "attn") -> int:
@@ -213,12 +214,18 @@ def resolve_and_validate_tile_ar_config(
     When ``transport`` is ``None``, defaults to ``"bypass"`` for ``world_size == 1`` and
     ``"oneshot"`` for ``world_size > 1``. Explicit topology/transport mismatches fail closed.
     """
+    if isinstance(world_size, bool) or not isinstance(world_size, int):
+        raise ValueError(
+            f"unsupported world_size {world_size!r}; expected one of {_SUPPORTED_WORLD_SIZES}"
+        )
     ws = int(world_size)
-    rk = int(rank)
     if ws not in _SUPPORTED_WORLD_SIZES:
         raise ValueError(
             f"unsupported world_size {ws}; expected one of {_SUPPORTED_WORLD_SIZES}"
         )
+    if isinstance(rank, bool) or not isinstance(rank, int):
+        raise ValueError(f"rank must be an int in [0, {ws}), got {rank!r}")
+    rk = int(rank)
     if not 0 <= rk < ws:
         raise ValueError(f"rank {rk} out of [0, {ws})")
     if wire_mode not in _SUPPORTED_WIRE_MODES:
@@ -255,6 +262,182 @@ def resolve_and_validate_tile_ar_config(
     return eff_transport, eff_mlp, str(wire_mode)
 
 
+def validate_tile_ar_bank_policy(
+    *,
+    label: str,
+    world_size: int,
+    compiled_num_banks: int,
+    bank_stride_packs: int,
+    slot_mode: int | None,
+    dual_ar: bool = False,
+    use_pdl: bool = False,
+    runtime_num_banks: int | None = None,
+    runtime_bank_stride: int | None = None,
+    shard_packs: int | None = None,
+    transport: str | None = None,
+) -> int:
+    """Enforce compiled-vs-runtime bank count, eager dual-AR separation, and PDL bank checks."""
+    c_nb = int(compiled_num_banks)
+    if int(world_size) <= 1:
+        return c_nb
+    if c_nb < 1:
+        raise ValueError(f"{label} compiled num_banks must be >= 1, got {c_nb}")
+    if runtime_num_banks is not None and c_nb != int(runtime_num_banks):
+        raise ValueError(
+            f"compiled decode plan num_banks={c_nb} does not match "
+            f"runtime PCIe Lamport channel num_banks={int(runtime_num_banks)} "
+            f"(shard_packs={shard_packs})"
+        )
+    if slot_mode is not None:
+        if (
+            isinstance(slot_mode, bool)
+            or not isinstance(slot_mode, int)
+            or slot_mode not in (0, 1, 2)
+        ):
+            raise ValueError(
+                f"{label} received invalid slot_mode={slot_mode!r}; expected 0, 1, or 2"
+            )
+        dev_slot = slot_mode != 0
+    else:
+        dev_slot = True
+    eff_bs = int(bank_stride_packs)
+    if (not dev_slot) and dual_ar and (eff_bs <= 0 or c_nb < 2):
+        raise ValueError(
+            f"{label}: eager single-launch dual-AR W4A8 decode requires multi-bank PCIe Lamport "
+            "capacity (num_banks >= 2 and bank_stride_packs > 0) to prevent Attn-AR / MLP-AR "
+            "buffer aliasing; allocate a larger PCIeOneshotAllReduce buffer or capture inside a CUDA graph"
+        )
+    eff_r_nb = c_nb if runtime_num_banks is None else int(runtime_num_banks)
+    eff_r_bs = eff_bs if runtime_bank_stride is None else int(runtime_bank_stride)
+    if use_pdl and (
+        c_nb < LAMPORT_NUM_BANKS
+        or eff_r_nb < LAMPORT_NUM_BANKS
+        or eff_r_bs <= 0
+        or eff_bs <= 0
+    ):
+        hint = (
+            f" via DecodeLayerConfig(transport={transport!r}, use_pdl=False)"
+            if transport is not None
+            else " (use_pdl=False)"
+        )
+        raise ValueError(
+            f"{label}: PDL-enabled decode expects {LAMPORT_NUM_BANKS}-bank PCIe Lamport separation "
+            f"(got compiled num_banks={c_nb}, channel num_banks={eff_r_nb}, "
+            f"bank_stride_packs={eff_bs}, shard_packs={shard_packs}); "
+            f"enlarge the PCIeOneshotAllReduce buffer or disable use_pdl{hint}"
+        )
+    return c_nb
+
+
+def validate_raw_dual_stage_ipc_pair(
+    *,
+    label: str,
+    world_size: int,
+    tokens: int,
+    hidden_size: int,
+    compiled_num_banks: int,
+    pre_two_shot: bool,
+    post_two_shot: bool,
+    pre_peer: int,
+    pre_sig: int,
+    pre_shard: int,
+    pre_region: int,
+    pre_bank_stride: int,
+    pre_slot_mode: int,
+    post_peer: int,
+    post_sig: int,
+    post_shard: int,
+    post_region: int,
+    post_bank_stride: int,
+    post_slot_mode: int,
+) -> None:
+    """Reject raw two-stage (pre/post) Lamport descriptors whose effective destinations alias."""
+    ws = int(world_size)
+    m = int(tokens)
+    if ws <= 1 or m <= 0:
+        return
+    c_nb = int(compiled_num_banks)
+    _, pre_bank_packs = tile_ar_required_packs(m, hidden_size, two_shot=pre_two_shot)
+    _, post_bank_packs = tile_ar_required_packs(m, hidden_size, two_shot=post_two_shot)
+
+    pre_p = int(pre_peer)
+    post_p = int(post_peer)
+    pre_s = int(pre_sig)
+    post_s = int(post_sig)
+    pre_sp = int(pre_shard)
+    post_sp = int(post_shard)
+    pre_rp = int(pre_region)
+    post_rp = int(post_region)
+    pre_sm = int(pre_slot_mode)
+    post_sm = int(post_slot_mode)
+    pre_span = (
+        pre_bank_packs
+        if pre_sm == 0 or c_nb <= 1
+        else (c_nb - 1) * int(pre_bank_stride) + pre_bank_packs
+    )
+    post_span = (
+        post_bank_packs
+        if post_sm == 0 or c_nb <= 1
+        else (c_nb - 1) * int(post_bank_stride) + post_bank_packs
+    )
+    table_slot_stride_bytes = _MAX_RANKS * 8
+
+    def _regions_overlap() -> bool:
+        pre_intervals = [
+            (pre_rp + r * pre_sp, pre_rp + r * pre_sp + pre_span) for r in range(ws)
+        ]
+        post_intervals = [
+            (post_rp + r * post_sp, post_rp + r * post_sp + post_span)
+            for r in range(ws)
+        ]
+        return any(
+            a0 < b1 and b0 < a1 for a0, a1 in pre_intervals for b0, b1 in post_intervals
+        )
+
+    if pre_sm == 0 and post_sm == 0:
+        if pre_p == post_p and _regions_overlap():
+            raise ValueError(
+                f"{label}: raw fixed-slot pre/post IPC descriptors alias on "
+                f"peer_table_address={hex(pre_p)} with overlapping Lamport regions; "
+                "supply alternating peer_table_address values (e.g. eager_tables[0] "
+                "and eager_tables[1]), disjoint region_packs, or use device-slot "
+                "selection (slot_mode in (1, 2))"
+            )
+        return
+
+    if (pre_sm == 0) != (post_sm == 0):
+        fix_p, dev_p, dev_sm = (
+            (pre_p, post_p, post_sm) if pre_sm == 0 else (post_p, pre_p, pre_sm)
+        )
+        if fix_p in (dev_p, dev_p + table_slot_stride_bytes) and _regions_overlap():
+            raise ValueError(
+                f"{label}: raw pre/post IPC descriptors mix fixed-slot (slot_mode=0) "
+                f"and device-slot (slot_mode={dev_sm}) on overlapping peer table/region; "
+                "use matching slot_mode values or disjoint destinations"
+            )
+        return
+
+    # Both stages use device-slot selection (slot_mode in (1, 2)).
+    if pre_p == post_p:
+        if pre_s != post_s and _regions_overlap():
+            raise ValueError(
+                f"{label}: raw device-slot pre/post IPC descriptors share "
+                f"peer_table_address={hex(pre_p)} with distinct signal_table_address "
+                f"values ({hex(pre_s)} vs {hex(post_s)}), preventing epoch separation"
+            )
+        if pre_sm != post_sm and _regions_overlap():
+            raise ValueError(
+                f"{label}: raw device-slot pre/post IPC descriptors use mismatched "
+                f"slot_mode ({pre_sm} vs {post_sm}) on the same peer/signal tables, "
+                "causing both stages to select the same slot"
+            )
+    elif abs(pre_p - post_p) == table_slot_stride_bytes and _regions_overlap():
+        raise ValueError(
+            f"{label}: raw device-slot pre/post IPC peer_table_address values "
+            f"({hex(pre_p)} vs {hex(post_p)}) overlap across adjacent slot tables"
+        )
+
+
 def validate_tile_ar_ipc_params(
     *,
     label: str,
@@ -270,6 +453,8 @@ def validate_tile_ar_ipc_params(
     bank_stride_packs: int,
     ag_off_packs: int,
     slot_mode: int | None = None,
+    dual_ar: bool = False,
+    use_pdl: bool = False,
 ) -> None:
     """Fail-closed validation of multi-GPU Lamport IPC pointers, extents, and bank geometry."""
     if int(world_size) <= 1 or int(tokens) <= 0:
@@ -286,15 +471,16 @@ def validate_tile_ar_ipc_params(
             f"{label} with world_size > 1 requires positive peer_table_address, "
             "signal_table_address, shard_packs, and region_packs"
         )
-    if slot_mode is not None:
-        if (
-            isinstance(slot_mode, bool)
-            or not isinstance(slot_mode, int)
-            or slot_mode not in (0, 1, 2)
-        ):
-            raise ValueError(
-                f"{label} received invalid slot_mode={slot_mode!r}; expected 0, 1, or 2"
-            )
+    validate_tile_ar_bank_policy(
+        label=label,
+        world_size=world_size,
+        compiled_num_banks=nb,
+        bank_stride_packs=bs,
+        slot_mode=slot_mode,
+        dual_ar=dual_ar,
+        use_pdl=use_pdl,
+        shard_packs=sp,
+    )
     rs_packs, bank_packs = tile_ar_required_packs(
         tokens, hidden_size, two_shot=two_shot
     )
@@ -354,11 +540,14 @@ def validate_decode_geometry(
     """Shared backend-aware geometry validator used by planning, ``is_supported``, and direct kernels."""
     if backend is not None and backend not in ("w4a8", "w4a8_ffn", "trellismx_p8"):
         raise ValueError(f"unsupported decode backend {backend!r}")
+    if isinstance(world_size, bool) or not isinstance(world_size, int):
+        raise ValueError(f"unsupported world_size {world_size!r}")
     ws = int(world_size)
     if ws not in (1, 2, 3, 4):
         raise ValueError(f"unsupported world_size {ws}")
-    if rank is not None and not 0 <= int(rank) < ws:
-        raise ValueError(f"rank {rank} out of [0, {ws})")
+    if rank is not None:
+        if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < ws:
+            raise ValueError(f"rank {rank!r} out of [0, {ws})")
     h = int(hidden_size)
     if h <= 0 or h % 256 != 0:
         raise ValueError(f"hidden_size must be a multiple of 256, got {h}")
@@ -371,8 +560,10 @@ def validate_decode_geometry(
         if inter < 64 or inter % 64 != 0:
             raise ValueError(f"inter_local must be a multiple of 64 >= 64, got {inter}")
     e = int(experts)
-    if e < 1:
-        raise ValueError(f"experts must be >= 1, got {e}")
+    if e < 1 or e > MAX_DECODE_EXPERTS:
+        raise ValueError(
+            f"experts must be in [1, {MAX_DECODE_EXPERTS}] (16-bit router top-k ID limit), got {e}"
+        )
     tk = int(top_k)
     max_tk = min(32, e)
     if not 1 <= tk <= max_tk:
@@ -458,11 +649,19 @@ def peek_decode_channel_sentinel_params(
         raise ValueError(
             "PCIe oneshot channel does not have payload-ready Lamport sentinel storage"
         )
-    is_capturing = (
-        _is_current_stream_capturing(channel.device)
-        if capturing is None
-        else bool(capturing)
-    )
+    if capturing is None:
+        ch_dev = getattr(channel, "device", None)
+        if (
+            isinstance(ch_dev, torch.device)
+            and ch_dev.type == "cuda"
+            and torch.cuda.is_initialized()
+        ):
+            with torch.cuda.device(ch_dev):
+                is_capturing = bool(_is_current_stream_capturing(ch_dev))
+        else:
+            is_capturing = bool(_is_current_stream_capturing(channel.device))
+    else:
+        is_capturing = bool(capturing)
     eff_dev_slot = bool(state.device_slot_selection) or is_capturing
     if eff_dev_slot:
         peer_table_address = int(state.eager_tables[0])
@@ -500,11 +699,19 @@ def commit_decode_channel_eager_slots(
     )
 
     state = channel._ext._state(channel._ptr)
-    is_capturing = (
-        _is_current_stream_capturing(channel.device)
-        if capturing is None
-        else bool(capturing)
-    )
+    if capturing is None:
+        ch_dev = getattr(channel, "device", None)
+        if (
+            isinstance(ch_dev, torch.device)
+            and ch_dev.type == "cuda"
+            and torch.cuda.is_initialized()
+        ):
+            with torch.cuda.device(ch_dev):
+                is_capturing = bool(_is_current_stream_capturing(ch_dev))
+        else:
+            is_capturing = bool(_is_current_stream_capturing(channel.device))
+    else:
+        is_capturing = bool(capturing)
     _enable_device_slot_selection(state, capturing=is_capturing)
     if (not state.device_slot_selection) and count > 0:
         state.eager_slot += int(count)
@@ -1266,6 +1473,10 @@ class TileAllReduceKernel:
         self.wire_mode = eff_wire
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
+        if int(num_banks) < 1:
+            raise ValueError(
+                f"TileAllReduceKernel requires num_banks >= 1, got {num_banks}"
+            )
         self.num_banks = int(num_banks)
         self.threads = threads_i
         self.warps = self.threads // 32
@@ -1515,14 +1726,23 @@ def compile_tile_allreduce(
             bank_stride_packs=bank_stride_packs,
             ag_off_packs=ag_off_packs,
         )
+        eff_stream = stream
+        if (
+            eff_stream is None
+            and inp.device.type == "cuda"
+            and torch.cuda.is_initialized()
+        ):
+            eff_stream = torch.cuda.current_stream(inp.device)
         total_tiles = m * (hidden_size // TILE_COLS)
         warps = threads // 32
         default_grid = min(
             max(1, (total_tiles + warps - 1) // warps),
-            max(1, get_active_sm_count(ordinal, stream=stream)),
+            max(1, get_active_sm_count(ordinal, stream=eff_stream)),
         )
         eff_grid = default_grid if grid_x is None else int(grid_x)
-        stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
+        stream_int = (
+            eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
+        )
         run_compiled(
             compiled,
             (
@@ -1554,6 +1774,7 @@ def compile_tile_allreduce(
 __all__ = [
     "HYBRID_AG_PACKS_PER_TILE",
     "LAMPORT_NUM_BANKS",
+    "MAX_DECODE_EXPERTS",
     "TILE_AR_HYBRID_MXFP8_MIN_M",
     "TILE_AR_ATTN_ONESHOT_MAX_M",
     "TILE_AR_MLP_ONESHOT_MAX_M",
@@ -1583,5 +1804,7 @@ __all__ = [
     "tile_ar_required_packs",
     "tile_ar_slot_and_bank_offset",
     "validate_decode_geometry",
+    "validate_raw_dual_stage_ipc_pair",
+    "validate_tile_ar_bank_policy",
     "validate_tile_ar_ipc_params",
 ]

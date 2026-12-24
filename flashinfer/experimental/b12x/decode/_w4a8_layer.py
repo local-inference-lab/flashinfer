@@ -4933,6 +4933,10 @@ class W4A8DecodeLayerKernel:
         self.emit_next_mxfp8 = bool(emit_next_mxfp8)
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
+        if int(num_banks) < 1:
+            raise ValueError(
+                f"W4A8DecodeLayerKernel requires num_banks >= 1, got {num_banks}"
+            )
         self.num_banks = int(num_banks)
         self.ffn_only = bool(ffn_only)
         self.use_pdl = bool(use_pdl)
@@ -18546,6 +18550,8 @@ def compile_w4a8_decode_layer(
             bank_stride_packs=bank_stride_packs,
             ag_off_packs=ag_off_packs,
             slot_mode=eff_slot_mode,
+            dual_ar=(not kernel.ffn_only),
+            use_pdl=kernel.use_pdl,
         )
         if work_scratch is None:
             if scratch.numel() * scratch.element_size() < layout.total_bytes:
@@ -18578,16 +18584,27 @@ def compile_w4a8_decode_layer(
             raise RuntimeError(
                 "W4A8DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
             )
-        if (
-            measured_bpsm is None
-            and torch.cuda.is_initialized()
-            and torch.cuda.is_current_stream_capturing()
-        ):
-            raise RuntimeError(
-                "W4A8DecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
-                "call load_programs() or run one eager warmup launch before capturing"
-            )
-        active_sms = get_active_sm_count(ordinal, stream=stream)
+        target_dev = (
+            resid_in.device
+            if resid_in.device.type == "cuda"
+            else torch.device("cuda", ordinal)
+        )
+        eff_stream = stream
+        if eff_stream is None and torch.cuda.is_initialized():
+            eff_stream = torch.cuda.current_stream(target_dev)
+        if measured_bpsm is None and torch.cuda.is_initialized():
+            with torch.cuda.device(target_dev):
+                if isinstance(eff_stream, torch.cuda.Stream):
+                    with torch.cuda.stream(eff_stream):
+                        capturing_now = torch.cuda.is_current_stream_capturing()
+                else:
+                    capturing_now = torch.cuda.is_current_stream_capturing()
+            if capturing_now:
+                raise RuntimeError(
+                    "W4A8DecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
+                    "call load_programs() or run one eager warmup launch before capturing"
+                )
+        active_sms = get_active_sm_count(ordinal, stream=eff_stream)
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
@@ -18651,7 +18668,9 @@ def compile_w4a8_decode_layer(
             _p(stream_mean, fb),
             _p(head_hidden, fb),
         )
-        stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
+        stream_int = (
+            eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
+        )
         run_compiled(
             compiled,
             (

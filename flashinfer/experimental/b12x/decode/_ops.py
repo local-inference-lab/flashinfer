@@ -11,12 +11,13 @@ from b12x.preparation.types import Plan, require_prepared
 
 from ._preparation import PreparedDecodeState
 from ._tile_ar import (
-    LAMPORT_NUM_BANKS,
     commit_decode_channel_eager_slots,
     encode_slot_mode,
     peek_decode_channel_sentinel_params,
     resolve_tile_ar_transport,
     tile_ar_bank_geometry,
+    validate_raw_dual_stage_ipc_pair,
+    validate_tile_ar_bank_policy,
     validate_tile_ar_ipc_params,
 )
 from ._trellismx_layer import init_trellismx_decode_scratch
@@ -79,6 +80,7 @@ def _validate_ipc_bank_policy(
     dev_slot: bool,
     dual_ar: bool,
     shard_packs: int,
+    label: str = "decode",
 ) -> int:
     """Enforce compiled-vs-runtime bank count, eager dual-AR separation, and PDL bank checks."""
     compiled_num_banks = int(state.runner.kernel.num_banks)
@@ -88,34 +90,19 @@ def _validate_ipc_bank_policy(
             raise ValueError(
                 f"compiled TrellisMX pre/post num_banks mismatch: {compiled_num_banks} vs {post_num_banks}"
             )
-    if compiled_num_banks != num_banks:
-        raise ValueError(
-            f"compiled decode plan num_banks={compiled_num_banks} does not match "
-            f"runtime PCIe Lamport channel num_banks={num_banks} (shard_packs={shard_packs})"
-        )
-    if (
-        (not dev_slot)
-        and dual_ar
-        and (effective_bank_stride == 0 or compiled_num_banks < 2)
-    ):
-        raise ValueError(
-            "eager single-launch dual-AR W4A8 decode requires multi-bank PCIe Lamport "
-            "capacity (num_banks >= 2 and bank_stride_packs > 0) to prevent Attn-AR / MLP-AR "
-            "buffer aliasing; allocate a larger PCIeOneshotAllReduce buffer or capture inside a CUDA graph"
-        )
-    if state.config.use_pdl and (
-        compiled_num_banks < LAMPORT_NUM_BANKS
-        or num_banks < LAMPORT_NUM_BANKS
-        or bank_stride == 0
-        or effective_bank_stride == 0
-    ):
-        raise ValueError(
-            f"PDL-enabled decode expects {LAMPORT_NUM_BANKS}-bank PCIe Lamport separation "
-            f"(got compiled num_banks={compiled_num_banks}, channel num_banks={num_banks}, "
-            f"shard_packs={shard_packs}); enlarge the PCIeOneshotAllReduce buffer or disable use_pdl "
-            f"via DecodeLayerConfig(transport={state.config.transport!r}, use_pdl=False)"
-        )
-    return compiled_num_banks
+    return validate_tile_ar_bank_policy(
+        label=label,
+        world_size=state.query.world_size,
+        compiled_num_banks=compiled_num_banks,
+        bank_stride_packs=effective_bank_stride,
+        slot_mode=(1 if dev_slot else 0),
+        dual_ar=dual_ar,
+        use_pdl=state.config.use_pdl,
+        runtime_num_banks=num_banks,
+        runtime_bank_stride=bank_stride,
+        shard_packs=shard_packs,
+        transport=state.config.transport,
+    )
 
 
 def _validate_raw_ipc_kwargs(
@@ -123,9 +110,9 @@ def _validate_raw_ipc_kwargs(
     kwargs: dict[str, object],
     *,
     dual_ar: bool,
-    default_dev_slot: bool,
+    default_slot_mode: int,
     label: str,
-) -> None:
+) -> tuple[str, int, int, int, int, int, int, int]:
     """Validate raw multi-GPU IPC descriptor pointers, capacity, bank policy, and slot_mode."""
     missing = [k for k in _REQUIRED_RAW_IPC_KEYS if int(kwargs.get(k, 0) or 0) <= 0]
     if missing:
@@ -149,9 +136,10 @@ def _validate_raw_ipc_kwargs(
             raise ValueError(
                 f"{label} received invalid slot_mode={raw_slot_mode!r}; expected 0, 1, or 2"
             )
-        dev_slot = raw_slot_mode != 0
+        eff_slot_mode = int(raw_slot_mode)
     else:
-        dev_slot = bool(default_dev_slot)
+        eff_slot_mode = int(default_slot_mode)
+    dev_slot = eff_slot_mode != 0
 
     ar_kind = "mlp" if state.query.backend == "w4a8_ffn" else "attn"
     transport, num_banks, bank_stride, _ = _cached_tile_ar_geometry(
@@ -171,6 +159,7 @@ def _validate_raw_ipc_kwargs(
         dev_slot=dev_slot,
         dual_ar=dual_ar,
         shard_packs=shard_packs,
+        label=label,
     )
     validate_tile_ar_ipc_params(
         label=label,
@@ -185,22 +174,34 @@ def _validate_raw_ipc_kwargs(
         region_packs=region_packs,
         bank_stride_packs=bank_stride_packs,
         ag_off_packs=ag_off_packs,
-        slot_mode=raw_slot_mode,
+        slot_mode=eff_slot_mode,
+        dual_ar=dual_ar,
+        use_pdl=state.config.use_pdl,
+    )
+    return (
+        transport,
+        compiled_num_banks,
+        peer_tbl,
+        sig_tbl,
+        shard_packs,
+        region_packs,
+        bank_stride_packs,
+        eff_slot_mode,
     )
 
 
 def _normalize_stream(stream, device: torch.device) -> tuple[object | None, int | None]:
     """Resolve ``stream`` to ``(stream_obj, handle)``, mapping 0/1 to ``default_stream``."""
+    target_dev = _normalize_device(device)
     if stream is None:
-        if device.type == "cuda" and torch.cuda.is_initialized():
-            return None, int(torch.cuda.current_stream(device).cuda_stream)
+        if target_dev.type == "cuda" and torch.cuda.is_initialized():
+            cur = torch.cuda.current_stream(target_dev)
+            return cur, int(cur.cuda_stream)
         return None, None
     if isinstance(stream, bool):
         raise TypeError(f"unsupported CUDA stream specification: {stream!r}")
     if isinstance(stream, torch.cuda.Stream):
-        if device.type == "cuda" and _normalize_device(
-            stream.device
-        ) != _normalize_device(device):
+        if target_dev.type == "cuda" and _normalize_device(stream.device) != target_dev:
             raise ValueError(
                 f"CUDA stream device={stream.device!r} does not match tensor device={device!r}"
             )
@@ -211,6 +212,15 @@ def _normalize_stream(stream, device: torch.device) -> tuple[object | None, int 
             )
         return stream, handle
     if hasattr(stream, "cuda_stream"):
+        stream_dev = getattr(stream, "device", None)
+        if (
+            stream_dev is not None
+            and target_dev.type == "cuda"
+            and _normalize_device(stream_dev) != target_dev
+        ):
+            raise ValueError(
+                f"CUDA stream device={stream_dev!r} does not match tensor device={device!r}"
+            )
         handle = int(stream.cuda_stream)
     elif isinstance(stream, int):
         handle = int(stream)
@@ -223,29 +233,42 @@ def _normalize_stream(stream, device: torch.device) -> tuple[object | None, int 
             "cudaStreamPerThread (CUstream(2)) cannot be represented safely by torch stream interop; "
             "pass a concrete torch.cuda.Stream or its cuda_stream handle instead"
         )
-    if device.type == "cuda" and torch.cuda.is_available():
-        default = torch.cuda.default_stream(device)
+    if target_dev.type == "cuda" and torch.cuda.is_available():
+        default = torch.cuda.default_stream(target_dev)
         default_h = int(default.cuda_stream)
         if handle in _DEFAULT_STREAM_HANDLES or handle == default_h:
             return default, default_h
-        current = torch.cuda.current_stream(device)
+        current = torch.cuda.current_stream(target_dev)
         current_h = int(current.cuda_stream)
         if handle == current_h:
             return current, current_h
-        return torch.cuda.ExternalStream(handle, device=device), handle
+        return torch.cuda.ExternalStream(handle, device=target_dev), handle
     norm_h = 0 if handle in _DEFAULT_STREAM_HANDLES else handle
     return norm_h, norm_h
 
 
+@contextlib.contextmanager
 def _enter_stream_context(stream, device: torch.device):
-    if stream is None or device.type != "cuda":
-        return contextlib.nullcontext()
-    if isinstance(stream, torch.cuda.Stream):
-        return torch.cuda.stream(stream)
-    if not torch.cuda.is_available():
-        return contextlib.nullcontext()
-    resolved, _ = _normalize_stream(stream, device)
-    return torch.cuda.stream(resolved)
+    target_dev = _normalize_device(device)
+    if target_dev.type != "cuda":
+        yield
+        return
+    if not torch.cuda.is_initialized() and not (
+        stream is not None and torch.cuda.is_available()
+    ):
+        yield
+        return
+    target_stream = stream
+    if target_stream is None:
+        target_stream, _ = _normalize_stream(None, target_dev)
+    elif isinstance(target_stream, int):
+        target_stream, _ = _normalize_stream(target_stream, target_dev)
+    with torch.cuda.device(target_dev):
+        if target_stream is not None and not isinstance(target_stream, int):
+            with torch.cuda.stream(target_stream):
+                yield
+        else:
+            yield
 
 
 def _resolve_single_stream(
@@ -259,7 +282,8 @@ def _resolve_single_stream(
     """Resolve one execution stream across all TrellisMX stages, rejecting conflicts before launch."""
     provided = [s for s in (explicit_stream, pre_stream, post_stream) if s is not None]
     if not provided:
-        return None
+        cur_stream, _ = _normalize_stream(None, device)
+        return cur_stream
     # When explicit_stream is None, pre_stream and post_stream must agree with each other
     # (and an omitted peer defaults to the current stream).
     if explicit_stream is not None:
@@ -377,6 +401,7 @@ def _resolve_channel_ipc_kwargs(
         dev_slot=dev_slot,
         dual_ar=dual_ar,
         shard_packs=shard_packs,
+        label="_resolve_channel_ipc_kwargs",
     )
     slot_mode = encode_slot_mode(dev_slot, slot_bias)
     validate_tile_ar_ipc_params(
@@ -393,6 +418,8 @@ def _resolve_channel_ipc_kwargs(
         bank_stride_packs=bank_stride,
         ag_off_packs=ag_off,
         slot_mode=slot_mode,
+        dual_ar=dual_ar,
+        use_pdl=state.config.use_pdl,
     )
     ipc_kwargs = {
         "peer_table_address": peer_tbl,
@@ -471,14 +498,16 @@ def run_w4a8_decode_layer(
                 kwargs, ipc_kwargs, label="run_w4a8_decode_layer"
             )
         elif state.query.world_size > 1:
-            default_dev_slot = bool(
-                getattr(plan, "invocation", {}).get("device_slot_selection", True)
+            inv = getattr(plan, "invocation", None) or {}
+            default_dev_slot = bool(inv.get("device_slot_selection", True))
+            default_slot_mode = encode_slot_mode(
+                default_dev_slot, int(inv.get("slot_bias", 0))
             )
             _validate_raw_ipc_kwargs(
                 state,
                 kwargs,
                 dual_ar=dual_ar,
-                default_dev_slot=default_dev_slot,
+                default_slot_mode=default_slot_mode,
                 label="run_w4a8_decode_layer",
             )
         if resolved_stream is not None:
@@ -578,22 +607,63 @@ def run_trellismx_decode_layer(
             eff_pre_kwargs = dict(pre_kwargs)
             eff_post_kwargs = dict(post_kwargs)
             if state.query.world_size > 1:
-                default_dev_slot = bool(
-                    getattr(plan, "invocation", {}).get("device_slot_selection", True)
+                inv = getattr(plan, "invocation", None) or {}
+                default_dev_slot = bool(inv.get("device_slot_selection", True))
+                default_slot_mode = encode_slot_mode(
+                    default_dev_slot, int(inv.get("slot_bias", 0))
                 )
-                _validate_raw_ipc_kwargs(
+                (
+                    pre_transport,
+                    compiled_num_banks,
+                    pre_peer,
+                    pre_sig,
+                    pre_shard,
+                    pre_region,
+                    pre_bank_stride,
+                    pre_slot_mode,
+                ) = _validate_raw_ipc_kwargs(
                     state,
                     eff_pre_kwargs,
                     dual_ar=False,
-                    default_dev_slot=default_dev_slot,
+                    default_slot_mode=default_slot_mode,
                     label="run_trellismx_decode_layer(pre)",
                 )
-                _validate_raw_ipc_kwargs(
+                (
+                    post_transport,
+                    _,
+                    post_peer,
+                    post_sig,
+                    post_shard,
+                    post_region,
+                    post_bank_stride,
+                    post_slot_mode,
+                ) = _validate_raw_ipc_kwargs(
                     state,
                     eff_post_kwargs,
                     dual_ar=False,
-                    default_dev_slot=default_dev_slot,
+                    default_slot_mode=default_slot_mode,
                     label="run_trellismx_decode_layer(post)",
+                )
+                validate_raw_dual_stage_ipc_pair(
+                    label="run_trellismx_decode_layer",
+                    world_size=state.query.world_size,
+                    tokens=state.query.max_tokens,
+                    hidden_size=state.query.hidden_size,
+                    compiled_num_banks=compiled_num_banks,
+                    pre_two_shot=(pre_transport == "rsag"),
+                    post_two_shot=(post_transport == "rsag"),
+                    pre_peer=pre_peer,
+                    pre_sig=pre_sig,
+                    pre_shard=pre_shard,
+                    pre_region=pre_region,
+                    pre_bank_stride=pre_bank_stride,
+                    pre_slot_mode=pre_slot_mode,
+                    post_peer=post_peer,
+                    post_sig=post_sig,
+                    post_shard=post_shard,
+                    post_region=post_region,
+                    post_bank_stride=post_bank_stride,
+                    post_slot_mode=post_slot_mode,
                 )
 
         if resolved_stream is not None:

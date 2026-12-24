@@ -2291,8 +2291,14 @@ def _eager_and_slot_bias1_worker(rank: int, world_size: int, port: int, err_queu
                 assert torch.equal(resid_out, ref_resid), f"eager step {step} drift"
                 assert torch.equal(next_y_norm, ref_ynorm), f"eager step {step} ynorm"
 
-        # 2. Verify undersized eager 1-bank channel fails closed with ValueError.
-        from b12x.decode import _ops as decode_ops
+        # 2. Verify bank-count mismatch (3-bank compiled plan vs 1-bank live channel) and
+        #    eager dual-phase single-bank rejection (1-bank compiled plan, use_pdl=False).
+        from dataclasses import replace as _replace_state
+        from types import SimpleNamespace as _SimpleNamespace
+        from b12x.decode import (
+            DecodeLayerConfig as _DecodeLayerConfig,
+            _ops as decode_ops,
+        )
 
         state_obj = plan._prepared.state
         orig_peek = decode_ops._peek_sentinel_params
@@ -2309,10 +2315,29 @@ def _eager_and_slot_bias1_worker(rank: int, world_size: int, port: int, err_queu
             try:
                 decode_ops._resolve_channel_ipc_kwargs(state_obj, channel, dual_ar=True)
             except ValueError as exc:
+                assert "num_banks" in str(exc) and "does not match" in str(exc)
+            else:
+                raise AssertionError(
+                    "expected ValueError on compiled-vs-channel bank-count mismatch"
+                )
+
+            # Separate 1-bank compiled plan exercises the eager dual-phase multi-bank guard.
+            one_bank_state = _replace_state(
+                state_obj,
+                config=_DecodeLayerConfig(
+                    transport=state_obj.config.transport, use_pdl=False
+                ),
+                runner=_SimpleNamespace(kernel=_SimpleNamespace(num_banks=1)),
+            )
+            try:
+                decode_ops._resolve_channel_ipc_kwargs(
+                    one_bank_state, channel, dual_ar=True
+                )
+            except ValueError as exc:
                 assert "multi-bank" in str(exc)
             else:
                 raise AssertionError(
-                    "expected ValueError on undersized eager dual-AR channel"
+                    "expected ValueError on 1-bank eager dual-AR channel"
                 )
         finally:
             decode_ops._peek_sentinel_params = orig_peek

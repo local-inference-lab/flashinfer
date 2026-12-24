@@ -98,6 +98,15 @@ from ._tile_ar import validate_decode_geometry  # noqa: E402
 def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
     if not isinstance(query, DecodeLayerQuery):
         raise TypeError("query must be DecodeLayerQuery")
+    if query.backend not in ("w4a8", "w4a8_ffn", "trellismx_p8"):
+        raise ValueError(
+            "DecodeLayerQuery requires concrete backend in "
+            f"('w4a8', 'w4a8_ffn', 'trellismx_p8'), got {query.backend!r}"
+        )
+    if isinstance(query.rank, bool) or not isinstance(query.rank, int):
+        raise ValueError(
+            f"DecodeLayerQuery requires concrete integer rank, got {query.rank!r}"
+        )
     if query.wire_mode not in _SUPPORTED_WIRE_MODES:
         raise ValueError(
             f"invalid wire_mode {query.wire_mode!r}; expected one of {_SUPPORTED_WIRE_MODES}"
