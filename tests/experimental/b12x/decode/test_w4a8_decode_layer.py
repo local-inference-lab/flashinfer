@@ -3304,6 +3304,43 @@ def test_w4a8_decode_unnormalized_softmax_and_required_tensors():
             next_pre_mix=next_pre_mix,
         )
 
+    # 1b) Omitting next_y_fp8 / next_y_sf_mma when emit_next_mxfp8=True must fail closed
+    #     (prevents scale_mma aliasing wo_tmp_off and overwriting y_pre_norm_off for H>=6144).
+    with pytest.raises(ValueError, match="next_y_fp8, next_y_sf_rows, next_y_sf_mma"):
+        runner(
+            attn_out=d["attn_out"],
+            resid_in=d["resid_in"],
+            resid_out=resid_out,
+            w13_rp=d["w13_rp"],
+            w13_sfb=d["w13_sfb"],
+            alpha13=d["alpha13"],
+            w2_rp=d["w2_rp"],
+            w2_sfb=d["w2_sfb"],
+            alpha2=d["alpha2"],
+            router_w=d["router_w"],
+            scratch=scratch,
+            positions=d["positions"],
+            cos_sin=d["cos_sin"],
+            wo_a_w=d["wo_a_w"],
+            wo_a_s=d["wo_a_s"],
+            wo_b_w=d["wo_b_w"],
+            wo_b_s=d["wo_b_s"],
+            attn_fn=d["attn_fn"],
+            attn_scale=d["attn_scale"],
+            attn_bias=d["attn_bias"],
+            ffn_norm_w=d["ffn_norm_w"],
+            ffn_fn=d["ffn_fn"],
+            ffn_scale=d["ffn_scale"],
+            ffn_bias=d["ffn_bias"],
+            next_norm_w=d["next_norm_w"],
+            correction_bias=d["correction_bias"],
+            next_y_norm=next_y_norm,
+            next_y_fp8=None,
+            next_y_sf_rows=None,
+            next_y_sf_mma=None,
+            next_pre_mix=next_pre_mix,
+        )
+
     # 2) All-zero router weights -> all-zero logits -> unnormalized softmax topk_weights == 0.0!
     zero_rw = torch.zeros_like(d["router_w"])
     runner(

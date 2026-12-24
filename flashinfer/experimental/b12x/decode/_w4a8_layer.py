@@ -222,9 +222,9 @@ from ._tile_ar import (
     tile_ar_read_epoch_only,
     tile_ar_recv_tile_warp,
     tile_ar_slot_and_bank_offset,
+    validate_decode_geometry,
     validate_tile_ar_ipc_params,
 )
-from ._tuning import validate_decode_geometry
 from ._midm_ops import (
     router_midm_smem_x_n16_cta,
     wo_a_inv_rope_quant_mxfp8_cta,
@@ -18495,6 +18495,11 @@ def compile_w4a8_decode_layer(
                 missing_tensors.append("ffn_post_in")
             if ffn_comb_in is None:
                 missing_tensors.append("ffn_comb_in")
+            if (
+                kernel.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
+                and next_pre_mix is None
+            ):
+                missing_tensors.append("next_pre_mix")
         if kernel.write_stream_mean and stream_mean is None:
             missing_tensors.append("stream_mean")
         if kernel.epilogue_mode != EPILOGUE_POST_ONLY:
@@ -18502,6 +18507,17 @@ def compile_w4a8_decode_layer(
                 missing_tensors.append("next_norm_w")
             if next_y_norm is None:
                 missing_tensors.append("next_y_norm")
+        if (
+            kernel.emit_next_mxfp8
+            and kernel.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
+        ):
+            for name, val in (
+                ("next_y_fp8", next_y_fp8),
+                ("next_y_sf_rows", next_y_sf_rows),
+                ("next_y_sf_mma", next_y_sf_mma),
+            ):
+                if val is None:
+                    missing_tensors.append(name)
         if (
             kernel.epilogue_mode == EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED
             and head_hidden is None

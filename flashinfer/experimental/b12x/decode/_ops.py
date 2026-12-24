@@ -345,6 +345,7 @@ def _resolve_channel_ipc_kwargs(
     capturing: bool | None = None,
     slot_offset: int = 0,
     resid_device: torch.device | None = None,
+    validate_identity: bool = True,
 ) -> tuple[dict[str, int], bool]:
     """Resolve live Lamport sentinel & bank geometry kwargs for one persistent launch.
 
@@ -353,7 +354,8 @@ def _resolve_channel_ipc_kwargs(
     bank separation so eager dual-AR launches and multi-bank PDL launches never
     silently alias buffers or dereference zero peer entries.
     """
-    _validate_channel_identity(state, channel, resid_device=resid_device)
+    if validate_identity:
+        _validate_channel_identity(state, channel, resid_device=resid_device)
     peer_tbl, sig_tbl, shard_packs, region_packs, dev_slot, slot_bias = (
         _peek_sentinel_params(channel, capturing=capturing, slot_offset=slot_offset)
     )
@@ -463,6 +465,7 @@ def run_w4a8_decode_layer(
                 capturing=is_capturing,
                 slot_offset=0,
                 resid_device=resid_in.device,
+                validate_identity=False,
             )
             kwargs = _merge_validated_ipc_kwargs(
                 kwargs, ipc_kwargs, label="run_w4a8_decode_layer"
@@ -548,6 +551,7 @@ def run_trellismx_decode_layer(
                 capturing=is_capturing,
                 slot_offset=0,
                 resid_device=resid_in.device,
+                validate_identity=False,
             )
             # In eager mode (device_slot_selection=False), Stage 1 (Attn-AR) and Stage 3 (MLP-AR)
             # each consume one Lamport epoch/slot, so peek Stage 3 at slot_offset=1 without
@@ -562,6 +566,7 @@ def run_trellismx_decode_layer(
                     capturing=is_capturing,
                     slot_offset=1,
                     resid_device=resid_in.device,
+                    validate_identity=False,
                 )
             eff_pre_kwargs = _merge_validated_ipc_kwargs(
                 pre_kwargs, pre_ipc, label="run_trellismx_decode_layer(pre)"

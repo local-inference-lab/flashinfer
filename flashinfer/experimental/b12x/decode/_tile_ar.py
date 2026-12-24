@@ -328,6 +328,112 @@ def validate_tile_ar_ipc_params(
         raise ValueError(f"{label} ag_off_packs must be non-negative, got {ag}")
 
 
+def validate_decode_geometry(
+    *,
+    backend: str | None,
+    hidden_size: int,
+    inter_local: int = 576,
+    experts: int = 384,
+    top_k: int = 6,
+    local_groups: int = 2,
+    rank_dim: int = 1024,
+    group_width: int = 4096,
+    shared_inter: int = 0,
+    world_size: int = 4,
+    rank: int | None = None,
+    max_tokens: int = 16,
+    fuse_inv_rope: bool = True,
+    head_dim: int = 512,
+    nope_dim: int | None = None,
+    rope_dim: int | None = None,
+    has_attn_fn: bool = True,
+    p8_input_mode: str = "1plane",
+    rp2_stride: int = 0,
+    check_wo: bool = True,
+) -> None:
+    """Shared backend-aware geometry validator used by planning, ``is_supported``, and direct kernels."""
+    if backend is not None and backend not in ("w4a8", "w4a8_ffn", "trellismx_p8"):
+        raise ValueError(f"unsupported decode backend {backend!r}")
+    ws = int(world_size)
+    if ws not in (1, 2, 3, 4):
+        raise ValueError(f"unsupported world_size {ws}")
+    if rank is not None and not 0 <= int(rank) < ws:
+        raise ValueError(f"rank {rank} out of [0, {ws})")
+    h = int(hidden_size)
+    if h <= 0 or h % 256 != 0:
+        raise ValueError(f"hidden_size must be a multiple of 256, got {h}")
+    if backend == "trellismx_p8" and h % 512 != 0:
+        raise ValueError(
+            f"trellismx_p8 backend requires hidden_size % 512 == 0, got {h}"
+        )
+    if backend != "trellismx_p8":
+        inter = int(inter_local)
+        if inter < 64 or inter % 64 != 0:
+            raise ValueError(f"inter_local must be a multiple of 64 >= 64, got {inter}")
+    e = int(experts)
+    if e < 1:
+        raise ValueError(f"experts must be >= 1, got {e}")
+    tk = int(top_k)
+    max_tk = min(32, e)
+    if not 1 <= tk <= max_tk:
+        raise ValueError(f"top_k must be in [1, {max_tk}] (experts={e}), got {tk}")
+    mt = int(max_tokens)
+    if mt <= 0 or mt > 128:
+        raise ValueError(f"max_tokens must be in [1, 128], got {mt}")
+    sh = int(shared_inter)
+    if sh < 0 or (sh > 0 and sh % 64 != 0):
+        raise ValueError(f"shared_inter must be 0 or a multiple of 64 >= 64, got {sh}")
+    if check_wo and backend != "w4a8_ffn":
+        if int(local_groups) <= 0:
+            raise ValueError(f"local_groups must be >= 1, got {local_groups}")
+        if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
+            raise ValueError(
+                f"rank_dim must be a positive multiple of 128, got {rank_dim}"
+            )
+        if int(group_width) < 128 or int(group_width) % 128 != 0:
+            raise ValueError(
+                f"group_width must be a positive multiple of 128, got {group_width}"
+            )
+        if fuse_inv_rope:
+            hd = int(head_dim)
+            if hd <= 0:
+                raise ValueError(f"fuse_inv_rope=True requires head_dim > 0, got {hd}")
+            if nope_dim is not None or rope_dim is not None:
+                nd = 0 if nope_dim is None else int(nope_dim)
+                rd = 0 if rope_dim is None else int(rope_dim)
+                if nd < 0 or rd < 0 or (rd % 2 != 0) or (nd + rd != hd):
+                    raise ValueError(
+                        f"fuse_inv_rope=True requires head_dim > 0, nope_dim >= 0, "
+                        f"rope_dim >= 0 (even), and nope_dim + rope_dim == head_dim, "
+                        f"got head_dim={hd}, nope_dim={nd}, rope_dim={rd}"
+                    )
+                if (nd % 8 != 0) or (rd % 8 != 0):
+                    raise ValueError(
+                        f"fuse_inv_rope=True requires nope_dim and rope_dim to be "
+                        f"multiples of 8 for 16B-aligned vectorized rotation, "
+                        f"got nope_dim={nd}, rope_dim={rd}"
+                    )
+            elif hd % 8 != 0:
+                raise ValueError(
+                    f"fuse_inv_rope=True requires head_dim % 8 == 0, got {hd}"
+                )
+            if int(group_width) % hd != 0:
+                raise ValueError(
+                    f"fuse_inv_rope=True requires group_width % head_dim ({hd}) == 0, "
+                    f"got {group_width}"
+                )
+    if backend == "trellismx_p8":
+        if not has_attn_fn:
+            raise ValueError("trellismx_p8 backend requires has_attn_fn=True")
+        if p8_input_mode not in ("1plane", "rp2"):
+            raise ValueError(f"unsupported p8_input_mode {p8_input_mode!r}")
+        if p8_input_mode == "rp2" and int(rp2_stride) < mt:
+            raise ValueError(
+                f"p8_input_mode='rp2' requires rp2_stride >= max_tokens ({mt}) "
+                f"to avoid plane overlap, got {rp2_stride}"
+            )
+
+
 def peek_decode_channel_sentinel_params(
     channel,
     *,
@@ -1476,5 +1582,6 @@ __all__ = [
     "tile_ar_recv_tile_warp",
     "tile_ar_required_packs",
     "tile_ar_slot_and_bank_offset",
+    "validate_decode_geometry",
     "validate_tile_ar_ipc_params",
 ]

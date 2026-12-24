@@ -1325,6 +1325,7 @@ def test_trellismx_shared_expert_pre_and_post_parity_tp1(m: int, shared_inter: i
         rank=0,
         max_tokens=max_tokens,
         epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+        emit_next_mxfp8=False,
     )
     assert pre.layout == post.layout
     scratch = torch.empty((pre.layout.total_bytes,), dtype=torch.uint8, device=device)
@@ -1526,6 +1527,7 @@ def test_trellismx_prepared_api_non_current_stream_and_metadata_guards() -> None
         p8_input_mode="1plane",
         rp2_stride=0,
         fp16_route_output=False,
+        emit_next_mxfp8=False,
     )
     plan = plan_decode_layer(
         query, override=DecodeLayerConfig(transport="bypass", use_pdl=False)

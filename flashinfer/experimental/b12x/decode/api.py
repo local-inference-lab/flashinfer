@@ -32,6 +32,7 @@ from ._tile_ar import (
     peek_decode_channel_sentinel_params,
     resolve_tile_ar_transport,
     tile_ar_bank_geometry,
+    validate_decode_geometry,
 )
 from ._trellismx_layer import (
     TrellisMXDecodeScratchLayout,
@@ -47,7 +48,6 @@ from ._tuning import (
     DecodeLayerConfig,
     DecodeLayerQuery,
     TUNING,
-    validate_decode_geometry,
 )
 from ._w4a8_layer import (
     GB202_MID_M_MAX_REGS,
@@ -89,8 +89,11 @@ def is_supported(
 ) -> bool:
     """Return True when SM120+ persistent decode megakernels support this configuration.
 
-    Delegates backend-aware geometry validation to :func:`validate_decode_geometry`
-    so ``is_supported`` matches :func:`plan_decode_layer` and direct kernel checks.
+    Delegates backend-aware geometry validation to :func:`validate_decode_geometry`.
+    Note that non-512 ``head_dim`` values apply to the direct kernel compilers
+    (:func:`compile_w4a8_decode_layer` / :func:`compile_trellismx_decode_pre_ffn`);
+    :func:`plan_decode_layer` (``DecodeLayerQuery``) fixes ``head_dim=512``,
+    ``nope_dim=448``, ``rope_dim=64``.
     """
     if device is None:
         if not torch.cuda.is_available():

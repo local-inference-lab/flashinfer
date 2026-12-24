@@ -1298,21 +1298,48 @@ def test_decode_public_contracts_and_preparation():
             )
         assert fake_ch_state.eager_slot == 2
         assert len(tmx_calls) == prev_calls
-        # Unified stream= propagates cleanly to both pre and post runners.
-        decode_ops.run_trellismx_decode_layer(
-            tmx_plan,
-            p8_moe=fake_p8_moe,
-            p8_scratch=fake_scratch,
-            scratch=fake_scratch,
-            resid_in=fake_resid,
-            resid_out=fake_resid,
-            channel=fake_channel,
-            stream=303,
-            pre_kwargs={},
-            post_kwargs={},
-        )
-        assert tmx_calls[-2][1]["stream"] == 303
-        assert tmx_calls[-1][1]["stream"] == 303
+        # Unified stream= propagates cleanly to both pre and post runners (safe on both CPU & CUDA hosts).
+        import contextlib
+
+        orig_avail_303 = torch.cuda.is_available
+        orig_def_303 = torch.cuda.default_stream
+        orig_cur_303 = torch.cuda.current_stream
+        orig_ext_303 = torch.cuda.ExternalStream
+        orig_ctx_303 = torch.cuda.stream
+        try:
+            torch.cuda.is_available = lambda: True
+            torch.cuda.default_stream = lambda _d=None: types.SimpleNamespace(
+                cuda_stream=0, device=torch.device("cuda", 0)
+            )
+            torch.cuda.current_stream = lambda _d=None: types.SimpleNamespace(
+                cuda_stream=999, device=torch.device("cuda", 0)
+            )
+            torch.cuda.ExternalStream = lambda h, device=None: types.SimpleNamespace(
+                cuda_stream=int(h), device=device
+            )
+            torch.cuda.stream = lambda _s: contextlib.nullcontext()
+            decode_ops.run_trellismx_decode_layer(
+                tmx_plan,
+                p8_moe=fake_p8_moe,
+                p8_scratch=fake_scratch,
+                scratch=fake_scratch,
+                resid_in=fake_resid,
+                resid_out=fake_resid,
+                channel=fake_channel,
+                stream=303,
+                pre_kwargs={},
+                post_kwargs={},
+            )
+        finally:
+            torch.cuda.is_available = orig_avail_303
+            torch.cuda.default_stream = orig_def_303
+            torch.cuda.current_stream = orig_cur_303
+            torch.cuda.ExternalStream = orig_ext_303
+            torch.cuda.stream = orig_ctx_303
+        pre_stream_303 = tmx_calls[-2][1]["stream"]
+        post_stream_303 = tmx_calls[-1][1]["stream"]
+        assert getattr(pre_stream_303, "cuda_stream", pre_stream_303) == 303
+        assert getattr(post_stream_303, "cuda_stream", post_stream_303) == 303
 
         # Integer stream 0 and 1 resolve to torch.cuda.default_stream (NEVER ExternalStream(0)!),
         # and cudaStreamPerThread (2) is rejected.
