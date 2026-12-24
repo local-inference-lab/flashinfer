@@ -2398,9 +2398,9 @@ def _sm121_w4a8_mx_default_config(
     On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), the three-stage
     split-materialized W4A8-MX M128 kernels dynamically narrow active-row
     execution across 16..128 rows while streaming repacked weights once per
-    expert tile. CSF-weighted gated (``silu``/``situ``) plans join the M128
-    prefill promotion at ``num_tokens >= 1024`` while preserving prior CSF
-    defaults below 1024 tokens and for ``clamped_relu2``:
+    expert tile. CSF-weighted eligible (``silu``/``situ``/``clamped_relu2``)
+    plans join the M128 prefill promotion at ``num_tokens >= 1024`` while
+    preserving prior CSF defaults below 1024 tokens:
 
     - Non-compact gated W4A8-MX BF16 decode (``1 <= num_tokens <= 4``,
       ``intermediate_size >= 256``, ``hidden_size >= 1024``,
@@ -3183,10 +3183,7 @@ def _tuning_parameters(query, device):
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
     extra_values = dict(w4a16_values)
-    from ._impl import (
-        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
-        _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS,
-    )
+    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
 
     if not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
