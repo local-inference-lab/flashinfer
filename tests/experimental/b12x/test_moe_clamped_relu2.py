@@ -2429,27 +2429,24 @@ def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
     # eligible when csf_inline_scales is explicitly disabled.
     from b12x.moe.fused_moe._tuning import _csf_inline_eligible, _csf_inline_phase2_eligible
 
+    # Explicit opt-in full Phase-1+Phase-2 inline CSF is eligible for 128-aligned
+    # clamped_relu2, while untuned SM121 defaults stay on Phase-2-only (#703) at M>=24.
     assert _csf_inline_eligible(_make_query(24), base_cfg)
     assert _csf_inline_phase2_eligible(_make_query(24), base_cfg)
     cfg_sm121_16 = _csf_default_config(_make_query(16), base_cfg, sm121)
-    assert cfg_sm121_16.csf_inline_scales
+    assert not cfg_sm121_16.csf_inline_scales
     assert not cfg_sm121_16.csf_inline_phase2
     cfg_sm121_24 = _csf_default_config(_make_query(24), base_cfg, sm121)
-    assert cfg_sm121_24.csf_inline_scales
-    assert not cfg_sm121_24.csf_inline_phase2
+    assert not cfg_sm121_24.csf_inline_scales
+    assert cfg_sm121_24.csf_inline_phase2
     cfg_sm121_1024 = _csf_default_config(_make_query(1024), base_cfg, sm121)
-    # base_cfg has dynamic_tile_m=16, so routed_rows=10240 > 16*512=8192 falls
-    # back to Phase-2-only inline CSF.
     assert not cfg_sm121_1024.csf_inline_scales
     assert cfg_sm121_1024.csf_inline_phase2
-
-    # dynamic_tile_m=128 satisfies routed_rows=10240 <= 128*512 and takes full
-    # Phase-1+Phase-2 inline CSF.
     cfg_sm121_1024_m128 = _csf_default_config(
         _make_query(1024), replace(base_cfg, dynamic_tile_m=128), sm121
     )
-    assert cfg_sm121_1024_m128.csf_inline_scales
-    assert not cfg_sm121_1024_m128.csf_inline_phase2
+    assert not cfg_sm121_1024_m128.csf_inline_scales
+    assert cfg_sm121_1024_m128.csf_inline_phase2
 
     # SM120 non-compact clamped_relu2 defaults stay on csf_inline_phase2=False
     # so wide-prefill autotune pruning never locks out False.

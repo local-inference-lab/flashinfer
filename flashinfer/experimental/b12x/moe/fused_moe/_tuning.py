@@ -1121,7 +1121,7 @@ def _csf_inline_eligible(query, config):
             and query.source_format == "fp4_e8m0_k32"
             and activation_ok
             and query.hidden_size % 256 == 0
-            and query.intermediate_size % 64 == 0
+            and query.intermediate_size % (128 if query.activation == CLAMPED_RELU2 else 64) == 0
             and (config.backend != "dynamic" or tile_n_ok)
         )
     if query.csf_inline_scales and config.backend == "w4a16":
@@ -2146,6 +2146,7 @@ def _sm121_csf_default_config(
         )
         if (
             ((nvfp4 and config.dynamic_tile_m in {16, 32}) or w4a8_inline_ok)
+            and query.activation != CLAMPED_RELU2
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= 8
             and config.dynamic_tile_m is not None
@@ -2398,9 +2399,9 @@ def _sm121_w4a8_mx_default_config(
     On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), the three-stage
     split-materialized W4A8-MX M128 kernels dynamically narrow active-row
     execution across 16..128 rows while streaming repacked weights once per
-    expert tile. CSF-weighted eligible (``silu``/``situ``/``clamped_relu2``)
-    plans join the M128 prefill promotion at ``num_tokens >= 1024`` while
-    preserving prior CSF defaults below 1024 tokens:
+    expert tile. CSF-weighted gated (``silu``/``situ``) plans join the M128
+    prefill promotion at ``num_tokens >= 1024`` while preserving prior CSF
+    defaults below 1024 tokens and for ``clamped_relu2``:
 
     - Non-compact gated W4A8-MX BF16 decode (``1 <= num_tokens <= 4``,
       ``intermediate_size >= 256``, ``hidden_size >= 1024``,

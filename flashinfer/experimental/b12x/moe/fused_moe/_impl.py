@@ -3812,7 +3812,8 @@ def _w4a8_asym_csf_phase2_core_eligible(
         return False
     if hidden_size is not None and int(hidden_size) % 256 != 0:
         return False
-    if intermediate_size is not None and int(intermediate_size) % 64 != 0:
+    required_inter_align = 128 if activation == "clamped_relu2" else 64
+    if intermediate_size is not None and int(intermediate_size) % required_inter_align != 0:
         return False
     return True
 

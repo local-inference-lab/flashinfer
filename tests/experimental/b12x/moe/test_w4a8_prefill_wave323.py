@@ -1045,7 +1045,10 @@ def test_w4a8_wave323_ungated_csf_tma_codes_parity() -> None:
     )
 
     p1_base = W4A8MaterializedPhase1Kernel(
-        source_tile_m=128, num_topk=1, activation="clamped_relu2"
+        source_tile_m=128,
+        num_topk=1,
+        activation="clamped_relu2",
+        relu2_clamp_scale=16.0,
     )
     p1_base.csf_inline = True
     p1_base.csf_reader = w13_reader
@@ -1059,6 +1062,7 @@ def test_w4a8_wave323_ungated_csf_tma_codes_parity() -> None:
         source_tile_m=128,
         num_topk=1,
         activation="clamped_relu2",
+        relu2_clamp_scale=16.0,
         icache_v2=True,
         tma_csf_codes=True,
     )
