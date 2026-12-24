@@ -948,3 +948,135 @@ def test_w4a8_wave323_csf_compact_patch_and_tma_codes_parity() -> None:
     assert torch.equal(out_tma, out_base), (
         "TMA CSF codes + compact_patch diverged on P2"
     )
+
+
+def test_w4a8_wave323_ungated_csf_tma_codes_parity() -> None:
+    """Verify ungated clamped_relu2 inline CSF with tma_csf_codes=True matches baseline."""
+    device = require_b12x()
+    expert_tiles = [(0, 128), (0, 105), (1, 80), (2, 48), (3, 12)]
+    E = 4
+    rows_capacity = len(expert_tiles) * 128
+    K, N = 512, 512
+    input_k128_tiles, inter_tiles = K // 128, N // 128
+    packed_w13_tiles, packed_out_tiles = N // 256, K // 256
+
+    gen = torch.Generator(device="cpu").manual_seed(32356)
+    packed_a = (
+        torch.randint(
+            0x30,
+            0x46,
+            (rows_capacity * input_k128_tiles * 32 * 4,),
+            generator=gen,
+            dtype=torch.uint8,
+        )
+        .view(torch.uint32)
+        .to(device)
+    )
+    scale_storage = torch.full(
+        (rows_capacity * input_k128_tiles * 4,), 0x7F, dtype=torch.uint8, device=device
+    )
+    w13_rp = torch.randint(
+        0,
+        1 << 30,
+        (E * packed_w13_tiles * input_k128_tiles * 4096,),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(device=device, dtype=torch.uint32)
+    down_rp = torch.randint(
+        0,
+        1 << 30,
+        (E * packed_out_tiles * inter_tiles * 4096,),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(device=device, dtype=torch.uint32)
+    w13_csf_storage, w13_reader = _make_inline_csf_tensor(
+        E, N, K // 32, group_rows=N, seed=821, device=device
+    )
+    down_csf_storage, down_reader = _make_inline_csf_tensor(
+        E, K, N // 32, group_rows=K, seed=822, device=device
+    )
+    assert w13_reader.can_tma_compact_1bit_codes is True
+    assert down_reader.can_tma_compact_1bit_codes is True
+
+    token_map = torch.arange(rows_capacity, dtype=torch.int32, device=device)
+    token_weights = torch.full(
+        (rows_capacity,), 0.25, dtype=torch.float32, device=device
+    )
+    task_expert = torch.repeat_interleave(
+        torch.tensor([e for e, _ in expert_tiles], dtype=torch.int32, device=device),
+        inter_tiles,
+    )
+    task_valid = torch.repeat_interleave(
+        torch.tensor([v for _, v in expert_tiles], dtype=torch.int32, device=device),
+        inter_tiles,
+    )
+    eb_list = [0]
+    for e in range(E):
+        eb_list.append(eb_list[-1] + sum(1 for ex, _ in expert_tiles if ex == e))
+    expert_base = torch.tensor(eb_list, dtype=torch.int32, device=device)
+    alpha = torch.full((E,), 0.5, dtype=torch.float32, device=device)
+    input_gs = torch.ones((E,), dtype=torch.float32, device=device)
+    down_alpha = torch.full((E,), 0.5, dtype=torch.float32, device=device)
+    global_scale = torch.ones((E,), dtype=torch.float32, device=device)
+
+    common = dict(
+        packed_a=packed_a,
+        scale_storage=scale_storage,
+        w13_rp=w13_rp,
+        w13_sfb=w13_csf_storage,
+        down_rp=down_rp,
+        down_sfb=down_csf_storage,
+        token_map=token_map,
+        token_weights=token_weights,
+        task_expert=task_expert,
+        task_valid=task_valid,
+        expert_base=expert_base,
+        alpha=alpha,
+        input_gs=input_gs,
+        down_alpha=down_alpha,
+        global_scale=global_scale,
+        num_tokens=rows_capacity,
+        K=K,
+        inter_tiles=inter_tiles,
+        input_k128_tiles=input_k128_tiles,
+        packed_w13_tiles=packed_w13_tiles,
+        packed_out_tiles=packed_out_tiles,
+        device=device,
+    )
+
+    p1_base = W4A8MaterializedPhase1Kernel(
+        source_tile_m=128, num_topk=1, activation="clamped_relu2"
+    )
+    p1_base.csf_inline = True
+    p1_base.csf_reader = w13_reader
+    p2_base = W4A8MaterializedPhase2Kernel(source_tile_m=128)
+    p2_base.csf_inline = True
+    p2_base.csf_reader = down_reader
+    inter_base, out_base = _run_standalone_p1_p2(p1_base, p2_base, **common)
+    assert out_base.ne(0).any()
+
+    p1_tma = W4A8MaterializedPhase1Kernel(
+        source_tile_m=128,
+        num_topk=1,
+        activation="clamped_relu2",
+        icache_v2=True,
+        tma_csf_codes=True,
+    )
+    p1_tma.csf_inline = True
+    p1_tma.csf_reader = w13_reader
+    assert p1_tma._use_tma_csf_codes is True
+
+    p2_tma = W4A8MaterializedPhase2Kernel(
+        source_tile_m=128, p2_compact_patch=True, tma_csf_codes=True
+    )
+    p2_tma.csf_inline = True
+    p2_tma.csf_reader = down_reader
+    assert p2_tma._use_tma_csf_codes is True
+
+    inter_tma, out_tma = _run_standalone_p1_p2(p1_tma, p2_tma, **common)
+    assert torch.equal(inter_tma, inter_base), (
+        "ungated clamped_relu2 TMA CSF codes diverged on P1"
+    )
+    assert torch.equal(out_tma, out_base), (
+        "ungated clamped_relu2 TMA CSF codes diverged on P2"
+    )
