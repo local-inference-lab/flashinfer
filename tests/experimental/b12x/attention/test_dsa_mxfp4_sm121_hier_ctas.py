@@ -32,6 +32,7 @@ def _hier_query(
     rows: int,
     width: int,
     single_row_page_table: bool = True,
+    broadcast_page_table: bool = False,
     explicit_request_pt: bool = False,
     effort: AutotuneEffort = AutotuneEffort.DEFAULT,
 ):
@@ -50,10 +51,25 @@ def _hier_query(
     )
     base_q = dsa_indexer.plan(caps).query
     operands = dict(base_q.operands)
-    pt_rows = 1 if single_row_page_table else rows
-    operands["page_table"] = FrozenMapping(
-        {"shape": (pt_rows, num_pages), "dtype": "int32", "alignment": 16}
-    )
+    if broadcast_page_table:
+        operands["page_table"] = FrozenMapping(
+            {
+                "shape": (rows, num_pages),
+                "strides": (0, 1),
+                "dtype": "int32",
+                "alignment": 16,
+            }
+        )
+    else:
+        pt_rows = 1 if single_row_page_table else rows
+        operands["page_table"] = FrozenMapping(
+            {
+                "shape": (pt_rows, num_pages),
+                "strides": (num_pages, 1),
+                "dtype": "int32",
+                "alignment": 16,
+            }
+        )
     if explicit_request_pt:
         operands["request_ids"] = FrozenMapping(
             {"shape": (rows,), "dtype": "int32", "alignment": 16}
@@ -299,9 +315,63 @@ def test_sm121_streaming_hier_default_cuda_parity(
             torch.cuda.synchronize(device)
 
     assert torch.equal(clen_def, clen_ref)
+    assert torch.equal(
+        torch.sort(val_def, dim=-1).values,
+        torch.sort(val_ref, dim=-1).values,
+    )
     for row in range(rows):
         n = int(clen_def[row].item())
         assert n > 0
         s_def = set(cand_def[row, :n].tolist())
         s_ref = set(cand_ref[row, :n].tolist())
-        assert len(s_def & s_ref) / n >= 0.99
+        if width == 16384:
+            assert s_def == s_ref
+        else:
+            assert len(s_def & s_ref) / n >= 0.99
+
+
+@pytest.mark.parametrize(
+    ("rows", "width", "expected_cap"),
+    [
+        (2, 8192, 8),
+        (2, 16384, 8),
+        (2, 32768, 8),
+        (2, 131072, 16),
+        (4, 32768, 8),
+        (4, 131072, 16),
+    ],
+)
+def test_sm121_broadcast_stride0_page_table_matches_single_row_cap(
+    rows: int, width: int, expected_cap: int
+) -> None:
+    dev = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+    q_single = _hier_query(rows=rows, width=width, single_row_page_table=True)
+    q_bcast = _hier_query(
+        rows=rows, width=width, single_row_page_table=False, broadcast_page_table=True
+    )
+    cfg_single = default_fused_config(q_single, dev)
+    cfg_bcast = default_fused_config(q_bcast, dev)
+    assert cfg_bcast == cfg_single
+    assert cfg_bcast.ctas_per_row == min(default_ctas(rows, width, 48), expected_cap)
+    assert cfg_bcast.ctas_per_row in configuration_values(q_bcast, dev)
+    choices = {c.mxfp4.ctas_per_row for _, c in DSA_TUNING.choices(q_bcast, dev)}
+    assert cfg_bcast.ctas_per_row in choices
+
+
+def test_sm121_over_64_sms_remains_uncapped() -> None:
+    dev_96 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10-96",
+        compute_capability=(12, 1),
+        sm_count=96,
+    )
+    for rows in (1, 2):
+        for width in (8192, 16384, 65536, 131072):
+            q = _hier_query(rows=rows, width=width, single_row_page_table=True)
+            cfg = default_fused_config(q, dev_96)
+            assert cfg.ctas_per_row == default_ctas(rows, width, 96)

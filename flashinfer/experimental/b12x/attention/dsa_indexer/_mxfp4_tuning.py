@@ -256,7 +256,7 @@ def configuration_values(query, device, *, sms: int | None = None):
         base_ctas=default_ctas(rows, tuning_width, sms),
     )
     if hier_ctas is not None:
-        values.add(min(tiles, hier_ctas))
+        values.add(hier_ctas)
     return tuple(sorted(values))
 
 
@@ -285,7 +285,12 @@ def _is_single_row_page_table(query) -> bool:
     if page_table is None:
         return False
     shape = page_table.get("shape")
-    return bool(shape) and int(shape[0]) == 1
+    if not shape:
+        return False
+    strides = page_table.get("strides")
+    return int(shape[0]) == 1 or (
+        strides is not None and len(strides) > 0 and int(strides[0]) == 0
+    )
 
 
 def _sm121_streaming_hierarchical_ctas(
@@ -300,6 +305,7 @@ def _sm121_streaming_hierarchical_ctas(
     """
     if (
         not is_sm121_device(device)
+        or not (0 < sms <= 64)
         or not getattr(query, "candidate_topk_blocks", 0)
         or width < 8192
     ):
