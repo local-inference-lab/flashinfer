@@ -392,7 +392,7 @@ def test_dcp_kv_reconstruct_preparation_lifecycle_and_validation(monkeypatch):
     assert q_top == q_method
     assert q_top.surface == "DcpKvReconstruct.reconstruct"
     assert q_top.call["bounds_i64"] is False
-    assert q_top.call["planar_index"] is False
+    assert q_top.call["planar_index"] == 0
     req = ch.collective(key="recon")
     assert req == CollectiveRequirement(key="recon", ranks=(0, 1, 2, 3))
 

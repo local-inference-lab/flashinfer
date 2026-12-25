@@ -45,6 +45,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_cg_v4_u32,
     ld_global_nc_u32,
     ld_global_nc_v4_u32_pure,
+    st_global_u32,
     st_global_v4_u32,
 )
 from b12x._lib.program_cache import program_cache
@@ -100,6 +101,40 @@ def _planar_index_dst_vec16(
     return out_page * local_page_vec16 + out_grp * grp_stride + plane_in_grp
 
 
+@cute.jit
+def _store_fp8_planar_vec16(
+    dst_base: Int64,
+    sp_out_base: Int64,
+    in_page_vec16: Int64,
+    owner: Int64,
+    world_size: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+) -> None:
+    """Uninterleave one 16 B vector of a 64-record FP8 planar index page (8192 B keys + 256 B scales)."""
+    if in_page_vec16 < Int64(512):
+        rec = in_page_vec16 >> Int64(3)
+        in_rec = in_page_vec16 & Int64(7)
+        g_rec = rec * world_size + owner
+        out_page = sp_out_base + (g_rec >> Int64(6))
+        out_slot = g_rec & Int64(63)
+        dst_vec16 = out_page * Int64(528) + (out_slot << Int64(3)) + in_rec
+        st_global_v4_u32(dst_base + (dst_vec16 << Int64(4)), v0, v1, v2, v3)
+    else:
+        base_rec = (in_page_vec16 - Int64(512)) << Int64(2)
+        vals = (v0, v1, v2, v3)
+        for k in cutlass.range_constexpr(4):
+            g_rec = (base_rec + Int64(k)) * world_size + owner
+            out_page = sp_out_base + (g_rec >> Int64(6))
+            out_slot = g_rec & Int64(63)
+            scale_addr = (
+                dst_base + out_page * Int64(8448) + Int64(8192) + (out_slot << Int64(2))
+            )
+            st_global_u32(scale_addr, vals[k])
+
+
 class _DCPKVReconstructLaunch:
     """CuTe DSL dynamic-``(start_sp, end_sp)`` SM-P2P DCP page reconstructor."""
 
@@ -109,7 +144,7 @@ class _DCPKVReconstructLaunch:
         rank: int,
         threads: int = 256,
         bounds_i64: bool = False,
-        planar_index: bool = False,
+        planar_index: bool | int = False,
     ) -> None:
         if world_size < 2 or world_size > _MAX_PEERS:
             raise ValueError(
@@ -125,7 +160,8 @@ class _DCPKVReconstructLaunch:
         self._rank = int(rank)
         self._threads = int(threads)
         self._bounds_i64 = bool(bounds_i64)
-        self._planar_index = bool(planar_index)
+        self._planar_mode = int(planar_index)
+        self._planar_index = self._planar_mode == 1
 
     @cute.jit
     def __call__(
@@ -441,7 +477,19 @@ class _DCPKVReconstructLaunch:
                         st_global_v4_u32(remote_base + stage_byte_off, v0, v1, v2, v3)
                         step_rt += Int32(1)
 
-                if cutlass.const_expr(self._planar_index):
+                if cutlass.const_expr(self._planar_mode == 2):
+                    _store_fp8_planar_vec16(
+                        dst_base,
+                        sp * Int64(self._world_size),
+                        in_page_vec16,
+                        Int64(self._rank),
+                        Int64(self._world_size),
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                    )
+                elif cutlass.const_expr(self._planar_index):
                     cycle, plane_in_grp, grp_stride = _planar_index_in_page_coords(
                         in_page_vec16,
                         data_page_vec16,
@@ -457,6 +505,13 @@ class _DCPKVReconstructLaunch:
                         grp_stride,
                         plane_in_grp,
                     )
+                    st_global_v4_u32(
+                        dst_base + (own_dst_vec16 << Int64(4)),
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                    )
                 else:
                     cycle = in_page_vec16 // group_vec16
                     in_group_vec16 = in_page_vec16 - cycle * group_vec16
@@ -464,13 +519,13 @@ class _DCPKVReconstructLaunch:
                         ((sp * cycles_per_superpage + cycle) * Int64(self._world_size))
                         + Int64(self._rank)
                     ) * group_vec16 + in_group_vec16
-                st_global_v4_u32(
-                    dst_base + (own_dst_vec16 << Int64(4)),
-                    v0,
-                    v1,
-                    v2,
-                    v3,
-                )
+                    st_global_v4_u32(
+                        dst_base + (own_dst_vec16 << Int64(4)),
+                        v0,
+                        v1,
+                        v2,
+                        v3,
+                    )
                 vec_idx += vec_stride
 
             # Mid barrier: flush all posted PCIe writes to system scope and
@@ -493,7 +548,37 @@ class _DCPKVReconstructLaunch:
                 sp = sp_base + sp_off
                 stage_byte_off = vec_idx << Int64(4)
 
-                if cutlass.const_expr(self._planar_index):
+                if cutlass.const_expr(self._planar_mode == 2):
+                    sp_out_base = sp * Int64(self._world_size)
+                    step_rt = Int32(1)
+                    while step_rt < Int32(self._world_size):
+                        peer_rt = (Int32(self._rank) + step_rt) % Int32(
+                            self._world_size
+                        )
+                        local_slot = (
+                            peer_rt
+                            if peer_rt < Int32(self._rank)
+                            else (peer_rt - Int32(1))
+                        )
+                        peer_stage_base = (
+                            my_stage_base + Int64(local_slot) * shard_capacity
+                        )
+                        v0, v1, v2, v3 = ld_global_cg_v4_u32(
+                            peer_stage_base + stage_byte_off
+                        )
+                        _store_fp8_planar_vec16(
+                            dst_base,
+                            sp_out_base,
+                            in_page_vec16,
+                            Int64(peer_rt),
+                            Int64(self._world_size),
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                        )
+                        step_rt += Int32(1)
+                elif cutlass.const_expr(self._planar_index):
                     cycle, plane_in_grp, grp_stride = _planar_index_in_page_coords(
                         in_page_vec16,
                         data_page_vec16,
@@ -627,24 +712,25 @@ def _get_compiled_dcp_kv_reconstruct(
     rank: int,
     threads: int = 256,
     bounds_i64: bool = False,
-    planar_index: bool = False,
+    planar_index: bool | int = False,
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one dynamic-``end_sp`` DCP KV reconstruct launcher."""
     del device_index  # keep device-local program handles distinct in @program_cache
+    planar_mode = int(planar_index)
     launch = _DCPKVReconstructLaunch(
         world_size=world_size,
         rank=rank,
         threads=threads,
         bounds_i64=bounds_i64,
-        planar_index=planar_index,
+        planar_index=planar_mode,
     )
     key = (
         int(world_size),
         int(rank),
         int(threads),
         bool(bounds_i64),
-        bool(planar_index),
+        planar_mode,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile",
@@ -659,8 +745,13 @@ def _get_compiled_dcp_kv_reconstruct(
         bounds_dtype, 16, cute.AddressSpace.gmem, assumed_align=bounds_align
     )
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
-    sample_page_bytes = 8704 if planar_index else 18432
-    sample_group_bytes = 1088 if planar_index else 2304
+    sample_page_bytes = (
+        8448 if planar_mode == 2 else (8704 if planar_mode == 1 else 18432)
+    )
+    sample_group_bytes = (
+        132 if planar_mode == 2 else (1088 if planar_mode == 1 else 2304)
+    )
+    sample_cycles = 64 if planar_mode == 2 else 8
     raw = b12x_compile(
         launch,
         u8_ptr,
@@ -674,14 +765,14 @@ def _get_compiled_dcp_kv_reconstruct(
         1,
         sample_page_bytes,
         sample_group_bytes,
-        8,
+        sample_cycles,
         1,
         8 << 20,
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_kv_reconstruct",
-            2,
+            3 if planar_mode == 2 else 2,
             key,
             labels=("world_size", "rank", "threads", "bounds_i64", "planar_index"),
         ),

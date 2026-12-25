@@ -1183,11 +1183,11 @@ def test_dcp_kv_reconstruct_capture_guards_and_close_lifecycle(monkeypatch):
         ]
     assert ch._capture_stream is None
 
-    # 5. Unprepared planar_index=True fails closed during capture even when AoS was prepared.
+    # 5. Unprepared planar_index=1 fails closed during capture even when AoS was prepared.
     p_cache = _FakeCudaBuf((2, 64 * 68), torch.uint8, 0x10000)
     p_dst = _FakeCudaBuf((8, 64 * 68), torch.uint8, 0x30000)
     with ch.capture():
-        with pytest.raises(RuntimeError, match="planar_index=True"):
+        with pytest.raises(RuntimeError, match="planar_index=1"):
             ch.reconstruct(
                 p_cache,
                 pt,
@@ -1208,16 +1208,16 @@ def test_dcp_kv_reconstruct_capture_guards_and_close_lifecycle(monkeypatch):
 
 
 def test_planar_index_cache_key_separation(monkeypatch):
-    """Verify _get_compiled_dcp_kv_reconstruct separates planar_index=False vs True in cache and compile_spec."""
+    """Verify _get_compiled_dcp_kv_reconstruct separates planar_index=0/1/2 in cache and compile_spec."""
     from b12x.comm.pcie import _dcp_kv_reconstruct_cute as cute_mod
 
-    recorded_specs: list[tuple[bool, object]] = []
+    recorded_specs: list[tuple[int, object]] = []
 
     def fake_b12x_compile(launch, *args, compile_spec=None, **kwargs):
-        recorded_specs.append((launch._planar_index, compile_spec))
+        recorded_specs.append((launch._planar_mode, compile_spec))
 
         def raw(*_a, **_kw):
-            return launch._planar_index
+            return launch._planar_mode
 
         return raw
 
@@ -1232,32 +1232,44 @@ def test_planar_index_cache_key_separation(monkeypatch):
         fn_planar = _get_compiled_dcp_kv_reconstruct(
             world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=True
         )
+        fn_fp8_128 = _get_compiled_dcp_kv_reconstruct(
+            world_size=9, rank=1, threads=256, bounds_i64=False, planar_index=2
+        )
         # Repeated lookups hit @program_cache without recompiling.
         assert (
             _get_compiled_dcp_kv_reconstruct(
-                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=False
+                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=0
             )
             is fn_aos
         )
         assert (
             _get_compiled_dcp_kv_reconstruct(
-                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=True
+                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=1
             )
             is fn_planar
+        )
+        assert (
+            _get_compiled_dcp_kv_reconstruct(
+                world_size=9, rank=1, threads=256, bounds_i64=False, planar_index=2
+            )
+            is fn_fp8_128
         )
     finally:
         _get_compiled_dcp_kv_reconstruct.cache_clear()
 
     assert fn_aos is not fn_planar
-    assert len(recorded_specs) == 2
-    assert recorded_specs[0][0] is False
-    assert recorded_specs[1][0] is True
+    assert fn_planar is not fn_fp8_128
+    assert len(recorded_specs) == 3
+    assert recorded_specs[0][0] == 0
+    assert recorded_specs[1][0] == 1
+    assert recorded_specs[2][0] == 2
     spec_aos = recorded_specs[0][1]
     spec_planar = recorded_specs[1][1]
-    assert spec_aos.hash_key != spec_planar.hash_key
-    assert spec_aos.json_key != spec_planar.json_key
-    assert '"planar_index",false' in spec_aos.json_key
-    assert '"planar_index",true' in spec_planar.json_key
+    spec_fp8_128 = recorded_specs[2][1]
+    assert len({spec_aos.hash_key, spec_planar.hash_key, spec_fp8_128.hash_key}) == 3
+    assert '"planar_index",0' in spec_aos.json_key
+    assert '"planar_index",1' in spec_planar.json_key
+    assert '"planar_index",2' in spec_fp8_128.json_key
 
 
 @pytest.mark.parametrize("world_size", (2, 3, 4))
@@ -1994,3 +2006,59 @@ def test_reconstruct_world_size_gt4_uses_runtime_loop_and_alignment_validation()
                 group_bytes=8 * 68,
                 planar_index=planar,
             )
+
+
+def test_planar_index_2_fp8_128_tp9_reference_and_validation():
+    """Verify planar_index=2 (64-record 8448-byte FP8 index pages) at world_size=9."""
+    assert 9 in SUPPORTED_WORLD_SIZES
+    world_size = 9
+    local_page_bytes = 64 * 132
+    group_bytes = 132
+
+    caches = [
+        torch.zeros((2, local_page_bytes), dtype=torch.uint8) for _ in range(world_size)
+    ]
+    for r in range(world_size):
+        page_data = torch.arange(64 * 128, dtype=torch.int64).reshape(64, 128)
+        caches[r][0, : 64 * 128] = (
+            ((page_data + r * 7) % 251).to(torch.uint8).reshape(-1)
+        )
+        scale_data = torch.arange(64 * 4, dtype=torch.int64).reshape(64, 4)
+        caches[r][0, 64 * 128 :] = (
+            ((scale_data + r * 13) % 241).to(torch.uint8).reshape(-1)
+        )
+    page_tables = [torch.tensor([[0]], dtype=torch.int32) for _ in range(world_size)]
+
+    with pytest.raises(ValueError, match="planar_index=2"):
+        dcp_kv_reconstruct_reference(
+            caches,
+            page_tables,
+            start_sp=0,
+            end_sp=1,
+            max_superpages=1,
+            local_page_bytes=64 * 68,
+            group_bytes=8 * 68,
+            planar_index=2,
+        )
+
+    out = dcp_kv_reconstruct_reference(
+        caches,
+        page_tables,
+        start_sp=0,
+        end_sp=1,
+        max_superpages=1,
+        local_page_bytes=local_page_bytes,
+        group_bytes=group_bytes,
+        planar_index=2,
+    )
+    assert out.shape == (world_size, local_page_bytes)
+    for rec in range(64):
+        for r in range(world_size):
+            g_rec = rec * world_size + r
+            out_p, out_r = divmod(g_rec, 64)
+            expected_data = caches[r][0, rec * 128 : (rec + 1) * 128]
+            actual_data = out[out_p, out_r * 128 : (out_r + 1) * 128]
+            assert torch.equal(actual_data, expected_data)
+            expected_scale = caches[r][0, 64 * 128 + rec * 4 : 64 * 128 + (rec + 1) * 4]
+            actual_scale = out[out_p, 64 * 128 + out_r * 4 : 64 * 128 + (out_r + 1) * 4]
+            assert torch.equal(actual_scale, expected_scale)

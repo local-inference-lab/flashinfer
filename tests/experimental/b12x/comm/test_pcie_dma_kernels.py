@@ -8,7 +8,7 @@ from b12x.comm.pcie import _dma_kernels as dma_kernels
 from b12x.comm.pcie import pcie_dma
 
 
-@pytest.mark.parametrize("world_size", [1, 5, 7, 9, 11, 12, 14])
+@pytest.mark.parametrize("world_size", [1, 5, 7, 11, 12, 14])
 def test_dma_rejects_unreviewed_world_sizes_before_backend_setup(
     monkeypatch: pytest.MonkeyPatch,
     world_size: int,
@@ -30,8 +30,10 @@ def test_dma_rejects_unreviewed_world_sizes_before_backend_setup(
 
 
 def test_dma_reviewed_world_sizes_match_tp10_accumulator_limit() -> None:
-    assert pcie_dma.SUPPORTED_WORLD_SIZES == (2, 3, 4, 6, 8, 10, 16)
-    ring_fp8_worlds = tuple(w for w in pcie_dma.SUPPORTED_WORLD_SIZES if w != 16)
+    assert pcie_dma.SUPPORTED_WORLD_SIZES == (2, 3, 4, 6, 8, 9, 10, 16)
+    ring_fp8_worlds = tuple(
+        w for w in pcie_dma.SUPPORTED_WORLD_SIZES if w not in (9, 16)
+    )
     assert max(ring_fp8_worlds) - 1 == 9
 
 
@@ -773,3 +775,34 @@ def test_dma_add3_cs_and_wait_add_gpu_parity(dtype_name: str, torch_dtype) -> No
     assert int(counter.item()) == 1
     ref2 = (a.float() + b.float()).to(tdtype)
     assert torch.equal(out_wait, ref2)
+
+
+def test_fp32_ring_kernels_compile_keys(monkeypatch) -> None:
+    compiled: list[tuple[str, tuple[object, ...], type]] = []
+
+    def fake_compile(kernel_id, key, launch, *args):
+        compiled.append((kernel_id, key, type(launch)))
+        return object()
+
+    monkeypatch.setattr(dma_kernels, "_compile", fake_compile)
+    for fn in (
+        dma_kernels._compiled_sum2_bf16_to_fp32,
+        dma_kernels._compiled_add_fp32_bf16,
+    ):
+        fn.cache_clear()
+    try:
+        dma_kernels._compiled_sum2_bf16_to_fp32()
+        dma_kernels._compiled_add_fp32_bf16(False)
+        dma_kernels._compiled_add_fp32_bf16(True)
+    finally:
+        for fn in (
+            dma_kernels._compiled_sum2_bf16_to_fp32,
+            dma_kernels._compiled_add_fp32_bf16,
+        ):
+            fn.cache_clear()
+
+    assert [(k, key) for k, key, _ in compiled] == [
+        ("comm.pcie_dma.sum2_bf16_to_fp32", ()),
+        ("comm.pcie_dma.add_fp32_bf16", (False,)),
+        ("comm.pcie_dma.add_fp32_bf16", (True,)),
+    ]

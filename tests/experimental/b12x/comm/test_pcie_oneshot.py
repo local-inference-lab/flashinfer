@@ -3906,3 +3906,58 @@ def test_tagged_launchers_fail_closed_without_tagged_storage(
                 )
     finally:
         kernels.get_oneshot_launcher.cache_clear()
+
+
+def test_fused_oneshot_round_before_weight_and_pdl_keys() -> None:
+    from b12x.comm.pcie._oneshot_cute import _fused_oneshot_process_key
+    from b12x.comm.pcie._oneshot_preparation import _fused_semantics
+
+    k_default = _fused_oneshot_process_key(
+        dtype_name="bfloat16",
+        world_size=9,
+        rank=0,
+        mode="remote_push_full",
+        single_cta=False,
+        register_normalize=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        threads=256,
+        device_index=0,
+        round_before_weight=False,
+        use_pdl=False,
+    )
+    k_round = _fused_oneshot_process_key(
+        dtype_name="bfloat16",
+        world_size=9,
+        rank=0,
+        mode="remote_push_full",
+        single_cta=False,
+        register_normalize=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        threads=256,
+        device_index=0,
+        round_before_weight=True,
+        use_pdl=False,
+    )
+    k_pdl = _fused_oneshot_process_key(
+        dtype_name="bfloat16",
+        world_size=9,
+        rank=0,
+        mode="remote_push_full",
+        single_cta=False,
+        register_normalize=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        threads=256,
+        device_index=0,
+        round_before_weight=True,
+        use_pdl=True,
+    )
+    assert len({k_default, k_round, k_pdl}) == 3
+    sem = _fused_semantics(torch.bfloat16, round_before_weight=True, use_pdl=True)
+    assert sem["round_before_weight"] is True
+    assert sem["use_pdl"] is True
+    sem_default = _fused_semantics(torch.bfloat16)
+    assert "round_before_weight" not in sem_default
+    assert "use_pdl" not in sem_default

@@ -122,18 +122,20 @@ def recommended_max_bytes(
     )
     if world_size == 2 and tp2_tagged:
         return max(default, TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_BYTES)
-    if world_size in (9, 10):
+    if world_size == 10:
         return min(default, PARTIAL_ISLAND_MAX_BYTES)
     return default
 
 
-MAX_DIRECT_WORLD_SIZE = 8
+MAX_DIRECT_WORLD_SIZE = 9
 DIRECT_WORLD_SIZES = tuple(
     world_size
     for world_size in ONESHOT_WORLD_SIZES
     if world_size <= MAX_DIRECT_WORLD_SIZE
 )
-SUPPORTED_WORLD_SIZES = (*DIRECT_WORLD_SIZES, *HIERARCHICAL_WORLD_SIZES)
+SUPPORTED_WORLD_SIZES = tuple(
+    dict.fromkeys((*DIRECT_WORLD_SIZES, *HIERARCHICAL_WORLD_SIZES))
+)
 
 
 def _algorithm_for_world_size(world_size: int) -> str:
@@ -905,6 +907,8 @@ class PCIeAllReduce:
         out: Optional[torch.Tensor] = None,
         residual_out: Optional[torch.Tensor] = None,
         zero_centered: bool = False,
+        round_before_weight: bool = False,
+        use_pdl: bool = False,
         reduction_dtype: torch.dtype | None = None,
         input_addend: torch.Tensor | None = None,
         group_weights: torch.Tensor | None = None,
@@ -925,6 +929,8 @@ class PCIeAllReduce:
             out=out,
             residual_out=residual_out,
             zero_centered=zero_centered,
+            round_before_weight=round_before_weight,
+            use_pdl=use_pdl,
             reduction_dtype=reduction_dtype,
             input_addend=input_addend,
             group_weights=group_weights,
