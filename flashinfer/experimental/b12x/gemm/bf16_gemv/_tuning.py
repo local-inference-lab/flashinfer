@@ -861,11 +861,17 @@ def _parameters(query, device):
     cap = _device_compute_capability(device)
     sm121 = cap == (12, 1)
     sm120_plus = cap is not None and cap[0] >= 12
+    sm120_small_m_prefill = (
+        cap == (12, 0)
+        and 17 <= query.max_rows <= 64
+        and query.out_features >= 1024
+        and query.in_features >= 256
+    )
     prefill_large = (
         query.max_rows >= (9 if sm121 else 17)
         and query.out_features >= (1024 if sm121 else 8192)
         and query.in_features >= 1024
-    )
+    ) or sm120_small_m_prefill
     if prefill_large and query.in_features % 128 == 0:
         if sm121 and query.max_rows <= 16:
             candidate_prefill_tiles = (None, _PREFILL_TK128_TILES[0])
@@ -1109,7 +1115,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "tc"}),
         ),
     ),
-    candidate_contract_version=40,
+    candidate_contract_version=41,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
