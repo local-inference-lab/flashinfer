@@ -264,3 +264,64 @@ def test_l2_evict_first_ptx_assembles_cleanly_for_sm12x(
         text=True,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_csf_prepare_read_preserves_pad_on_column_padded_slices() -> None:
+    """Verify _csf_prepare._read encodes PAD via delta or exception on padded columns."""
+    import sys
+
+    code = """
+import torch
+import triton
+import triton.language as tl
+from b12x._lib.quant._csf_prepare import _read
+
+@triton.jit
+def _probe(P0, P1, P2, P3, P4, Starts, out_base, out_code, out_val, out_found):
+    col = tl.arange(0, 16)
+    valid = col < 16
+    b, c, v, f = _read(
+        P0, P1, P2, P3, P4, Starts,
+        0, tl.zeros((16,), dtype=tl.int32), col, valid,
+        SR=128, SC=16, BITS=4, LEGACY=True,
+        R0=0, R1=128, C0=0, C1=14, LR=128, JOIN=1, ROT=0, PAD=127, EXCEPTIONS=False,
+    )
+    tl.store(out_base + col, b)
+    tl.store(out_code + col, c)
+    tl.store(out_val + col, v)
+    tl.store(out_found + col, f.to(tl.int32))
+
+stride = 16 * (1 + (16 * 4 + 7) // 8)
+dummy = torch.zeros(64, dtype=torch.int32)
+
+# Case 1: PAD - base = 27 >= 16 -> padded columns [14, 15] must emit exception with value=PAD.
+p0_exc = torch.zeros(128 // 16 * stride, dtype=torch.uint8)
+p0_exc[0] = 100
+ob, oc, ov, of = [torch.zeros(16, dtype=torch.int32) for _ in range(4)]
+_probe[(1,)](p0_exc, p0_exc, p0_exc, p0_exc, dummy, dummy, ob, oc, ov, of)
+assert ob[14].item() == 100 and ob[15].item() == 100
+assert oc[14].item() == 0 and oc[15].item() == 0
+assert ov[14].item() == 127 and ov[15].item() == 127
+assert of[13].item() == 0 and of[14].item() == 1 and of[15].item() == 1
+
+# Case 2: PAD - base = 7 in [0, 16) -> padded columns [14, 15] encode delta=7 without exception.
+p0_in = torch.zeros(128 // 16 * stride, dtype=torch.uint8)
+p0_in[0] = 120
+ob, oc, ov, of = [torch.zeros(16, dtype=torch.int32) for _ in range(4)]
+_probe[(1,)](p0_in, p0_in, p0_in, p0_in, dummy, dummy, ob, oc, ov, of)
+assert ob[14].item() == 120 and ob[15].item() == 120
+assert oc[14].item() == 7 and oc[15].item() == 7
+assert ov[14].item() == 127 and ov[15].item() == 127
+assert of[14].item() == 0 and of[15].item() == 0
+"""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["TRITON_INTERPRET"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

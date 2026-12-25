@@ -242,48 +242,56 @@ def _read(
     segment, sr, sc, inside = _location(
         expert, row, column, SR, SC, R0, R1, C0, C1, LR, JOIN, ROT
     )
-    valid &= inside
+    row_inside = ((row + ROT) % (LR * JOIN)) % LR < (R1 - R0)
+    row_valid = valid & row_inside
+    cell_valid = valid & inside
     if LEGACY:
         stride: tl.constexpr = 16 * (1 + triton.cdiv(SC * BITS, 8))
         slab = segment * (SR // 16 * stride) + sr // 16 * stride
-        base = tl.load(P0 + slab + sr % 16, valid, PAD).to(tl.int32)
+        base = tl.load(P0 + slab + sr % 16, row_valid, PAD).to(tl.int32)
         field = sr % 16 * triton.cdiv(SC * BITS, 8) * 8 + sc * BITS
-        packed = tl.load(P0 + slab + 16 + field // 8, valid, 0).to(tl.int32)
+        packed = tl.load(P0 + slab + 16 + field // 8, cell_valid, 0).to(tl.int32)
     else:
-        base = tl.load(P0 + segment * SR + sr, valid, PAD).to(tl.int32)
+        base = tl.load(P0 + segment * SR + sr, row_valid, PAD).to(tl.int32)
         nr = tl.minimum(128, SR - sr // 128 * 128)
         width = tl.minimum(2, SC - sc // 2 * 2)
         field = sr // 128 * 128 * SC + sc // 4 * 4 * nr
         field += sc % 4 // 2 * 2 * nr + sr % 128 * width + sc % 2
         field *= BITS
         packed = tl.load(
-            P1 + segment * (SR * SC * BITS // 8) + field // 8, valid, 0
+            P1 + segment * (SR * SC * BITS // 8) + field // 8, cell_valid, 0
         ).to(tl.int32)
-    code = (packed >> (field % 8)) & ((1 << BITS) - 1)
-    value = base + code
-    found = tl.full(value.shape, False, tl.int1)
+    src_code = (packed >> (field % 8)) & ((1 << BITS) - 1)
+    pad_delta = PAD - base
+    pad_in_range = (pad_delta >= 0) & (pad_delta < (1 << BITS))
+    code = tl.where(
+        cell_valid, src_code, tl.where(row_valid & pad_in_range, pad_delta, 0)
+    )
+    value = tl.where(cell_valid, base + src_code, PAD)
+    found = tl.where(row_valid & ~cell_valid, ~pad_in_range, False)
     if EXCEPTIONS:
         if LEGACY:
-            lo = tl.load(Starts + segment, valid, 0)
-            end = tl.load(Starts + segment + 1, valid, 0)
+            lo = tl.load(Starts + segment, cell_valid, 0)
+            end = tl.load(Starts + segment + 1, cell_valid, 0)
             target = sr * SC + sc
             mask: tl.constexpr = 0xFFFFFF
             shift: tl.constexpr = 24
         else:
-            lo, end = _bounds(P2, P3, Starts, segment, sr, sc, valid, SR, SC)
+            lo, end = _bounds(P2, P3, Starts, segment, sr, sc, cell_valid, SR, SC)
             target = sr % 32 * 2 + sc % 2
             mask: tl.constexpr = 255
             shift: tl.constexpr = 8
         hi = end
         while tl.sum((lo < hi).to(tl.int32), 0) > 0:
             mid = (lo + hi) // 2
-            word = tl.load(P4 + mid, valid & (lo < hi), 0).to(tl.uint32)
+            word = tl.load(P4 + mid, cell_valid & (lo < hi), 0).to(tl.uint32)
             right = (word & mask) < target
             lo = tl.where((lo < hi) & right, mid + 1, lo)
             hi = tl.where((lo < hi) & ~right, mid, hi)
-        word = tl.load(P4 + lo, valid & (lo < end), 0).to(tl.uint32)
-        found = valid & (lo < end) & ((word & mask) == target)
-        value = tl.where(found, word >> shift, value)
+        word = tl.load(P4 + lo, cell_valid & (lo < end), 0).to(tl.uint32)
+        src_found = cell_valid & (lo < end) & ((word & mask) == target)
+        found = tl.where(cell_valid, src_found, found)
+        value = tl.where(src_found, word >> shift, value)
     return base, code, value, found
 
 
@@ -474,7 +482,7 @@ def _pack_records(
     pages: tl.constexpr = triton.cdiv(groups, 32)
     rr, cc = group // cg * 128, group % cg * 4
     nr, nc = tl.minimum(128, R - rr), tl.minimum(4, C - cc)
-    if LUT or LEGACY:
+    if LUT or LEGACY or (C > C1 - C0):
         i = tl.arange(0, 512)
         row, col = i // 4, i % 4
         valid = (row < nr) & (col < nc)
