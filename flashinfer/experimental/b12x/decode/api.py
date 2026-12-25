@@ -12,6 +12,47 @@ from ._mhc_norm import (
     mhc_fn_sinkhorn_reference,
     mhc_post_contract_norm_reference,
 )
+from ._mistral5_finish import (
+    Mistral5FinishCombineKernel,
+    Mistral5FinishScratchLayout,
+    _compile_mistral5_finish_cubin,
+    compile_mistral5_finish_combine_decode,
+    compute_mistral5_finish_scratch_layout,
+    init_mistral5_finish_scratch,
+)
+from ._mistral5_gdp import (
+    M5_GDP_EPILOGUE_OUTPUT_ONLY,
+    M5_GDP_EPILOGUE_WIDE_RES_3STREAM,
+    Mistral5GdpWoArScratchLayout,
+    Mistral5GdpWoArWideResKernel,
+    _compile_mistral5_gdp_wo_ar_cubin,
+    compile_mistral5_gdp_wo_ar_decode,
+    compute_mistral5_gdp_wo_ar_scratch_layout,
+    init_mistral5_gdp_wo_ar_scratch,
+)
+from ._mistral5_routed import (
+    Mistral5RoutedLocalKernel,
+    Mistral5RoutedScratchLayout,
+    _compile_mistral5_routed_cubin,
+    compile_mistral5_routed_local_decode,
+    compute_mistral5_routed_scratch_layout,
+    init_mistral5_routed_scratch,
+)
+from ._mistral5_moe import (
+    M5_ACTIVE_ALL,
+    M5_ACTIVE_POSITIONS_I64,
+    M5_ACTIVE_VALID_TOKENS_I32,
+    M5_ACTIVE_VALID_TOKENS_I64,
+    M5_EPILOGUE_COMBINED_ONLY,
+    M5_EPILOGUE_MTP_1STREAM,
+    M5_EPILOGUE_WIDE_RES_3STREAM,
+    Mistral5LatentMoEDecodeKernel,
+    Mistral5MoEScratchLayout,
+    _compile_mistral5_moe_cubin,
+    compile_mistral5_moe_decode,
+    compute_mistral5_moe_scratch_layout,
+    init_mistral5_moe_decode_scratch,
+)
 from ._ops import (
     _cached_tile_ar_geometry,
     configure_l2_persistence,
@@ -22,13 +63,17 @@ from ._ops import (
 )
 from ._preparation import PreparedDecodeState, plan_decode_layer
 from ._tile_ar import (
+    LAMPORT_MAX_BANKS,
     LAMPORT_NUM_BANKS,
     TILE_COLS,
+    TILE_COLS_128,
     TILE_PACKS,
+    TILE_PACKS_128,
     TileAllReduceKernel,
     commit_decode_channel_eager_slots,
     compile_tile_allreduce,
     decode_channel_sentinel_params,
+    encode_slot_mode,
     peek_decode_channel_sentinel_params,
     resolve_tile_ar_transport,
     tile_ar_bank_geometry,
@@ -67,6 +112,8 @@ from ._w4a8_layer import (
 
 SUPPORTS_PERSISTENT_W4A8_DECODE = True
 SUPPORTS_PERSISTENT_TRELLISMX_P8_DECODE = True
+SUPPORTS_PERSISTENT_MISTRAL5_GDP_DECODE = True
+SUPPORTS_PERSISTENT_MISTRAL5_MOE_DECODE = True
 SUPPORTS_TP3_RANK2_ZERO_PAD_SKIP = True
 
 
@@ -137,6 +184,14 @@ def clear_caches() -> None:
     compile_trellismx_decode_pre_ffn.cache_clear()
     _compile_trellismx_decode_post_ffn_cubin.cache_clear()
     compile_trellismx_decode_post_ffn.cache_clear()
+    _compile_mistral5_gdp_wo_ar_cubin.cache_clear()
+    compile_mistral5_gdp_wo_ar_decode.cache_clear()
+    _compile_mistral5_routed_cubin.cache_clear()
+    compile_mistral5_routed_local_decode.cache_clear()
+    _compile_mistral5_finish_cubin.cache_clear()
+    compile_mistral5_finish_combine_decode.cache_clear()
+    _compile_mistral5_moe_cubin.cache_clear()
+    compile_mistral5_moe_decode.cache_clear()
 
 
 __all__ = [
@@ -152,13 +207,35 @@ __all__ = [
     "GB202_SMALL_M_MAX_REGS",
     "GB202_SMALL_M_MAX_TOKENS",
     "GB202_SMALL_M_SMEM_LIMIT",
+    "LAMPORT_MAX_BANKS",
     "LAMPORT_NUM_BANKS",
+    "M5_ACTIVE_ALL",
+    "M5_ACTIVE_POSITIONS_I64",
+    "M5_ACTIVE_VALID_TOKENS_I32",
+    "M5_ACTIVE_VALID_TOKENS_I64",
+    "M5_EPILOGUE_COMBINED_ONLY",
+    "M5_EPILOGUE_MTP_1STREAM",
+    "M5_EPILOGUE_WIDE_RES_3STREAM",
+    "M5_GDP_EPILOGUE_OUTPUT_ONLY",
+    "M5_GDP_EPILOGUE_WIDE_RES_3STREAM",
+    "Mistral5FinishCombineKernel",
+    "Mistral5FinishScratchLayout",
+    "Mistral5GdpWoArScratchLayout",
+    "Mistral5GdpWoArWideResKernel",
+    "Mistral5LatentMoEDecodeKernel",
+    "Mistral5MoEScratchLayout",
+    "Mistral5RoutedLocalKernel",
+    "Mistral5RoutedScratchLayout",
     "PreparedDecodeState",
+    "SUPPORTS_PERSISTENT_MISTRAL5_GDP_DECODE",
+    "SUPPORTS_PERSISTENT_MISTRAL5_MOE_DECODE",
     "SUPPORTS_PERSISTENT_TRELLISMX_P8_DECODE",
     "SUPPORTS_PERSISTENT_W4A8_DECODE",
     "SUPPORTS_TP3_RANK2_ZERO_PAD_SKIP",
     "TILE_COLS",
+    "TILE_COLS_128",
     "TILE_PACKS",
+    "TILE_PACKS_128",
     "TUNING",
     "TileAllReduceKernel",
     "TrellisMXDecodeScratchLayout",
@@ -169,14 +246,27 @@ __all__ = [
     "W4A8DecodeScratchLayout",
     "clear_caches",
     "commit_decode_channel_eager_slots",
+    "compile_mistral5_finish_combine_decode",
+    "compile_mistral5_gdp_wo_ar_decode",
+    "compile_mistral5_moe_decode",
+    "compile_mistral5_routed_local_decode",
     "compile_tile_allreduce",
     "compile_trellismx_decode_post_ffn",
     "compile_trellismx_decode_pre_ffn",
     "compile_w4a8_decode_layer",
+    "compute_mistral5_finish_scratch_layout",
+    "compute_mistral5_gdp_wo_ar_scratch_layout",
+    "compute_mistral5_moe_scratch_layout",
+    "compute_mistral5_routed_scratch_layout",
     "compute_trellismx_decode_scratch_layout",
     "compute_w4a8_decode_scratch_layout",
     "configure_l2_persistence",
     "decode_channel_sentinel_params",
+    "encode_slot_mode",
+    "init_mistral5_finish_scratch",
+    "init_mistral5_gdp_wo_ar_scratch",
+    "init_mistral5_moe_decode_scratch",
+    "init_mistral5_routed_scratch",
     "init_trellismx_decode_scratch",
     "init_w4a8_decode_scratch",
     "is_supported",

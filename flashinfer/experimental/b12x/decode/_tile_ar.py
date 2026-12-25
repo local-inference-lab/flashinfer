@@ -77,13 +77,17 @@ from b12x.comm.pcie._oneshot_cute import (
 
 TILE_COLS = 256
 TILE_PACKS = TILE_COLS // 8  # 32 x 16B packs = 512B PCIe Gen5 MPS burst
+TILE_COLS_128 = 128
+TILE_PACKS_128 = TILE_COLS_128 // 8  # 16 x 16B packs = 256B PCIe Gen5 MPS burst
 LAMPORT_NUM_BANKS = 3
+LAMPORT_MAX_BANKS = 4
 TILE_AR_ATTN_ONESHOT_MAX_M = 2
 TILE_AR_MLP_ONESHOT_MAX_M = 8
 TILE_AR_ONESHOT_MAX_M = TILE_AR_ATTN_ONESHOT_MAX_M
 TILE_AR_HYBRID_MXFP8_MIN_M = 32
 HYBRID_AG_PACKS_PER_TILE = 17  # 16 x 16B E4M3 (256B) + 1 x 16B scales+magic (16B)
-# Rollover threshold divisible by lcm(2, 3) = 6 so %2 slot and %3 bank stay phase-locked.
+# Rollover threshold divisible by lcm(2, 3) = 6 matching plain_graph_epoch_arrive
+# (0xFFFFFFFC % 6 == 0) so both %2 slot parity and {1,2,3} 3-bank phase lock across wraps.
 _LAMPORT_EPOCH_ROLLOVER = 0xFFFFFFFC
 _SUPPORTED_WORLD_SIZES = (1, 2, 3, 4)
 _SUPPORTED_WIRE_MODES = ("bf16", "hybrid_mxfp8_ag")
@@ -152,13 +156,17 @@ def tile_ar_required_packs(
     hidden_size: int,
     *,
     two_shot: bool,
+    tile_cols: int = TILE_COLS,
 ) -> tuple[int, int]:
     """Return ``(rs_packs, bank_packs)`` required inside one Lamport bank."""
     m = int(tokens)
     h = int(hidden_size)
-    if m <= 0 or h <= 0 or h % TILE_COLS != 0:
+    tc = int(tile_cols)
+    if tc not in (TILE_COLS_128, TILE_COLS):
+        raise ValueError(f"tile_cols must be 128 or 256, got {tc}")
+    if m <= 0 or h <= 0 or h % tc != 0:
         raise ValueError(
-            f"tile_ar_bank_geometry requires positive max_tokens and hidden_size % {TILE_COLS} == 0, "
+            f"tile_ar_bank_geometry requires positive max_tokens and hidden_size % {tc} == 0, "
             f"got ({m}, {h})"
         )
     row_packs = h // 8
@@ -174,26 +182,28 @@ def tile_ar_bank_geometry(
     shard_packs: int,
     *,
     two_shot: bool,
+    tile_cols: int = TILE_COLS,
+    max_banks: int = LAMPORT_NUM_BANKS,
 ) -> tuple[int, int, int]:
     """Compute ``(num_banks, bank_stride_packs, ag_offset_packs)`` inside ``shard_packs``.
 
     Each bank reserves ``rs_packs = max_tokens * (hidden_size // 8)`` packs (plus
-    a disjoint ``ag_offset_packs = rs_packs`` region in 2-shot mode). Uses 3-bank
-    rotation whenever ``3 * bank_stride_packs <= shard_packs``; fails closed if
-    even 1 bank does not fit.
+    a disjoint ``ag_offset_packs = rs_packs`` region in 2-shot mode). Supports
+    ``tile_cols in (128, 256)`` and ``max_banks in (1, 2, 3, 4)`` (default 3).
     """
+    mb = int(max_banks)
+    if mb not in (1, 2, 3, 4):
+        raise ValueError(f"max_banks must be in (1, 2, 3, 4), got {mb}")
     rs_packs, bank_stride_packs = tile_ar_required_packs(
-        max_tokens, hidden_size, two_shot=two_shot
+        max_tokens, hidden_size, two_shot=two_shot, tile_cols=tile_cols
     )
     ag_offset_packs = rs_packs if two_shot else 0
     sp = int(shard_packs)
     if sp <= 0:
         return (1, 0, ag_offset_packs)
-    if LAMPORT_NUM_BANKS * bank_stride_packs <= sp:
-        return (LAMPORT_NUM_BANKS, bank_stride_packs, ag_offset_packs)
-    if bank_stride_packs <= sp:
-        # Fits inside 2 external PCIeOneshot slots with 1 sub-bank per slot.
-        return (1, 0, ag_offset_packs)
+    for nb in (mb, 3, 1):
+        if nb <= mb and nb * bank_stride_packs <= sp:
+            return (nb, bank_stride_packs if nb > 1 else 0, ag_offset_packs)
     raise ValueError(
         f"PCIe Lamport shard_packs ({sp}) is too small for max_tokens={int(max_tokens)}, "
         f"hidden_size={int(hidden_size)}, two_shot={two_shot} (need >= {bank_stride_packs} packs)"
@@ -455,6 +465,7 @@ def validate_tile_ar_ipc_params(
     slot_mode: int | None = None,
     dual_ar: bool = False,
     use_pdl: bool = False,
+    tile_cols: int = TILE_COLS,
 ) -> None:
     """Fail-closed validation of multi-GPU Lamport IPC pointers, extents, and bank geometry."""
     if int(world_size) <= 1 or int(tokens) <= 0:
@@ -482,7 +493,7 @@ def validate_tile_ar_ipc_params(
         shard_packs=sp,
     )
     rs_packs, bank_packs = tile_ar_required_packs(
-        tokens, hidden_size, two_shot=two_shot
+        tokens, hidden_size, two_shot=two_shot, tile_cols=tile_cols
     )
     if sp < bank_packs:
         raise ValueError(
@@ -1011,12 +1022,18 @@ def tile_ar_slot_and_bank_offset(
     num_banks: cutlass.Constexpr[int],
 ):
     """Return ``(slot_table, bank_offset_packs)`` for a given Lamport epoch."""
-    slot_table = peer_ptrs
+    slot_table = peer_ptrs + Int64(0)
     if slot_mode != Int32(0):
         slot = (epoch + (slot_mode - Int32(1)).to(Uint32)) & Uint32(1)
         slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
     bank_off = Int64(0)
-    if cutlass.const_expr(num_banks > 1):
+    if cutlass.const_expr(num_banks == 4):
+        # Reserve bank 0 exclusively for legacy PreparedAllReduce (which hardcodes
+        # bank=0 on slot=epoch&1), and rotate Tile-AR across banks {1, 2, 3} for
+        # lcm(2, 3) = 6 disjoint (slot, bank) buffers with zero cross-protocol collision.
+        bank = Uint32(1) + (epoch % Uint32(3))
+        bank_off = Int64(bank) * bank_stride_packs
+    elif cutlass.const_expr(num_banks > 1):
         bank = epoch % Uint32(num_banks)
         bank_off = Int64(bank) * bank_stride_packs
     return slot_table, bank_off
@@ -1428,13 +1445,111 @@ def tile_ar_recv_tile_warp(
     return res0, res1, res2, res3
 
 
+@cute.jit
+def tile_ar_recv_tile128_halfwarp(
+    slot_table: cute.Pointer,
+    region_bytes: Int64,
+    shard_packs: Int64,
+    bank_off_packs: Int64,
+    ag_off_packs: Int64,
+    row: Int32,
+    tile_t: Int32,
+    lane_16: Int32,
+    self_w0: Uint32,
+    self_w1: Uint32,
+    self_w2: Uint32,
+    self_w3: Uint32,
+    *,
+    num_tiles: cutlass.Constexpr[int],
+    rank: Int32,
+    world_size: cutlass.Constexpr[int],
+    transport: cutlass.Constexpr[str],
+) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Complete one 128-col (16 x 16B = 256B) tile AllReduce on a 16-lane half-warp.
+
+    Independent per lane (zero warp-wide shuffles), so a 32-lane warp may process
+    two distinct 128-col tiles simultaneously on lanes 0..15 and 16..31.
+    Supports exact BF16 ``oneshot`` and 2-shot owner-routed ``rsag`` (``owner = tile_t % W``).
+    """
+    if cutlass.const_expr(world_size == 1):
+        return self_w0, self_w1, self_w2, self_w3
+
+    row_packs = Int64(num_tiles * TILE_PACKS_128)
+    pack_idx = Int64(row) * row_packs + Int64(tile_t * TILE_PACKS_128 + lane_16)
+    local_base = Int64(slot_table[rank]) + region_bytes
+
+    if cutlass.const_expr(transport == "oneshot"):
+        return tile_ar_recv_canonical_sum_v4(
+            local_base,
+            shard_packs,
+            bank_off_packs,
+            pack_idx,
+            self_w0,
+            self_w1,
+            self_w2,
+            self_w3,
+            rank,
+            world_size,
+        )
+
+    owner = tile_t % Int32(world_size)
+    res0 = Uint32(0)
+    res1 = Uint32(0)
+    res2 = Uint32(0)
+    res3 = Uint32(0)
+    if owner == rank:
+        r0, r1, r2, r3 = tile_ar_recv_canonical_sum_v4(
+            local_base,
+            shard_packs,
+            bank_off_packs,
+            pack_idx,
+            self_w0,
+            self_w1,
+            self_w2,
+            self_w3,
+            rank,
+            world_size,
+        )
+        e0 = encode_bf16_sentinel_u32(r0)
+        e1 = encode_bf16_sentinel_u32(r1)
+        e2 = encode_bf16_sentinel_u32(r2)
+        e3 = encode_bf16_sentinel_u32(r3)
+        ag_slot_off = (
+            Int64(rank) * shard_packs + bank_off_packs + ag_off_packs + pack_idx
+        ) * Int64(16)
+        for peer_step in cutlass.range_constexpr(1, world_size):
+            target = (rank + Int32(peer_step)) % Int32(world_size)
+            dst = Int64(slot_table[target]) + region_bytes + ag_slot_off
+            st_relaxed_sys_global_v4_u32(dst, e0, e1, e2, e3)
+        res0, res1, res2, res3 = r0, r1, r2, r3
+    else:
+        ag_addr = local_base + (
+            Int64(owner) * shard_packs + bank_off_packs + ag_off_packs + pack_idx
+        ) * Int64(16)
+        g0, g1, g2, g3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        waiting = cutlass.Boolean(True)
+        while waiting:
+            g0, g1, g2, g3 = ld_relaxed_sys_global_v4_u32(ag_addr)
+            waiting = bf16_v4_has_empty_sentinel(g0, g1, g2, g3)
+        st_relaxed_sys_global_v4_u32(
+            ag_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        )
+        out_w = cute.make_rmem_tensor((4,), Uint32)
+        gs = (g0, g1, g2, g3)
+        for wd in cutlass.range_constexpr(4):
+            lo, hi = unpack_bf16x2(gs[wd])
+            out_w[wd] = pack_f32x2_to_bf16x2(lo + Float32(0.0), hi + Float32(0.0))
+        res0, res1, res2, res3 = out_w[0], out_w[1], out_w[2], out_w[3]
+    return res0, res1, res2, res3
+
+
 # ---------------------------------------------------------------------------
 # Standalone TileAllReduceKernel (unit-test & interoperability harness)
 # ---------------------------------------------------------------------------
 
 
 class TileAllReduceKernel:
-    """Standalone 20x256 Lamport tile AllReduce kernel for direct verification."""
+    """Standalone 128-col or 256-col Lamport tile AllReduce kernel for direct verification."""
 
     def __init__(
         self,
@@ -1448,10 +1563,14 @@ class TileAllReduceKernel:
         slot_bias: int = 0,
         num_banks: int = LAMPORT_NUM_BANKS,
         threads: int = 128,
+        tile_cols: int = TILE_COLS,
     ) -> None:
-        if hidden_size <= 0 or hidden_size % TILE_COLS != 0:
+        tc = int(tile_cols)
+        if tc not in (TILE_COLS_128, TILE_COLS):
+            raise ValueError(f"tile_cols must be 128 or 256, got {tc}")
+        if hidden_size <= 0 or hidden_size % tc != 0:
             raise ValueError(
-                f"hidden_size must be a positive multiple of {TILE_COLS}, got {hidden_size}"
+                f"hidden_size must be a positive multiple of {tc}, got {hidden_size}"
             )
         eff_transport, _, eff_wire = resolve_and_validate_tile_ar_config(
             world_size=world_size,
@@ -1459,6 +1578,8 @@ class TileAllReduceKernel:
             transport=transport,
             wire_mode=wire_mode,
         )
+        if tc == TILE_COLS_128 and eff_wire != "bf16":
+            raise ValueError("tile_cols=128 supports wire_mode='bf16' only")
         threads_i = int(threads)
         if threads_i < 32 or threads_i > 1024 or threads_i % 32 != 0:
             raise ValueError(
@@ -1466,7 +1587,9 @@ class TileAllReduceKernel:
                 f"in [32, 1024], got {threads_i}"
             )
         self.hidden_size = int(hidden_size)
-        self.num_tiles = self.hidden_size // TILE_COLS
+        self.tile_cols = tc
+        self.tile_packs = tc // 8
+        self.num_tiles = self.hidden_size // tc
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.transport = eff_transport
@@ -1534,17 +1657,34 @@ class TileAllReduceKernel:
 
         inp_base = Int64(inp_ptr.toint())
         out_base = Int64(out_ptr.toint())
-        row_packs = Int64(self.num_tiles * TILE_PACKS)
+        row_packs = Int64(self.num_tiles * self.tile_packs)
         region_bytes = region_packs * Int64(16)
+        units_per_cta = (
+            self.warps * 2
+            if cutlass.const_expr(self.tile_cols == TILE_COLS_128)
+            else self.warps
+        )
+        unit_in_cta = (
+            (tid >> Int32(4))
+            if cutlass.const_expr(self.tile_cols == TILE_COLS_128)
+            else warp
+        )
+        lane_in_unit = (
+            (tid & Int32(15))
+            if cutlass.const_expr(self.tile_cols == TILE_COLS_128)
+            else lane
+        )
 
         if cutlass.const_expr(self.world_size == 1 or self.transport == "bypass"):
             total_tiles = tokens * Int32(self.num_tiles)
-            task = Int32(bidx) * Int32(self.warps) + warp
-            step = Int32(gdim) * Int32(self.warps)
+            task = Int32(bidx) * Int32(units_per_cta) + unit_in_cta
+            step = Int32(gdim) * Int32(units_per_cta)
             while task < total_tiles:
                 row = task // Int32(self.num_tiles)
                 tile_t = task % Int32(self.num_tiles)
-                pidx = Int64(row) * row_packs + Int64(tile_t * TILE_PACKS + lane)
+                pidx = Int64(row) * row_packs + Int64(
+                    tile_t * Int32(self.tile_packs) + lane_in_unit
+                )
                 w0, w1, w2, w3 = ld_global_v4_u32(inp_base + pidx * Int64(16))
                 st_global_v4_u32(out_base + pidx * Int64(16), w0, w1, w2, w3)
                 task += step
@@ -1567,15 +1707,17 @@ class TileAllReduceKernel:
         )
 
         total_tiles = tokens * Int32(self.num_tiles)
-        step = Int32(gdim) * Int32(self.warps)
+        step = Int32(gdim) * Int32(units_per_cta)
 
         # Pass 1: push all assigned (row, tile_t) strictly predicated on row < tokens.
-        task = Int32(bidx) * Int32(self.warps) + warp
+        task = Int32(bidx) * Int32(units_per_cta) + unit_in_cta
         while task < total_tiles:
             row = task // Int32(self.num_tiles)
             tile_t = task % Int32(self.num_tiles)
             if row < tokens:
-                pidx = Int64(row) * row_packs + Int64(tile_t * TILE_PACKS + lane)
+                pidx = Int64(row) * row_packs + Int64(
+                    tile_t * Int32(self.tile_packs) + lane_in_unit
+                )
                 w0, w1, w2, w3 = ld_global_v4_u32(inp_base + pidx * Int64(16))
                 if cutlass.const_expr(self.transport == "oneshot"):
                     tile_ar_push_pack_oneshot(
@@ -1609,32 +1751,54 @@ class TileAllReduceKernel:
             task += step
 
         # Pass 2: receive, reduce canonically, optionally AG, clear consumed slots, store.
-        task = Int32(bidx) * Int32(self.warps) + warp
+        task = Int32(bidx) * Int32(units_per_cta) + unit_in_cta
         while task < total_tiles:
             row = task // Int32(self.num_tiles)
             tile_t = task % Int32(self.num_tiles)
             if row < tokens:
-                pidx = Int64(row) * row_packs + Int64(tile_t * TILE_PACKS + lane)
-                w0, w1, w2, w3 = ld_global_v4_u32(inp_base + pidx * Int64(16))
-                r0, r1, r2, r3 = tile_ar_recv_tile_warp(
-                    slot_table,
-                    region_bytes,
-                    shard_packs,
-                    bank_off,
-                    ag_off_packs,
-                    row,
-                    tile_t,
-                    lane,
-                    w0,
-                    w1,
-                    w2,
-                    w3,
-                    num_tiles=self.num_tiles,
-                    rank=Int32(self.rank),
-                    world_size=self.world_size,
-                    transport=self.transport,
-                    wire_mode=self.wire_mode,
+                pidx = Int64(row) * row_packs + Int64(
+                    tile_t * Int32(self.tile_packs) + lane_in_unit
                 )
+                w0, w1, w2, w3 = ld_global_v4_u32(inp_base + pidx * Int64(16))
+                if cutlass.const_expr(self.tile_cols == TILE_COLS_128):
+                    r0, r1, r2, r3 = tile_ar_recv_tile128_halfwarp(
+                        slot_table,
+                        region_bytes,
+                        shard_packs,
+                        bank_off,
+                        ag_off_packs,
+                        row,
+                        tile_t,
+                        lane_in_unit,
+                        w0,
+                        w1,
+                        w2,
+                        w3,
+                        num_tiles=self.num_tiles,
+                        rank=Int32(self.rank),
+                        world_size=self.world_size,
+                        transport=self.transport,
+                    )
+                else:
+                    r0, r1, r2, r3 = tile_ar_recv_tile_warp(
+                        slot_table,
+                        region_bytes,
+                        shard_packs,
+                        bank_off,
+                        ag_off_packs,
+                        row,
+                        tile_t,
+                        lane,
+                        w0,
+                        w1,
+                        w2,
+                        w3,
+                        num_tiles=self.num_tiles,
+                        rank=Int32(self.rank),
+                        world_size=self.world_size,
+                        transport=self.transport,
+                        wire_mode=self.wire_mode,
+                    )
                 st_global_v4_u32(out_base + pidx * Int64(16), r0, r1, r2, r3)
             task += step
 
@@ -1652,6 +1816,7 @@ def compile_tile_allreduce(
     slot_bias: int = 0,
     num_banks: int = LAMPORT_NUM_BANKS,
     threads: int = 128,
+    tile_cols: int = TILE_COLS,
 ):
     kernel = TileAllReduceKernel(
         hidden_size,
@@ -1663,6 +1828,7 @@ def compile_tile_allreduce(
         slot_bias=slot_bias,
         num_banks=num_banks,
         threads=threads,
+        tile_cols=tile_cols,
     )
     fake = (
         make_ptr(Int64, 16, cute.AddressSpace.gmem, assumed_align=8),
@@ -1686,13 +1852,14 @@ def compile_tile_allreduce(
         slot_bias,
         num_banks,
         threads,
+        tile_cols,
     )
     with torch.cuda.device(ordinal):
         compiled = b12x_compile(
             kernel,
             *fake,
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("decode.tile_ar", 3, key),
+            compile_spec=KernelCompileSpec.from_key("decode.tile_ar", 4, key),
         )
 
     def run(
@@ -1725,6 +1892,7 @@ def compile_tile_allreduce(
             region_packs=region_packs,
             bank_stride_packs=bank_stride_packs,
             ag_off_packs=ag_off_packs,
+            tile_cols=tile_cols,
         )
         eff_stream = stream
         if (
@@ -1733,10 +1901,10 @@ def compile_tile_allreduce(
             and torch.cuda.is_initialized()
         ):
             eff_stream = torch.cuda.current_stream(inp.device)
-        total_tiles = m * (hidden_size // TILE_COLS)
-        warps = threads // 32
+        total_tiles = m * (hidden_size // tile_cols)
+        units = (threads // 16) if tile_cols == TILE_COLS_128 else (threads // 32)
         default_grid = min(
-            max(1, (total_tiles + warps - 1) // warps),
+            max(1, (total_tiles + units - 1) // units),
             max(1, get_active_sm_count(ordinal, stream=eff_stream)),
         )
         eff_grid = default_grid if grid_x is None else int(grid_x)
@@ -1773,6 +1941,7 @@ def compile_tile_allreduce(
 
 __all__ = [
     "HYBRID_AG_PACKS_PER_TILE",
+    "LAMPORT_MAX_BANKS",
     "LAMPORT_NUM_BANKS",
     "MAX_DECODE_EXPERTS",
     "TILE_AR_HYBRID_MXFP8_MIN_M",
@@ -1780,7 +1949,9 @@ __all__ = [
     "TILE_AR_MLP_ONESHOT_MAX_M",
     "TILE_AR_ONESHOT_MAX_M",
     "TILE_COLS",
+    "TILE_COLS_128",
     "TILE_PACKS",
+    "TILE_PACKS_128",
     "TileAllReduceKernel",
     "bf16_v4_has_empty_sentinel",
     "commit_decode_channel_eager_slots",
@@ -1800,6 +1971,7 @@ __all__ = [
     "tile_ar_read_and_advance_epoch",
     "tile_ar_read_epoch_only",
     "tile_ar_recv_canonical_sum_v4",
+    "tile_ar_recv_tile128_halfwarp",
     "tile_ar_recv_tile_warp",
     "tile_ar_required_packs",
     "tile_ar_slot_and_bank_offset",

@@ -1112,6 +1112,11 @@ def _csf_inline_eligible(query, config):
                 or (config.dynamic_tile_m == 32 and config.packed_m32)
             )
             and query.activation == "situ"
+        ) or (
+            config.backend == "dynamic"
+            and config.dynamic_tile_m in {16, 32, 64, 128}
+            and query.activation == CLAMPED_RELU2
+            and query.intermediate_size % 128 == 0
         )
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
@@ -2133,13 +2138,17 @@ def _sm121_csf_default_config(
             )
             if _csf_inline_eligible(query, promoted):
                 config = promoted
-        w4a8_inline_ok = query.quant_mode == "w4a8_mx" and (
-            (
-                not _compact_n64_w4a8_query(query)
-                and not query.prequantized_input
-                and config.dynamic_tile_m in {16, 32}
+        w4a8_inline_ok = (
+            query.quant_mode == "w4a8_mx"
+            and query.activation != CLAMPED_RELU2
+            and (
+                (
+                    not _compact_n64_w4a8_query(query)
+                    and not query.prequantized_input
+                    and config.dynamic_tile_m in {16, 32}
+                )
+                or config.dynamic_tile_m == 128
             )
-            or config.dynamic_tile_m == 128
         )
         if (
             ((nvfp4 and config.dynamic_tile_m in {16, 32}) or w4a8_inline_ok)
@@ -2321,8 +2330,19 @@ def _csf_default_config(query, config, device):
     if (
         not result.csf_inline_scales
         and query.quant_mode == "w4a8_mx"
-        and query.activation != CLAMPED_RELU2
-        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        and query.num_tokens
+        >= (
+            24
+            if query.activation == CLAMPED_RELU2
+            else _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        )
+        and (
+            query.activation != CLAMPED_RELU2
+            or (
+                result.dynamic_tile_m is not None
+                and query.routed_rows <= result.dynamic_tile_m * query.num_experts
+            )
+        )
         and _csf_inline_phase2_eligible(query, result)
     ):
         result = replace(result, csf_inline_phase2=True)
@@ -2632,6 +2652,48 @@ def _sm121_w4a8_mx_packed_m32_default_config(
     return candidate
 
 
+def _sm120_clamped_relu2_default_config(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+    device: DeviceIdentity | None,
+) -> MoeDecodeConfig:
+    """Promote SM120 ungated clamped_relu2 prefill (M >= 256) to M128xN128."""
+    if (
+        device is None
+        or device.compute_capability != (12, 0)
+        or config.backend != "dynamic"
+        or config.dynamic_route_mode != "grouped"
+        or query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.activation != CLAMPED_RELU2
+        or query.io_dtype != "bfloat16"
+        or query.output_layout != "token"
+        or query.apply_router_weight_on_input
+        or query.split_fc1_scales
+        or query.prequantized_input
+        or query.collect_activation_amax
+        or query.num_tokens < 256
+        or query.hidden_size < 768
+        or query.hidden_size % 256 != 0
+        or query.intermediate_size < 128
+        or query.intermediate_size % 128 != 0
+        or query.controls.get("dynamic_tile_mn") is not None
+        or query.controls.get("dynamic_work_source") == "ready_queue"
+        or query.controls.get("dynamic_w4a8_materialized") is False
+        or query.controls.get("dynamic_w4a8_repacked") is False
+        or query.controls.get("dynamic_w4a8_share_input") is False
+    ):
+        return config
+    return replace(
+        config,
+        backend="dynamic",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        packed_m32=False,
+    )
+
+
 def _default_config(
     query: MoeDecodeQuery, device: DeviceIdentity | None
 ) -> MoeDecodeConfig:
@@ -2715,6 +2777,7 @@ def _default_config(
     config = _sm121_w4a8_mx_default_config(query, config, device)
     config = _sm121_clamped_relu2_default_config(query, config, device)
     config = _sm121_w4a8_mx_packed_m32_default_config(query, config, device)
+    config = _sm120_clamped_relu2_default_config(query, config, device)
     # Keep the [256, 2048] packed_m32 and split_phase_pdl defaults scoped to
     # SM120 (12, 0); SM121 (GB10) mid-batch packed_m32 promotion is handled by
     # _sm121_w4a8_mx_packed_m32_default_config while preserving CSF inline and

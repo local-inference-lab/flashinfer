@@ -5023,7 +5023,6 @@ def _heuristic_moe_decode_config(
             or (
                 capability == (12, 0)
                 and query.csf_inline_scales
-                and query.activation != CLAMPED_RELU2
             )
         )
         and _dynamic_external_route_plan_supported(
