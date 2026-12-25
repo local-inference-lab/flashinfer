@@ -33,8 +33,10 @@ from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_pred,
     cp_async4_shared_global_pred_l2_256b,
     get_ptr_as_int64,
+    ld_global_nc_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
+    st_shared_v4_u32,
 )
 from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
@@ -63,7 +65,9 @@ _FP8_PREFILL_FUSED_PAGES_PER_STEP = 4
 _FP8_PREFILL_FUSED_STEP_TOKENS = _FP8_PREFILL_FUSED_PAGES_PER_STEP * _PAGE_SIZE
 _FP8_PREFILL_FUSED_TOPK_MAX = 2048
 _FP8_PREFILL_FUSED_CARRY_CAP_MAX = 4096
-_FP8_PREFILL_FUSED_MAX_HEADS = 14
+_FP8_PREFILL_FUSED_MAX_HEADS = 32
+_FP8_PREFILL_FUSED_INLINE_MAX_HEADS = 14
+_FP8_PREFILL_FUSED_HEAD_CHUNK = 8
 
 
 @dsl_user_op
@@ -1030,8 +1034,16 @@ class MultiQueryFusedFP8Kernel:
             raise ValueError(
                 f"num_heads must be in 1..{_FP8_PREFILL_FUSED_MAX_HEADS}, got {self.num_heads}"
             )
+        self.chunked_heads = self.num_heads > _FP8_PREFILL_FUSED_INLINE_MAX_HEADS
+        self.q_smem_heads = (
+            _FP8_PREFILL_FUSED_HEAD_CHUNK if self.chunked_heads else self.num_heads
+        )
+        if self.chunked_heads and self.q_tile != _FP8_PREFILL_FUSED_Q_TILE:
+            raise ValueError(
+                f"chunked-head mode (num_heads={self.num_heads}) requires q_tile={_FP8_PREFILL_FUSED_Q_TILE}, got {self.q_tile}"
+            )
         if (
-            self.q_tile * self.num_heads * _INDEX_HEAD_DIM
+            self.q_tile * self.q_smem_heads * _INDEX_HEAD_DIM
             > _FP8_PREFILL_FUSED_MAX_Q_SMEM_BYTES
         ):
             raise ValueError(
@@ -1122,9 +1134,11 @@ class MultiQueryFusedFP8Kernel:
         k_union_bytes = ks_offset + 2 * step_tokens * 4  # 67584 B
 
         smem = cutlass.utils.SmemAllocator()
+        chunked_heads = self.chunked_heads
+        q_smem_heads = self.q_smem_heads
         s_q = smem.allocate_tensor(
             cutlass.Uint8,
-            cute.make_layout((q_tile * num_heads * _INDEX_HEAD_DIM,)),
+            cute.make_layout((q_tile * q_smem_heads * _INDEX_HEAD_DIM,)),
             byte_alignment=128,
         )
         s_union = smem.allocate_tensor(
@@ -1247,31 +1261,32 @@ class MultiQueryFusedFP8Kernel:
                 s_w[v] = wv
                 v += Int32(threads)
 
-            v = tx
-            while v < Int32(total_q_vecs):
-                col = v & Int32(7)
-                row_vh = v >> Int32(3)
-                ql = row_vh // Int32(num_heads)
-                h = row_vh - ql * Int32(num_heads)
-                qg = q_base + ql
-                q_sub = ql >> Int32(4)
-                ql_in_sub = ql & Int32(15)
-                dst_addr = (
-                    s_q_base
-                    + (q_sub * Int32(num_heads) + h) * Int32(16 * _INDEX_HEAD_DIM)
-                    + _permuted_offset_128b(ql_in_sub, col, Int32(8)) * Int32(16)
-                )
-                src_off = (Int64(qg) * Int64(num_heads) + Int64(h)) * Int64(
-                    _INDEX_HEAD_DIM
-                ) + Int64(col * Int32(16))
-                cp_async4_shared_global_pred(
-                    dst_addr,
-                    get_ptr_as_int64(q_bytes, src_off),
-                    Int32(1) if qg < q_rows else Int32(0),
-                )
-                v += Int32(threads)
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
+            if cutlass.const_expr(not chunked_heads):
+                v = tx
+                while v < Int32(total_q_vecs):
+                    col = v & Int32(7)
+                    row_vh = v >> Int32(3)
+                    ql = row_vh // Int32(num_heads)
+                    h = row_vh - ql * Int32(num_heads)
+                    qg = q_base + ql
+                    q_sub = ql >> Int32(4)
+                    ql_in_sub = ql & Int32(15)
+                    dst_addr = (
+                        s_q_base
+                        + (q_sub * Int32(num_heads) + h) * Int32(16 * _INDEX_HEAD_DIM)
+                        + _permuted_offset_128b(ql_in_sub, col, Int32(8)) * Int32(16)
+                    )
+                    src_off = (Int64(qg) * Int64(num_heads) + Int64(h)) * Int64(
+                        _INDEX_HEAD_DIM
+                    ) + Int64(col * Int32(16))
+                    cp_async4_shared_global_pred(
+                        dst_addr,
+                        get_ptr_as_int64(q_bytes, src_off),
+                        Int32(1) if qg < q_rows else Int32(0),
+                    )
+                    v += Int32(threads)
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
 
             if warp == Int32(0):
@@ -1376,85 +1391,130 @@ class MultiQueryFusedFP8Kernel:
                     my_valid = Int32(
                         s_ctrl[Int32(6) + cur_stage * Int32(4) + my_page_slot]
                     )
-                    if my_valid != Int32(0):
-                        cur_p_my = (
-                            tile_num_pages - Int32(1) - Int32(4) * step - my_page_slot
-                        )
-                        ks_stage_base = (
-                            cur_stage * Int32(step_tokens)
-                            + k_tok_off_base
-                            + Int32(2) * tid
-                        )
-                        k_global_base = (
-                            cur_p_my * Int32(_PAGE_SIZE)
-                            + k_tok_base_in_page
-                            + Int32(2) * tid
-                        )
-                        ks0 = Float32(s_ks[ks_stage_base])
-                        ks1 = Float32(s_ks[ks_stage_base + Int32(1)])
-                        ks2 = Float32(s_ks[ks_stage_base + Int32(8)])
-                        ks3 = Float32(s_ks[ks_stage_base + Int32(9)])
-                        kg = k_global_base
-
-                        # Preload K matrix fragments once per step and reuse across
-                        # all query heads and 16-query subtiles.
-                        kb0_0, kb0_1, kb0_2, kb0_3 = ldmatrix_m8n8x4_b16(
-                            _smem_addr_from_b128_offset(
-                                cur_k_base,
-                                _permuted_offset_128b(
-                                    k_row_ldm_base, k_half_ldm, Int32(8)
-                                ),
+                    if cutlass.const_expr(chunked_heads):
+                        kb0_0 = Uint32(0)
+                        kb0_1 = Uint32(0)
+                        kb0_2 = Uint32(0)
+                        kb0_3 = Uint32(0)
+                        kb1_0 = Uint32(0)
+                        kb1_1 = Uint32(0)
+                        kb1_2 = Uint32(0)
+                        kb1_3 = Uint32(0)
+                        kb2_0 = Uint32(0)
+                        kb2_1 = Uint32(0)
+                        kb2_2 = Uint32(0)
+                        kb2_3 = Uint32(0)
+                        kb3_0 = Uint32(0)
+                        kb3_1 = Uint32(0)
+                        kb3_2 = Uint32(0)
+                        kb3_3 = Uint32(0)
+                        ks0 = Float32(0.0)
+                        ks1 = Float32(0.0)
+                        ks2 = Float32(0.0)
+                        ks3 = Float32(0.0)
+                        kg = Int32(0)
+                        if my_valid != Int32(0):
+                            cur_p_my = (
+                                tile_num_pages
+                                - Int32(1)
+                                - Int32(4) * step
+                                - my_page_slot
                             )
-                        )
-                        kb1_0, kb1_1, kb1_2, kb1_3 = ldmatrix_m8n8x4_b16(
-                            _smem_addr_from_b128_offset(
-                                cur_k_base,
-                                _permuted_offset_128b(
-                                    k_row_ldm_base,
-                                    Int32(2) + k_half_ldm,
-                                    Int32(8),
-                                ),
+                            ks_stage_base = (
+                                cur_stage * Int32(step_tokens)
+                                + k_tok_off_base
+                                + Int32(2) * tid
                             )
-                        )
-                        kb2_0, kb2_1, kb2_2, kb2_3 = ldmatrix_m8n8x4_b16(
-                            _smem_addr_from_b128_offset(
-                                cur_k_base,
-                                _permuted_offset_128b(
-                                    k_row_ldm_base,
-                                    Int32(4) + k_half_ldm,
-                                    Int32(8),
-                                ),
+                            kg = (
+                                cur_p_my * Int32(_PAGE_SIZE)
+                                + k_tok_base_in_page
+                                + Int32(2) * tid
                             )
-                        )
-                        kb3_0, kb3_1, kb3_2, kb3_3 = ldmatrix_m8n8x4_b16(
-                            _smem_addr_from_b128_offset(
-                                cur_k_base,
-                                _permuted_offset_128b(
-                                    k_row_ldm_base,
-                                    Int32(6) + k_half_ldm,
-                                    Int32(8),
-                                ),
-                            )
-                        )
-
-                        for q_sub in cutlass.range_constexpr(q_groups):
-                            if q_base + Int32(q_sub * 16) < q_rows:
-                                q_lo_cur = Int32(q_sub * 16) + q_lo_local
-                                q_hi_cur = Int32(q_sub * 16) + q_hi_local
-                                q_sub_base = s_q_base + Int32(
-                                    q_sub * num_heads * 16 * _INDEX_HEAD_DIM
+                            ks0 = Float32(s_ks[ks_stage_base])
+                            ks1 = Float32(s_ks[ks_stage_base + Int32(1)])
+                            ks2 = Float32(s_ks[ks_stage_base + Int32(8)])
+                            ks3 = Float32(s_ks[ks_stage_base + Int32(9)])
+                            kb0_0, kb0_1, kb0_2, kb0_3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    cur_k_base,
+                                    _permuted_offset_128b(
+                                        k_row_ldm_base, k_half_ldm, Int32(8)
+                                    ),
                                 )
-
-                                sum_lo0 = Float32(0.0)
-                                sum_lo1 = Float32(0.0)
-                                sum_lo2 = Float32(0.0)
-                                sum_lo3 = Float32(0.0)
-                                sum_hi0 = Float32(0.0)
-                                sum_hi1 = Float32(0.0)
-                                sum_hi2 = Float32(0.0)
-                                sum_hi3 = Float32(0.0)
-
-                                for h in cutlass.range_constexpr(num_heads):
+                            )
+                            kb1_0, kb1_1, kb1_2, kb1_3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    cur_k_base,
+                                    _permuted_offset_128b(
+                                        k_row_ldm_base, Int32(2) + k_half_ldm, Int32(8)
+                                    ),
+                                )
+                            )
+                            kb2_0, kb2_1, kb2_2, kb2_3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    cur_k_base,
+                                    _permuted_offset_128b(
+                                        k_row_ldm_base, Int32(4) + k_half_ldm, Int32(8)
+                                    ),
+                                )
+                            )
+                            kb3_0, kb3_1, kb3_2, kb3_3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    cur_k_base,
+                                    _permuted_offset_128b(
+                                        k_row_ldm_base, Int32(6) + k_half_ldm, Int32(8)
+                                    ),
+                                )
+                            )
+                        sum_lo0 = Float32(0.0)
+                        sum_lo1 = Float32(0.0)
+                        sum_lo2 = Float32(0.0)
+                        sum_lo3 = Float32(0.0)
+                        sum_hi0 = Float32(0.0)
+                        sum_hi1 = Float32(0.0)
+                        sum_hi2 = Float32(0.0)
+                        sum_hi3 = Float32(0.0)
+                        num_h_chunks = (num_heads + q_smem_heads - 1) // q_smem_heads
+                        for hc in cutlass.range_constexpr(num_h_chunks):
+                            h_chunk_len = min(
+                                q_smem_heads, num_heads - hc * q_smem_heads
+                            )
+                            chunk_q_vecs = 16 * h_chunk_len * 8
+                            v = tx
+                            while v < Int32(chunk_q_vecs):
+                                col = v & Int32(7)
+                                row_vh = v >> Int32(3)
+                                ql = row_vh // Int32(h_chunk_len)
+                                h_loc = row_vh - ql * Int32(h_chunk_len)
+                                h_glb = Int32(hc * q_smem_heads) + h_loc
+                                qg = q_base + ql
+                                dst_addr = (
+                                    s_q_base
+                                    + h_loc * Int32(16 * _INDEX_HEAD_DIM)
+                                    + _permuted_offset_128b(ql, col, Int32(8))
+                                    * Int32(16)
+                                )
+                                if qg < q_rows:
+                                    src_off = (
+                                        Int64(qg) * Int64(num_heads) + Int64(h_glb)
+                                    ) * Int64(_INDEX_HEAD_DIM) + Int64(col * Int32(16))
+                                    q0, q1, q2, q3 = ld_global_nc_v4_u32(
+                                        get_ptr_as_int64(q_bytes, src_off)
+                                    )
+                                    st_shared_v4_u32(dst_addr, q0, q1, q2, q3)
+                                else:
+                                    st_shared_v4_u32(
+                                        dst_addr,
+                                        Uint32(0),
+                                        Uint32(0),
+                                        Uint32(0),
+                                        Uint32(0),
+                                    )
+                                v += Int32(threads)
+                            cute.arch.sync_threads()
+                            if my_valid != Int32(0):
+                                for h_loc in cutlass.range_constexpr(h_chunk_len):
+                                    h_glb = hc * q_smem_heads + h_loc
                                     a00 = Float32(0.0)
                                     a01 = Float32(0.0)
                                     a02 = Float32(0.0)
@@ -1463,11 +1523,9 @@ class MultiQueryFusedFP8Kernel:
                                     a11 = Float32(0.0)
                                     a12 = Float32(0.0)
                                     a13 = Float32(0.0)
-
-                                    q_head_base = q_sub_base + Int32(
-                                        h * 16 * _INDEX_HEAD_DIM
+                                    q_head_base = s_q_base + Int32(
+                                        h_loc * 16 * _INDEX_HEAD_DIM
                                     )
-
                                     qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
                                         _smem_addr_from_b128_offset(
                                             q_head_base,
@@ -1500,7 +1558,6 @@ class MultiQueryFusedFP8Kernel:
                                         kb0_2,
                                         kb0_3,
                                     )
-
                                     qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
                                         _smem_addr_from_b128_offset(
                                             q_head_base,
@@ -1535,7 +1592,6 @@ class MultiQueryFusedFP8Kernel:
                                         kb1_2,
                                         kb1_3,
                                     )
-
                                     qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
                                         _smem_addr_from_b128_offset(
                                             q_head_base,
@@ -1570,7 +1626,6 @@ class MultiQueryFusedFP8Kernel:
                                         kb2_2,
                                         kb2_3,
                                     )
-
                                     qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
                                         _smem_addr_from_b128_offset(
                                             q_head_base,
@@ -1605,19 +1660,16 @@ class MultiQueryFusedFP8Kernel:
                                         kb3_2,
                                         kb3_3,
                                     )
-
-                                    if cutlass.const_expr(
-                                        q_groups == 1 and num_heads <= 4
-                                    ):
-                                        wl = w_lo_reg[h]
-                                        wh = w_hi_reg[h]
-                                    else:
-                                        wl = Float32(
-                                            s_w[q_lo_cur * Int32(num_heads) + Int32(h)]
-                                        )
-                                        wh = Float32(
-                                            s_w[q_hi_cur * Int32(num_heads) + Int32(h)]
-                                        )
+                                    wl = Float32(
+                                        s_w[
+                                            q_lo_local * Int32(num_heads) + Int32(h_glb)
+                                        ]
+                                    )
+                                    wh = Float32(
+                                        s_w[
+                                            q_hi_local * Int32(num_heads) + Int32(h_glb)
+                                        ]
+                                    )
                                     sum_lo0 = sum_lo0 + fmax_f32(a00, Float32(0.0)) * wl
                                     sum_lo1 = sum_lo1 + fmax_f32(a01, Float32(0.0)) * wl
                                     sum_hi0 = sum_hi0 + fmax_f32(a02, Float32(0.0)) * wh
@@ -1626,60 +1678,380 @@ class MultiQueryFusedFP8Kernel:
                                     sum_lo3 = sum_lo3 + fmax_f32(a11, Float32(0.0)) * wl
                                     sum_hi2 = sum_hi2 + fmax_f32(a12, Float32(0.0)) * wh
                                     sum_hi3 = sum_hi3 + fmax_f32(a13, Float32(0.0)) * wh
+                            if cutlass.const_expr(hc + 1 < num_h_chunks):
+                                cute.arch.sync_threads()
+                        if my_valid != Int32(0):
+                            _admit_quad_4(
+                                q_lo_local,
+                                sum_lo0 * ks0,
+                                sum_lo1 * ks1,
+                                sum_lo2 * ks2,
+                                sum_lo3 * ks3,
+                                kg,
+                                kg + Int32(1),
+                                kg + Int32(8),
+                                kg + Int32(9),
+                                q_sl_lo_reg,
+                                q_cut_lo_reg,
+                                group_id,
+                                tid,
+                                s_count_addr,
+                                need_trim_addr,
+                                Int32(trim_trigger),
+                                carry_u32,
+                                cta_carry_word_base,
+                                carry_cap,
+                            )
+                            _admit_quad_4(
+                                q_hi_local,
+                                sum_hi0 * ks0,
+                                sum_hi1 * ks1,
+                                sum_hi2 * ks2,
+                                sum_hi3 * ks3,
+                                kg,
+                                kg + Int32(1),
+                                kg + Int32(8),
+                                kg + Int32(9),
+                                q_sl_hi_reg,
+                                q_cut_hi_reg,
+                                group_id,
+                                tid,
+                                s_count_addr,
+                                need_trim_addr,
+                                Int32(trim_trigger),
+                                carry_u32,
+                                cta_carry_word_base,
+                                carry_cap,
+                            )
+                    else:
+                        if my_valid != Int32(0):
+                            cur_p_my = (
+                                tile_num_pages
+                                - Int32(1)
+                                - Int32(4) * step
+                                - my_page_slot
+                            )
+                            ks_stage_base = (
+                                cur_stage * Int32(step_tokens)
+                                + k_tok_off_base
+                                + Int32(2) * tid
+                            )
+                            k_global_base = (
+                                cur_p_my * Int32(_PAGE_SIZE)
+                                + k_tok_base_in_page
+                                + Int32(2) * tid
+                            )
+                            ks0 = Float32(s_ks[ks_stage_base])
+                            ks1 = Float32(s_ks[ks_stage_base + Int32(1)])
+                            ks2 = Float32(s_ks[ks_stage_base + Int32(8)])
+                            ks3 = Float32(s_ks[ks_stage_base + Int32(9)])
+                            kg = k_global_base
 
-                                if cutlass.const_expr(q_groups == 1):
-                                    q_sl_lo = q_sl_lo_reg
-                                    q_sl_hi = q_sl_hi_reg
-                                    q_cut_lo = q_cut_lo_reg
-                                    q_cut_hi = q_cut_hi_reg
-                                else:
-                                    q_sl_lo = Int32(s_seqlen[q_lo_cur])
-                                    q_sl_hi = Int32(s_seqlen[q_hi_cur])
-                                    q_cut_lo = Float32(s_cutoff[q_lo_cur])
-                                    q_cut_hi = Float32(s_cutoff[q_hi_cur])
-                                _admit_quad_4(
-                                    q_lo_cur,
-                                    sum_lo0 * ks0,
-                                    sum_lo1 * ks1,
-                                    sum_lo2 * ks2,
-                                    sum_lo3 * ks3,
-                                    kg,
-                                    kg + Int32(1),
-                                    kg + Int32(8),
-                                    kg + Int32(9),
-                                    q_sl_lo,
-                                    q_cut_lo,
-                                    group_id,
-                                    tid,
-                                    s_count_addr,
-                                    need_trim_addr,
-                                    Int32(trim_trigger),
-                                    carry_u32,
-                                    cta_carry_word_base,
-                                    carry_cap,
+                            # Preload K matrix fragments once per step and reuse across
+                            # all query heads and 16-query subtiles.
+                            kb0_0, kb0_1, kb0_2, kb0_3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    cur_k_base,
+                                    _permuted_offset_128b(
+                                        k_row_ldm_base, k_half_ldm, Int32(8)
+                                    ),
                                 )
-                                _admit_quad_4(
-                                    q_hi_cur,
-                                    sum_hi0 * ks0,
-                                    sum_hi1 * ks1,
-                                    sum_hi2 * ks2,
-                                    sum_hi3 * ks3,
-                                    kg,
-                                    kg + Int32(1),
-                                    kg + Int32(8),
-                                    kg + Int32(9),
-                                    q_sl_hi,
-                                    q_cut_hi,
-                                    group_id,
-                                    tid,
-                                    s_count_addr,
-                                    need_trim_addr,
-                                    Int32(trim_trigger),
-                                    carry_u32,
-                                    cta_carry_word_base,
-                                    carry_cap,
+                            )
+                            kb1_0, kb1_1, kb1_2, kb1_3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    cur_k_base,
+                                    _permuted_offset_128b(
+                                        k_row_ldm_base,
+                                        Int32(2) + k_half_ldm,
+                                        Int32(8),
+                                    ),
                                 )
+                            )
+                            kb2_0, kb2_1, kb2_2, kb2_3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    cur_k_base,
+                                    _permuted_offset_128b(
+                                        k_row_ldm_base,
+                                        Int32(4) + k_half_ldm,
+                                        Int32(8),
+                                    ),
+                                )
+                            )
+                            kb3_0, kb3_1, kb3_2, kb3_3 = ldmatrix_m8n8x4_b16(
+                                _smem_addr_from_b128_offset(
+                                    cur_k_base,
+                                    _permuted_offset_128b(
+                                        k_row_ldm_base,
+                                        Int32(6) + k_half_ldm,
+                                        Int32(8),
+                                    ),
+                                )
+                            )
 
+                            for q_sub in cutlass.range_constexpr(q_groups):
+                                if q_base + Int32(q_sub * 16) < q_rows:
+                                    q_lo_cur = Int32(q_sub * 16) + q_lo_local
+                                    q_hi_cur = Int32(q_sub * 16) + q_hi_local
+                                    q_sub_base = s_q_base + Int32(
+                                        q_sub * num_heads * 16 * _INDEX_HEAD_DIM
+                                    )
+
+                                    sum_lo0 = Float32(0.0)
+                                    sum_lo1 = Float32(0.0)
+                                    sum_lo2 = Float32(0.0)
+                                    sum_lo3 = Float32(0.0)
+                                    sum_hi0 = Float32(0.0)
+                                    sum_hi1 = Float32(0.0)
+                                    sum_hi2 = Float32(0.0)
+                                    sum_hi3 = Float32(0.0)
+
+                                    for h in cutlass.range_constexpr(num_heads):
+                                        a00 = Float32(0.0)
+                                        a01 = Float32(0.0)
+                                        a02 = Float32(0.0)
+                                        a03 = Float32(0.0)
+                                        a10 = Float32(0.0)
+                                        a11 = Float32(0.0)
+                                        a12 = Float32(0.0)
+                                        a13 = Float32(0.0)
+
+                                        q_head_base = q_sub_base + Int32(
+                                            h * 16 * _INDEX_HEAD_DIM
+                                        )
+
+                                        qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+                                            _smem_addr_from_b128_offset(
+                                                q_head_base,
+                                                _permuted_offset_128b(
+                                                    q_row_ldm, q_half_ldm, Int32(8)
+                                                ),
+                                            )
+                                        )
+                                        a00, a01, a02, a03 = mma_m16n8k32_f32_e4m3(
+                                            a00,
+                                            a01,
+                                            a02,
+                                            a03,
+                                            qa0,
+                                            qa1,
+                                            qa2,
+                                            qa3,
+                                            kb0_0,
+                                            kb0_1,
+                                        )
+                                        a10, a11, a12, a13 = mma_m16n8k32_f32_e4m3(
+                                            a10,
+                                            a11,
+                                            a12,
+                                            a13,
+                                            qa0,
+                                            qa1,
+                                            qa2,
+                                            qa3,
+                                            kb0_2,
+                                            kb0_3,
+                                        )
+
+                                        qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+                                            _smem_addr_from_b128_offset(
+                                                q_head_base,
+                                                _permuted_offset_128b(
+                                                    q_row_ldm,
+                                                    Int32(2) + q_half_ldm,
+                                                    Int32(8),
+                                                ),
+                                            )
+                                        )
+                                        a00, a01, a02, a03 = mma_m16n8k32_f32_e4m3(
+                                            a00,
+                                            a01,
+                                            a02,
+                                            a03,
+                                            qa0,
+                                            qa1,
+                                            qa2,
+                                            qa3,
+                                            kb1_0,
+                                            kb1_1,
+                                        )
+                                        a10, a11, a12, a13 = mma_m16n8k32_f32_e4m3(
+                                            a10,
+                                            a11,
+                                            a12,
+                                            a13,
+                                            qa0,
+                                            qa1,
+                                            qa2,
+                                            qa3,
+                                            kb1_2,
+                                            kb1_3,
+                                        )
+
+                                        qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+                                            _smem_addr_from_b128_offset(
+                                                q_head_base,
+                                                _permuted_offset_128b(
+                                                    q_row_ldm,
+                                                    Int32(4) + q_half_ldm,
+                                                    Int32(8),
+                                                ),
+                                            )
+                                        )
+                                        a00, a01, a02, a03 = mma_m16n8k32_f32_e4m3(
+                                            a00,
+                                            a01,
+                                            a02,
+                                            a03,
+                                            qa0,
+                                            qa1,
+                                            qa2,
+                                            qa3,
+                                            kb2_0,
+                                            kb2_1,
+                                        )
+                                        a10, a11, a12, a13 = mma_m16n8k32_f32_e4m3(
+                                            a10,
+                                            a11,
+                                            a12,
+                                            a13,
+                                            qa0,
+                                            qa1,
+                                            qa2,
+                                            qa3,
+                                            kb2_2,
+                                            kb2_3,
+                                        )
+
+                                        qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+                                            _smem_addr_from_b128_offset(
+                                                q_head_base,
+                                                _permuted_offset_128b(
+                                                    q_row_ldm,
+                                                    Int32(6) + q_half_ldm,
+                                                    Int32(8),
+                                                ),
+                                            )
+                                        )
+                                        a00, a01, a02, a03 = mma_m16n8k32_f32_e4m3(
+                                            a00,
+                                            a01,
+                                            a02,
+                                            a03,
+                                            qa0,
+                                            qa1,
+                                            qa2,
+                                            qa3,
+                                            kb3_0,
+                                            kb3_1,
+                                        )
+                                        a10, a11, a12, a13 = mma_m16n8k32_f32_e4m3(
+                                            a10,
+                                            a11,
+                                            a12,
+                                            a13,
+                                            qa0,
+                                            qa1,
+                                            qa2,
+                                            qa3,
+                                            kb3_2,
+                                            kb3_3,
+                                        )
+
+                                        if cutlass.const_expr(
+                                            q_groups == 1 and num_heads <= 4
+                                        ):
+                                            wl = w_lo_reg[h]
+                                            wh = w_hi_reg[h]
+                                        else:
+                                            wl = Float32(
+                                                s_w[
+                                                    q_lo_cur * Int32(num_heads)
+                                                    + Int32(h)
+                                                ]
+                                            )
+                                            wh = Float32(
+                                                s_w[
+                                                    q_hi_cur * Int32(num_heads)
+                                                    + Int32(h)
+                                                ]
+                                            )
+                                        sum_lo0 = (
+                                            sum_lo0 + fmax_f32(a00, Float32(0.0)) * wl
+                                        )
+                                        sum_lo1 = (
+                                            sum_lo1 + fmax_f32(a01, Float32(0.0)) * wl
+                                        )
+                                        sum_hi0 = (
+                                            sum_hi0 + fmax_f32(a02, Float32(0.0)) * wh
+                                        )
+                                        sum_hi1 = (
+                                            sum_hi1 + fmax_f32(a03, Float32(0.0)) * wh
+                                        )
+                                        sum_lo2 = (
+                                            sum_lo2 + fmax_f32(a10, Float32(0.0)) * wl
+                                        )
+                                        sum_lo3 = (
+                                            sum_lo3 + fmax_f32(a11, Float32(0.0)) * wl
+                                        )
+                                        sum_hi2 = (
+                                            sum_hi2 + fmax_f32(a12, Float32(0.0)) * wh
+                                        )
+                                        sum_hi3 = (
+                                            sum_hi3 + fmax_f32(a13, Float32(0.0)) * wh
+                                        )
+
+                                    if cutlass.const_expr(q_groups == 1):
+                                        q_sl_lo = q_sl_lo_reg
+                                        q_sl_hi = q_sl_hi_reg
+                                        q_cut_lo = q_cut_lo_reg
+                                        q_cut_hi = q_cut_hi_reg
+                                    else:
+                                        q_sl_lo = Int32(s_seqlen[q_lo_cur])
+                                        q_sl_hi = Int32(s_seqlen[q_hi_cur])
+                                        q_cut_lo = Float32(s_cutoff[q_lo_cur])
+                                        q_cut_hi = Float32(s_cutoff[q_hi_cur])
+                                    _admit_quad_4(
+                                        q_lo_cur,
+                                        sum_lo0 * ks0,
+                                        sum_lo1 * ks1,
+                                        sum_lo2 * ks2,
+                                        sum_lo3 * ks3,
+                                        kg,
+                                        kg + Int32(1),
+                                        kg + Int32(8),
+                                        kg + Int32(9),
+                                        q_sl_lo,
+                                        q_cut_lo,
+                                        group_id,
+                                        tid,
+                                        s_count_addr,
+                                        need_trim_addr,
+                                        Int32(trim_trigger),
+                                        carry_u32,
+                                        cta_carry_word_base,
+                                        carry_cap,
+                                    )
+                                    _admit_quad_4(
+                                        q_hi_cur,
+                                        sum_hi0 * ks0,
+                                        sum_hi1 * ks1,
+                                        sum_hi2 * ks2,
+                                        sum_hi3 * ks3,
+                                        kg,
+                                        kg + Int32(1),
+                                        kg + Int32(8),
+                                        kg + Int32(9),
+                                        q_sl_hi,
+                                        q_cut_hi,
+                                        group_id,
+                                        tid,
+                                        s_count_addr,
+                                        need_trim_addr,
+                                        Int32(trim_trigger),
+                                        carry_u32,
+                                        cta_carry_word_base,
+                                        carry_cap,
+                                    )
                     cute.arch.sync_threads()
 
                     need_trim = _smem_ld(need_trim_addr, Int32(0))
@@ -2100,7 +2472,7 @@ def run_fp8_prefill_fused(
     ) + (policy,)
     labels = tuple(name for name, _ in key_tensors) + ("policy",)
     compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.fp8_prefill_fused", 2, cache_key, labels=labels
+        "attention.indexer.fp8_prefill_fused", 3, cache_key, labels=labels
     )
     b12x_launch(
         kernel,

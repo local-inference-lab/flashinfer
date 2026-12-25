@@ -2086,3 +2086,231 @@ def test_fp8_prefill_fused_compile_pool_m2048_q_tile_parity_and_cudagraph(
         assert got.unique().numel() == topk
         got_s, _ = torch.sort(ref[i, got.long()], descending=True)
         assert (got_s - ref_v[i]).abs().max().item() <= 1e-3
+
+
+def _make_planar_fp8_index_cache_32h(
+    num_pages: int,
+    page_size: int,
+    head_dim: int,
+    device: torch.device,
+    gen: torch.Generator,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    total_tokens = num_pages * page_size
+    k_f32 = torch.randn((total_tokens, head_dim), generator=gen) * 0.5
+    k_sc = (k_f32.abs().amax(dim=-1) / 448.0).clamp_min(1e-5)
+    k_fp8 = (k_f32 / k_sc.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    k_deq = k_fp8.float() * k_sc.unsqueeze(-1)
+    cache = torch.empty((num_pages, page_size * (head_dim + 4)), dtype=torch.uint8)
+    cache[:, : page_size * head_dim] = k_fp8.view(torch.uint8).view(
+        num_pages, page_size * head_dim
+    )
+    cache[:, page_size * head_dim :] = (
+        k_sc.view(num_pages, page_size)
+        .contiguous()
+        .view(torch.uint8)
+        .view(num_pages, page_size * 4)
+    )
+    return cache.to(device), k_deq.to(device)
+
+
+def _reference_dsa_topk_32h(
+    q_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    k_deq: torch.Tensor,
+    seq_len: int,
+    topk: int,
+) -> torch.Tensor:
+    m = int(q_fp8.shape[0])
+    if seq_len <= 0 or m == 0:
+        return torch.full((m, topk), -1, dtype=torch.int32, device=q_fp8.device)
+    qf = q_fp8.float()
+    kf = k_deq[:seq_len]
+    dots = torch.einsum("mhd,kd->mhk", qf, kf).clamp_min(0.0)
+    scores = torch.einsum("mhk,mh->mk", dots, weights.float())
+    k_take = min(topk, seq_len)
+    _, idx = torch.topk(scores, k_take, dim=-1)
+    out = torch.full((m, topk), -1, dtype=torch.int32, device=q_fp8.device)
+    out[:, :k_take] = idx.to(torch.int32)
+    return out
+
+
+def _require_sm12x_32h() -> torch.device:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    cap = torch.cuda.get_device_capability(0)
+    if cap not in ((12, 0), (12, 1)):
+        pytest.skip(f"SM120/SM121 required, got {cap}")
+    return torch.device("cuda:0")
+
+
+@pytest.mark.parametrize("num_heads", [15, 16, 17, 24, 32])
+@pytest.mark.parametrize("m_rows", [1, 17, 64])
+def test_fp8_prefill_fused_head_chunked_parity(num_heads: int, m_rows: int) -> None:
+    device = _require_sm12x_32h()
+    gen = torch.Generator(device="cpu").manual_seed(1000 + num_heads * 31 + m_rows)
+    page_size, head_dim, topk = 64, 128, 2048
+    num_pages = 64
+    seq_len = 2500
+
+    k_cache, k_deq = _make_planar_fp8_index_cache_32h(
+        num_pages, page_size, head_dim, device, gen
+    )
+    q_fp8 = (
+        (torch.randn((m_rows, num_heads, head_dim), generator=gen) * 0.5)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    weights = (torch.rand((m_rows, num_heads), generator=gen) + 0.1).to(device)
+    pt = (
+        torch.arange(num_pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(m_rows, -1)
+    )
+    lens = torch.full((m_rows,), seq_len, dtype=torch.int32, device=device)
+    aw = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    out = torch.empty((m_rows, topk), dtype=torch.int32, device=device)
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=num_heads,
+        max_q_rows=m_rows,
+        max_page_table_width=num_pages,
+        topk=topk,
+        page_size=page_size,
+        output_index_space="physical",
+        mode="prefill",
+        route="prefill_fused",
+    )
+    kw = dict(
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=pt,
+        cache_lengths=lens,
+        active_width=aw,
+        output_indices=out,
+    )
+    inv = dsa_indexer.invocation_from_tensors(caps, **kw, output_scores=None)
+    plan = dsa_indexer.plan(caps, invocation=inv)
+    sc = [
+        torch.empty(s.shape, dtype=s.dtype, device=device) for s in plan.scratch_specs()
+    ]
+    dsa_indexer.run(dsa_indexer.bind(plan, scratch=sc, **kw))
+    torch.cuda.synchronize()
+
+    ref = _reference_dsa_topk_32h(q_fp8, weights, k_deq, seq_len, topk)
+    for r in range(m_rows):
+        got_set = set(out[r].cpu().tolist())
+        ref_set = set(ref[r].cpu().tolist())
+        overlap = len(got_set & ref_set) / topk
+        assert overlap >= 0.998, (
+            f"H={num_heads} M={m_rows} row={r}: overlap={overlap:.4f}"
+        )
+
+
+def test_fp8_prefill_fused_32h_cuda_graph_dynamic_seq_and_sm40() -> None:
+    from b12x._lib.utils.device import limit_active_sm_count
+
+    device = _require_sm12x_32h()
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    m_rows, num_heads, head_dim, page_size, topk = 4096, 32, 128, 64, 2048
+    num_pages = 128
+
+    k_cache, _ = _make_planar_fp8_index_cache_32h(
+        num_pages, page_size, head_dim, device, gen
+    )
+    q_fp8 = (
+        (torch.randn((m_rows, num_heads, head_dim), generator=gen) * 0.5)
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    weights = (torch.rand((m_rows, num_heads), generator=gen) + 0.1).to(device)
+    pt = (
+        torch.arange(num_pages, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(m_rows, -1)
+    )
+    lens = torch.full((m_rows,), 4096, dtype=torch.int32, device=device)
+    aw = torch.tensor([4096], dtype=torch.int32, device=device)
+    out_full = torch.empty((m_rows, topk), dtype=torch.int32, device=device)
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=num_heads,
+        max_q_rows=m_rows,
+        max_page_table_width=num_pages,
+        topk=topk,
+        page_size=page_size,
+        output_index_space="physical",
+        mode="prefill",
+        route="prefill_fused",
+    )
+    kw = dict(
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=pt,
+        cache_lengths=lens,
+        active_width=aw,
+        output_indices=out_full,
+    )
+    inv = dsa_indexer.invocation_from_tensors(caps, **kw, output_scores=None)
+    plan = dsa_indexer.plan(caps, invocation=inv)
+    sc = [
+        torch.empty(s.shape, dtype=s.dtype, device=device) for s in plan.scratch_specs()
+    ]
+    binding = dsa_indexer.bind(plan, scratch=sc, **kw)
+
+    dsa_indexer.run(binding)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        dsa_indexer.run(binding)
+    torch.cuda.synchronize()
+
+    saved_8192 = None
+    for dyn_len in (0, 1, 64, 2049, 8192):
+        lens.fill_(dyn_len)
+        aw.fill_(dyn_len)
+        g.replay()
+        torch.cuda.synchronize()
+        if dyn_len == 0:
+            assert bool((out_full == -1).all().item()), "seq_len=0 must emit all -1"
+        elif dyn_len <= topk:
+            row0 = out_full[0].cpu().tolist()
+            valid = sorted(x for x in row0 if x >= 0)
+            assert valid == list(range(dyn_len)), (
+                f"dyn_len={dyn_len}: expected 0..{dyn_len - 1}"
+            )
+        else:
+            assert int(out_full.min().item()) >= 0
+            assert int(out_full.max().item()) < dyn_len
+            if dyn_len == 8192:
+                saved_8192 = torch.sort(out_full[:64], dim=-1).values.clone()
+
+    out_40 = torch.empty((m_rows, topk), dtype=torch.int32, device=device)
+    lens.fill_(8192)
+    aw.fill_(8192)
+    kw40 = dict(
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=pt,
+        cache_lengths=lens,
+        active_width=aw,
+        output_indices=out_40,
+    )
+    with limit_active_sm_count(40, device=device):
+        plan40 = dsa_indexer.plan(caps, invocation=inv)
+        sc40 = [
+            torch.empty(s.shape, dtype=s.dtype, device=device)
+            for s in plan40.scratch_specs()
+        ]
+        dsa_indexer.run(dsa_indexer.bind(plan40, scratch=sc40, **kw40))
+        torch.cuda.synchronize()
+
+    assert saved_8192 is not None
+    got_40 = torch.sort(out_40[:64], dim=-1).values
+    assert torch.equal(saved_8192, got_40), (
+        "40-SM partition top-2048 mismatch vs full-SM!"
+    )
