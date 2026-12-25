@@ -170,28 +170,113 @@ def limit_active_sm_count(
             _refresh_active_sm_limit_snapshot_locked()
 
 
+_COOPERATIVE_GRID_POLICIES = ("clamp_largest_axis", "fixed")
+
+
+def _can_query_capture_stream(stream: object | None) -> int | None:
+    raw_stream = cuda_stream_to_int(stream)
+    if raw_stream is None or int(raw_stream) < 0x10000:
+        return None
+    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return None
+    try:
+        ctx_err, ctx = cuda.cuCtxGetCurrent()
+        if ctx_err != cuda.CUresult.CUDA_SUCCESS or ctx is None or int(ctx) == 0:
+            return None
+    except Exception:
+        return None
+    return int(raw_stream)
+
+
+def _capture_stream_frontier_nodes(stream: object | None) -> tuple[int, ...]:
+    """Return current frontier CUgraphNode handles on ``stream`` if it is capturing."""
+    raw_stream = _can_query_capture_stream(stream)
+    if raw_stream is None:
+        return ()
+    try:
+        info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(raw_stream))
+        err, status = info[0], info[1]
+        if (
+            err != cuda.CUresult.CUDA_SUCCESS
+            or status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+        ):
+            return ()
+        deps = info[4] if len(info) > 4 else ()
+        return tuple(int(dep) for dep in deps)
+    except Exception:
+        return ()
+
+
+def _capture_new_kernel_nodes(
+    stream: object | None,
+    pre_deps: tuple[int, ...],
+    *,
+    cooperative_only: bool = False,
+) -> list[int]:
+    """Return newly captured kernel CUgraphNode handles at ``stream``'s capture frontier."""
+    raw_stream = _can_query_capture_stream(stream)
+    if raw_stream is None:
+        return []
+    try:
+        info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(raw_stream))
+        err, status = info[0], info[1]
+        if (
+            err != cuda.CUresult.CUDA_SUCCESS
+            or status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+        ):
+            return []
+        deps = info[4] if len(info) > 4 else ()
+        pre_set = set(pre_deps)
+        nodes: list[int] = []
+        for dep in deps:
+            handle = int(dep)
+            if handle in pre_set:
+                continue
+            err_t, ntype = cuda.cuGraphNodeGetType(dep)
+            if (
+                err_t != cuda.CUresult.CUDA_SUCCESS
+                or ntype != cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+            ):
+                continue
+            if cooperative_only:
+                err_a, attr = cuda.cuGraphKernelNodeGetAttribute(
+                    dep, cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+                )
+                if err_a != cuda.CUresult.CUDA_SUCCESS or int(attr.cooperative) != 1:
+                    continue
+            nodes.append(handle)
+        return nodes
+    except Exception:
+        return []
+
+
 @contextmanager
 def track_capture_min_compute_sms():
-    """Track the maximum non-clamped co-resident SM count launched during capture.
+    """Track per-launch and graph-level compute SM requirements during capture.
 
-    Kernels whose protocols require full-grid SM co-residency without
-    cooperative grid clamping (such as Lamport all-reduce/mHC kernels) call
-    :func:`record_min_compute_sms` during CUDA graph capture.  Callers read the
-    returned box ``box["min_compute_sms"]`` after exiting the scope to record
-    the graph's ``min_compute_sms`` floor in the execution manifest.
+    Kernels whose protocols require SM co-residency or cooperative grid scaling
+    call :func:`require_min_compute_sms`, :func:`capture_kernel_sm_scope`, or
+    :func:`record_min_compute_sms` during CUDA graph capture.  Callers read
+    ``box["min_compute_sms"]`` and ``box["kernel_launches"]`` after exiting the
+    scope to record per-node and graph-level SM bounds in the execution manifest.
     """
     stack = getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "stack", None)
     if stack is None:
         stack = []
         _CAPTURE_MIN_COMPUTE_SMS_LOCAL.stack = stack
-    entry = {"min_compute_sms": 0}
+    entry: dict[str, object] = {"min_compute_sms": 0, "kernel_launches": []}
     stack.append(entry)
     try:
         yield entry
     finally:
         stack.pop()
-        if stack and entry["min_compute_sms"] > stack[-1]["min_compute_sms"]:
-            stack[-1]["min_compute_sms"] = entry["min_compute_sms"]
+        if stack:
+            if int(entry["min_compute_sms"]) > int(stack[-1]["min_compute_sms"]):
+                stack[-1]["min_compute_sms"] = int(entry["min_compute_sms"])
+            parent_launches = stack[-1].get("kernel_launches")
+            child_launches = entry.get("kernel_launches")
+            if isinstance(parent_launches, list) and child_launches:
+                parent_launches.extend(child_launches)
 
 
 def record_min_compute_sms(min_sms: int) -> None:
@@ -200,8 +285,32 @@ def record_min_compute_sms(min_sms: int) -> None:
     if not stack:
         return
     value = int(min_sms)
-    if value > stack[-1]["min_compute_sms"]:
+    if value > int(stack[-1]["min_compute_sms"]):
         stack[-1]["min_compute_sms"] = value
+
+
+def _record_capture_kernel_launch(
+    *,
+    node: int,
+    reserve_sms: int,
+    min_compute_sms: int,
+    cooperative_grid_policy: str | None = None,
+) -> None:
+    stack = getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "stack", None)
+    if not stack or node <= 0:
+        return
+    launches = stack[-1].get("kernel_launches")
+    if not isinstance(launches, list):
+        launches = []
+        stack[-1]["kernel_launches"] = launches
+    record: dict[str, object] = {
+        "node": int(node),
+        "reserve_sms": int(reserve_sms),
+        "min_compute_sms": int(min_compute_sms),
+    }
+    if cooperative_grid_policy is not None:
+        record["policy"] = cooperative_grid_policy
+    launches.append(record)
 
 
 @contextmanager
@@ -257,20 +366,48 @@ def require_min_compute_sms(
     stream: object | None = None,
     available_sms: int | None = None,
     owner: str = "spin-barrier collective",
-) -> None:
+    reserve_sms: int = 0,
+    cooperative_grid_policy: str | None = None,
+    min_compute_sms: int | None = None,
+) -> int:
     """Validate active SM co-residency and record ``min_compute_sms`` during capture.
 
-    Spin-barrier collectives require all launched CTAs to be simultaneously
-    resident on the active SM partition.  When a live CUDA device (or explicit
-    ``available_sms`` bound) is present, raises ``ValueError`` before launch if
-    ``required_sms`` exceeds the active SM count, and records ``required_sms`` on
-    any active :func:`track_capture_min_compute_sms` scope.
+    Spin-barrier collectives and cooperative kernels require all launched CTAs
+    to be simultaneously resident on the active SM partition.  When a live CUDA
+    device (or explicit ``available_sms`` bound) is present, raises
+    ``ValueError`` before launch if ``required_sms`` (plus ``reserve_sms`` when
+    nonzero) exceeds the active SM count.  During CUDA graph capture, records
+    the kernel's effective SM floor (``min_compute_sms`` when explicitly
+    provided for a clampable kernel, otherwise ``required_sms``, plus
+    ``reserve_sms`` when nonzero) on any active
+    :func:`track_capture_min_compute_sms` scope.
     """
     per_channel = int(required_sms)
     if per_channel <= 0:
         raise ValueError(f"{owner} requires a positive CTA count, got {per_channel}")
+    validate_reserve_sms(reserve_sms)
+    if (
+        cooperative_grid_policy is not None
+        and cooperative_grid_policy not in _COOPERATIVE_GRID_POLICIES
+    ):
+        raise ValueError(
+            f"unsupported cooperative_grid_policy {cooperative_grid_policy!r}"
+        )
+    if min_compute_sms is not None:
+        if (
+            isinstance(min_compute_sms, bool)
+            or not isinstance(min_compute_sms, int)
+            or min_compute_sms < 0
+        ):
+            raise ValueError(
+                f"min_compute_sms must be a nonnegative integer, got {min_compute_sms!r}"
+            )
+        if cooperative_grid_policy == "fixed" and min_compute_sms == 0:
+            raise ValueError(
+                "fixed cooperative_grid_policy requires a positive min_compute_sms or None"
+            )
     if _compile_only_launches_active():
-        return
+        return per_channel
     scale = int(getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "min_compute_sms_scale", 1))
     required = per_channel * scale if scale > 1 else per_channel
     if available_sms is not None:
@@ -287,17 +424,70 @@ def require_min_compute_sms(
             active_sms = None
         else:
             active_sms = get_active_sm_count(dev, stream=stream)
-    if active_sms is not None and required > active_sms:
+    live_required = required + reserve_sms if reserve_sms > 0 else required
+    if active_sms is not None and live_required > active_sms:
         scale_detail = (
             f" ({per_channel} per channel x {scale} concurrent channels)"
             if scale > 1
             else ""
         )
-        raise ValueError(
-            f"{owner} requires {required} co-resident SMs{scale_detail}, but active SM "
-            f"partition exposes {active_sms}"
+        reserve_detail = (
+            f" ({required} active + {reserve_sms} reserved)" if reserve_sms > 0 else ""
         )
-    record_min_compute_sms(required)
+        raise ValueError(
+            f"{owner} requires {live_required} co-resident SMs{scale_detail}{reserve_detail}, "
+            f"but active SM partition exposes {active_sms}"
+        )
+    recorded_min = required if min_compute_sms is None else int(min_compute_sms)
+    effective_floor = (
+        reserve_sms + max(1, recorded_min) if reserve_sms > 0 else recorded_min
+    )
+    if effective_floor > 0:
+        record_min_compute_sms(effective_floor)
+    return required
+
+
+@contextmanager
+def capture_kernel_sm_scope(
+    required_sms: int,
+    *,
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+    available_sms: int | None = None,
+    owner: str = "cooperative kernel",
+    reserve_sms: int = 0,
+    cooperative_grid_policy: str | None = None,
+    min_compute_sms: int | None = None,
+):
+    """Enforce active SM co-residency before launch and attribute per-CUgraphNode SM metadata."""
+    required = require_min_compute_sms(
+        required_sms,
+        device=device,
+        stream=stream,
+        available_sms=available_sms,
+        owner=owner,
+        reserve_sms=reserve_sms,
+        cooperative_grid_policy=cooperative_grid_policy,
+        min_compute_sms=min_compute_sms,
+    )
+    stack = getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "stack", None)
+    capturing = bool(stack) and not _compile_only_launches_active()
+    pre_deps = _capture_stream_frontier_nodes(stream) if capturing else ()
+    yield required
+    if capturing:
+        recorded_min = required if min_compute_sms is None else int(min_compute_sms)
+        new_nodes = _capture_new_kernel_nodes(
+            stream,
+            pre_deps,
+            cooperative_only=(cooperative_grid_policy is not None or reserve_sms > 0),
+        )
+        for node_handle in new_nodes:
+            _record_capture_kernel_launch(
+                node=node_handle,
+                reserve_sms=reserve_sms,
+                min_compute_sms=recorded_min,
+                cooperative_grid_policy=cooperative_grid_policy,
+            )
 
 
 def _offline_compile_active() -> bool:

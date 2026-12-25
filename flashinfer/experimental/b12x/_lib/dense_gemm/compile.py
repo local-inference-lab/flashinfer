@@ -48,6 +48,7 @@ from b12x._lib.utils.device import current_cuda_stream
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
+from b12x._lib.utils import device as _b12x_device
 from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import program_cache
@@ -77,8 +78,8 @@ from b12x._lib.dense_gemm._prefill_128x256 import (
     Prefill128x256SwiGLUQuantKernel,
     evict_c_threshold_bytes,
     prefill_128x256_pdl_enabled,
-    require_streamk_min_compute_sms,
     split_streamk_workspace,
+    streamk_launch_sm_scope,
     streamk_rem_tiles,
     streamk_should_auto_enable,
 )
@@ -1461,25 +1462,23 @@ def _get_compiled_prefill_128x256_swiglu_quant(
                 f"a_row_stride must be >= {k} and 16-byte aligned, got {a_row_stride}"
             )
         resolved_stream = cuda_stream_from_int_or_current(stream_int)
+        active_sms = _b12x_device.get_active_sm_count(
+            a_tensor_gpu.device, stream=resolved_stream
+        )
         sk_partials = None
         sk_locks = None
         max_sk_slots = 0
-        if sk_enabled and streamk_workspace_gpu is not None:
+        if sk_enabled and streamk_workspace_gpu is not None and active_sms >= sm_count:
             # Each 128x256 CTA consumes 256 gate+up weight rows and emits 128
             # fused SwiGLU output columns, matching tiles_n_const = n_half // 128
-            # in _prefill_128x256.py.
+            # in _prefill_128x256.py. Fall back to pure DP when the active SM
+            # partition (e.g., a CUDA Green Context stream) is narrower than the
+            # compiled Stream-K grid.
             rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
             if rem_tiles > 0:
                 sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
                     streamk_workspace_gpu, rem_tiles
                 )
-        if max_sk_slots > 0:
-            require_streamk_min_compute_sms(
-                sm_count,
-                device=a_tensor_gpu.device,
-                stream=resolved_stream,
-                owner="Prefill128x256SwiGLUQuantKernel (Stream-K)",
-            )
         ptrs = _ptrs(
             a_tensor_gpu,
             b_tensor_gpu,
@@ -1492,7 +1491,16 @@ def _get_compiled_prefill_128x256_swiglu_quant(
             sk_partials if sk_partials is not None else alpha_tensor_gpu,
             sk_locks if sk_locks is not None else alpha_tensor_gpu,
         )
-        compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+        if max_sk_slots > 0:
+            with streamk_launch_sm_scope(
+                sm_count,
+                device=a_tensor_gpu.device,
+                stream=resolved_stream,
+                owner="Prefill128x256SwiGLUQuantKernel (Stream-K)",
+            ):
+                compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+        else:
+            compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
 
     return attach_programs(tensor_api, compiled_kernel)
 
@@ -3099,10 +3107,17 @@ def _get_compiled_dense_gemm(
         nonlocal compiled_kernel
         if launch._use_prefill_128x256:
             resolved_stream = cuda_stream_from_int_or_current(stream_int)
+            active_sms = _b12x_device.get_active_sm_count(
+                a_tensor_gpu.device, stream=resolved_stream
+            )
             sk_partials = None
             sk_locks = None
             max_sk_slots = 0
-            if launch._prefill_128x256_streamk and streamk_workspace_gpu is not None:
+            if (
+                launch._prefill_128x256_streamk
+                and streamk_workspace_gpu is not None
+                and active_sms >= launch._max_active_clusters
+            ):
                 auto_ok = (
                     launch._prefill_streamk_explicit
                     or streamk_should_auto_enable(
@@ -3132,13 +3147,6 @@ def _get_compiled_dense_gemm(
                     sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
                         streamk_workspace_gpu, rem_tiles
                     )
-            if max_sk_slots > 0:
-                require_streamk_min_compute_sms(
-                    launch._max_active_clusters,
-                    device=a_tensor_gpu.device,
-                    stream=resolved_stream,
-                    owner="Prefill128x256Mxfp8Kernel (Stream-K)",
-                )
             ptrs = _make_p128x256_ptrs(
                 [
                     a_tensor_gpu,
@@ -3159,9 +3167,31 @@ def _get_compiled_dense_gemm(
                         f"strided_a row stride must be >= {input_k_val} and 16-byte aligned, "
                         f"got {a_row_stride}"
                     )
-                compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+                if max_sk_slots > 0:
+                    with streamk_launch_sm_scope(
+                        launch._max_active_clusters,
+                        device=a_tensor_gpu.device,
+                        stream=resolved_stream,
+                        owner="Prefill128x256Mxfp8Kernel (Stream-K)",
+                    ):
+                        compiled_kernel(
+                            *ptrs, m, a_row_stride, max_sk_slots, resolved_stream
+                        )
+                else:
+                    compiled_kernel(
+                        *ptrs, m, a_row_stride, max_sk_slots, resolved_stream
+                    )
             else:
-                compiled_kernel(*ptrs, m, max_sk_slots, resolved_stream)
+                if max_sk_slots > 0:
+                    with streamk_launch_sm_scope(
+                        launch._max_active_clusters,
+                        device=a_tensor_gpu.device,
+                        stream=resolved_stream,
+                        owner="Prefill128x256Mxfp8Kernel (Stream-K)",
+                    ):
+                        compiled_kernel(*ptrs, m, max_sk_slots, resolved_stream)
+                else:
+                    compiled_kernel(*ptrs, m, max_sk_slots, resolved_stream)
             return result_tensor
 
         ptrs = _make_runtime_pointers(

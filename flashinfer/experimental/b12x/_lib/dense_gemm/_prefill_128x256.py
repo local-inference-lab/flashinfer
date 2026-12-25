@@ -85,7 +85,10 @@ from b12x._lib.intrinsics.sync import (
     spin_wait_global_ge_i32,
     st_global_release_i32,
 )
-from b12x._lib.utils.device import require_min_compute_sms
+from b12x._lib.utils.device import (
+    capture_kernel_sm_scope,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.l2 import (
     DEFAULT_L2_CACHE_BYTES,
     l2_working_set_threshold_bytes,
@@ -258,11 +261,15 @@ def require_streamk_min_compute_sms(
     stream: object | None = None,
     owner: str = "Prefill128x256Mxfp8Kernel (Stream-K)",
 ) -> int:
-    """Enforce active SM co-residency and record ``min_compute_sms`` for Stream-K launches.
+    """Enforce active SM co-residency and record clampable Stream-K SM metadata.
 
-    Prefill128x256 Stream-K launches ``sm_count`` 1-CTA/SM blocks non-cooperatively
-    and uses turn-ordered ``spin_wait_global_ge_i32`` reductions across CTAs;
-    all ``sm_count`` blocks must be simultaneously resident to prevent deadlock.
+    Prefill128x256 Stream-K launches cooperatively with ``grid_x = sm_count`` and
+    computes its entire DP and Stream-K work partition from runtime
+    ``cute.arch.grid_dim()[0]``. Live launches verify ``sm_count <= active_sms``
+    so direct calls on narrower streams fail closed instead of deadlocking, while
+    captured graphs declare ``cooperative_grid_policy="clamp_largest_axis"`` and
+    ``min_compute_sms=1`` so Helios clamps the cooperative grid across smaller-SM
+    SKUs and Green Context partitions.
     """
     required_sms = int(sm_count)
     require_min_compute_sms(
@@ -270,8 +277,28 @@ def require_streamk_min_compute_sms(
         device=device,
         stream=stream,
         owner=owner,
+        cooperative_grid_policy="clamp_largest_axis",
+        min_compute_sms=1,
     )
     return required_sms
+
+
+def streamk_launch_sm_scope(
+    sm_count: int,
+    *,
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+    owner: str = "Prefill128x256Mxfp8Kernel (Stream-K)",
+):
+    """Context manager guarding a reducible cooperative Stream-K launch and attributing its node."""
+    return capture_kernel_sm_scope(
+        int(sm_count),
+        device=device,
+        stream=stream,
+        owner=owner,
+        cooperative_grid_policy="clamp_largest_axis",
+        min_compute_sms=1,
+    )
 
 
 @dsl_user_op
@@ -710,40 +737,111 @@ class Prefill128x256Mxfp8Kernel:
                     block=[256, 1, 1],
                     stream=stream,
                 )
-        self.kernel_v15(
-            tma_atom_a,
-            tma_tensor_a,
-            tma_atom_b,
-            tma_tensor_b,
-            b,
-            sfa,
-            sfb,
-            tma_atom_c,
-            tma_tensor_c,
-            c,
-            quant_c_values,
-            quant_c_scale_rows,
-            quant_c_scale_mma,
-            sk_partials,
-            sk_locks,
-            sk_tiles,
-            Int32(group_n_const),
-            self.tiled_mma,
-            self.mma_atom,
-            self.cta_layout_mnk,
-            self.a_smem_layout_staged,
-            self.b_smem_layout_staged,
-            self.sfa_smem_layout_staged,
-            self.sfb_smem_layout_staged,
-            self.epi_smem_layout_staged,
-            alpha,
-        ).launch(
-            grid=[grid_x, 1, 1],
-            block=[self.threads_per_cta, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )
+                self.kernel_v15(
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b,
+                    tma_tensor_b,
+                    b,
+                    sfa,
+                    sfb,
+                    tma_atom_c,
+                    tma_tensor_c,
+                    c,
+                    quant_c_values,
+                    quant_c_scale_rows,
+                    quant_c_scale_mma,
+                    sk_partials,
+                    sk_locks,
+                    sk_tiles,
+                    Int32(group_n_const),
+                    self.tiled_mma,
+                    self.mma_atom,
+                    self.cta_layout_mnk,
+                    self.a_smem_layout_staged,
+                    self.b_smem_layout_staged,
+                    self.sfa_smem_layout_staged,
+                    self.sfb_smem_layout_staged,
+                    self.epi_smem_layout_staged,
+                    alpha,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    cooperative=True,
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.kernel_v15(
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b,
+                    tma_tensor_b,
+                    b,
+                    sfa,
+                    sfb,
+                    tma_atom_c,
+                    tma_tensor_c,
+                    c,
+                    quant_c_values,
+                    quant_c_scale_rows,
+                    quant_c_scale_mma,
+                    sk_partials,
+                    sk_locks,
+                    sk_tiles,
+                    Int32(group_n_const),
+                    self.tiled_mma,
+                    self.mma_atom,
+                    self.cta_layout_mnk,
+                    self.a_smem_layout_staged,
+                    self.b_smem_layout_staged,
+                    self.sfa_smem_layout_staged,
+                    self.sfb_smem_layout_staged,
+                    self.epi_smem_layout_staged,
+                    alpha,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+        else:
+            self.kernel_v15(
+                tma_atom_a,
+                tma_tensor_a,
+                tma_atom_b,
+                tma_tensor_b,
+                b,
+                sfa,
+                sfb,
+                tma_atom_c,
+                tma_tensor_c,
+                c,
+                quant_c_values,
+                quant_c_scale_rows,
+                quant_c_scale_mma,
+                sk_partials,
+                sk_locks,
+                sk_tiles,
+                Int32(group_n_const),
+                self.tiled_mma,
+                self.mma_atom,
+                self.cta_layout_mnk,
+                self.a_smem_layout_staged,
+                self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged,
+                self.sfb_smem_layout_staged,
+                self.epi_smem_layout_staged,
+                alpha,
+            ).launch(
+                grid=[grid_x, 1, 1],
+                block=[self.threads_per_cta, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     # -----------------------------------------------------------------------
     # Shared device helpers (consumer K-loop, producer K-loop, epilogues)
@@ -3727,38 +3825,105 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
                     block=[256, 1, 1],
                     stream=stream,
                 )
-        self.kernel_swiglu(
-            tma_atom_a,
-            tma_tensor_a,
-            tma_atom_b128,
-            tma_tensor_b128,
-            b,
-            sfa,
-            sfb,
-            quant_c_values,
-            quant_c_scale_rows,
-            quant_c_scale_mma,
-            sk_partials,
-            sk_locks,
-            sk_tiles,
-            Int32(group_n_const),
-            self.tiled_mma,
-            self.mma_atom,
-            self.cta_layout_mnk,
-            self.a_smem_layout_staged,
-            self.b_smem_layout_staged,
-            b_half_smem_layout_staged,
-            self.sfa_smem_layout_staged,
-            self.sfb_smem_layout_staged,
-            self.epi_smem_layout_staged,
-            alpha,
-        ).launch(
-            grid=[grid_x, 1, 1],
-            block=[self.threads_per_cta, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )
+                self.kernel_swiglu(
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b128,
+                    tma_tensor_b128,
+                    b,
+                    sfa,
+                    sfb,
+                    quant_c_values,
+                    quant_c_scale_rows,
+                    quant_c_scale_mma,
+                    sk_partials,
+                    sk_locks,
+                    sk_tiles,
+                    Int32(group_n_const),
+                    self.tiled_mma,
+                    self.mma_atom,
+                    self.cta_layout_mnk,
+                    self.a_smem_layout_staged,
+                    self.b_smem_layout_staged,
+                    b_half_smem_layout_staged,
+                    self.sfa_smem_layout_staged,
+                    self.sfb_smem_layout_staged,
+                    self.epi_smem_layout_staged,
+                    alpha,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    cooperative=True,
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.kernel_swiglu(
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b128,
+                    tma_tensor_b128,
+                    b,
+                    sfa,
+                    sfb,
+                    quant_c_values,
+                    quant_c_scale_rows,
+                    quant_c_scale_mma,
+                    sk_partials,
+                    sk_locks,
+                    sk_tiles,
+                    Int32(group_n_const),
+                    self.tiled_mma,
+                    self.mma_atom,
+                    self.cta_layout_mnk,
+                    self.a_smem_layout_staged,
+                    self.b_smem_layout_staged,
+                    b_half_smem_layout_staged,
+                    self.sfa_smem_layout_staged,
+                    self.sfb_smem_layout_staged,
+                    self.epi_smem_layout_staged,
+                    alpha,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+        else:
+            self.kernel_swiglu(
+                tma_atom_a,
+                tma_tensor_a,
+                tma_atom_b128,
+                tma_tensor_b128,
+                b,
+                sfa,
+                sfb,
+                quant_c_values,
+                quant_c_scale_rows,
+                quant_c_scale_mma,
+                sk_partials,
+                sk_locks,
+                sk_tiles,
+                Int32(group_n_const),
+                self.tiled_mma,
+                self.mma_atom,
+                self.cta_layout_mnk,
+                self.a_smem_layout_staged,
+                self.b_smem_layout_staged,
+                b_half_smem_layout_staged,
+                self.sfa_smem_layout_staged,
+                self.sfb_smem_layout_staged,
+                self.epi_smem_layout_staged,
+                alpha,
+            ).launch(
+                grid=[grid_x, 1, 1],
+                block=[self.threads_per_cta, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.kernel
     def kernel_swiglu(

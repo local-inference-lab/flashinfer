@@ -794,7 +794,8 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
 
     state = _mock_active_sms(monkeypatch, initial=188)
 
-    # 1. Direct helper enforcement & capture recording.
+    # 1. Direct helper enforcement & clampable capture recording (min_compute_sms=1,
+    #    not full export-host sm_count=188, so smaller-SM SKUs clamp cleanly).
     with track_capture_min_compute_sms() as tracker:
         assert (
             p128.require_streamk_min_compute_sms(
@@ -804,7 +805,7 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
             )
             == 188
         )
-    assert tracker["min_compute_sms"] == 188
+    assert tracker["min_compute_sms"] == 1
 
     state["sms"] = 110
     with track_capture_min_compute_sms() as tracker:
@@ -819,13 +820,15 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
             )
     assert tracker["min_compute_sms"] == 0
 
-    # 2. _get_compiled_prefill_128x256_swiglu_quant tensor_api gates Stream-K launches
-    #    before compiled_kernel executes and leaves pure-DP launches unguarded.
-    launched: list[int] = []
+    # 2. _get_compiled_prefill_128x256_swiglu_quant tensor_api runs cooperative
+    #    clampable Stream-K when active_sms >= sm_count (recording floor 1) and
+    #    falls back cleanly to pure DP (max_sk_slots == 0) when active_sms < sm_count.
+    launched_slots: list[int] = []
 
     def _fake_compile(*_args, **_kwargs):
         def _run(*c_args):
-            launched.append(len(c_args))
+            # Signature: (*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+            launched_slots.append(int(c_args[-2]))
 
         return _run
 
@@ -862,32 +865,28 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
         assert ws_bytes > 0
         ws = torch.empty((ws_bytes,), dtype=torch.uint8)
 
-        # With Stream-K workspace on 188-SM host -> records 188 and launches.
+        # With Stream-K workspace on 188-SM host -> launches Stream-K with clampable floor 1.
         state["sms"] = 188
-        launched.clear()
+        launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
             api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
-        assert tracker["min_compute_sms"] == 188
-        assert len(launched) == 1
+        assert tracker["min_compute_sms"] == 1
+        assert launched_slots == [2]
 
-        # With Stream-K workspace on 110-SM host -> fails closed before compiled_kernel.
+        # With Stream-K workspace on 110-SM host -> cleanly falls back to pure DP (max_sk_slots == 0).
         state["sms"] = 110
-        launched.clear()
+        launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
-            with pytest.raises(
-                ValueError,
-                match=r"Prefill128x256SwiGLUQuantKernel \(Stream-K\) requires 188 co-resident SMs.*exposes 110",
-            ):
-                api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+            api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
         assert tracker["min_compute_sms"] == 0
-        assert launched == []
+        assert launched_slots == [0]
 
         # Without Stream-K workspace (pure DP, max_sk_slots == 0) -> succeeds on 110-SM.
-        launched.clear()
+        launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
             api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=None)
         assert tracker["min_compute_sms"] == 0
-        assert len(launched) == 1
+        assert launched_slots == [0]
     finally:
         dense_compile._get_compiled_prefill_128x256_swiglu_quant.cache_clear()
 
