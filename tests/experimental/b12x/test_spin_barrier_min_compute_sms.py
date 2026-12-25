@@ -865,26 +865,44 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
         assert ws_bytes > 0
         ws = torch.empty((ws_bytes,), dtype=torch.uint8)
 
+        # Track get_active_sm_count probes (no duplicate probe on Stream-K, zero on pure DP).
+        probe_count = 0
+        orig_get_active = device_utils.get_active_sm_count
+
+        def _counting_get_active(dev=None, stream=None, available_sms=None):
+            nonlocal probe_count
+            if available_sms is None:
+                probe_count += 1
+            return orig_get_active(dev, stream=stream, available_sms=available_sms)
+
+        monkeypatch.setattr(device_utils, "get_active_sm_count", _counting_get_active)
+
         # With Stream-K workspace on 188-SM host -> launches Stream-K with clampable floor 1.
         state["sms"] = 188
+        probe_count = 0
         launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
             api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+        assert probe_count == 1
         assert tracker["min_compute_sms"] == 1
         assert launched_slots == [2]
 
         # With Stream-K workspace on 110-SM host -> cleanly falls back to pure DP (max_sk_slots == 0).
         state["sms"] = 110
+        probe_count = 0
         launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
             api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+        assert probe_count == 1
         assert tracker["min_compute_sms"] == 0
         assert launched_slots == [0]
 
-        # Without Stream-K workspace (pure DP, max_sk_slots == 0) -> succeeds on 110-SM.
+        # Without Stream-K workspace (pure DP, max_sk_slots == 0) -> zero SM driver probes.
+        probe_count = 0
         launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
             api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=None)
+        assert probe_count == 0
         assert tracker["min_compute_sms"] == 0
         assert launched_slots == [0]
     finally:

@@ -173,11 +173,35 @@ def limit_active_sm_count(
 _COOPERATIVE_GRID_POLICIES = ("clamp_largest_axis", "fixed")
 
 
-def _can_query_capture_stream(stream: object | None) -> int | None:
-    raw_stream = cuda_stream_to_int(stream)
-    if raw_stream is None or int(raw_stream) < 0x10000:
-        return None
+def _resolve_current_cuda_stream_int(
+    device: torch.device | int | str | None = None,
+) -> int | None:
     if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return None
+    try:
+        _dev, ordinal = _normalize_cuda_device(device)
+        if ordinal is None:
+            return None
+        if torch.cuda.current_stream is _TORCH_CURRENT_STREAM and hasattr(
+            torch._C, "_cuda_getCurrentRawStream"
+        ):
+            return int(torch._C._cuda_getCurrentRawStream(ordinal))
+        return int(torch.cuda.current_stream(ordinal).cuda_stream)
+    except Exception:
+        return None
+
+
+def _can_query_capture_stream(
+    stream: object | None,
+    *,
+    device: torch.device | int | str | None = None,
+) -> int | None:
+    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return None
+    raw_stream = cuda_stream_to_int(stream)
+    if raw_stream is None:
+        raw_stream = _resolve_current_cuda_stream_int(device)
+    if raw_stream is None or int(raw_stream) < 0x10000:
         return None
     try:
         ctx_err, ctx = cuda.cuCtxGetCurrent()
@@ -188,9 +212,27 @@ def _can_query_capture_stream(stream: object | None) -> int | None:
     return int(raw_stream)
 
 
-def _capture_stream_frontier_nodes(stream: object | None) -> tuple[int, ...]:
+def _graph_node_dependencies(node: object) -> tuple[object, ...]:
+    res = cuda.cuGraphNodeGetDependencies(node, 0)
+    if not res or res[0] != cuda.CUresult.CUDA_SUCCESS:
+        return ()
+    count = int(res[-1])
+    if count <= 0:
+        return ()
+    res = cuda.cuGraphNodeGetDependencies(node, count)
+    if not res or res[0] != cuda.CUresult.CUDA_SUCCESS:
+        return ()
+    deps = res[1] or ()
+    return tuple(dep for dep in deps if dep is not None and int(dep) != 0)
+
+
+def _capture_stream_frontier_nodes(
+    stream: object | None,
+    *,
+    device: torch.device | int | str | None = None,
+) -> tuple[int, ...]:
     """Return current frontier CUgraphNode handles on ``stream`` if it is capturing."""
-    raw_stream = _can_query_capture_stream(stream)
+    raw_stream = _can_query_capture_stream(stream, device=device)
     if raw_stream is None:
         return ()
     try:
@@ -201,8 +243,8 @@ def _capture_stream_frontier_nodes(stream: object | None) -> tuple[int, ...]:
             or status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
         ):
             return ()
-        deps = info[4] if len(info) > 4 else ()
-        return tuple(int(dep) for dep in deps)
+        deps = (info[4] or ()) if len(info) > 4 else ()
+        return tuple(int(dep) for dep in deps if dep is not None and int(dep) != 0)
     except Exception:
         return ()
 
@@ -211,10 +253,11 @@ def _capture_new_kernel_nodes(
     stream: object | None,
     pre_deps: tuple[int, ...],
     *,
+    device: torch.device | int | str | None = None,
     cooperative_only: bool = False,
 ) -> list[int]:
-    """Return newly captured kernel CUgraphNode handles at ``stream``'s capture frontier."""
-    raw_stream = _can_query_capture_stream(stream)
+    """Return all kernel CUgraphNode handles captured on ``stream`` since ``pre_deps``."""
+    raw_stream = _can_query_capture_stream(stream, device=device)
     if raw_stream is None:
         return []
     try:
@@ -225,14 +268,35 @@ def _capture_new_kernel_nodes(
             or status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
         ):
             return []
-        deps = info[4] if len(info) > 4 else ()
-        pre_set = set(pre_deps)
-        nodes: list[int] = []
-        for dep in deps:
-            handle = int(dep)
-            if handle in pre_set:
+        post_deps = (info[4] or ()) if len(info) > 4 else ()
+        visited: set[int] = set(pre_deps)
+        ordered_nodes: list[tuple[int, object]] = []
+        # Walk dependencies backwards from the post-yield frontier stopping at
+        # pre_deps so interior nodes from multi-kernel scopes are never dropped.
+        stack: list[tuple[object, bool]] = []
+        for dep in reversed(post_deps):
+            if dep is None:
                 continue
-            err_t, ntype = cuda.cuGraphNodeGetType(dep)
+            handle = int(dep)
+            if handle == 0 or handle in visited:
+                continue
+            visited.add(handle)
+            stack.append((dep, False))
+        while stack:
+            node_obj, expanded = stack.pop()
+            if expanded:
+                ordered_nodes.append((int(node_obj), node_obj))
+                continue
+            stack.append((node_obj, True))
+            for parent in reversed(_graph_node_dependencies(node_obj)):
+                handle = int(parent)
+                if handle in visited:
+                    continue
+                visited.add(handle)
+                stack.append((parent, False))
+        nodes: list[int] = []
+        for handle, node_obj in ordered_nodes:
+            err_t, ntype = cuda.cuGraphNodeGetType(node_obj)
             if (
                 err_t != cuda.CUresult.CUDA_SUCCESS
                 or ntype != cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
@@ -240,7 +304,7 @@ def _capture_new_kernel_nodes(
                 continue
             if cooperative_only:
                 err_a, attr = cuda.cuGraphKernelNodeGetAttribute(
-                    dep, cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+                    node_obj, cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
                 )
                 if err_a != cuda.CUresult.CUDA_SUCCESS or int(attr.cooperative) != 1:
                     continue
@@ -472,12 +536,17 @@ def capture_kernel_sm_scope(
     )
     stack = getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "stack", None)
     capturing = bool(stack) and not _compile_only_launches_active()
-    pre_deps = _capture_stream_frontier_nodes(stream) if capturing else ()
+    capture_stream = (
+        stream
+        if (not capturing or stream is not None)
+        else _resolve_current_cuda_stream_int(device)
+    )
+    pre_deps = _capture_stream_frontier_nodes(capture_stream) if capturing else ()
     yield required
     if capturing:
         recorded_min = required if min_compute_sms is None else int(min_compute_sms)
         new_nodes = _capture_new_kernel_nodes(
-            stream,
+            capture_stream,
             pre_deps,
             cooperative_only=(cooperative_grid_policy is not None or reserve_sms > 0),
         )

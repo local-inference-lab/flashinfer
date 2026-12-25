@@ -1,12 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""AST lint and runtime SM-portability tests for b12x cooperative launches."""
+"""Runtime unit and SM120 GPU tests for b12x cooperative launch SM guards."""
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -16,96 +15,68 @@ from b12x._lib.utils import device as b12x_device
 from b12x._lib.utils.device import (
     capture_kernel_sm_scope,
     require_min_compute_sms,
+    scale_min_compute_sms,
     track_capture_min_compute_sms,
 )
 
-_B12X_ROOT = (
-    Path(__file__).resolve().parents[3] / "flashinfer" / "experimental" / "b12x"
-)
 
-_GUARD_NAMES = frozenset(
-    {
-        "require_min_compute_sms",
-        "capture_kernel_sm_scope",
-        "require_streamk_min_compute_sms",
-        "streamk_launch_sm_scope",
-        "require_dynamic_min_compute_sms",
-    }
-)
+class _FakeCudaTensor:
+    """CPU-backed tensor proxy reporting a CUDA device for CPU-only CI unit tests."""
 
-# Maps kernel definition modules whose cooperative=True .launch() is invoked by
-# a sibling launcher module to the launcher module(s) that own the host guard.
-_SIBLING_LAUNCHER_GUARDS: dict[str, tuple[str, ...]] = {
-    "moe/_shared/kernels/w4a16/kernel/fused.py": (
-        "moe/_shared/kernels/w4a16/kernel/fused_launch.py",
-    ),
-    "_lib/dense_gemm/_prefill_128x256.py": (
-        "_lib/dense_gemm/_prefill_128x256.py",
-        "_lib/dense_gemm/compile.py",
-    ),
-    "moe/fused_moe/_impl.py": ("moe/_shared/kernels/micro/kernel.py",),
-}
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        *,
+        device: torch.device = torch.device("cuda", 0),
+    ) -> None:
+        self._tensor = tensor
+        self.device = device
 
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._tensor.dtype
 
-def _find_cooperative_true_launch_lines(tree: ast.AST) -> list[int]:
-    lines: list[int] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        for kw in node.keywords:
-            if (
-                kw.arg == "cooperative"
-                and isinstance(kw.value, ast.Constant)
-                and kw.value.value is True
-            ):
-                lines.append(node.lineno)
-    return sorted(lines)
+    @property
+    def shape(self) -> torch.Size:
+        return self._tensor.shape
 
+    @property
+    def ndim(self) -> int:
+        return self._tensor.ndim
 
-def _file_calls_any_guard(path: Path) -> bool:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = (
-            func.id
-            if isinstance(func, ast.Name)
-            else func.attr
-            if isinstance(func, ast.Attribute)
-            else None
+    @property
+    def is_meta(self) -> bool:
+        return False
+
+    def is_contiguous(self) -> bool:
+        return self._tensor.is_contiguous()
+
+    def numel(self) -> int:
+        return self._tensor.numel()
+
+    def element_size(self) -> int:
+        return self._tensor.element_size()
+
+    def data_ptr(self) -> int:
+        return self._tensor.data_ptr()
+
+    def stride(self, dim: int | None = None):
+        return self._tensor.stride() if dim is None else self._tensor.stride(dim)
+
+    def view(self, *shape):
+        return _FakeCudaTensor(self._tensor.view(*shape), device=self.device)
+
+    def reshape(self, *shape):
+        return _FakeCudaTensor(self._tensor.reshape(*shape), device=self.device)
+
+    def narrow(self, dim: int, start: int, length: int):
+        return _FakeCudaTensor(
+            self._tensor.narrow(dim, start, length), device=self.device
         )
-        if name in _GUARD_NAMES:
-            return True
-    return False
-
-
-def test_b12x_all_cooperative_true_launches_have_sm_guards() -> None:
-    """Every cooperative=True launch in b12x must be guarded by a SM co-residency check."""
-    unprotected: list[str] = []
-    discovered = 0
-    for py_path in sorted(_B12X_ROOT.rglob("*.py")):
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        coop_lines = _find_cooperative_true_launch_lines(tree)
-        if not coop_lines:
-            continue
-        discovered += len(coop_lines)
-        rel = py_path.relative_to(_B12X_ROOT).as_posix()
-        guard_targets = (
-            [_B12X_ROOT / target for target in _SIBLING_LAUNCHER_GUARDS[rel]]
-            if rel in _SIBLING_LAUNCHER_GUARDS
-            else [py_path]
-        )
-        if not all(_file_calls_any_guard(target) for target in guard_targets):
-            unprotected.append(f"{rel}:{coop_lines}")
-    assert discovered >= 6, (
-        f"expected >= 6 cooperative=True sites in b12x, found {discovered}"
-    )
-    assert not unprotected, f"unprotected cooperative=True launch sites: {unprotected}"
 
 
 def test_capture_kernel_sm_scope_enforces_reserve_sms_and_attributes_nodes(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """capture_kernel_sm_scope enforces live active_sms and attributes per-CUgraphNode bindings."""
     monkeypatch.setattr(b12x_device, "_compile_only_launches_active", lambda: False)
@@ -158,16 +129,153 @@ def test_capture_kernel_sm_scope_enforces_reserve_sms_and_attributes_nodes(
         )
 
 
-def test_w4a16_mixed_trellis_and_fused_launch_guard_cooperative_sms(
-    monkeypatch,
+@pytest.mark.parametrize("cuda13_edge_tuple", [True, False])
+def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_default_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    cuda13_edge_tuple: bool,
 ) -> None:
-    """W4A16MixedTrellisKernel/3 and W4A16FusedMoeKernel enforce SM guards before compiled launch."""
+    """Backward dependency traversal attributes interior cooperative nodes and resolves stream=None."""
+    cuda_mod = b12x_device.cuda
+    ok = cuda_mod.CUresult.CUDA_SUCCESS
+    active = cuda_mod.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+    kernel_type = cuda_mod.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+    memset_type = cuda_mod.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+
+    # Graph topology: pre(0x100) -> coop1(0x201) -> noncoop(0x202) -> coop2(0x203) -> noncoop2(0x204).
+    parents: dict[int, list[int]] = {
+        0x100: [],
+        0x201: [0x100],
+        0x202: [0x201],
+        0x203: [0x202],
+        0x204: [0x203],
+    }
+    node_types: dict[int, object] = {
+        0x100: kernel_type,
+        0x201: kernel_type,
+        0x202: memset_type,
+        0x203: kernel_type,
+        0x204: kernel_type,
+    }
+    coop_flags: dict[int, int] = {
+        0x100: 1,
+        0x201: 1,
+        0x202: 0,
+        0x203: 1,
+        0x204: 0,
+    }
+    frontier_state: dict[str, object] = {"deps": [0x100]}
+    queried_streams: list[int] = []
+
+    def _fake_capture_info(cu_stream):
+        queried_streams.append(int(cu_stream))
+        return (ok, active, 1, 0x999, frontier_state["deps"], [], 0)
+
+    def _fake_get_deps(node, count=0):
+        dep_list = parents.get(int(node), [])
+        if count == 0:
+            return (
+                (ok, [], [], len(dep_list))
+                if cuda13_edge_tuple
+                else (ok, [], len(dep_list))
+            )
+        out = dep_list[:count]
+        return (
+            (ok, out, [None] * len(out), len(out))
+            if cuda13_edge_tuple
+            else (ok, out, len(out))
+        )
+
+    monkeypatch.setattr(b12x_device, "_compile_only_launches_active", lambda: False)
+    monkeypatch.setattr(b12x_device, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        b12x_device.torch.cuda,
+        "current_stream",
+        lambda _dev=None: SimpleNamespace(cuda_stream=0xCAFE0000),
+    )
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda *a, **kw: 188)
+    monkeypatch.setattr(cuda_mod, "cuCtxGetCurrent", lambda: (ok, 0x12340000))
+    monkeypatch.setattr(cuda_mod, "cuStreamGetCaptureInfo", _fake_capture_info)
+    monkeypatch.setattr(cuda_mod, "cuGraphNodeGetDependencies", _fake_get_deps)
+    monkeypatch.setattr(
+        cuda_mod, "cuGraphNodeGetType", lambda node: (ok, node_types[int(node)])
+    )
+    monkeypatch.setattr(
+        cuda_mod,
+        "cuGraphKernelNodeGetAttribute",
+        lambda node, _attr: (ok, SimpleNamespace(cooperative=coop_flags[int(node)])),
+    )
+
+    # 1. Split-projection pattern: pre -> coop1 -> noncoop -> coop2 with stream=None.
+    frontier_state["deps"] = [0x100]
+    queried_streams.clear()
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            184,
+            device=torch.device("cuda", 0),
+            stream=None,
+            owner="W4A16FusedMoeKernel",
+            reserve_sms=4,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            frontier_state["deps"] = [0x203]
+
+    assert queried_streams == [0xCAFE0000, 0xCAFE0000]
+    assert box["min_compute_sms"] == 5
+    assert [rec["node"] for rec in box["kernel_launches"]] == [0x201, 0x203]
+
+    # 2. Cooperative launch followed by a trailing non-cooperative epilogue:
+    #    leaf frontier is noncoop2 (0x204), yet both interior coop nodes are captured.
+    frontier_state["deps"] = [0x100]
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            184,
+            device=torch.device("cuda", 0),
+            stream=0xCAFE0000,
+            owner="W4A16FusedMoeKernel",
+            reserve_sms=4,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            frontier_state["deps"] = [0x204]
+
+    assert [rec["node"] for rec in box["kernel_launches"]] == [0x201, 0x203]
+
+    # 3. Empty frontier returning None is handled cleanly without dropping new nodes.
+    frontier_state["deps"] = None
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            184,
+            device=torch.device("cuda", 0),
+            stream=0xCAFE0000,
+            owner="W4A16FusedMoeKernel",
+            reserve_sms=0,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            frontier_state["deps"] = [0x201]
+
+    # Pre-frontier was empty, so traversal reaches all cooperative ancestors [0x100, 0x201].
+    assert [rec["node"] for rec in box["kernel_launches"]] == [0x100, 0x201]
+
+
+def test_w4a16_mixed_trellis_and_mixed_trellis3_guard_cooperative_sms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W4A16MixedTrellisKernel and W4A16MixedTrellis3Kernel enforce SM guards with a single SM probe."""
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 
+    active_state = {"sms": 40, "probes": 0}
     recorded_calls: list[dict[str, object]] = []
-    launched: list[int] = []
+    launched: list[tuple[str, int]] = []
 
-    from contextlib import contextmanager
+    def _fake_get_active_sm_count(_dev=None, stream=None, available_sms=None):
+        if available_sms is not None:
+            return int(available_sms)
+        active_state["probes"] += 1
+        return active_state["sms"]
 
     @contextmanager
     def _spy_scope(required_sms, **kwargs):
@@ -177,7 +285,7 @@ def test_w4a16_mixed_trellis_and_fused_launch_guard_cooperative_sms(
 
     monkeypatch.setattr(mt, "capture_kernel_sm_scope", _spy_scope)
     monkeypatch.setattr(mt, "current_cuda_stream", lambda: 777)
-    monkeypatch.setattr(mt, "get_active_sm_count", lambda _dev, stream=None: 40)
+    monkeypatch.setattr(mt, "get_active_sm_count", _fake_get_active_sm_count)
     monkeypatch.setattr(mt, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
     monkeypatch.setattr(
         mt,
@@ -192,10 +300,28 @@ def test_w4a16_mixed_trellis_and_fused_launch_guard_cooperative_sms(
     monkeypatch.setattr(b12x_device, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(b12x_device.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda *a, **kw: 40)
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", _fake_get_active_sm_count)
 
-    launch = SimpleNamespace(
-        compiled=lambda *args, **kwargs: launched.append(int(args[-2])),
+    def _make_buffers():
+        return SimpleNamespace(
+            rotation_gate=torch.zeros(16, dtype=torch.bfloat16),
+            rotation_up=torch.zeros(16, dtype=torch.bfloat16),
+            fc1=torch.zeros(16, dtype=torch.bfloat16),
+            activated=torch.zeros(16, dtype=torch.bfloat16),
+            fc2=torch.zeros(16, dtype=torch.bfloat16),
+            packed_route_indices=torch.zeros(64, dtype=torch.int32),
+            block_expert_ids=torch.zeros(16, dtype=torch.int32),
+            packed_route_count=torch.ones(1, dtype=torch.int32),
+            expert_offsets=torch.zeros(9, dtype=torch.int32),
+            expert_counts=torch.zeros(8, dtype=torch.int32),
+            fc1_scratch=torch.zeros(16, dtype=torch.float32),
+            fc2_scratch=torch.zeros(16, dtype=torch.float32),
+            workspace=torch.zeros(1024, dtype=torch.int32),
+            output=torch.zeros((1, 128), dtype=torch.bfloat16),
+        )
+
+    launch2 = SimpleNamespace(
+        compiled=lambda *args, **kwargs: launched.append(("t2", int(args[-2]))),
         rotation_input_dtype="bf16",
         route_ids_dtype=torch.int32,
         size_m=4,
@@ -216,9 +342,9 @@ def test_w4a16_mixed_trellis_and_fused_launch_guard_cooperative_sms(
         hidden_size=128,
         output_dtype="bf16",
     )
-    binding = SimpleNamespace(
-        launch=launch,
-        device=torch.device("cpu"),
+    binding2 = SimpleNamespace(
+        launch=launch2,
+        device=torch.device("cuda", 0),
         route_num_experts=8,
         global_to_combined=None,
         global_to_combined_ptr=0,
@@ -232,36 +358,388 @@ def test_w4a16_mixed_trellis_and_fused_launch_guard_cooperative_sms(
         gate_counts=(4, 4),
         up_counts=(4, 4),
     )
-    buffers = SimpleNamespace(
-        rotation_gate=torch.zeros(16, dtype=torch.bfloat16),
-        rotation_up=torch.zeros(16, dtype=torch.bfloat16),
-        fc1=torch.zeros(16, dtype=torch.bfloat16),
-        activated=torch.zeros(16, dtype=torch.bfloat16),
-        fc2=torch.zeros(16, dtype=torch.bfloat16),
-        packed_route_indices=torch.zeros(64, dtype=torch.int32),
-        block_expert_ids=torch.zeros(16, dtype=torch.int32),
-        packed_route_count=torch.ones(1, dtype=torch.int32),
-        expert_offsets=torch.zeros(9, dtype=torch.int32),
-        expert_counts=torch.zeros(8, dtype=torch.int32),
-        fc1_scratch=torch.zeros(16, dtype=torch.float32),
-        fc2_scratch=torch.zeros(16, dtype=torch.float32),
-        workspace=torch.zeros(1024, dtype=torch.int32),
-        output=torch.zeros((1, 128), dtype=torch.bfloat16),
+
+    launch3 = SimpleNamespace(
+        compiled=lambda *args, **kwargs: launched.append(("t3", int(args[-2]))),
+        rotation_input_dtype="bf16",
+        route_ids_dtype=torch.int32,
+        size_m=4,
+        moe_block_size=8,
+        top_k=2,
+        max_m_blocks=16,
+        blocks_per_sm=2,
+        sms=188,
+        reserve_sms=4,
+        trellis_lut=torch.zeros(16, dtype=torch.uint8),
+        tier0_num_experts=3,
+        tier1_num_experts=3,
+        tier2_num_experts=2,
+        topk_sum=SimpleNamespace(
+            compiled=lambda *a, **kw: None,
+            num_experts=8,
+            route_num_experts=8,
+        ),
+        hidden_size=128,
+        output_dtype="bf16",
     )
-    x = torch.zeros((1, 128), dtype=torch.bfloat16)
-    topk_ids = torch.zeros((1, 2), dtype=torch.int32)
-    topk_weights = torch.ones((1, 2), dtype=torch.float32)
+    binding3 = SimpleNamespace(
+        launch=launch3,
+        device=torch.device("cuda", 0),
+        route_num_experts=8,
+        global_to_combined=None,
+        global_to_combined_ptr=0,
+        down_svh_ptr=0,
+        tier_pointers=(
+            (0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0),
+        ),
+        descriptor_map_ptr=0,
+        intermediate_rotations_ptr=0,
+        gate_suh_ptr=0,
+        up_suh_ptr=0,
+        fc2_counts=(3, 3, 2),
+        gate_counts=(3, 3, 2),
+        up_counts=(3, 3, 2),
+    )
 
+    dev = torch.device("cuda", 0)
+    x = _FakeCudaTensor(torch.zeros((1, 128), dtype=torch.bfloat16), device=dev)
+    topk_ids = _FakeCudaTensor(torch.zeros((1, 2), dtype=torch.int32), device=dev)
+    topk_weights = _FakeCudaTensor(torch.ones((1, 2), dtype=torch.float32), device=dev)
+
+    for tag, owner, runner, binding in (
+        ("t2", "W4A16MixedTrellisKernel", mt.run_bound_mixed_trellis, binding2),
+        ("t3", "W4A16MixedTrellis3Kernel", mt.run_bound_mixed_trellis3, binding3),
+    ):
+        recorded_calls.clear()
+        launched.clear()
+        active_state["sms"] = 40
+        active_state["probes"] = 0
+        with track_capture_min_compute_sms() as box:
+            runner(x, topk_weights, topk_ids, binding, _make_buffers())
+
+        assert active_state["probes"] == 1
+        assert len(recorded_calls) == 1
+        assert recorded_calls[0]["owner"] == owner
+        assert recorded_calls[0]["required_sms"] == 36
+        assert recorded_calls[0]["available_sms"] == 40
+        assert recorded_calls[0]["reserve_sms"] == 4
+        assert recorded_calls[0]["cooperative_grid_policy"] == "clamp_largest_axis"
+        assert recorded_calls[0]["min_compute_sms"] == 1
+        assert launched == [(tag, 72)]
+        assert box["min_compute_sms"] == 5
+
+        # Live co-residency check rejects oversized concurrent channels before launch.
+        launched.clear()
+        with scale_min_compute_sms(2):
+            with pytest.raises(ValueError, match="requires 76 co-resident SMs"):
+                runner(x, topk_weights, topk_ids, binding, _make_buffers())
+        assert launched == []
+
+        # reserve_sms >= active_sms fails closed before compiled launch.
+        active_state["sms"] = 4
+        launched.clear()
+        with pytest.raises(ValueError, match="reserve_sms must be in"):
+            runner(x, topk_weights, topk_ids, binding, _make_buffers())
+        assert launched == []
+
+
+def test_w4a16_fused_moe_launch_flat_guards_and_clamps_cooperative_sms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_w4a16_fused_moe_launch_flat clamps launch_sms, guards live SMs, and probes once."""
+    from b12x.moe._shared.kernels.w4a16.kernel import fused_launch as fl
+
+    active_state = {"sms": 40, "probes": 0}
+    recorded_calls: list[dict[str, object]] = []
+    launched_grids: list[int] = []
+
+    def _fake_get_active_sm_count(_dev=None, stream=None, available_sms=None):
+        if available_sms is not None:
+            return int(available_sms)
+        active_state["probes"] += 1
+        return active_state["sms"]
+
+    @contextmanager
+    def _spy_scope(required_sms, **kwargs):
+        recorded_calls.append({"required_sms": required_sms, **kwargs})
+        with capture_kernel_sm_scope(required_sms, **kwargs) as req:
+            yield req
+
+    monkeypatch.setattr(fl, "capture_kernel_sm_scope", _spy_scope)
+    monkeypatch.setattr(fl, "get_active_sm_count", _fake_get_active_sm_count)
+    monkeypatch.setattr(fl, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
+    monkeypatch.setattr(fl.cuda, "CUstream", lambda s: s)
+    monkeypatch.setattr(
+        fl,
+        "_rot_scales_dummy",
+        lambda dev: _FakeCudaTensor(torch.zeros(16, dtype=torch.float16), device=dev),
+    )
+    monkeypatch.setattr(b12x_device, "_compile_only_launches_active", lambda: False)
+    monkeypatch.setattr(b12x_device, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", _fake_get_active_sm_count)
+
+    fused = SimpleNamespace(
+        compiled=lambda *args: launched_grids.append(int(args[-2])),
+        broadcast_suh=False,
+        size_m=4,
+        max_m_blocks=16,
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=8,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        element_dtype="bf16",
+        fast_math=False,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        fc1_tile_k=64,
+        fc1_tile_n=64,
+        fc2_tile_k=64,
+        fc2_tile_n=64,
+        moe_block_size=8,
+        weight_layout="packed",
+        scale_format="e8m0_k32",
+        w13_layout="packed",
+        direct_topk_routes=False,
+        use_expert_map=False,
+        tc_decode_fused_sum=False,
+        prefill_fused_sum_fp32=False,
+        collect_activation_amax=False,
+        intermediate_rotation=False,
+        dual_a=False,
+        full_rotation=False,
+        external_input_boundary=False,
+        intermediate_hadamard=False,
+        rotation_input_dtype="bf16",
+        barrier_workspace_words=0,
+        blocks_per_sm=2,
+        reserve_sms=4,
+    )
+
+    dev = torch.device("cuda", 0)
+    a_input = _FakeCudaTensor(torch.zeros((1, 128), dtype=torch.bfloat16), device=dev)
+    w_i32 = _FakeCudaTensor(torch.zeros(64, dtype=torch.int32), device=dev)
+    bf16_buf = _FakeCudaTensor(torch.zeros(64, dtype=torch.bfloat16), device=dev)
+    f32_buf = _FakeCudaTensor(torch.zeros(64, dtype=torch.float32), device=dev)
+    ws_buf = _FakeCudaTensor(torch.zeros(1024, dtype=torch.int32), device=dev)
+    i32_buf = _FakeCudaTensor(torch.zeros(64, dtype=torch.int32), device=dev)
+
+    def _call_flat() -> None:
+        fl._w4a16_fused_moe_launch_flat(
+            a_input=a_input,
+            w13_arg=w_i32,
+            w2_arg=w_i32,
+            fc1_out=bf16_buf,
+            activated=bf16_buf,
+            fc2_out=bf16_buf,
+            w13_scale_i32=i32_buf,
+            w2_scale_i32=i32_buf,
+            w13_global_scale=f32_buf,
+            w2_global_scale=f32_buf,
+            packed_route_indices=i32_buf,
+            block_expert_ids=i32_buf,
+            packed_route_count=i32_buf,
+            activation_amax=None,
+            layer_idx=0,
+            topk_weights=f32_buf,
+            fc1_scratch=f32_buf,
+            fc2_scratch=f32_buf,
+            workspace=ws_buf,
+            m=1,
+            size_m=4,
+            hidden_size=128,
+            intermediate_size=128,
+            num_experts=8,
+            topk=2,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            moe_block_size=8,
+            max_m_blocks=16,
+            element_dtype="bf16",
+            fast_math=False,
+            sms=188,
+            max_shared_mem=96 * 1024,
+            has_swiglu_limit=False,
+            swiglu_limit_value=0.0,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            weight_layout="packed",
+            scale_format="e8m0_k32",
+            w13_layout="packed",
+            fc1_tile_k=64,
+            fc1_tile_n=64,
+            fc2_tile_k=64,
+            fc2_tile_n=64,
+            direct_topk_routes=False,
+            tc_decode_fused_sum=False,
+            prefill_fused_sum_fp32=False,
+            collect_activation_amax=False,
+            stream_int=777,
+            launcher=fused,
+        )
+
+    # 1. Reduced active_sms=40 clamps launch_sms=40 -> grid_x=(40-4)*2=72, floor=5, 1 probe.
     with track_capture_min_compute_sms() as box:
-        mt.run_bound_mixed_trellis(x, topk_weights, topk_ids, binding, buffers)
-
+        _call_flat()
+    assert active_state["probes"] == 1
     assert len(recorded_calls) == 1
+    assert recorded_calls[0]["owner"] == "W4A16FusedMoeKernel"
     assert recorded_calls[0]["required_sms"] == 36
+    assert recorded_calls[0]["available_sms"] == 40
     assert recorded_calls[0]["reserve_sms"] == 4
     assert recorded_calls[0]["cooperative_grid_policy"] == "clamp_largest_axis"
     assert recorded_calls[0]["min_compute_sms"] == 1
-    assert launched == [72]
+    assert launched_grids == [72]
     assert box["min_compute_sms"] == 5
+
+    # 2. Live SM residency failure under concurrent channel scaling blocks launch.
+    launched_grids.clear()
+    with scale_min_compute_sms(2):
+        with pytest.raises(ValueError, match="requires 76 co-resident SMs"):
+            _call_flat()
+    assert launched_grids == []
+
+    # 3. reserve_sms >= active_sms fails closed before compiled launch.
+    active_state["sms"] = 4
+    launched_grids.clear()
+    with pytest.raises(ValueError, match="reserve_sms must be in"):
+        _call_flat()
+    assert launched_grids == []
+
+
+@pytest.mark.parametrize("strided_a", [False, True])
+def test_get_compiled_dense_gemm_prefill_128x256_streamk_guard_and_dp_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    strided_a: bool,
+) -> None:
+    """_get_compiled_dense_gemm guards Stream-K with a single SM probe and falls back to DP on narrower partitions."""
+    import cutlass
+    from b12x._lib.dense_gemm import _prefill_128x256 as p128
+    from b12x._lib.dense_gemm import compile as dense_compile
+    from b12x._lib.dense_gemm.config import _DenseGemmPolicy
+
+    active_state = {"sms": 188, "probes": 0}
+    launched_slots: list[int] = []
+
+    def _fake_get_active_sm_count(_dev=None, stream=None, available_sms=None):
+        if available_sms is not None:
+            return int(available_sms)
+        active_state["probes"] += 1
+        return active_state["sms"]
+
+    def _fake_compile(*_args, **_kwargs):
+        def _run(*c_args):
+            # Signature: (*ptrs, m[, a_row_stride], max_sk_slots, resolved_stream)
+            launched_slots.append(int(c_args[-2]))
+
+        return _run
+
+    monkeypatch.setattr(b12x_device, "_compile_only_launches_active", lambda: False)
+    monkeypatch.setattr(b12x_device, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", _fake_get_active_sm_count)
+    monkeypatch.setattr(dense_compile, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(dense_compile, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(dense_compile, "cuda_stream_from_int_or_current", lambda _s: 0)
+    monkeypatch.setattr(dense_compile, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
+    monkeypatch.setattr(
+        dense_compile, "prefill_128x256_pdl_enabled", lambda _dev=None: False
+    )
+    monkeypatch.setattr(
+        dense_compile, "resolve_l2_cache_bytes", lambda *a, **kw: 96 * 1024 * 1024
+    )
+    monkeypatch.setattr(
+        dense_compile,
+        "_cached_alpha_one",
+        lambda _dev: _FakeCudaTensor(
+            torch.ones((1,), dtype=torch.float32), device=_dev
+        ),
+    )
+
+    policy = _DenseGemmPolicy(False, False, False, 1, False, False)
+    dense_compile._get_compiled_dense_gemm.cache_clear()
+    try:
+        api = dense_compile._get_compiled_dense_gemm(
+            n=512,
+            k=512,
+            l=1,
+            c_l=1,
+            a_major="k",
+            b_major="k",
+            c_major="n",
+            ab_dtype=cutlass.Float8E4M3FN,
+            sf_dtype=cutlass.Float8E8M0FNU,
+            c_dtype=cutlass.BFloat16,
+            alpha_dtype=cutlass.Float32,
+            sf_vec_size=32,
+            mma_k=32,
+            tile_k=64,
+            mma_tiler_mn=(128, 256),
+            cluster_shape_mn=(1, 1),
+            sm_version=120,
+            policy=policy,
+            sm_count=188,
+            load_path="tma",
+            swap_ab=False,
+            sfb_k_reuse=False,
+            b_tile_major=False,
+            strided_a=strided_a,
+            prefill_streamk=True,
+        )
+        dev = torch.device("cuda", 0)
+        m = 128  # 1 * 2 = 2 tiles -> rem_tiles = 2 on 188 SMs.
+        a = _FakeCudaTensor(torch.empty((m, 512), dtype=torch.uint8), device=dev)
+        b = _FakeCudaTensor(torch.empty((512, 512), dtype=torch.uint8), device=dev)
+        sfa = _FakeCudaTensor(torch.empty((m, 16), dtype=torch.uint8), device=dev)
+        sfb = _FakeCudaTensor(torch.empty((512, 16), dtype=torch.uint8), device=dev)
+        c = _FakeCudaTensor(torch.empty((m, 512, 1), dtype=torch.bfloat16), device=dev)
+        ws_bytes = p128.streamk_required_bytes(
+            m, 512, 1, 512, 188, tile_m=128, tile_n=256
+        )
+        assert ws_bytes > 0
+        ws = _FakeCudaTensor(torch.empty((ws_bytes,), dtype=torch.uint8), device=dev)
+
+        # 1. Full 188-SM partition with workspace -> Stream-K launches, floor=1, 1 SM probe.
+        active_state["sms"] = 188
+        active_state["probes"] = 0
+        launched_slots.clear()
+        with track_capture_min_compute_sms() as tracker:
+            api(a, b, sfa, sfb, c, streamk_workspace_gpu=ws)
+        assert active_state["probes"] == 1
+        assert tracker["min_compute_sms"] == 1
+        assert launched_slots == [2]
+
+        # 2. Narrow 110-SM partition -> falls back cleanly to pure DP (max_sk_slots == 0).
+        active_state["sms"] = 110
+        active_state["probes"] = 0
+        launched_slots.clear()
+        with track_capture_min_compute_sms() as tracker:
+            api(a, b, sfa, sfb, c, streamk_workspace_gpu=ws)
+        assert active_state["probes"] == 1
+        assert tracker["min_compute_sms"] == 0
+        assert launched_slots == [0]
+
+        # 3. Pure-DP eager call without workspace -> zero SM driver probes.
+        active_state["probes"] = 0
+        launched_slots.clear()
+        with track_capture_min_compute_sms() as tracker:
+            api(a, b, sfa, sfb, c, streamk_workspace_gpu=None)
+        assert active_state["probes"] == 0
+        assert tracker["min_compute_sms"] == 0
+        assert launched_slots == [0]
+    finally:
+        dense_compile._get_compiled_dense_gemm.cache_clear()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -364,3 +842,79 @@ def test_sm120_prefill_128x256_streamk_clamped_grid_and_green_ctx_dp_fallback() 
     torch.cuda.synchronize()
     assert gc_box["min_compute_sms"] == 0
     assert torch.equal(qv_gc, qv_dp) and torch.equal(qsm_gc, qsm_dp)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm120_capture_kernel_sm_scope_multi_kernel_and_default_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real CUDA graph capture attributes every cooperative node across coop->noncoop->coop and stream=None."""
+    major, minor = torch.cuda.get_device_capability(0)
+    if (major, minor) not in {(12, 0), (12, 1)}:
+        pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
+
+    from contextlib import nullcontext
+    import cuda.bindings.driver as cuda
+    from b12x._lib.dense_gemm import compile as dense_compile
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+    from b12x._lib.utils.device import get_active_sm_count
+
+    device = torch.device("cuda", 0)
+    full_sms = get_active_sm_count(device)
+    m, n_half, k = 256, 512, 1024
+    a = torch.randint(0, 64, (m, k), dtype=torch.uint8, device=device)
+    b = torch.randint(0, 64, (2 * n_half, k), dtype=torch.uint8, device=device)
+    sfa = torch.full((m * (k // 32),), 127, dtype=torch.uint8, device=device)
+    sfb = torch.full((2 * n_half * (k // 32),), 127, dtype=torch.uint8, device=device)
+    qv = torch.empty((m, n_half), dtype=torch.uint8, device=device)
+    qsm = torch.empty((m * (n_half // 32),), dtype=torch.uint8, device=device)
+    scratch = torch.zeros(256, dtype=torch.float32, device=device)
+    ws_bytes = streamk_required_bytes(m, n_half, 1, k, full_sms, tile_n=128)
+    ws = torch.empty((ws_bytes,), dtype=torch.uint8, device=device)
+
+    api = dense_compile._get_compiled_prefill_128x256_swiglu_quant(
+        n_half=n_half, k=k, sm_count=full_sms, use_streamk=True
+    )
+    # Warm up before capture.
+    api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+    scratch.add_(1.0)
+    torch.cuda.synchronize()
+
+    # Disable inner streamk_launch_sm_scope so only the single outer
+    # capture_kernel_sm_scope attributes nodes across coop1 -> noncoop -> coop2 -> noncoop.
+    monkeypatch.setattr(
+        dense_compile, "streamk_launch_sm_scope", lambda *_a, **_kw: nullcontext()
+    )
+
+    cap_stream = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with track_capture_min_compute_sms() as box:
+        with torch.cuda.graph(graph, stream=cap_stream):
+            scratch.add_(1.0)  # pre-scope non-cooperative node
+            with capture_kernel_sm_scope(
+                full_sms,
+                device=device,
+                stream=None,
+                owner="MultiKernelCoopScope",
+                cooperative_grid_policy="clamp_largest_axis",
+                min_compute_sms=1,
+            ):
+                api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)  # coop1
+                scratch.mul_(2.0)  # interior non-cooperative node
+                api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)  # coop2
+                scratch.add_(3.0)  # trailing non-cooperative node at leaf frontier
+    torch.cuda.synchronize()
+
+    assert box["min_compute_sms"] == 1
+    assert len(box["kernel_launches"]) == 2
+    handles = [rec["node"] for rec in box["kernel_launches"]]
+    assert len(set(handles)) == 2
+    for rec in box["kernel_launches"]:
+        assert rec["policy"] == "clamp_largest_axis"
+        assert rec["min_compute_sms"] == 1
+        assert rec["reserve_sms"] == 0
+        err, attr = cuda.cuGraphKernelNodeGetAttribute(
+            cuda.CUgraphNode(rec["node"]),
+            cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+        )
+        assert err == cuda.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1

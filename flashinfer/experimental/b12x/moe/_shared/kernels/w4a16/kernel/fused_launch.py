@@ -1457,7 +1457,8 @@ def _w4a16_fused_moe_launch_flat(
             f"launcher: required>={required_ws} int32 words on {a_input.device}, "
             f"got {int(workspace.numel())} {workspace.dtype} on {workspace.device}"
         )
-    launch_sms = min(int(sms), get_active_sm_count(a_input.device, stream=stream_int))
+    active_sms = get_active_sm_count(a_input.device, stream=stream_int)
+    launch_sms = min(int(sms), active_sms)
     grid_x = _w4a16_fused_persistent_grid_x(
         fused=fused,
         m=m,
@@ -1474,6 +1475,7 @@ def _w4a16_fused_moe_launch_flat(
         required_sms,
         device=a_input.device,
         stream=stream_int,
+        available_sms=active_sms,
         owner="W4A16FusedMoeKernel",
         reserve_sms=reserve_sms,
         cooperative_grid_policy="clamp_largest_axis",

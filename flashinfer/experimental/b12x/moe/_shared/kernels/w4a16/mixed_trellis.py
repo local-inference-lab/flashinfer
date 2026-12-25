@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -2970,6 +2970,42 @@ def bind_mixed_trellis(
     )
 
 
+def _mixed_trellis_launch_grid_and_scope(
+    *,
+    device: torch.device,
+    sms: int,
+    blocks_per_sm: int,
+    reserve_sms: int,
+    stream: cuda.CUstream,
+    owner: str,
+) -> tuple[int, Any]:
+    resolved_blocks_per_sm = max(1, int(blocks_per_sm))
+    resolved_reserve_sms = int(reserve_sms)
+    active_sms = get_active_sm_count(device, stream=stream)
+    grid_x = max(
+        resolved_blocks_per_sm
+        * effective_cooperative_sms(
+            device,
+            resolved_reserve_sms,
+            stream=stream,
+            available_sms=min(int(sms), active_sms),
+        ),
+        1,
+    )
+    required_sms = (grid_x + resolved_blocks_per_sm - 1) // resolved_blocks_per_sm
+    scope = capture_kernel_sm_scope(
+        required_sms,
+        device=device,
+        stream=stream,
+        available_sms=active_sms,
+        owner=owner,
+        reserve_sms=resolved_reserve_sms,
+        cooperative_grid_policy="clamp_largest_axis",
+        min_compute_sms=1,
+    )
+    return grid_x, scope
+
+
 def run_bound_mixed_trellis(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -3050,31 +3086,15 @@ def run_bound_mixed_trellis(
         expert_counts=buffers.expert_counts,
     )
     stream = current_cuda_stream()
-    blocks_per_sm = max(1, int(launch.blocks_per_sm))
-    reserve_sms = int(launch.reserve_sms)
-    grid_x = max(
-        blocks_per_sm
-        * effective_cooperative_sms(
-            binding.device,
-            reserve_sms,
-            stream=stream,
-            available_sms=min(
-                int(launch.sms),
-                get_active_sm_count(binding.device, stream=stream),
-            ),
-        ),
-        1,
-    )
-    required_sms = (grid_x + blocks_per_sm - 1) // blocks_per_sm
-    with capture_kernel_sm_scope(
-        required_sms,
+    grid_x, sm_scope = _mixed_trellis_launch_grid_and_scope(
         device=binding.device,
+        sms=launch.sms,
+        blocks_per_sm=launch.blocks_per_sm,
+        reserve_sms=launch.reserve_sms,
         stream=stream,
         owner="W4A16MixedTrellisKernel",
-        reserve_sms=reserve_sms,
-        cooperative_grid_policy="clamp_largest_axis",
-        min_compute_sms=1,
-    ):
+    )
+    with sm_scope:
         launch.compiled(
             make_ptr(
                 _cutlass_element_dtype(launch.rotation_input_dtype),
@@ -3427,31 +3447,15 @@ def run_bound_mixed_trellis3(
         expert_counts=buffers.expert_counts,
     )
     stream = current_cuda_stream()
-    blocks_per_sm = max(1, int(launch.blocks_per_sm))
-    reserve_sms = int(launch.reserve_sms)
-    grid_x = max(
-        blocks_per_sm
-        * effective_cooperative_sms(
-            binding.device,
-            reserve_sms,
-            stream=stream,
-            available_sms=min(
-                int(launch.sms),
-                get_active_sm_count(binding.device, stream=stream),
-            ),
-        ),
-        1,
-    )
-    required_sms = (grid_x + blocks_per_sm - 1) // blocks_per_sm
-    with capture_kernel_sm_scope(
-        required_sms,
+    grid_x, sm_scope = _mixed_trellis_launch_grid_and_scope(
         device=binding.device,
+        sms=launch.sms,
+        blocks_per_sm=launch.blocks_per_sm,
+        reserve_sms=launch.reserve_sms,
         stream=stream,
         owner="W4A16MixedTrellis3Kernel",
-        reserve_sms=reserve_sms,
-        cooperative_grid_policy="clamp_largest_axis",
-        min_compute_sms=1,
-    ):
+    )
+    with sm_scope:
         launch.compiled(
             make_ptr(
                 _cutlass_element_dtype(launch.rotation_input_dtype),
