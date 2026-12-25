@@ -1466,20 +1466,27 @@ def _get_compiled_prefill_128x256_swiglu_quant(
         sk_locks = None
         max_sk_slots = 0
         if sk_enabled and streamk_workspace_gpu is not None:
-            active_sms = _b12x_device.get_active_sm_count(
-                a_tensor_gpu.device, stream=resolved_stream
-            )
-            if active_sms >= sm_count:
-                # Each 128x256 CTA consumes 256 gate+up weight rows and emits 128
-                # fused SwiGLU output columns, matching tiles_n_const = n_half // 128
-                # in _prefill_128x256.py. Fall back to pure DP when the active SM
-                # partition (e.g., a CUDA Green Context stream) is narrower than the
-                # compiled Stream-K grid.
-                rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
-                if rem_tiles > 0:
-                    sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
-                        streamk_workspace_gpu, rem_tiles
+            # Each 128x256 CTA consumes 256 gate+up weight rows and emits 128
+            # fused SwiGLU output columns, matching tiles_n_const = n_half // 128
+            # in _prefill_128x256.py. Evaluate shape and workspace eligibility
+            # before querying the stream so pure-DP shapes avoid SM probes, then
+            # fall back to pure DP when the active SM partition (e.g., a CUDA
+            # Green Context stream) is narrower than the compiled Stream-K grid.
+            rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
+            if rem_tiles > 0:
+                cand_partials, cand_locks, cand_slots = split_streamk_workspace(
+                    streamk_workspace_gpu, rem_tiles
+                )
+                if cand_slots > 0:
+                    active_sms = _b12x_device.get_active_sm_count(
+                        a_tensor_gpu.device, stream=resolved_stream
                     )
+                    if active_sms >= sm_count:
+                        sk_partials, sk_locks, max_sk_slots = (
+                            cand_partials,
+                            cand_locks,
+                            cand_slots,
+                        )
         ptrs = _ptrs(
             a_tensor_gpu,
             b_tensor_gpu,
@@ -3114,39 +3121,45 @@ def _get_compiled_dense_gemm(
             sk_locks = None
             max_sk_slots = 0
             if launch._prefill_128x256_streamk and streamk_workspace_gpu is not None:
-                active_sms = _b12x_device.get_active_sm_count(
-                    a_tensor_gpu.device, stream=resolved_stream
+                auto_ok = (
+                    launch._prefill_streamk_explicit
+                    or streamk_should_auto_enable(
+                        m,
+                        n,
+                        l,
+                        k,
+                        launch._max_active_clusters,
+                        tile_m=launch._mma_tiler_mn[0],
+                        tile_n=launch._mma_tiler_mn[1],
+                    )
                 )
-                if active_sms >= launch._max_active_clusters:
-                    auto_ok = (
-                        launch._prefill_streamk_explicit
-                        or streamk_should_auto_enable(
-                            m,
-                            n,
-                            l,
-                            k,
-                            launch._max_active_clusters,
-                            tile_m=launch._mma_tiler_mn[0],
-                            tile_n=launch._mma_tiler_mn[1],
-                        )
+                rem_tiles = (
+                    streamk_rem_tiles(
+                        m,
+                        n,
+                        l,
+                        k,
+                        launch._max_active_clusters,
+                        tile_m=launch._mma_tiler_mn[0],
+                        tile_n=launch._mma_tiler_mn[1],
                     )
-                    rem_tiles = (
-                        streamk_rem_tiles(
-                            m,
-                            n,
-                            l,
-                            k,
-                            launch._max_active_clusters,
-                            tile_m=launch._mma_tiler_mn[0],
-                            tile_n=launch._mma_tiler_mn[1],
-                        )
-                        if auto_ok
-                        else 0
+                    if auto_ok
+                    else 0
+                )
+                if rem_tiles > 0:
+                    cand_partials, cand_locks, cand_slots = split_streamk_workspace(
+                        streamk_workspace_gpu, rem_tiles
                     )
-                    if rem_tiles > 0:
-                        sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
-                            streamk_workspace_gpu, rem_tiles
+                    if cand_slots > 0:
+                        active_sms = _b12x_device.get_active_sm_count(
+                            a_tensor_gpu.device, stream=resolved_stream
                         )
+                        if active_sms >= launch._max_active_clusters:
+                            sk_partials, sk_locks, max_sk_slots = (
+                                cand_partials,
+                                cand_locks,
+                                cand_slots,
+                            )
             ptrs = _make_p128x256_ptrs(
                 [
                     a_tensor_gpu,

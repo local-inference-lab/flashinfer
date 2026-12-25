@@ -171,6 +171,11 @@ def limit_active_sm_count(
 
 
 _COOPERATIVE_GRID_POLICIES = ("clamp_largest_axis", "fixed")
+_CU_STREAM_PER_THREAD = int(getattr(cuda, "CU_STREAM_PER_THREAD", 2))
+
+
+class _CaptureInspectionError(RuntimeError):
+    """Raised when CUDA graph capture node attribution cannot establish safe ownership."""
 
 
 def _resolve_current_cuda_stream_int(
@@ -201,7 +206,13 @@ def _can_query_capture_stream(
     raw_stream = cuda_stream_to_int(stream)
     if raw_stream is None:
         raw_stream = _resolve_current_cuda_stream_int(device)
-    if raw_stream is None or int(raw_stream) < 0x10000:
+    if raw_stream is None:
+        return None
+    raw_int = int(raw_stream)
+    # Legacy default stream handles (0, CU_STREAM_LEGACY=1) are not capturable
+    # and small synthetic integers are used by CPU unit tests; permit real
+    # driver handles and CU_STREAM_PER_THREAD (2).
+    if raw_int != _CU_STREAM_PER_THREAD and raw_int < 0x10000:
         return None
     try:
         ctx_err, ctx = cuda.cuCtxGetCurrent()
@@ -209,109 +220,233 @@ def _can_query_capture_stream(
             return None
     except Exception:
         return None
-    return int(raw_stream)
+    return raw_int
+
+
+def _graph_all_nodes(graph: object) -> frozenset[int]:
+    if graph is None or int(graph) == 0:
+        raise _CaptureInspectionError("active capture returned null CUgraph handle")
+    try:
+        res = cuda.cuGraphGetNodes(graph, 0)
+    except Exception as exc:
+        raise _CaptureInspectionError("cuGraphGetNodes count query failed") from exc
+    if not res or res[0] != cuda.CUresult.CUDA_SUCCESS:
+        raise _CaptureInspectionError(
+            f"cuGraphGetNodes count query failed with {res[0] if res else None!r}"
+        )
+    count = int(res[-1])
+    if count <= 0:
+        return frozenset()
+    try:
+        res = cuda.cuGraphGetNodes(graph, count)
+    except Exception as exc:
+        raise _CaptureInspectionError("cuGraphGetNodes query failed") from exc
+    if not res or res[0] != cuda.CUresult.CUDA_SUCCESS:
+        raise _CaptureInspectionError(
+            f"cuGraphGetNodes query failed with {res[0] if res else None!r}"
+        )
+    nodes = res[1] or ()
+    return frozenset(int(n) for n in nodes if n is not None and int(n) != 0)
 
 
 def _graph_node_dependencies(node: object) -> tuple[object, ...]:
-    res = cuda.cuGraphNodeGetDependencies(node, 0)
+    try:
+        res = cuda.cuGraphNodeGetDependencies(node, 0)
+    except Exception as exc:
+        raise _CaptureInspectionError(
+            "cuGraphNodeGetDependencies count query failed"
+        ) from exc
     if not res or res[0] != cuda.CUresult.CUDA_SUCCESS:
-        return ()
+        raise _CaptureInspectionError(
+            "cuGraphNodeGetDependencies count query failed with "
+            f"{res[0] if res else None!r}"
+        )
     count = int(res[-1])
     if count <= 0:
         return ()
-    res = cuda.cuGraphNodeGetDependencies(node, count)
+    try:
+        res = cuda.cuGraphNodeGetDependencies(node, count)
+    except Exception as exc:
+        raise _CaptureInspectionError(
+            "cuGraphNodeGetDependencies query failed"
+        ) from exc
     if not res or res[0] != cuda.CUresult.CUDA_SUCCESS:
-        return ()
+        raise _CaptureInspectionError(
+            f"cuGraphNodeGetDependencies query failed with {res[0] if res else None!r}"
+        )
     deps = res[1] or ()
     return tuple(dep for dep in deps if dep is not None and int(dep) != 0)
 
 
-def _capture_stream_frontier_nodes(
+def _query_capture_stream_state(
     stream: object | None,
     *,
     device: torch.device | int | str | None = None,
-) -> tuple[int, ...]:
-    """Return current frontier CUgraphNode handles on ``stream`` if it is capturing."""
+) -> tuple[bool, tuple[int, ...], frozenset[int]]:
+    """Return ``(capture_active, frontier_handles, graph_nodes)`` for ``stream``.
+
+    Raises ``_CaptureInspectionError`` when a queryable stream's capture state
+    or graph node set cannot be inspected cleanly.
+    """
     raw_stream = _can_query_capture_stream(stream, device=device)
     if raw_stream is None:
-        return ()
+        return False, (), frozenset()
     try:
         info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(raw_stream))
-        err, status = info[0], info[1]
-        if (
-            err != cuda.CUresult.CUDA_SUCCESS
-            or status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
-        ):
-            return ()
-        deps = (info[4] or ()) if len(info) > 4 else ()
-        return tuple(int(dep) for dep in deps if dep is not None and int(dep) != 0)
-    except Exception:
-        return ()
+    except Exception as exc:
+        raise _CaptureInspectionError("cuStreamGetCaptureInfo failed") from exc
+    if not info or len(info) < 2 or info[0] != cuda.CUresult.CUDA_SUCCESS:
+        raise _CaptureInspectionError(
+            f"cuStreamGetCaptureInfo failed with {info[0] if info else None!r}"
+        )
+    status = info[1]
+    if status == cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE:
+        return False, (), frozenset()
+    if status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
+        raise _CaptureInspectionError(f"unexpected stream capture status {status!r}")
+    if len(info) <= 4:
+        raise _CaptureInspectionError(
+            "cuStreamGetCaptureInfo omitted graph/dependency fields"
+        )
+    deps = info[4] or ()
+    frontier = tuple(int(dep) for dep in deps if dep is not None and int(dep) != 0)
+    graph_nodes = _graph_all_nodes(info[3])
+    return True, frontier, graph_nodes
 
 
 def _capture_new_kernel_nodes(
     stream: object | None,
     pre_deps: tuple[int, ...],
     *,
+    pre_graph_nodes: frozenset[int] = frozenset(),
+    already_attributed: frozenset[int] = frozenset(),
     device: torch.device | int | str | None = None,
     cooperative_only: bool = False,
-) -> list[int]:
-    """Return all kernel CUgraphNode handles captured on ``stream`` since ``pre_deps``."""
+) -> tuple[bool, list[int]]:
+    """Return ``(capture_active, nodes)`` for kernel nodes captured on ``stream``.
+
+    Stops backward traversal at ``pre_deps``, ``pre_graph_nodes``, and
+    ``already_attributed`` so nodes from earlier or joined streams retain their
+    own policies. Raises ``_CaptureInspectionError`` on driver query failures or
+    ambiguous off-stream joins where single-stream ownership cannot be proved.
+    """
     raw_stream = _can_query_capture_stream(stream, device=device)
     if raw_stream is None:
-        return []
+        return False, []
     try:
         info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(raw_stream))
-        err, status = info[0], info[1]
-        if (
-            err != cuda.CUresult.CUDA_SUCCESS
-            or status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
-        ):
-            return []
-        post_deps = (info[4] or ()) if len(info) > 4 else ()
-        visited: set[int] = set(pre_deps)
-        ordered_nodes: list[tuple[int, object]] = []
-        # Walk dependencies backwards from the post-yield frontier stopping at
-        # pre_deps so interior nodes from multi-kernel scopes are never dropped.
-        stack: list[tuple[object, bool]] = []
-        for dep in reversed(post_deps):
-            if dep is None:
-                continue
-            handle = int(dep)
-            if handle == 0 or handle in visited:
+    except Exception as exc:
+        raise _CaptureInspectionError("cuStreamGetCaptureInfo failed") from exc
+    if not info or len(info) < 2 or info[0] != cuda.CUresult.CUDA_SUCCESS:
+        raise _CaptureInspectionError(
+            f"cuStreamGetCaptureInfo failed with {info[0] if info else None!r}"
+        )
+    status = info[1]
+    if status == cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE:
+        return False, []
+    if status != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
+        raise _CaptureInspectionError(f"unexpected stream capture status {status!r}")
+    if len(info) <= 4:
+        raise _CaptureInspectionError("cuStreamGetCaptureInfo omitted dependency list")
+    post_deps = [dep for dep in (info[4] or ()) if dep is not None and int(dep) != 0]
+    post_dep_handles = tuple(int(dep) for dep in post_deps)
+    stop_nodes: set[int] = (
+        set(pre_deps) | set(pre_graph_nodes) | set(already_attributed)
+    )
+    visited: set[int] = set(stop_nodes)
+    parents_of: dict[int, tuple[int, ...]] = {}
+    ordered_nodes: list[tuple[int, object]] = []
+    # Walk dependencies backwards from the post-yield frontier stopping at
+    # stop_nodes so interior nodes from multi-kernel scopes are captured while
+    # prior-graph and already-attributed nodes from other streams are excluded.
+    stack: list[tuple[object, bool]] = []
+    for dep in reversed(post_deps):
+        handle = int(dep)
+        if handle in visited:
+            continue
+        visited.add(handle)
+        stack.append((dep, False))
+    while stack:
+        node_obj, expanded = stack.pop()
+        if expanded:
+            ordered_nodes.append((int(node_obj), node_obj))
+            continue
+        parent_objs = _graph_node_dependencies(node_obj)
+        parents_of[int(node_obj)] = tuple(int(p) for p in parent_objs)
+        stack.append((node_obj, True))
+        for parent in reversed(parent_objs):
+            handle = int(parent)
+            if handle in visited:
                 continue
             visited.add(handle)
-            stack.append((dep, False))
-        while stack:
-            node_obj, expanded = stack.pop()
-            if expanded:
-                ordered_nodes.append((int(node_obj), node_obj))
-                continue
-            stack.append((node_obj, True))
-            for parent in reversed(_graph_node_dependencies(node_obj)):
-                handle = int(parent)
-                if handle in visited:
-                    continue
-                visited.add(handle)
-                stack.append((parent, False))
-        nodes: list[int] = []
-        for handle, node_obj in ordered_nodes:
+            stack.append((parent, False))
+
+    new_handles = {handle for handle, _ in ordered_nodes}
+    if new_handles:
+        pre_dep_set = set(pre_deps)
+        if pre_dep_set and (pre_dep_set & set(post_dep_handles)):
+            raise _CaptureInspectionError(
+                "ambiguous stream join: pre-scope frontier still active alongside new nodes"
+            )
+        new_parents_of: dict[int, list[int]] = {}
+        new_children_count: dict[int, int] = {h: 0 for h in new_handles}
+        for handle in new_handles:
+            new_parents = [p for p in parents_of[handle] if p in new_handles]
+            new_parents_of[handle] = new_parents
+            if len(new_parents) > 1:
+                raise _CaptureInspectionError(
+                    "ambiguous stream join: multiple unattributed parent branches"
+                )
+            for parent_handle in new_parents:
+                new_children_count[parent_handle] += 1
+                if new_children_count[parent_handle] > 1:
+                    raise _CaptureInspectionError(
+                        "ambiguous stream fork among unattributed captured nodes"
+                    )
+        heads = [h for h in new_handles if not new_parents_of[h]]
+        if len(heads) != 1:
+            raise _CaptureInspectionError(
+                "ambiguous capture topology: multiple unattributed root branches"
+            )
+        head = heads[0]
+        if pre_dep_set:
+            if not pre_dep_set.issubset(set(parents_of[head])):
+                raise _CaptureInspectionError(
+                    "ambiguous stream join: unattributed root does not descend from pre-scope frontier"
+                )
+            for handle in new_handles:
+                if handle != head and (pre_dep_set & set(parents_of[handle])):
+                    raise _CaptureInspectionError(
+                        "ambiguous fork-join diamond from pre-scope frontier"
+                    )
+
+    nodes: list[int] = []
+    for handle, node_obj in ordered_nodes:
+        try:
             err_t, ntype = cuda.cuGraphNodeGetType(node_obj)
-            if (
-                err_t != cuda.CUresult.CUDA_SUCCESS
-                or ntype != cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
-            ):
-                continue
-            if cooperative_only:
+        except Exception as exc:
+            raise _CaptureInspectionError("cuGraphNodeGetType failed") from exc
+        if err_t != cuda.CUresult.CUDA_SUCCESS:
+            raise _CaptureInspectionError(f"cuGraphNodeGetType failed with {err_t!r}")
+        if ntype != cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            continue
+        if cooperative_only:
+            try:
                 err_a, attr = cuda.cuGraphKernelNodeGetAttribute(
                     node_obj, cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
                 )
-                if err_a != cuda.CUresult.CUDA_SUCCESS or int(attr.cooperative) != 1:
-                    continue
-            nodes.append(handle)
-        return nodes
-    except Exception:
-        return []
+            except Exception as exc:
+                raise _CaptureInspectionError(
+                    "cuGraphKernelNodeGetAttribute failed"
+                ) from exc
+            if err_a != cuda.CUresult.CUDA_SUCCESS:
+                raise _CaptureInspectionError(
+                    f"cuGraphKernelNodeGetAttribute failed with {err_a!r}"
+                )
+            if int(attr.cooperative) != 1:
+                continue
+        nodes.append(handle)
+    return True, nodes
 
 
 @contextmanager
@@ -433,6 +568,7 @@ def require_min_compute_sms(
     reserve_sms: int = 0,
     cooperative_grid_policy: str | None = None,
     min_compute_sms: int | None = None,
+    _record_capture: bool = True,
 ) -> int:
     """Validate active SM co-residency and record ``min_compute_sms`` during capture.
 
@@ -502,12 +638,13 @@ def require_min_compute_sms(
             f"{owner} requires {live_required} co-resident SMs{scale_detail}{reserve_detail}, "
             f"but active SM partition exposes {active_sms}"
         )
-    recorded_min = required if min_compute_sms is None else int(min_compute_sms)
-    effective_floor = (
-        reserve_sms + max(1, recorded_min) if reserve_sms > 0 else recorded_min
-    )
-    if effective_floor > 0:
-        record_min_compute_sms(effective_floor)
+    if _record_capture:
+        recorded_min = required if min_compute_sms is None else int(min_compute_sms)
+        effective_floor = (
+            reserve_sms + max(1, recorded_min) if reserve_sms > 0 else recorded_min
+        )
+        if effective_floor > 0:
+            record_min_compute_sms(effective_floor)
     return required
 
 
@@ -523,7 +660,15 @@ def capture_kernel_sm_scope(
     cooperative_grid_policy: str | None = None,
     min_compute_sms: int | None = None,
 ):
-    """Enforce active SM co-residency before launch and attribute per-CUgraphNode SM metadata."""
+    """Enforce active SM co-residency before launch and attribute per-CUgraphNode SM metadata.
+
+    Defers lowering the tracked graph floor until post-launch node attribution
+    succeeds. If capture inspection fails, capture ends unexpectedly, an
+    ambiguous stream join occurs, or a clampable active capture yields no
+    cooperative node handles, retains the full conservative ``required +
+    reserve_sms`` graph floor instead of publishing a reduced floor without
+    resizable node metadata.
+    """
     required = require_min_compute_sms(
         required_sms,
         device=device,
@@ -533,6 +678,7 @@ def capture_kernel_sm_scope(
         reserve_sms=reserve_sms,
         cooperative_grid_policy=cooperative_grid_policy,
         min_compute_sms=min_compute_sms,
+        _record_capture=False,
     )
     stack = getattr(_CAPTURE_MIN_COMPUTE_SMS_LOCAL, "stack", None)
     capturing = bool(stack) and not _compile_only_launches_active()
@@ -541,15 +687,59 @@ def capture_kernel_sm_scope(
         if (not capturing or stream is not None)
         else _resolve_current_cuda_stream_int(device)
     )
-    pre_deps = _capture_stream_frontier_nodes(capture_stream) if capturing else ()
-    yield required
+    pre_active = False
+    pre_deps: tuple[int, ...] = ()
+    pre_graph_nodes: frozenset[int] = frozenset()
+    pre_error = False
     if capturing:
-        recorded_min = required if min_compute_sms is None else int(min_compute_sms)
-        new_nodes = _capture_new_kernel_nodes(
+        try:
+            pre_active, pre_deps, pre_graph_nodes = _query_capture_stream_state(
+                capture_stream, device=device
+            )
+        except _CaptureInspectionError:
+            pre_error = True
+    yield required
+    if not capturing:
+        return
+    live_required = required + reserve_sms if reserve_sms > 0 else required
+    recorded_min = required if min_compute_sms is None else int(min_compute_sms)
+    effective_floor = (
+        reserve_sms + max(1, recorded_min) if reserve_sms > 0 else recorded_min
+    )
+    if pre_error:
+        record_min_compute_sms(live_required)
+        return
+    already_attributed = frozenset(
+        int(rec["node"])
+        for frame in stack
+        for rec in (frame.get("kernel_launches") or ())
+        if isinstance(rec, dict) and "node" in rec
+    )
+    try:
+        post_active, new_nodes = _capture_new_kernel_nodes(
             capture_stream,
             pre_deps,
+            pre_graph_nodes=pre_graph_nodes,
+            already_attributed=already_attributed,
+            device=device,
             cooperative_only=(cooperative_grid_policy is not None or reserve_sms > 0),
         )
+    except _CaptureInspectionError:
+        record_min_compute_sms(live_required)
+        return
+    if pre_active and not post_active:
+        record_min_compute_sms(live_required)
+        return
+    if post_active:
+        if (
+            not new_nodes
+            and cooperative_grid_policy == "clamp_largest_axis"
+            and recorded_min < required
+        ):
+            record_min_compute_sms(live_required)
+            return
+        if effective_floor > 0:
+            record_min_compute_sms(effective_floor)
         for node_handle in new_nodes:
             _record_capture_kernel_launch(
                 node=node_handle,
@@ -557,6 +747,8 @@ def capture_kernel_sm_scope(
                 min_compute_sms=recorded_min,
                 cooperative_grid_policy=cooperative_grid_policy,
             )
+    elif effective_floor > 0:
+        record_min_compute_sms(effective_floor)
 
 
 def _offline_compile_active() -> bool:

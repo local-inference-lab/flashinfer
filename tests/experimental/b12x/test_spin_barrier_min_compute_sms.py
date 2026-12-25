@@ -794,17 +794,15 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
 
     state = _mock_active_sms(monkeypatch, initial=188)
 
-    # 1. Direct helper enforcement & clampable capture recording (min_compute_sms=1,
+    # 1. Scoped helper enforcement & clampable capture recording (min_compute_sms=1,
     #    not full export-host sm_count=188, so smaller-SM SKUs clamp cleanly).
     with track_capture_min_compute_sms() as tracker:
-        assert (
-            p128.require_streamk_min_compute_sms(
-                188,
-                device=torch.device("cuda", 0),
-                stream=0,
-            )
-            == 188
-        )
+        with p128.streamk_launch_sm_scope(
+            188,
+            device=torch.device("cuda", 0),
+            stream=0,
+        ) as req:
+            assert req == 188
     assert tracker["min_compute_sms"] == 1
 
     state["sms"] = 110
@@ -813,11 +811,12 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
             ValueError,
             match=r"Prefill128x256Mxfp8Kernel \(Stream-K\) requires 188 co-resident SMs.*exposes 110",
         ):
-            p128.require_streamk_min_compute_sms(
+            with p128.streamk_launch_sm_scope(
                 188,
                 device=torch.device("cuda", 0),
                 stream=0,
-            )
+            ):
+                pass
     assert tracker["min_compute_sms"] == 0
 
     # 2. _get_compiled_prefill_128x256_swiglu_quant tensor_api runs cooperative
@@ -902,6 +901,22 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
         launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
             api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=None)
+        assert probe_count == 0
+        assert tracker["min_compute_sms"] == 0
+        assert launched_slots == [0]
+
+        # Full-wave shape (94 * 2 = 188 tiles on 188 SMs -> rem_tiles == 0) WITH
+        # workspace supplied -> zero SM driver probes and pure DP.
+        m_full = 12032
+        a_full = torch.empty((m_full, 512), dtype=torch.uint8)
+        sfa_full = torch.empty((m_full, 16), dtype=torch.uint8)
+        qv_full = torch.empty((m_full, 256), dtype=torch.uint8)
+        qsm_full = torch.empty((m_full, 8), dtype=torch.uint8)
+        assert p128.streamk_rem_tiles(m_full, 256, 1, 512, 188, tile_n=128) == 0
+        probe_count = 0
+        launched_slots.clear()
+        with track_capture_min_compute_sms() as tracker:
+            api(a_full, b, sfa_full, sfb, qv_full, qsm_full, streamk_workspace_gpu=ws)
         assert probe_count == 0
         assert tracker["min_compute_sms"] == 0
         assert launched_slots == [0]

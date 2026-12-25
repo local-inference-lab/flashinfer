@@ -48,6 +48,10 @@ class _FakeCudaTensor:
     def is_meta(self) -> bool:
         return False
 
+    @property
+    def is_cuda(self) -> bool:
+        return self.device.type == "cuda"
+
     def is_contiguous(self) -> bool:
         return self._tensor.is_contiguous()
 
@@ -62,6 +66,9 @@ class _FakeCudaTensor:
 
     def stride(self, dim: int | None = None):
         return self._tensor.stride() if dim is None else self._tensor.stride(dim)
+
+    def __getitem__(self, item):
+        return _FakeCudaTensor(self._tensor[item], device=self.device)
 
     def view(self, *shape):
         return _FakeCudaTensor(self._tensor.view(*shape), device=self.device)
@@ -85,12 +92,14 @@ def test_capture_kernel_sm_scope_enforces_reserve_sms_and_attributes_nodes(
     monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda *a, **kw: 48)
     monkeypatch.setattr(
-        b12x_device, "_capture_stream_frontier_nodes", lambda _s: (0x100,)
+        b12x_device,
+        "_query_capture_stream_state",
+        lambda _s, *, device=None: (True, (0x100,), frozenset({0x100})),
     )
     monkeypatch.setattr(
         b12x_device,
         "_capture_new_kernel_nodes",
-        lambda _s, _pre, *, cooperative_only=False: [0x200],
+        lambda _s, _pre, **_kw: (True, [0x200]),
     )
 
     with track_capture_min_compute_sms() as box:
@@ -148,6 +157,7 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
         0x202: [0x201],
         0x203: [0x202],
         0x204: [0x203],
+        0x205: [],
     }
     node_types: dict[int, object] = {
         0x100: kernel_type,
@@ -155,6 +165,7 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
         0x202: memset_type,
         0x203: kernel_type,
         0x204: kernel_type,
+        0x205: kernel_type,
     }
     coop_flags: dict[int, int] = {
         0x100: 1,
@@ -162,13 +173,21 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
         0x202: 0,
         0x203: 1,
         0x204: 0,
+        0x205: 1,
     }
-    frontier_state: dict[str, object] = {"deps": [0x100]}
+    frontier_state: dict[str, object] = {"deps": [0x100], "graph_nodes": [0x100]}
     queried_streams: list[int] = []
 
     def _fake_capture_info(cu_stream):
         queried_streams.append(int(cu_stream))
         return (ok, active, 1, 0x999, frontier_state["deps"], [], 0)
+
+    def _fake_get_nodes(_graph, count=0):
+        all_nodes = list(frontier_state["graph_nodes"])
+        if count == 0:
+            return (ok, [], len(all_nodes))
+        out = all_nodes[:count]
+        return (ok, out, len(out))
 
     def _fake_get_deps(node, count=0):
         dep_list = parents.get(int(node), [])
@@ -197,6 +216,7 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
     monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda *a, **kw: 188)
     monkeypatch.setattr(cuda_mod, "cuCtxGetCurrent", lambda: (ok, 0x12340000))
     monkeypatch.setattr(cuda_mod, "cuStreamGetCaptureInfo", _fake_capture_info)
+    monkeypatch.setattr(cuda_mod, "cuGraphGetNodes", _fake_get_nodes)
     monkeypatch.setattr(cuda_mod, "cuGraphNodeGetDependencies", _fake_get_deps)
     monkeypatch.setattr(
         cuda_mod, "cuGraphNodeGetType", lambda node: (ok, node_types[int(node)])
@@ -209,6 +229,7 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
 
     # 1. Split-projection pattern: pre -> coop1 -> noncoop -> coop2 with stream=None.
     frontier_state["deps"] = [0x100]
+    frontier_state["graph_nodes"] = [0x100]
     queried_streams.clear()
     with track_capture_min_compute_sms() as box:
         with capture_kernel_sm_scope(
@@ -221,6 +242,7 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
             min_compute_sms=1,
         ):
             frontier_state["deps"] = [0x203]
+            frontier_state["graph_nodes"] = [0x100, 0x201, 0x202, 0x203]
 
     assert queried_streams == [0xCAFE0000, 0xCAFE0000]
     assert box["min_compute_sms"] == 5
@@ -229,6 +251,7 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
     # 2. Cooperative launch followed by a trailing non-cooperative epilogue:
     #    leaf frontier is noncoop2 (0x204), yet both interior coop nodes are captured.
     frontier_state["deps"] = [0x100]
+    frontier_state["graph_nodes"] = [0x100]
     with track_capture_min_compute_sms() as box:
         with capture_kernel_sm_scope(
             184,
@@ -240,11 +263,33 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
             min_compute_sms=1,
         ):
             frontier_state["deps"] = [0x204]
+            frontier_state["graph_nodes"] = [0x100, 0x201, 0x202, 0x203, 0x204]
 
     assert [rec["node"] for rec in box["kernel_launches"]] == [0x201, 0x203]
 
-    # 3. Empty frontier returning None is handled cleanly without dropping new nodes.
+    # 3a. Empty frontier returning None on a fresh empty graph attributes the new root node.
     frontier_state["deps"] = None
+    frontier_state["graph_nodes"] = []
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            184,
+            device=torch.device("cuda", 0),
+            stream=0xCAFE0000,
+            owner="W4A16FusedMoeKernel",
+            reserve_sms=0,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            frontier_state["deps"] = [0x205]
+            frontier_state["graph_nodes"] = [0x205]
+
+    assert box["min_compute_sms"] == 1
+    assert [rec["node"] for rec in box["kernel_launches"]] == [0x205]
+
+    # 3b. Empty stream frontier on a graph that already has prior node 0x100 must NOT
+    #     re-attribute prior node 0x100 when 0x201 depends on it.
+    frontier_state["deps"] = None
+    frontier_state["graph_nodes"] = [0x100]
     with track_capture_min_compute_sms() as box:
         with capture_kernel_sm_scope(
             184,
@@ -256,9 +301,339 @@ def test_capture_new_kernel_nodes_walks_interior_dependencies_and_resolves_defau
             min_compute_sms=1,
         ):
             frontier_state["deps"] = [0x201]
+            frontier_state["graph_nodes"] = [0x100, 0x201]
 
-    # Pre-frontier was empty, so traversal reaches all cooperative ancestors [0x100, 0x201].
-    assert [rec["node"] for rec in box["kernel_launches"]] == [0x100, 0x201]
+    assert box["min_compute_sms"] == 1
+    assert [rec["node"] for rec in box["kernel_launches"]] == [0x201]
+
+
+def test_capture_kernel_sm_scope_allows_per_thread_stream_and_preserves_floor_on_inspection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CU_STREAM_PER_THREAD (handle 2) is queried and any inspection error preserves the full floor."""
+    cuda_mod = b12x_device.cuda
+    ok = cuda_mod.CUresult.CUDA_SUCCESS
+    err_invalid = cuda_mod.CUresult.CUDA_ERROR_INVALID_VALUE
+    active = cuda_mod.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+    kernel_type = cuda_mod.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+    per_thread_handle = int(getattr(cuda_mod, "CU_STREAM_PER_THREAD", 2))
+
+    state: dict[str, object] = {
+        "deps": [0x100],
+        "graph_nodes": [0x100],
+        "fail_mode": None,
+        "post_call": 0,
+        "coop": 1,
+    }
+    queried_streams: list[int] = []
+
+    def _fake_capture_info(cu_stream):
+        queried_streams.append(int(cu_stream))
+        state["post_call"] = int(state["post_call"]) + 1
+        if state["fail_mode"] == "post_capture_info" and int(state["post_call"]) == 2:
+            return (err_invalid, active, 0, 0, [], [], 0)
+        return (ok, active, 1, 0x999, state["deps"], [], 0)
+
+    def _fake_get_nodes(_graph, count=0):
+        if state["fail_mode"] == "graph_nodes":
+            return (err_invalid, [], 0)
+        nodes = list(state["graph_nodes"])
+        if count == 0:
+            return (ok, [], len(nodes))
+        return (ok, nodes[:count], min(count, len(nodes)))
+
+    def _fake_get_deps(node, count=0):
+        if state["fail_mode"] == "node_deps":
+            return (err_invalid, [], [], 0)
+        dep_list = [0x100] if int(node) == 0x201 else []
+        if count == 0:
+            return (ok, [], [], len(dep_list))
+        out = dep_list[:count]
+        return (ok, out, [None] * len(out), len(out))
+
+    def _fake_get_type(_node):
+        if state["fail_mode"] == "node_type":
+            return (err_invalid, kernel_type)
+        return (ok, kernel_type)
+
+    def _fake_get_attr(_node, _attr):
+        if state["fail_mode"] == "node_attr":
+            return (err_invalid, SimpleNamespace(cooperative=0))
+        return (ok, SimpleNamespace(cooperative=int(state["coop"])))
+
+    monkeypatch.setattr(b12x_device, "_compile_only_launches_active", lambda: False)
+    monkeypatch.setattr(b12x_device, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda *a, **kw: 188)
+    monkeypatch.setattr(cuda_mod, "cuCtxGetCurrent", lambda: (ok, 0x12340000))
+    monkeypatch.setattr(cuda_mod, "cuStreamGetCaptureInfo", _fake_capture_info)
+    monkeypatch.setattr(cuda_mod, "cuGraphGetNodes", _fake_get_nodes)
+    monkeypatch.setattr(cuda_mod, "cuGraphNodeGetDependencies", _fake_get_deps)
+    monkeypatch.setattr(cuda_mod, "cuGraphNodeGetType", _fake_get_type)
+    monkeypatch.setattr(cuda_mod, "cuGraphKernelNodeGetAttribute", _fake_get_attr)
+
+    # 1. CU_STREAM_PER_THREAD (handle 2) is allowed through _can_query_capture_stream.
+    assert (
+        b12x_device._can_query_capture_stream(
+            per_thread_handle, device=torch.device("cuda", 0)
+        )
+        == per_thread_handle
+    )
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            188,
+            device=torch.device("cuda", 0),
+            stream=per_thread_handle,
+            owner="Prefill128x256SwiGLUQuantKernel (Stream-K)",
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            state["deps"] = [0x201]
+            state["graph_nodes"] = [0x100, 0x201]
+
+    assert queried_streams == [per_thread_handle, per_thread_handle]
+    assert box["min_compute_sms"] == 1
+    assert box["kernel_launches"] == [
+        {
+            "node": 0x201,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 0,
+            "min_compute_sms": 1,
+        }
+    ]
+
+    # 2. Failed inspection queries after a successful 188-CTA launch retain the full 188-SM floor
+    #    rather than publishing min_compute_sms=1 with missing node handles.
+    for fail_mode in (
+        "node_deps",
+        "node_attr",
+        "node_type",
+        "graph_nodes",
+        "post_capture_info",
+    ):
+        state["fail_mode"] = fail_mode
+        state["post_call"] = 0
+        state["coop"] = 1
+        state["deps"] = [0x100]
+        state["graph_nodes"] = [0x100]
+        with track_capture_min_compute_sms() as box:
+            with capture_kernel_sm_scope(
+                188,
+                device=torch.device("cuda", 0),
+                stream=per_thread_handle,
+                owner="Prefill128x256SwiGLUQuantKernel (Stream-K)",
+                cooperative_grid_policy="clamp_largest_axis",
+                min_compute_sms=1,
+            ):
+                state["deps"] = [0x201]
+                state["graph_nodes"] = [0x100, 0x201]
+        assert box["min_compute_sms"] == 188, f"failed for {fail_mode}"
+        assert box["kernel_launches"] == [], f"failed for {fail_mode}"
+
+    # 3. Active capture yielding zero cooperative nodes for a clampable launch retains full floor.
+    state["fail_mode"] = None
+    state["post_call"] = 0
+    state["coop"] = 0
+    state["deps"] = [0x100]
+    state["graph_nodes"] = [0x100]
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            184,
+            device=torch.device("cuda", 0),
+            stream=per_thread_handle,
+            owner="W4A16FusedMoeKernel",
+            reserve_sms=4,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            state["deps"] = [0x201]
+            state["graph_nodes"] = [0x100, 0x201]
+    assert box["min_compute_sms"] == 188
+    assert box["kernel_launches"] == []
+
+
+def test_capture_kernel_sm_scope_bounds_attribution_at_stream_joins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Joining another capture stream preserves B's policy, records C once, and rejects ambiguous joins."""
+    cuda_mod = b12x_device.cuda
+    ok = cuda_mod.CUresult.CUDA_SUCCESS
+    active = cuda_mod.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+    kernel_type = cuda_mod.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+
+    s1_handle = 0xCAFE1000
+    s2_handle = 0xCAFE2000
+
+    frontiers: dict[int, list[int]] = {}
+    parents: dict[int, list[int]] = {}
+    graph_nodes: list[int] = []
+
+    def _fake_capture_info(cu_stream):
+        return (ok, active, 1, 0x999, frontiers.get(int(cu_stream), []), [], 0)
+
+    def _fake_get_nodes(_graph, count=0):
+        if count == 0:
+            return (ok, [], len(graph_nodes))
+        out = graph_nodes[:count]
+        return (ok, out, len(out))
+
+    def _fake_get_deps(node, count=0):
+        dep_list = parents.get(int(node), [])
+        if count == 0:
+            return (ok, [], [], len(dep_list))
+        out = dep_list[:count]
+        return (ok, out, [None] * len(out), len(out))
+
+    monkeypatch.setattr(b12x_device, "_compile_only_launches_active", lambda: False)
+    monkeypatch.setattr(b12x_device, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda *a, **kw: 188)
+    monkeypatch.setattr(cuda_mod, "cuCtxGetCurrent", lambda: (ok, 0x12340000))
+    monkeypatch.setattr(cuda_mod, "cuStreamGetCaptureInfo", _fake_capture_info)
+    monkeypatch.setattr(cuda_mod, "cuGraphGetNodes", _fake_get_nodes)
+    monkeypatch.setattr(cuda_mod, "cuGraphNodeGetDependencies", _fake_get_deps)
+    monkeypatch.setattr(cuda_mod, "cuGraphNodeGetType", lambda _n: (ok, kernel_type))
+    monkeypatch.setattr(
+        cuda_mod,
+        "cuGraphKernelNodeGetAttribute",
+        lambda _n, _a: (ok, SimpleNamespace(cooperative=1)),
+    )
+
+    # 1. Stream 2 runs cooperative B (0x300) under its own scope (reserve_sms=2) before
+    #    stream 1 enters C's scope (reserve_sms=4), joins stream 2, and launches C (0x201).
+    #    Node A (0x100) is stream 1's prior node.
+    frontiers.clear()
+    parents.clear()
+    graph_nodes[:] = [0x100]
+    frontiers[s1_handle] = [0x100]
+    frontiers[s2_handle] = []
+    parents[0x100] = []
+
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            186,
+            device=torch.device("cuda", 0),
+            stream=s2_handle,
+            owner="Stream2KernelB",
+            reserve_sms=2,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            parents[0x300] = []
+            frontiers[s2_handle] = [0x300]
+            graph_nodes.append(0x300)
+
+        with capture_kernel_sm_scope(
+            184,
+            device=torch.device("cuda", 0),
+            stream=s1_handle,
+            owner="Stream1KernelC",
+            reserve_sms=4,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            parents[0x201] = [0x100, 0x300]
+            frontiers[s1_handle] = [0x201]
+            graph_nodes.append(0x201)
+
+    assert box["min_compute_sms"] == 5
+    assert box["kernel_launches"] == [
+        {
+            "node": 0x300,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 2,
+            "min_compute_sms": 1,
+        },
+        {
+            "node": 0x201,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 4,
+            "min_compute_sms": 1,
+        },
+    ]
+
+    # 2. Stream 2 launches cooperative B under its own scope *inside* C's scope before the join:
+    #    B still retains its original policy and C is recorded once.
+    frontiers.clear()
+    parents.clear()
+    graph_nodes[:] = [0x100]
+    frontiers[s1_handle] = [0x100]
+    frontiers[s2_handle] = []
+    parents[0x100] = []
+
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            184,
+            device=torch.device("cuda", 0),
+            stream=s1_handle,
+            owner="Stream1KernelC",
+            reserve_sms=4,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            with capture_kernel_sm_scope(
+                186,
+                device=torch.device("cuda", 0),
+                stream=s2_handle,
+                owner="Stream2KernelB",
+                reserve_sms=2,
+                cooperative_grid_policy="clamp_largest_axis",
+                min_compute_sms=1,
+            ):
+                parents[0x300] = []
+                frontiers[s2_handle] = [0x300]
+                graph_nodes.append(0x300)
+            parents[0x201] = [0x100, 0x300]
+            frontiers[s1_handle] = [0x201]
+            graph_nodes.append(0x201)
+
+    assert box["min_compute_sms"] == 5
+    assert box["kernel_launches"] == [
+        {
+            "node": 0x300,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 2,
+            "min_compute_sms": 1,
+        },
+        {
+            "node": 0x201,
+            "policy": "clamp_largest_axis",
+            "reserve_sms": 4,
+            "min_compute_sms": 1,
+        },
+    ]
+
+    # 3. Ambiguous join: an unattributed cooperative B is launched on stream 2 after C's scope
+    #    begins and joined before C. Ownership cannot be established, so C fails closed to the
+    #    full 188-SM floor without misattributing B.
+    frontiers.clear()
+    parents.clear()
+    graph_nodes[:] = [0x100]
+    frontiers[s1_handle] = [0x100]
+    frontiers[s2_handle] = []
+    parents[0x100] = []
+
+    with track_capture_min_compute_sms() as box:
+        with capture_kernel_sm_scope(
+            184,
+            device=torch.device("cuda", 0),
+            stream=s1_handle,
+            owner="Stream1KernelC",
+            reserve_sms=4,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        ):
+            parents[0x300] = []
+            frontiers[s2_handle] = [0x300]
+            graph_nodes.append(0x300)
+            parents[0x201] = [0x100, 0x300]
+            frontiers[s1_handle] = [0x201]
+            graph_nodes.append(0x201)
+
+    assert box["min_compute_sms"] == 188
+    assert box["kernel_launches"] == []
 
 
 def test_w4a16_mixed_trellis_and_mixed_trellis3_guard_cooperative_sms(
@@ -616,6 +991,300 @@ def test_w4a16_fused_moe_launch_flat_guards_and_clamps_cooperative_sms(
         _call_flat()
     assert launched_grids == []
 
+    # 4. Non-cooperative W4A16 split schedule (e.g., BF16 ReLU^2 split NRV1/NRV2) skips
+    #    capture_kernel_sm_scope entirely, contributes a 0-SM graph floor even with
+    #    reserve_sms=4, makes zero SM probes, and launches cleanly at active_sms=4.
+    noncoop_fused = SimpleNamespace(**vars(fused))
+    noncoop_fused.weight_layout = "nrv2"
+    noncoop_fused.activation = "relu2"
+    noncoop_fused.cooperative_launch = False
+    recorded_calls.clear()
+    launched_grids.clear()
+    active_state["sms"] = 4
+    active_state["probes"] = 0
+    with track_capture_min_compute_sms() as box:
+        fl._w4a16_fused_moe_launch_flat(
+            a_input=a_input,
+            w13_arg=w_i32,
+            w2_arg=w_i32,
+            fc1_out=bf16_buf,
+            activated=bf16_buf,
+            fc2_out=bf16_buf,
+            w13_scale_i32=i32_buf,
+            w2_scale_i32=i32_buf,
+            w13_global_scale=f32_buf,
+            w2_global_scale=f32_buf,
+            packed_route_indices=i32_buf,
+            block_expert_ids=i32_buf,
+            packed_route_count=i32_buf,
+            activation_amax=None,
+            layer_idx=0,
+            topk_weights=f32_buf,
+            fc1_scratch=f32_buf,
+            fc2_scratch=f32_buf,
+            workspace=ws_buf,
+            m=1,
+            size_m=4,
+            hidden_size=128,
+            intermediate_size=128,
+            num_experts=8,
+            topk=2,
+            activation="relu2",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            moe_block_size=8,
+            max_m_blocks=16,
+            element_dtype="bf16",
+            fast_math=False,
+            sms=188,
+            max_shared_mem=96 * 1024,
+            has_swiglu_limit=False,
+            swiglu_limit_value=0.0,
+            swiglu_clamp_after_silu=False,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            weight_layout="nrv2",
+            scale_format="e8m0_k32",
+            w13_layout="packed",
+            fc1_tile_k=64,
+            fc1_tile_n=64,
+            fc2_tile_k=64,
+            fc2_tile_n=64,
+            direct_topk_routes=False,
+            tc_decode_fused_sum=False,
+            prefill_fused_sum_fp32=False,
+            collect_activation_amax=False,
+            stream_int=777,
+            launcher=noncoop_fused,
+        )
+    assert active_state["probes"] == 0
+    assert recorded_calls == []
+    assert box["min_compute_sms"] == 0
+    assert box["kernel_launches"] == []
+    assert len(launched_grids) == 1
+
+    # 5. Verify W4A16FusedMoeKernel.split_noncoop_tiles distinguishes the non-cooperative
+    #    NRV2 ReLU^2 split schedule from the packed cooperative split schedule.
+    from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
+
+    monkeypatch.setattr(b12x_device.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        b12x_device.torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(
+            multi_processor_count=188,
+            shared_memory_per_block_optin=96 * 1024,
+        ),
+    )
+    noncoop_kernel = W4A16FusedMoeKernel(
+        size_m=4,
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=8,
+        top_k=2,
+        activation="relu2",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=64,
+        fc1_tile_k=128,
+        fc2_tile_n=64,
+        fc2_tile_k=128,
+        moe_block_size=8,
+        max_m_blocks=16,
+        element_dtype="bf16",
+        weight_layout="nrv2",
+        scale_format="nrv2_g128",
+        w13_layout="packed",
+        split_projections=True,
+    )
+    packed_coop_split_kernel = W4A16FusedMoeKernel(
+        size_m=4,
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=8,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        fc1_tile_n=64,
+        fc1_tile_k=128,
+        fc2_tile_n=64,
+        fc2_tile_k=128,
+        moe_block_size=8,
+        max_m_blocks=16,
+        element_dtype="bf16",
+        weight_layout="packed",
+        scale_format="e8m0_k32",
+        w13_layout="packed",
+        split_projections=True,
+    )
+    assert noncoop_kernel.split_noncoop_tiles is True
+    assert packed_coop_split_kernel.split_noncoop_tiles is False
+
+
+def test_run_w4a16_moe_direct_dispatch_reuses_outer_sm_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_w4a16_moe queries get_active_sm_count once and forwards it into _w4a16_fused_moe_launch_flat."""
+    from b12x.moe._shared.kernels.w4a16.kernel import (
+        execution as w4a16_exec,
+        fused_launch as fl,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.types import W4A16FusedMoeCompileResult
+
+    active_state = {"sms": 40, "probes": 0}
+    launched_grids: list[int] = []
+    scope_calls: list[dict[str, object]] = []
+
+    def _fake_get_active_sm_count(_dev=None, stream=None, available_sms=None):
+        if available_sms is not None:
+            return int(available_sms)
+        active_state["probes"] += 1
+        return active_state["sms"]
+
+    @contextmanager
+    def _spy_scope(required_sms, **kwargs):
+        scope_calls.append({"required_sms": required_sms, **kwargs})
+        with capture_kernel_sm_scope(required_sms, **kwargs) as req:
+            yield req
+
+    monkeypatch.setattr(w4a16_exec, "get_active_sm_count", _fake_get_active_sm_count)
+    monkeypatch.setattr(w4a16_exec, "current_cuda_stream", lambda: 777)
+    monkeypatch.setattr(
+        w4a16_exec.torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(
+            shared_memory_per_block_optin=96 * 1024,
+            multi_processor_count=188,
+        ),
+    )
+    monkeypatch.setattr(
+        w4a16_exec,
+        "pack_topk_routes_by_expert",
+        lambda *_a, **_kw: (
+            _FakeCudaTensor(torch.zeros(16, dtype=torch.int32), device=dev),
+            _FakeCudaTensor(torch.zeros(4, dtype=torch.int32), device=dev),
+            _FakeCudaTensor(torch.ones(1, dtype=torch.int32), device=dev),
+        ),
+    )
+    monkeypatch.setattr(
+        w4a16_exec, "_w4a16_topk_sum_launch_flat", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(fl, "capture_kernel_sm_scope", _spy_scope)
+    monkeypatch.setattr(fl, "get_active_sm_count", _fake_get_active_sm_count)
+    monkeypatch.setattr(fl, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
+    monkeypatch.setattr(fl.cuda, "CUstream", lambda s: s)
+    monkeypatch.setattr(
+        fl,
+        "_rot_scales_dummy",
+        lambda d: _FakeCudaTensor(torch.zeros(16, dtype=torch.float16), device=d),
+    )
+    monkeypatch.setattr(b12x_device, "_compile_only_launches_active", lambda: False)
+    monkeypatch.setattr(b12x_device, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(b12x_device, "get_active_sm_count", _fake_get_active_sm_count)
+
+    dev = torch.device("cuda", 0)
+    fused_launch = W4A16FusedMoeCompileResult(
+        compiled=lambda *args: launched_grids.append(int(args[-2])),
+        size_m=4,
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=8,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        element_dtype="bf16",
+        fast_math=True,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+        fc1_tile_n=64,
+        fc1_tile_k=64,
+        fc2_tile_n=64,
+        fc2_tile_k=64,
+        moe_block_size=8,
+        max_m_blocks=16,
+        blocks_per_sm=2,
+        weight_layout="packed",
+        w13_layout="packed",
+        scale_format="e8m0_k32",
+        rotation_input_dtype="bf16",
+        reserve_sms=4,
+        cooperative_launch=True,
+    )
+    prepared = SimpleNamespace(
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=8,
+        is_gated=True,
+        weight_layout="packed",
+        scale_format="e8m0_k32",
+        w13_layout="packed",
+        w13=_FakeCudaTensor(torch.zeros(64, dtype=torch.int32), device=dev),
+        w2=_FakeCudaTensor(torch.zeros(64, dtype=torch.int32), device=dev),
+        w13_scale=_FakeCudaTensor(torch.zeros(64, dtype=torch.int32), device=dev),
+        w2_scale=_FakeCudaTensor(torch.zeros(64, dtype=torch.int32), device=dev),
+        w13_global_scale=_FakeCudaTensor(
+            torch.ones(8, dtype=torch.float32), device=dev
+        ),
+        w2_global_scale=_FakeCudaTensor(torch.ones(8, dtype=torch.float32), device=dev),
+        workspace=_FakeCudaTensor(torch.zeros(1024, dtype=torch.int32), device=dev),
+    )
+    a_input = _FakeCudaTensor(torch.zeros((1, 128), dtype=torch.bfloat16), device=dev)
+    topk_weights = _FakeCudaTensor(torch.ones((1, 2), dtype=torch.float32), device=dev)
+    topk_ids = _FakeCudaTensor(torch.zeros((1, 2), dtype=torch.int32), device=dev)
+    output = _FakeCudaTensor(torch.zeros((1, 128), dtype=torch.bfloat16), device=dev)
+    inter13 = _FakeCudaTensor(
+        torch.zeros(4 * 2 * 256, dtype=torch.bfloat16), device=dev
+    )
+    inter2 = _FakeCudaTensor(torch.zeros(4 * 2 * 128, dtype=torch.bfloat16), device=dev)
+    fc1_c_tmp = _FakeCudaTensor(
+        torch.zeros(256 * 256 * 4, dtype=torch.float32), device=dev
+    )
+    fc2_c_tmp = _FakeCudaTensor(
+        torch.zeros(256 * 256 * 4, dtype=torch.float32), device=dev
+    )
+
+    with track_capture_min_compute_sms() as box:
+        w4a16_exec.run_w4a16_moe(
+            a_input=a_input,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            prepared=prepared,
+            output=output,
+            intermediate_cache13=inter13,
+            intermediate_cache2=inter2,
+            fc1_c_tmp=fc1_c_tmp,
+            fc2_c_tmp=fc2_c_tmp,
+            activation="silu",
+            fused_launch=fused_launch,
+            topk_sum_launch=SimpleNamespace(
+                topk=2,
+                hidden_size=128,
+                full_rotation=False,
+                intermediate_hadamard=False,
+                num_experts=0,
+                route_num_experts=0,
+                route_ids_dtype=torch.int32,
+                use_expert_map=False,
+                output_dtype="bf16",
+            ),
+            route_mode="packed",
+            route_pack_launches=SimpleNamespace(max_packed_routes=16),
+        )
+
+    assert active_state["probes"] == 1
+    assert len(scope_calls) == 1
+    assert scope_calls[0]["available_sms"] == 40
+    assert scope_calls[0]["required_sms"] == 36
+    assert scope_calls[0]["reserve_sms"] == 4
+    assert launched_grids == [72]
+    assert box["min_compute_sms"] == 5
+
 
 @pytest.mark.parametrize("strided_a", [False, True])
 def test_get_compiled_dense_gemm_prefill_128x256_streamk_guard_and_dp_fallback(
@@ -738,6 +1407,30 @@ def test_get_compiled_dense_gemm_prefill_128x256_streamk_guard_and_dp_fallback(
         assert active_state["probes"] == 0
         assert tracker["min_compute_sms"] == 0
         assert launched_slots == [0]
+
+        # 4. Full-wave shape (94 * 2 = 188 tiles on 188 SMs -> rem_tiles == 0) WITH
+        #    workspace supplied -> zero SM driver probes and pure DP.
+        m_full = 12032
+        assert (
+            p128.streamk_rem_tiles(m_full, 512, 1, 512, 188, tile_m=128, tile_n=256)
+            == 0
+        )
+        a_full = _FakeCudaTensor(
+            torch.empty((m_full, 512), dtype=torch.uint8), device=dev
+        )
+        sfa_full = _FakeCudaTensor(
+            torch.empty((m_full, 16), dtype=torch.uint8), device=dev
+        )
+        c_full = _FakeCudaTensor(
+            torch.empty((m_full, 512, 1), dtype=torch.bfloat16), device=dev
+        )
+        active_state["probes"] = 0
+        launched_slots.clear()
+        with track_capture_min_compute_sms() as tracker:
+            api(a_full, b, sfa_full, sfb, c_full, streamk_workspace_gpu=ws)
+        assert active_state["probes"] == 0
+        assert tracker["min_compute_sms"] == 0
+        assert launched_slots == [0]
     finally:
         dense_compile._get_compiled_dense_gemm.cache_clear()
 
@@ -814,8 +1507,9 @@ def test_sm120_prefill_128x256_streamk_clamped_grid_and_green_ctx_dp_fallback() 
         assert err == cuda.CUresult.CUDA_SUCCESS
         err, graph_exec = cuda.cuGraphInstantiate(raw_graph, 0)
         assert err == cuda.CUresult.CUDA_SUCCESS
-        qv_sk.fill_(0xFF)
-        qsm_sk.fill_(0xFF)
+        with torch.cuda.stream(cap_stream):
+            qv_sk.fill_(0xFF)
+            qsm_sk.fill_(0xFF)
         (err,) = cuda.cuGraphLaunch(graph_exec, cuda.CUstream(cap_stream.cuda_stream))
         assert err == cuda.CUresult.CUDA_SUCCESS
         torch.cuda.synchronize()
@@ -918,3 +1612,108 @@ def test_sm120_capture_kernel_sm_scope_multi_kernel_and_default_stream(
             cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
         )
         assert err == cuda.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm120_capture_kernel_sm_scope_two_stream_join(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-stream CUDA graph join preserves stream-2 B's policy and records stream-1 C once."""
+    major, minor = torch.cuda.get_device_capability(0)
+    if (major, minor) not in {(12, 0), (12, 1)}:
+        pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
+
+    from contextlib import nullcontext
+    from b12x._lib.dense_gemm import compile as dense_compile
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+    from b12x._lib.utils.device import get_active_sm_count
+
+    device = torch.device("cuda", 0)
+    full_sms = get_active_sm_count(device)
+    if full_sms <= 4:
+        pytest.skip(f"requires > 4 SMs for reserve_sms test, got {full_sms}")
+    m, n_half, k = 256, 512, 1024
+    a = torch.randint(0, 64, (m, k), dtype=torch.uint8, device=device)
+    b = torch.randint(0, 64, (2 * n_half, k), dtype=torch.uint8, device=device)
+    sfa = torch.full((m * (k // 32),), 127, dtype=torch.uint8, device=device)
+    sfb = torch.full((2 * n_half * (k // 32),), 127, dtype=torch.uint8, device=device)
+    qv1 = torch.empty((m, n_half), dtype=torch.uint8, device=device)
+    qsm1 = torch.empty((m * (n_half // 32),), dtype=torch.uint8, device=device)
+    qv2 = torch.empty((m, n_half), dtype=torch.uint8, device=device)
+    qsm2 = torch.empty((m * (n_half // 32),), dtype=torch.uint8, device=device)
+    scratch = torch.zeros(256, dtype=torch.float32, device=device)
+    ws_bytes = streamk_required_bytes(m, n_half, 1, k, full_sms, tile_n=128)
+    ws1 = torch.empty((ws_bytes,), dtype=torch.uint8, device=device)
+    ws2 = torch.empty((ws_bytes,), dtype=torch.uint8, device=device)
+
+    api = dense_compile._get_compiled_prefill_128x256_swiglu_quant(
+        n_half=n_half, k=k, sm_count=full_sms, use_streamk=True
+    )
+    api(a, b, sfa, sfb, qv1, qsm1, streamk_workspace_gpu=ws1)
+    scratch.add_(1.0)
+    torch.cuda.synchronize()
+
+    monkeypatch.setattr(
+        dense_compile, "streamk_launch_sm_scope", lambda *_a, **_kw: nullcontext()
+    )
+
+    s1 = torch.cuda.Stream(device=device)
+    s2 = torch.cuda.Stream(device=device)
+    ev_fork = torch.cuda.Event()
+    ev_join = torch.cuda.Event()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+
+    with track_capture_min_compute_sms() as box:
+        with torch.cuda.graph(graph, stream=s1):
+            ev_fork.record(s1)
+            s2.wait_event(ev_fork)
+            scratch.add_(1.0)  # node A on s1
+            with torch.cuda.stream(s2):
+                with capture_kernel_sm_scope(
+                    full_sms - 2,
+                    device=device,
+                    stream=s2,
+                    owner="Stream2CoopB",
+                    reserve_sms=2,
+                    cooperative_grid_policy="clamp_largest_axis",
+                    min_compute_sms=1,
+                ):
+                    api(
+                        a,
+                        b,
+                        sfa,
+                        sfb,
+                        qv2,
+                        qsm2,
+                        streamk_workspace_gpu=ws2,
+                        stream_int=s2.cuda_stream,
+                    )
+                ev_join.record(s2)
+            with capture_kernel_sm_scope(
+                full_sms - 4,
+                device=device,
+                stream=s1,
+                owner="Stream1CoopC",
+                reserve_sms=4,
+                cooperative_grid_policy="clamp_largest_axis",
+                min_compute_sms=1,
+            ):
+                s1.wait_event(ev_join)
+                api(
+                    a,
+                    b,
+                    sfa,
+                    sfb,
+                    qv1,
+                    qsm1,
+                    streamk_workspace_gpu=ws1,
+                    stream_int=s1.cuda_stream,
+                )
+    torch.cuda.synchronize()
+
+    assert box["min_compute_sms"] == 5
+    assert len(box["kernel_launches"]) == 2
+    rec_b, rec_c = box["kernel_launches"]
+    assert rec_b["node"] != rec_c["node"]
+    assert rec_b["reserve_sms"] == 2 and rec_b["policy"] == "clamp_largest_axis"
+    assert rec_c["reserve_sms"] == 4 and rec_c["policy"] == "clamp_largest_axis"

@@ -24,7 +24,6 @@ _GUARD_NAMES = frozenset(
     {
         "require_min_compute_sms",
         "capture_kernel_sm_scope",
-        "require_streamk_min_compute_sms",
         "streamk_launch_sm_scope",
         "require_dynamic_min_compute_sms",
     }

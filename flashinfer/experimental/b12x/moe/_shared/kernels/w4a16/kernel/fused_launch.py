@@ -35,6 +35,7 @@ from b12x._lib.utils.pointers import make_ptr
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.program_cache import register_program_cache
+from contextlib import nullcontext
 from dataclasses import replace
 import torch
 from b12x.moe._shared.kernels.w4a16.host import validate_activation
@@ -661,6 +662,7 @@ def compile_w4a16_fused_moe(
                 blocks_per_sm=kernel.blocks_per_sm,
                 small_m_direct_launches=tuple(small_m_direct_launches),
                 reserve_sms=reserve_sms,
+                cooperative_launch=not kernel.split_noncoop_tiles,
             ),
             cached.compiled,
             *(launch.compiled for launch in small_m_direct_launches),
@@ -889,6 +891,7 @@ def compile_w4a16_fused_moe(
         barrier_workspace_words=int(kernel.barrier_sense_off) + 1,
         fc1_pipeline_stages=kernel.fc1.stages,
         fc2_pipeline_stages=kernel.fc2.stages,
+        cooperative_launch=not kernel.split_noncoop_tiles,
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -967,6 +970,7 @@ def _w4a16_fused_moe_launch_flat(
     launcher: W4A16FusedMoeCompileResult | None = None,
     fc1_compact_span: TrellisCompactSpanBinding | None = None,
     fc2_compact_span: TrellisCompactSpanBinding | None = None,
+    active_sms: int | None = None,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     collect_activation_amax = bool(collect_activation_amax)
@@ -1457,30 +1461,40 @@ def _w4a16_fused_moe_launch_flat(
             f"launcher: required>={required_ws} int32 words on {a_input.device}, "
             f"got {int(workspace.numel())} {workspace.dtype} on {workspace.device}"
         )
-    active_sms = get_active_sm_count(a_input.device, stream=stream_int)
-    launch_sms = min(int(sms), active_sms)
-    grid_x = _w4a16_fused_persistent_grid_x(
-        fused=fused,
-        m=m,
-        topk=topk,
-        intermediate_size=intermediate_size,
-        activation=activation,
-        direct_topk_routes=bool(direct_topk_routes),
-        sms=launch_sms,
-    )
     blocks_per_sm = max(1, int(fused.blocks_per_sm))
-    required_sms = (int(grid_x) + blocks_per_sm - 1) // blocks_per_sm
-    reserve_sms = int(getattr(fused, "reserve_sms", 0))
-    with capture_kernel_sm_scope(
-        required_sms,
-        device=a_input.device,
-        stream=stream_int,
-        available_sms=active_sms,
-        owner="W4A16FusedMoeKernel",
-        reserve_sms=reserve_sms,
-        cooperative_grid_policy="clamp_largest_axis",
-        min_compute_sms=1,
-    ):
+    uses_cooperative = bool(getattr(fused, "cooperative_launch", True))
+    if uses_cooperative:
+        resolved_active_sms = (
+            int(active_sms)
+            if active_sms is not None
+            else get_active_sm_count(a_input.device, stream=stream_int)
+        )
+        launch_sms = min(int(sms), resolved_active_sms)
+        grid_x = _w4a16_fused_persistent_grid_x(
+            fused=fused,
+            m=m,
+            topk=topk,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            direct_topk_routes=bool(direct_topk_routes),
+            sms=launch_sms,
+        )
+        required_sms = (int(grid_x) + blocks_per_sm - 1) // blocks_per_sm
+        reserve_sms = int(getattr(fused, "reserve_sms", 0))
+        launch_scope = capture_kernel_sm_scope(
+            required_sms,
+            device=a_input.device,
+            stream=stream_int,
+            available_sms=resolved_active_sms,
+            owner="W4A16FusedMoeKernel",
+            reserve_sms=reserve_sms,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        )
+    else:
+        grid_x = max(1, int(sms) * blocks_per_sm)
+        launch_scope = nullcontext()
+    with launch_scope:
         fused.compiled(
             make_ptr(
                 _cutlass_element_dtype(element_dtype),

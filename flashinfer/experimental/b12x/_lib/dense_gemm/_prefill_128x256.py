@@ -85,10 +85,7 @@ from b12x._lib.intrinsics.sync import (
     spin_wait_global_ge_i32,
     st_global_release_i32,
 )
-from b12x._lib.utils.device import (
-    capture_kernel_sm_scope,
-    require_min_compute_sms,
-)
+from b12x._lib.utils.device import capture_kernel_sm_scope
 from b12x._lib.utils.l2 import (
     DEFAULT_L2_CACHE_BYTES,
     l2_working_set_threshold_bytes,
@@ -252,37 +249,6 @@ def split_streamk_workspace(
     sk_locks = ws_u8.narrow(0, partials_bytes, STREAMK_LOCKS_BYTES).view(torch.int32)
     max_sk_slots = int(rem_tiles)
     return sk_partials, sk_locks, max_sk_slots
-
-
-def require_streamk_min_compute_sms(
-    sm_count: int,
-    *,
-    device: torch.device | int | str | None = None,
-    stream: object | None = None,
-    available_sms: int | None = None,
-    owner: str = "Prefill128x256Mxfp8Kernel (Stream-K)",
-) -> int:
-    """Enforce active SM co-residency and record clampable Stream-K SM metadata.
-
-    Prefill128x256 Stream-K launches cooperatively with ``grid_x = sm_count`` and
-    computes its entire DP and Stream-K work partition from runtime
-    ``cute.arch.grid_dim()[0]``. Live launches verify ``sm_count <= active_sms``
-    so direct calls on narrower streams fail closed instead of deadlocking, while
-    captured graphs declare ``cooperative_grid_policy="clamp_largest_axis"`` and
-    ``min_compute_sms=1`` so Helios clamps the cooperative grid across smaller-SM
-    SKUs and Green Context partitions.
-    """
-    required_sms = int(sm_count)
-    require_min_compute_sms(
-        required_sms,
-        device=device,
-        stream=stream,
-        available_sms=available_sms,
-        owner=owner,
-        cooperative_grid_policy="clamp_largest_axis",
-        min_compute_sms=1,
-    )
-    return required_sms
 
 
 def streamk_launch_sm_scope(
