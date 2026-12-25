@@ -94,7 +94,8 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
                 header_bytes + steps * int(runtime.shard_capacity),
             )
         )
-        local_accum_nbytes = 0
+        local_accum = getattr(runtime, "_local_accum", None)
+        local_accum_nbytes = 0 if local_accum is None else int(local_accum.nbytes)
         counter_bytes = 0
     setup = FrozenMapping(
         {

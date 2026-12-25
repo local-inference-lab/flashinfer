@@ -62,6 +62,7 @@ def _reduction_reference(query, shape, dtype, device, fused):
                     "zero_centered",
                 )
             ),
+            bool(call.get("round_before_weight", False)),
         )
         if fused
         else (("has_addend", True),)
@@ -108,6 +109,8 @@ def _reduction_reference(query, shape, dtype, device, fused):
             )
             if call["zero_centered"]:
                 expected *= 2
+            elif call.get("round_before_weight", False):
+                expected = expected.to(torch.bfloat16).float()
             expected_outputs.append(
                 expected.to(device=device, dtype=_DTYPES[call["output_dtype"]])
             )

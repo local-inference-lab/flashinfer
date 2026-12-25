@@ -27,7 +27,7 @@ from .pcie_oneshot import (
 )
 
 
-SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 16)
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 9, 16)
 _MAX_BLOCKS = 128
 _SIGNAL_BYTES = signal_bytes(_MAX_BLOCKS)
 

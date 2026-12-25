@@ -80,11 +80,15 @@ def _dcp_kv_reconstruct_multigpu_worker(rank: int, world_size: int, port: int) -
             block_limit=32,
         )
         for bounds_i64 in (False, True):
-            for planar in (False, True):
+            for planar in (False, True, 2):
                 channel.prepare_kernel(bounds_i64=bounds_i64, planar_index=planar)
 
         # Deterministic per-rank data so every rank can compute the exact reference locally.
-        for planar, lp, gb in ((False, kv_lp, kv_gb), (True, idx_lp, idx_gb)):
+        for planar, lp, gb in (
+            (False, kv_lp, kv_gb),
+            (True, idx_lp, idx_gb),
+            (2, 64 * 132, 132),
+        ):
             rank_caches_cpu = []
             rank_pts_cpu = []
             for r in range(world_size):

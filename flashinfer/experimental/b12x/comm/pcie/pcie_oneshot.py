@@ -31,7 +31,7 @@ from ._oneshot_transports import (
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10)
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 9, 10)
 SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 DEFAULT_MAX_SIZE = 8 * 1024 * 1024
 # CuTe oneshot stores 128-byte (16 x uint64) peer-pointer tables in rank_data:
@@ -3793,6 +3793,8 @@ class PCIeOneshotAllReduce:
         out: Optional[torch.Tensor] = None,
         residual_out: Optional[torch.Tensor] = None,
         zero_centered: bool = False,
+        round_before_weight: bool = False,
+        use_pdl: bool = False,
         reduction_dtype: torch.dtype | None = None,
         input_addend: torch.Tensor | None = None,
         group_weights: torch.Tensor | None = None,
@@ -3805,7 +3807,9 @@ class PCIeOneshotAllReduce:
         An input addend is added in FP32 and rounded to the input dtype before
         rank reduction. It requires matching contiguous metadata and staged
         collective storage. The plan declares independent residual, weight, and output dtypes.
-        ``zero_centered`` uses ``1 + weight``; ``reduction_dtype`` rounds the
+        ``zero_centered`` uses ``1 + weight``; ``round_before_weight`` rounds the
+        normalized activation to BF16 before multiplying by the norm weight; ``use_pdl``
+        enables SM120 Programmatic Dependent Launch chaining; ``reduction_dtype`` rounds the
         FP32 collective sum before residual addition. Residual output may
         alias the residual input, retaining FP32 storage across layers.
         """
@@ -3819,6 +3823,8 @@ class PCIeOneshotAllReduce:
                 out=out,
                 residual_out=residual_out,
                 zero_centered=zero_centered,
+                round_before_weight=round_before_weight,
+                use_pdl=use_pdl,
                 reduction_dtype=reduction_dtype,
                 input_addend=input_addend,
                 group_weights=group_weights,
@@ -3838,6 +3844,8 @@ class PCIeOneshotAllReduce:
         out: Optional[torch.Tensor] = None,
         residual_out: Optional[torch.Tensor] = None,
         zero_centered: bool = False,
+        round_before_weight: bool = False,
+        use_pdl: bool = False,
         reduction_dtype: torch.dtype | None = None,
         input_addend: torch.Tensor | None = None,
         group_weights: torch.Tensor | None = None,
@@ -3882,6 +3890,8 @@ class PCIeOneshotAllReduce:
         semantics = _fused_semantics(
             inp.dtype,
             zero_centered=zero_centered,
+            round_before_weight=round_before_weight,
+            use_pdl=use_pdl,
             reduction_dtype=reduction_dtype,
             input_addend=input_addend is not None,
             group_size=group_size,
@@ -3889,9 +3899,11 @@ class PCIeOneshotAllReduce:
             group_ids_dtype=ids_dtype,
         )
         if any(
-            semantics[key] != state.query.call[key]
+            semantics.get(key, False) != state.query.call.get(key, False)
             for key in (
                 "zero_centered",
+                "round_before_weight",
+                "use_pdl",
                 "reduction_dtype",
                 "input_addend",
                 "group_size",
@@ -4702,6 +4714,8 @@ class PCIeOneshotAllReducePool:
         out: Optional[torch.Tensor] = None,
         residual_out: Optional[torch.Tensor] = None,
         zero_centered: bool = False,
+        round_before_weight: bool = False,
+        use_pdl: bool = False,
         reduction_dtype: torch.dtype | None = None,
         input_addend: torch.Tensor | None = None,
         group_weights: torch.Tensor | None = None,
@@ -4721,6 +4735,8 @@ class PCIeOneshotAllReducePool:
                 out=out,
                 residual_out=residual_out,
                 zero_centered=zero_centered,
+                round_before_weight=round_before_weight,
+                use_pdl=use_pdl,
                 reduction_dtype=reduction_dtype,
                 input_addend=input_addend,
                 group_weights=group_weights,
@@ -4742,6 +4758,8 @@ class PCIeOneshotAllReducePool:
         out: Optional[torch.Tensor] = None,
         residual_out: Optional[torch.Tensor] = None,
         zero_centered: bool = False,
+        round_before_weight: bool = False,
+        use_pdl: bool = False,
         reduction_dtype: torch.dtype | None = None,
         input_addend: torch.Tensor | None = None,
         group_weights: torch.Tensor | None = None,
@@ -4765,6 +4783,8 @@ class PCIeOneshotAllReducePool:
                 out=out,
                 residual_out=residual_out,
                 zero_centered=zero_centered,
+                round_before_weight=round_before_weight,
+                use_pdl=use_pdl,
                 reduction_dtype=reduction_dtype,
                 input_addend=input_addend,
                 group_weights=group_weights,

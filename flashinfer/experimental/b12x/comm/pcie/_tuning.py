@@ -26,15 +26,15 @@ def pairwise_device(device):
 # Native execution surfaces after the all-reduce manager's plan-time routing.
 # Values are supported worlds, never a set of transports to race.
 SURFACES = {
-    "OneshotAllReduce.all_reduce": (2, 3, 4, 6, 8, 10),
-    "OneshotAllReduce.all_reduce_fused_add_rms_norm": (2, 3, 4, 6, 8, 10),
-    "OneshotAllReduce.all_reduce_fused_add": (2, 3, 4, 6, 8, 10),
-    "OneshotAllReducePool.all_reduce": (2, 3, 4, 6, 8, 10),
-    "OneshotAllReducePool.all_reduce_fused_add_rms_norm": (2, 3, 4, 6, 8, 10),
-    "DmaAllReduce.all_reduce": (2, 3, 4, 6, 8, 10, 16),
-    "PCIeTwoShotBF16.all_reduce": (2, 3, 4, 6, 8, 10),
-    "PCIeTwoShotBF16.reduce_scatter": (2, 3, 4, 6, 8, 10),
-    "PCIeTwoShotBF16.all_gather": (2, 3, 4, 6, 8, 10),
+    "OneshotAllReduce.all_reduce": (2, 3, 4, 6, 8, 9, 10),
+    "OneshotAllReduce.all_reduce_fused_add_rms_norm": (2, 3, 4, 6, 8, 9, 10),
+    "OneshotAllReduce.all_reduce_fused_add": (2, 3, 4, 6, 8, 9, 10),
+    "OneshotAllReducePool.all_reduce": (2, 3, 4, 6, 8, 9, 10),
+    "OneshotAllReducePool.all_reduce_fused_add_rms_norm": (2, 3, 4, 6, 8, 9, 10),
+    "DmaAllReduce.all_reduce": (2, 3, 4, 6, 8, 9, 10, 16),
+    "PCIeTwoShotBF16.all_reduce": (2, 3, 4, 6, 8, 9, 10),
+    "PCIeTwoShotBF16.reduce_scatter": (2, 3, 4, 6, 8, 9, 10),
+    "PCIeTwoShotBF16.all_gather": (2, 3, 4, 6, 8, 9, 10),
     "TwoShotReduceScatter.reduce_scatter_fp8": (2, 4, 8),
     "TwoShotReduceScatter.all_gather_fp8": (2, 4, 8),
     "DcpAllToAll.lse_reduce_scatter": (2, 3, 4, 8, 9, 10, 12, 16),
@@ -48,10 +48,10 @@ SURFACES = {
     "DcpAllToAllPool.all_gather_pair": (2, 4, 8, 16),
     "DcpAllToAllPool.all_gather_pair_kimi_topk": (2, 4, 8, 16),
     "DcpAllToAllPool.kimi_topk16": (2, 4, 8, 16),
-    "DcpTopKOwnerExchange.stage_candidates": (2, 3, 4, 6, 8, 16),
-    "SmP2PAllGather.all_gather_to_dst": (2, 3, 4, 6, 8, 16),
-    "DcpKvGather.gather": (2, 3, 4, 6, 8, 16),
-    "DcpKvReconstruct.reconstruct": (2, 3, 4, 6, 8, 16),
+    "DcpTopKOwnerExchange.stage_candidates": (2, 3, 4, 6, 8, 9, 16),
+    "SmP2PAllGather.all_gather_to_dst": (2, 3, 4, 6, 8, 9, 16),
+    "DcpKvGather.gather": (2, 3, 4, 6, 8, 9, 16),
+    "DcpKvReconstruct.reconstruct": (2, 3, 4, 6, 8, 9, 16),
     "VocabParallelArgmax.fused_add_argmax": (8, 12, 16),
     "PCIeHierarchicalAllReduce.all_reduce": (9, 10, 12, 16),
     "PCIeIslandRSAllReduce.all_reduce": (16,),
@@ -323,9 +323,13 @@ def _validate_query(query: PcieQuery, device) -> None:
         )
         bounds_i64 = query.call.get("bounds_i64", False)
         planar_index = query.call.get("planar_index", False)
-        if type(bounds_i64) is not bool or type(planar_index) is not bool:
+        if type(bounds_i64) is not bool:
+            raise TypeError("DCP KV reconstruct bounds_i64 must be a bool")
+        if type(planar_index) is not bool and (
+            type(planar_index) is not int or planar_index not in (0, 1, 2)
+        ):
             raise TypeError(
-                "DCP KV reconstruct bounds_i64 and planar_index must be bools"
+                "DCP KV reconstruct planar_index must be a bool or int in (0, 1, 2)"
             )
         if "max_superpages" in query.call:
             max_sp = query.call["max_superpages"]
@@ -334,7 +338,17 @@ def _validate_query(query: PcieQuery, device) -> None:
         if "local_page_bytes" in query.call or "group_bytes" in query.call:
             lp_bytes = query.call.get("local_page_bytes")
             g_bytes = query.call.get("group_bytes")
-            if (
+            if int(planar_index) == 2:
+                if (
+                    type(lp_bytes) is not int
+                    or type(g_bytes) is not int
+                    or lp_bytes != 8448
+                    or g_bytes != 132
+                ):
+                    raise ValueError(
+                        "DCP KV reconstruct FP8 planar_index=2 requires local_page_bytes=8448 and group_bytes=132"
+                    )
+            elif (
                 type(lp_bytes) is not int
                 or lp_bytes <= 0
                 or lp_bytes % 16 != 0
@@ -355,6 +369,6 @@ def _validate_query(query: PcieQuery, device) -> None:
         )
 
 
-TUNING = replace(TUNING, query_schema_version=48, validate_query=_validate_query)
+TUNING = replace(TUNING, query_schema_version=49, validate_query=_validate_query)
 
 __all__ = ["PcieQuery", "PcieConfig", "SURFACES", "TUNING"]

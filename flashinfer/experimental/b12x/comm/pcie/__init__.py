@@ -24,7 +24,10 @@ BF16 ``out`` at both calls. These options specialize the existing one-shot
 kernel; DMA and hierarchical collectives do not provide this operation.
 
 - ``AllReduce``: peer-safe world-size dispatch. TP2-TP8 use the all-peer
-  oneshot path; TP9/TP10/TP12/TP16 use bounded-degree islands of up to four GPUs.
+  oneshot path; single-channel TP9/TP10 auto preparation attempts direct
+  oneshot and falls back to bounded-degree islands on peer-mapping rejection,
+  while multichannel TP9/TP10 and TP12/TP16 use bounded-degree islands of up
+  to four GPUs.
 - ``OneshotAllReduce``: low-level one-shot all-reduce
   (+ ``all_reduce_fused_add_rms_norm``).
 - ``DmaAllReduce``: CE-copy ring reduce-scatter + all-gather for prefill

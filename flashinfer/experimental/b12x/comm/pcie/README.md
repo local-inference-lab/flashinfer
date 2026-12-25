@@ -38,11 +38,11 @@ Simple implementations remain separate entrants alongside generic peer push.
 Two-shot measures warp-aligned thread counts through 512 and block limits through
 64, coalescing limits that produce the same effective grid.
 
-Native peer-push kernels support rank counts 2, 3, 4, 6, 8, and 10 with fully
-mapped peers. Single-channel TP10 auto preparation provisions the actual direct
+Native peer-push kernels support rank counts 2, 3, 4, 6, 8, 9, and 10 with fully
+mapped peers. Single-channel TP9 and TP10 auto preparation provisions the actual direct
 pool and retains it on success. Only a coordinated peer-mapping rejection with
 complete rollback selects hierarchy; unrelated setup or cleanup failures remain
-fatal. Explicit hierarchical choices and multichannel TP10 declarations retain
+fatal. Explicit hierarchical choices and multichannel TP9/TP10 declarations retain
 hierarchical routing. Pairwise reachability alone does not establish simultaneous
 full-peer mapping capacity. Inputs and outputs must be 16-byte aligned, use
 compatible physical traversal, and be either exact aliases or disjoint.

@@ -86,7 +86,7 @@ def test_layout_has_payload_and_reduced_shard_slots():
     assert _make_layout(128, 4096, 4).slab_bytes > _make_layout(64, 4096, 4).slab_bytes
 
 
-@pytest.mark.parametrize("world", (1, 5, 7, 9, 12, 16))
+@pytest.mark.parametrize("world", (1, 5, 7, 11, 12, 16))
 def test_private_launchers_reject_unsupported_world_sizes(world):
     with pytest.raises(ValueError, match="support world sizes"):
         get_twoshot_bf16_launcher("reduce_scatter", world, 0, False, 0, 512, 8, 0)
