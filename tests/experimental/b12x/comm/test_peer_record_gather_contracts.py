@@ -535,7 +535,12 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
             peer_record_gather.gather(
                 p_g,
                 g_bases,
-                g_owners.transpose(0, 1).contiguous().transpose(0, 1),
+                torch.empty_strided(
+                    g_owners.shape,
+                    (1, g_owners.shape[0]),
+                    dtype=g_owners.dtype,
+                    device=dev0,
+                ),
                 g_slots,
                 g_counts,
                 g_out,
