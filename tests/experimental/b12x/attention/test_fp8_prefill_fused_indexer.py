@@ -2121,14 +2121,17 @@ def _assert_exact_reference_parity(
     ref_k = min(topk, int(ref_logits.shape[1]))
     ref_vals, _ = torch.topk(ref_logits, k=ref_k, dim=1, largest=True, sorted=True)
 
-    phys_to_log: dict[int, int] = {}
+    inv_page_table: torch.Tensor | None = None
     if physical:
-        pt0 = page_table[0]
-        for p_i in range(int(pt0.shape[0])):
-            pid = int(pt0[p_i].item())
-            if pid >= 0:
-                for off in range(64):
-                    phys_to_log[pid * 64 + off] = p_i * 64 + off
+        pt0 = page_table[0].to(torch.long)
+        valid_pages = pt0 >= 0
+        max_pid = (
+            int(pt0[valid_pages].max().item()) if bool(valid_pages.any().item()) else -1
+        )
+        inv_page_table = torch.full((max_pid + 1,), -1, device=device, dtype=torch.long)
+        if max_pid >= 0:
+            logical_pages = torch.arange(pt0.shape[0], device=device, dtype=torch.long)
+            inv_page_table[pt0[valid_pages]] = logical_pages[valid_pages]
 
     for i, r in enumerate(rows):
         n_valid = int((ref_vals[i] > -1e30).sum().item())
@@ -2142,11 +2145,14 @@ def _assert_exact_reference_parity(
         if n_valid == 0:
             continue
         if physical:
-            got_log = torch.tensor(
-                [phys_to_log[int(x.item())] for x in got_valid_i],
-                device=device,
-                dtype=torch.long,
-            )
+            assert inv_page_table is not None
+            phys_ids = got_valid_i.to(torch.long)
+            phys_pages = torch.div(phys_ids, 64, rounding_mode="floor")
+            phys_offs = torch.remainder(phys_ids, 64)
+            assert (phys_pages < inv_page_table.shape[0]).all()
+            log_pages = inv_page_table[phys_pages]
+            assert (log_pages >= 0).all()
+            got_log = log_pages * 64 + phys_offs
         else:
             got_log = got_valid_i.long()
         got_ref_scores = ref_logits[i, got_log]
@@ -2455,7 +2461,19 @@ def test_fp8_prefill_fused_32h_cuda_graph_dynamic_seq_and_sm_limit() -> None:
                 sample_rows=sample_rows,
             )
             if dyn_len == 8192:
-                saved_8192 = torch.sort(out_full[:64], dim=-1).values.clone()
+                saved_8192_unsorted = out_full.clone()
+                out_full.fill_(-999)
+                g.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(saved_8192_unsorted, out_full), (
+                    "identical-input CUDA graph replays must emit identical unsorted slot order"
+                )
+                check_rows = torch.tensor(
+                    [*range(64), 639, 640, m_rows - 1],
+                    device=device,
+                    dtype=torch.long,
+                )
+                saved_8192 = torch.sort(out_full[check_rows], dim=-1).values.clone()
 
     active_sms = get_num_sm(device)
     reduced_sms = min(40, max(16, active_sms - 8))
@@ -2481,7 +2499,12 @@ def test_fp8_prefill_fused_32h_cuda_graph_dynamic_seq_and_sm_limit() -> None:
         torch.cuda.synchronize()
 
     assert saved_8192 is not None
-    got_sm = torch.sort(out_sm[:64], dim=-1).values
+    check_rows = torch.tensor(
+        [*range(64), 639, 640, m_rows - 1],
+        device=device,
+        dtype=torch.long,
+    )
+    got_sm = torch.sort(out_sm[check_rows], dim=-1).values
     assert torch.equal(saved_8192, got_sm), (
         f"{reduced_sms}-SM partition top-2048 mismatch vs full-SM ({active_sms} SMs)!"
     )

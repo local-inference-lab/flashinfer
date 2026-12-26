@@ -1464,6 +1464,43 @@ class MultiQueryFusedFP8Kernel:
                             s_w[q_hi_local * Int32(num_heads) + Int32(h)]
                         )
 
+                if cutlass.const_expr(chunked_heads):
+                    num_h_chunks_pre = (num_heads + q_smem_heads - 1) // q_smem_heads
+                    q_chunk_slots = (16 * q_smem_heads * 8 + threads - 1) // threads
+                    q_reg = cute.make_rmem_tensor(
+                        cute.make_layout((num_h_chunks_pre * q_chunk_slots * 4,)),
+                        Uint32,
+                    )
+                    for hc in cutlass.range_constexpr(num_h_chunks_pre):
+                        h_chunk_len = min(q_smem_heads, num_heads - hc * q_smem_heads)
+                        chunk_q_vecs = 16 * h_chunk_len * 8
+                        hc_slots = (chunk_q_vecs + threads - 1) // threads
+                        for slot in cutlass.range_constexpr(hc_slots):
+                            v = tx + Int32(slot * threads)
+                            reg_base = (hc * q_chunk_slots + slot) * 4
+                            q0 = Uint32(0)
+                            q1 = Uint32(0)
+                            q2 = Uint32(0)
+                            q3 = Uint32(0)
+                            if v < Int32(chunk_q_vecs):
+                                col = v & Int32(7)
+                                row_vh = v >> Int32(3)
+                                ql = row_vh // Int32(h_chunk_len)
+                                h_loc = row_vh - ql * Int32(h_chunk_len)
+                                h_glb = Int32(hc * q_smem_heads) + h_loc
+                                qg = q_base + ql
+                                if qg < q_rows:
+                                    src_off = (
+                                        Int64(qg) * Int64(num_heads) + Int64(h_glb)
+                                    ) * Int64(_INDEX_HEAD_DIM) + Int64(col * Int32(16))
+                                    q0, q1, q2, q3 = ld_global_nc_v4_u32(
+                                        get_ptr_as_int64(q_bytes, src_off)
+                                    )
+                            q_reg[reg_base] = q0
+                            q_reg[reg_base + 1] = q1
+                            q_reg[reg_base + 2] = q2
+                            q_reg[reg_base + 3] = q3
+
                 _issue_4page_step(
                     Int32(0),
                     tile_num_pages - Int32(1),
@@ -1619,45 +1656,38 @@ class MultiQueryFusedFP8Kernel:
                                 num_h_chunks = (
                                     num_heads + q_smem_heads - 1
                                 ) // q_smem_heads
+                                q_chunk_slots = (
+                                    16 * q_smem_heads * 8 + threads - 1
+                                ) // threads
                                 for hc in cutlass.range_constexpr(num_h_chunks):
                                     h_chunk_len = min(
                                         q_smem_heads, num_heads - hc * q_smem_heads
                                     )
                                     chunk_q_vecs = 16 * h_chunk_len * 8
-                                    v = tx
-                                    while v < Int32(chunk_q_vecs):
-                                        col = v & Int32(7)
-                                        row_vh = v >> Int32(3)
-                                        ql = row_vh // Int32(h_chunk_len)
-                                        h_loc = row_vh - ql * Int32(h_chunk_len)
-                                        h_glb = Int32(hc * q_smem_heads) + h_loc
-                                        qg = q_base + ql
-                                        dst_addr = (
-                                            s_q_base
-                                            + h_loc * Int32(16 * _INDEX_HEAD_DIM)
-                                            + _permuted_offset_128b(ql, col, Int32(8))
-                                            * Int32(16)
-                                        )
-                                        if qg < q_rows:
-                                            src_off = (
-                                                Int64(qg) * Int64(num_heads)
-                                                + Int64(h_glb)
-                                            ) * Int64(_INDEX_HEAD_DIM) + Int64(
-                                                col * Int32(16)
+                                    hc_slots = (chunk_q_vecs + threads - 1) // threads
+                                    for slot in cutlass.range_constexpr(hc_slots):
+                                        v = tx + Int32(slot * threads)
+                                        if v < Int32(chunk_q_vecs):
+                                            col = v & Int32(7)
+                                            row_vh = v >> Int32(3)
+                                            ql = row_vh // Int32(h_chunk_len)
+                                            h_loc = row_vh - ql * Int32(h_chunk_len)
+                                            dst_addr = (
+                                                s_q_base
+                                                + h_loc * Int32(16 * _INDEX_HEAD_DIM)
+                                                + _permuted_offset_128b(
+                                                    ql, col, Int32(8)
+                                                )
+                                                * Int32(16)
                                             )
-                                            q0, q1, q2, q3 = ld_global_nc_v4_u32(
-                                                get_ptr_as_int64(q_bytes, src_off)
-                                            )
-                                            st_shared_v4_u32(dst_addr, q0, q1, q2, q3)
-                                        else:
+                                            reg_base = (hc * q_chunk_slots + slot) * 4
                                             st_shared_v4_u32(
                                                 dst_addr,
-                                                Uint32(0),
-                                                Uint32(0),
-                                                Uint32(0),
-                                                Uint32(0),
+                                                q_reg[reg_base],
+                                                q_reg[reg_base + 1],
+                                                q_reg[reg_base + 2],
+                                                q_reg[reg_base + 3],
                                             )
-                                        v += Int32(threads)
                                     cute.arch.sync_threads()
                                     if my_valid != Int32(0):
                                         for h_loc in cutlass.range_constexpr(
