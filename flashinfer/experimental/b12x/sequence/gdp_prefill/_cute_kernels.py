@@ -71,7 +71,7 @@ def _add(left: Float32, right: Float32) -> Float32:
 
 def _pdl_enabled(ordinal: int) -> bool:
     return sm120_consumer_pdl_enabled(
-        ordinal, env_var="B12X_GDP_PREFILL_PDL", default=False
+        ordinal, env_var="B12X_GDP_PREFILL_PDL", default=True
     )
 
 
@@ -230,6 +230,50 @@ def _ld_global_v2_f32(
     return (
         Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
         Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_v2_f32(
+    gmem_addr: Int64, *, loc=None, ip=None
+) -> tuple[Float32, Float32]:
+    """Streaming (cache-evict-first) load of two consecutive FP32 values from global memory."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Int64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v2_f32(
+    gmem_addr: Int64, v0: Float32, v1: Float32, *, loc=None, ip=None
+) -> None:
+    """Streaming (cache-evict-first) store of two consecutive FP32 values to global memory."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v2.f32 [$0], {$1, $2};",
+        "l,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -1232,10 +1276,10 @@ class _RecurrenceKernel:
             off0 = base + row0.to(Int64) * Int64(KEY_HEAD_DIM) + kcol.to(Int64)
             off1 = base + row1.to(Int64) * Int64(KEY_HEAD_DIM) + kcol.to(Int64)
             if state_aligned:
-                acc[nb, 0], acc[nb, 1] = _ld_global_v2_f32(
+                acc[nb, 0], acc[nb, 1] = _ld_global_cs_v2_f32(
                     source_bytes + off0 * Int64(4)
                 )
-                acc[nb, 2], acc[nb, 3] = _ld_global_v2_f32(
+                acc[nb, 2], acc[nb, 3] = _ld_global_cs_v2_f32(
                     source_bytes + off1 * Int64(4)
                 )
             else:
@@ -1261,8 +1305,12 @@ class _RecurrenceKernel:
             off0 = base + row0.to(Int64) * Int64(KEY_HEAD_DIM) + kcol.to(Int64)
             off1 = base + row1.to(Int64) * Int64(KEY_HEAD_DIM) + kcol.to(Int64)
             if state_aligned:
-                st_global_v2_f32(target_bytes + off0 * Int64(4), acc[nb, 0], acc[nb, 1])
-                st_global_v2_f32(target_bytes + off1 * Int64(4), acc[nb, 2], acc[nb, 3])
+                _st_global_cs_v2_f32(
+                    target_bytes + off0 * Int64(4), acc[nb, 0], acc[nb, 1]
+                )
+                _st_global_cs_v2_f32(
+                    target_bytes + off1 * Int64(4), acc[nb, 2], acc[nb, 3]
+                )
             else:
                 target[off0] = acc[nb, 0]
                 target[off0 + Int64(1)] = acc[nb, 1]

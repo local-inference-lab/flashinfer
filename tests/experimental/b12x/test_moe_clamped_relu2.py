@@ -708,9 +708,14 @@ def test_w4a8_materialized_phase1_clamped_relu2_contract_and_policy():
         )
         assert p1_c16.is_clamped_relu2 and not p1_c16.is_gated
         assert p1_c16.relu2_clamp_scale == 16.0
-        assert p1_c16.stage_bytes == (
-            p1_gated.stage_bytes - p1_gated.b_payload_bytes - p1_gated.sfb_bytes
-        )
+        if source_tile_m == 128:
+            # Ungated M128 uses tile_n=128 (2x columns in the same stage SMEM as gated tile_n=64).
+            assert p1_c16.tile_n == 128
+            assert p1_c16.stage_bytes == p1_gated.stage_bytes
+        else:
+            assert p1_c16.stage_bytes == (
+                p1_gated.stage_bytes - p1_gated.b_payload_bytes - p1_gated.sfb_bytes
+            )
         assert p1_c16.shared_words * 4 <= (24576 if source_tile_m == 32 else 49152)
         assert p1_c16.__cache_key__ != p1_gated.__cache_key__
         assert p1_c16.__cache_key__ != p1_c8.__cache_key__
@@ -824,8 +829,8 @@ def test_w4a8_materialized_phase1_clamped_relu2_contract_and_policy():
 
     sm120 = _sm120_device()
     for num_tokens, expected_tile_m, expected_packed_m32 in (
-        (1024, 32, True),
-        (2048, 64, False),
+        (1024, 128, False),
+        (2048, 128, False),
     ):
         q = MoeDecodeQuery(
             quant_mode="w4a8_mx",
@@ -1065,10 +1070,10 @@ def test_gpu_synthetic_nemochonk_geometry_parity(intermediate_size: int):
         )
         assert binding.implementation == expected_impl
         if expected_impl == "dynamic":
+            cap = torch.cuda.get_device_capability(device)
             if (
-                torch.cuda.get_device_capability(device) == (12, 1)
-                and num_tokens >= 128
-                and num_tokens * top_k > 16 * e
+                (cap == (12, 1) and num_tokens >= 128 and num_tokens * top_k > 16 * e)
+                or (cap == (12, 0) and num_tokens >= 256)
             ):
                 expected_tile_m = 128
             else:
@@ -1333,7 +1338,9 @@ def test_gpu_split_materialized_clamped_relu2_parity(intermediate_size: int):
         assert b_def.implementation == "dynamic"
         if num_tokens == 2048:
             expected_tile_m = (
-                128 if torch.cuda.get_device_capability(device) == (12, 1) else 64
+                128
+                if torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+                else 64
             )
             assert b_def.execution_plan.execution.tile_m == expected_tile_m
         m_def = compare_to_reference(out_def, ref_mistral)
@@ -2342,6 +2349,7 @@ def test_cpu_dynamic_packed_input_shapes_ungated_n64():
 
 def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
     """Verify clamped_relu2 Phase-2 inline CSF eligibility, SM121 M>=24 threshold, and ungated sections=1."""
+    from dataclasses import replace
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -2428,12 +2436,20 @@ def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
     assert _csf_default_config(_make_query(24), base_cfg, sm121).csf_inline_phase2
     assert _csf_default_config(_make_query(1024), base_cfg, sm121).csf_inline_phase2
 
-    # SM120 non-compact clamped_relu2 defaults stay on csf_inline_phase2=False
-    # so wide-prefill autotune pruning never locks out False.
-    for sm120_tokens in (1024, 3072, 4096):
-        sm120_cfg = _csf_default_config(_make_query(sm120_tokens), base_cfg, sm120)
-        assert not sm120_cfg.csf_inline_scales
-        assert not sm120_cfg.csf_inline_phase2
+    # SM120 clamped_relu2 uses full inline CSF below 3072 tokens, Phase-2
+    # inline CSF when single-M-tile/expert at >=3072 tokens, and expanded
+    # scales once experts run >=2 M-tiles (> tile_m * num_experts).
+    m128_cfg = replace(base_cfg, dynamic_tile_m=128)
+    sm120_1024 = _csf_default_config(_make_query(1024), m128_cfg, sm120)
+    assert sm120_1024.csf_inline_scales is True
+    assert sm120_1024.csf_inline_phase2 is False
+    for sm120_tokens in (3072, 4096):
+        sm120_cfg = _csf_default_config(_make_query(sm120_tokens), m128_cfg, sm120)
+        assert sm120_cfg.csf_inline_scales is False
+        assert sm120_cfg.csf_inline_phase2 is True
+    sm120_8192 = _csf_default_config(_make_query(8192), m128_cfg, sm120)
+    assert sm120_8192.csf_inline_scales is False
+    assert sm120_8192.csf_inline_phase2 is False
 
     # Confirm ungated MoEDynamicKernelBackend computes sections = 1 rather than hardcoded 2.
     kernel_src = (

@@ -1390,9 +1390,12 @@ def test_cpu_default_config_v_split_selection_and_pdl_contract(monkeypatch):
     assert _default_config(_query(heads=12, max_seqs=1), None).v_split == 32
 
     # Verify preparation context_key isolates both global and op-specific PDL toggles.
+    # SM120 enables GDP prefill PDL by default unless explicitly opted out.
     monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _ordinal: 120)
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
     monkeypatch.delenv("B12X_GDP_PREFILL_PDL", raising=False)
+    assert _gdp_prefill_pdl_context_key(None, None, 0) is True
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
     assert _gdp_prefill_pdl_context_key(None, None, 0) is False
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
     assert _gdp_prefill_pdl_context_key(None, None, 0) is True

@@ -38,8 +38,10 @@ from b12x.preparation.types import CollectiveRequirement, Plan, require_prepared
 from ._cuda_ipc import CudaRTLibrary
 from ._dcp_cute_common import signal_bytes
 from ._dcp_kv_reconstruct_cute import (
+    _M5_LOCAL_PAGE_BYTES,
     _MAX_BLOCKS,
     _get_compiled_dcp_kv_reconstruct,
+    _get_compiled_dcp_kv_reconstruct_m5,
 )
 from .pcie_dcp_topk import _IPCChannel, _release_failed_allocations
 from .pcie_oneshot import (
@@ -399,6 +401,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         self._capture_context_depth = 0
         self._capture_stream: object = None
         self._prepared_launchers: dict[tuple[bool, bool], Callable] = {}
+        self._prepared_m5_launchers: dict[bool, Callable] = {}
 
     @property
     def group(self) -> Optional[ProcessGroup]:
@@ -1050,6 +1053,187 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                 blocks=self._blocks,
             )
         return dst
+
+    def prepare_m5_kv_kernel(self, *, bounds_i64: bool = False) -> None:
+        """Eagerly compile and retain the 5-plane Mistral-5 CuTe DSL reconstruct launcher."""
+        if self._closed or self.device.type != "cuda":
+            return
+        key = bool(bounds_i64)
+        if key in self._prepared_m5_launchers:
+            return
+        with _device_guard(self.device):
+            self._prepared_m5_launchers[key] = _get_compiled_dcp_kv_reconstruct_m5(
+                world_size=self.world_size,
+                rank=self.rank,
+                threads=self._threads,
+                bounds_i64=key,
+                device_index=_cuda_device_index(self.device),
+            )
+
+    def _validate_prepared_m5_kv_state(
+        self, state, *, bounds_i64: bool, max_superpages: int
+    ) -> None:
+        state.require_runtime(self)
+        if state.query.surface != "DcpKvReconstruct.reconstruct_m5_kv":
+            raise ValueError(
+                f"prepared plan surface {state.query.surface!r} does not match DcpKvReconstruct.reconstruct_m5_kv"
+            )
+        prepared_call = state.query.call
+        if bool(prepared_call.get("bounds_i64", False)) != bool(bounds_i64):
+            raise ValueError("bounds dtype differs from the prepared Mistral-5 DCP KV reconstruct plan")
+        if int(prepared_call["max_superpages"]) != int(max_superpages):
+            raise ValueError("max_superpages differs from the prepared Mistral-5 DCP KV reconstruct plan")
+        if (
+            int(prepared_call["threads"]) != self._threads
+            or int(prepared_call["blocks"]) != self._blocks
+        ):
+            raise ValueError("channel launch geometry differs from the prepared Mistral-5 DCP KV reconstruct plan")
+
+    def _run_prepared_m5_kv(
+        self,
+        state,
+        c_key: torch.Tensor,
+        c_val: torch.Tensor,
+        c_ks: torch.Tensor,
+        c_vs: torch.Tensor,
+        c_idx: torch.Tensor,
+        page_table: torch.Tensor,
+        d_key: torch.Tensor,
+        d_val: torch.Tensor,
+        d_ks: torch.Tensor,
+        d_vs: torch.Tensor,
+        d_idx: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        max_superpages: int,
+    ) -> torch.Tensor:
+        state.require_runtime(self)
+        if start_sp.dtype != end_sp.dtype or start_sp.dtype not in (torch.int32, torch.int64):
+            raise ValueError("start_sp and end_sp must both be int32 or both be int64")
+        self._validate_prepared_m5_kv_state(
+            state,
+            bounds_i64=start_sp.dtype == torch.int64,
+            max_superpages=int(max_superpages),
+        )
+        return self.reconstruct_m5_kv(
+            c_key, c_val, c_ks, c_vs, c_idx, page_table,
+            d_key, d_val, d_ks, d_vs, d_idx,
+            start_sp, end_sp,
+            max_superpages=max_superpages,
+            launcher=state.launcher(),
+        )
+
+    def reconstruct_m5_kv(
+        self,
+        c_key: torch.Tensor,
+        c_val: torch.Tensor,
+        c_ks: torch.Tensor,
+        c_vs: torch.Tensor,
+        c_idx: torch.Tensor,
+        page_table: torch.Tensor,
+        d_key: torch.Tensor,
+        d_val: torch.Tensor,
+        d_ks: torch.Tensor,
+        d_vs: torch.Tensor,
+        d_idx: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        max_superpages: int,
+        plan: Plan | None = None,
+        launcher: Callable | None = None,
+    ) -> torch.Tensor:
+        """Single-launch 5-plane SM-P2P reconstruct for Mistral 5 FP8-block128 KV + FP8 planar index."""
+        if plan is not None and launcher is not None:
+            raise ValueError("cannot pass both plan and launcher")
+        if self._closed:
+            raise RuntimeError("PCIeDCPKVReconstruct is closed")
+        for name, t in (
+            ("c_key", c_key), ("c_val", c_val), ("c_ks", c_ks), ("c_vs", c_vs), ("c_idx", c_idx),
+            ("page_table", page_table),
+            ("d_key", d_key), ("d_val", d_val), ("d_ks", d_ks), ("d_vs", d_vs), ("d_idx", d_idx),
+            ("start_sp", start_sp), ("end_sp", end_sp),
+        ):
+            if t.device != self.device:
+                raise ValueError(f"{name} device {t.device} does not match channel device {self.device}")
+            if not t.is_contiguous():
+                raise ValueError(f"PCIeDCPKVReconstruct.reconstruct_m5_kv requires contiguous {name}")
+        if page_table.dtype != torch.int32 or page_table.ndim not in (1, 2):
+            raise ValueError(f"page_table must be 1D/2D int32, got {page_table.dtype} {tuple(page_table.shape)}")
+        max_sp = int(max_superpages)
+        if max_sp <= 0 or int(page_table.shape[-1]) < max_sp:
+            raise ValueError(f"page_table width ({page_table.shape[-1]}) must be >= max_superpages ({max_sp}) > 0")
+        if start_sp.numel() != 1 or end_sp.numel() != 1 or start_sp.dtype != end_sp.dtype or start_sp.dtype not in (torch.int32, torch.int64):
+            raise ValueError("start_sp and end_sp must be 1-element int32 or int64 scalars")
+        bounds_i64 = start_sp.dtype == torch.int64
+
+        num_pages = int(c_key.numel()) * int(c_key.element_size()) // 16384
+        if num_pages <= 0:
+            raise ValueError("c_key must contain at least one 16,384-byte page")
+        for name, t, per_page in (
+            ("c_key", c_key, 16384), ("c_val", c_val, 16384),
+            ("c_ks", c_ks, 512), ("c_vs", c_vs, 512), ("c_idx", c_idx, 8448),
+        ):
+            if int(t.numel()) * int(t.element_size()) != num_pages * per_page:
+                raise ValueError(f"{name} byte size mismatch for {num_pages} pages x {per_page} B")
+        req_pages = max_sp * self.world_size
+        for name, t, per_page in (
+            ("d_key", d_key, 16384), ("d_val", d_val, 16384),
+            ("d_ks", d_ks, 512), ("d_vs", d_vs, 512), ("d_idx", d_idx, 8448),
+        ):
+            if int(t.numel()) * int(t.element_size()) < req_pages * per_page:
+                raise ValueError(f"{name} too small for {req_pages} output pages x {per_page} B")
+
+        chunk_sp = compute_chunk_superpages(
+            shard_capacity=self.shard_capacity,
+            local_page_bytes=_M5_LOCAL_PAGE_BYTES,
+            max_superpages=max_sp,
+        )
+        if plan is not None:
+            state = require_prepared(plan, "comm.pcie", self.device)
+            self._validate_prepared_m5_kv_state(state, bounds_i64=bounds_i64, max_superpages=max_sp)
+            launcher = state.launcher()
+
+        with _device_guard(self.device):
+            capturing = _is_current_stream_capturing(self.device)
+            if capturing and self._capture_context_depth <= 0:
+                raise RuntimeError("PCIeDCPKVReconstruct CUDA graph capture requires channel.capture()")
+            in_capture = capturing or self._capture_context_depth > 0
+            self._bind_stream()
+            if launcher is None:
+                if self.device.type != "cuda":
+                    raise RuntimeError("PCIeDCPKVReconstruct.reconstruct_m5_kv requires a CUDA device")
+                if bounds_i64 not in self._prepared_m5_launchers:
+                    if in_capture:
+                        raise RuntimeError(
+                            f"PCIeDCPKVReconstruct requires prepare_m5_kv_kernel(bounds_i64={bounds_i64}) before CUDA graph capture"
+                        )
+                    self.prepare_m5_kv_kernel(bounds_i64=bounds_i64)
+                launcher = self._prepared_m5_launchers[bounds_i64]
+            launcher(
+                int(c_key.data_ptr()),
+                int(c_val.data_ptr()),
+                int(c_ks.data_ptr()),
+                int(c_vs.data_ptr()),
+                int(c_idx.data_ptr()),
+                int(page_table.data_ptr()),
+                int(d_key.data_ptr()),
+                int(d_val.data_ptr()),
+                int(d_ks.data_ptr()),
+                int(d_vs.data_ptr()),
+                int(d_idx.data_ptr()),
+                int(start_sp.data_ptr()),
+                int(end_sp.data_ptr()),
+                self._staging_ptrs,
+                self._signal_ptrs,
+                max_superpages=max_sp,
+                num_pages=num_pages,
+                chunk_sp=chunk_sp,
+                shard_capacity=self._layout.shard_capacity,
+                blocks=self._blocks,
+            )
+        return d_idx
 
 
 __all__ = [
