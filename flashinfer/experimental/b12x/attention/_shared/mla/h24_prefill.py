@@ -74,6 +74,7 @@ from b12x._lib.intrinsics.packed import (
     nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
 )
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x.attention._shared.mla import decode_math as dm
@@ -92,6 +93,7 @@ from b12x.attention._shared.mla.prefill_mg import (
 from b12x.attention._shared.mla.traits import (
     H24_DEFAULT_PREFILL_SPLITKV_MAX_ROWS as DEFAULT_PREFILL_SPLITKV_MAX_ROWS,
     H24_DEFAULT_PREFILL_SPLITS as DEFAULT_PREFILL_SPLITS,
+    resolve_h24_adaptive_s1_min_live as resolve_adaptive_s1_min_live,
     resolve_h24_prefill_splits as resolve_prefill_splits,
 )
 
@@ -7282,6 +7284,60 @@ def _prefill_runtime_args(
     return args + (Int32(int(q.shape[0])), stream)
 
 
+def _validate_h24_split_buffers(
+    mid_out: torch.Tensor | None,
+    mid_lse: torch.Tensor | None,
+    *,
+    rows: int,
+    num_splits: int,
+    device: torch.device,
+    context: str,
+    mid_out_stride: tuple[int, ...] | None = None,
+    mid_lse_stride: tuple[int, ...] | None = None,
+) -> None:
+    """Validate caller-owned H24 split-KV scratch buffers against resolved splits and strides."""
+    if mid_out is not None:
+        if (
+            mid_out.ndim != 4
+            or mid_out.dtype != torch.bfloat16
+            or mid_out.device != device
+            or int(mid_out.shape[0]) < rows
+            or tuple(int(d) for d in mid_out.shape[1:]) != (HEADS, num_splits, D_NOPE)
+        ):
+            raise ValueError(
+                f"{context} mid_out must be bfloat16 on q.device with shape "
+                f"(>={rows}, {HEADS}, {num_splits}, {D_NOPE}), got "
+                f"{tuple(mid_out.shape)} {mid_out.dtype} on {mid_out.device}"
+            )
+        if mid_out_stride is not None and tuple(
+            int(s) for s in mid_out.stride()
+        ) != tuple(mid_out_stride):
+            raise ValueError(
+                f"{context} mid_out stride {tuple(mid_out.stride())} "
+                f"differs from compiled stride {mid_out_stride}"
+            )
+    if mid_lse is not None:
+        if (
+            mid_lse.ndim != 3
+            or mid_lse.dtype != torch.float32
+            or mid_lse.device != device
+            or int(mid_lse.shape[0]) < rows
+            or tuple(int(d) for d in mid_lse.shape[1:]) != (HEADS, num_splits)
+        ):
+            raise ValueError(
+                f"{context} mid_lse must be float32 on q.device with shape "
+                f"(>={rows}, {HEADS}, {num_splits}), got "
+                f"{tuple(mid_lse.shape)} {mid_lse.dtype} on {mid_lse.device}"
+            )
+        if mid_lse_stride is not None and tuple(
+            int(s) for s in mid_lse.stride()
+        ) != tuple(mid_lse_stride):
+            raise ValueError(
+                f"{context} mid_lse stride {tuple(mid_lse.stride())} "
+                f"differs from compiled stride {mid_lse_stride}"
+            )
+
+
 def launch_h24_prefill(
     q,
     kv_flat,
@@ -7314,7 +7370,7 @@ def launch_h24_prefill(
     num_splits: int | None = None,
     split_kv: bool = True,
     adaptive_s1: bool = True,
-    adaptive_s1_min_live: int = DEFAULT_ADAPTIVE_S1_MIN_LIVE,
+    adaptive_s1_min_live: int | None = None,
     out_mxfp8_values: torch.Tensor | None = None,
     out_mxfp8_scale_mma: torch.Tensor | None = None,
     inv_rope_angles: torch.Tensor | None = None,
@@ -7326,6 +7382,8 @@ def launch_h24_prefill(
     mid_lse: torch.Tensor | None = None,
     split_arrive: torch.Tensor | None = None,
     prepared: H24PrefillLaunch | None = None,
+    planned_q_rows: int | None = None,
+    sm_count: int | None = None,
 ):
     """Compile (or replay ``prepared``) and launch native SM120 H24 prefill kernels.
 
@@ -7469,45 +7527,16 @@ def launch_h24_prefill(
                     "prepared H24 split-KV prefill replay requires caller-owned "
                     "mid_out and mid_lse buffers"
                 )
-            if (
-                mid_out.ndim != 4
-                or mid_out.dtype != torch.bfloat16
-                or mid_out.device != q.device
-                or int(mid_out.shape[0]) < rows
-                or tuple(int(d) for d in mid_out.shape[1:])
-                != (HEADS, num_splits_i, D_NOPE)
-            ):
-                raise ValueError(
-                    "prepared H24 split-KV mid_out must be bfloat16 on q.device with shape "
-                    f"(>={rows}, {HEADS}, {num_splits_i}, {D_NOPE}), got "
-                    f"{tuple(mid_out.shape)} {mid_out.dtype} on {mid_out.device}"
-                )
-            if prepared.mid_out_stride is not None and tuple(
-                int(s) for s in mid_out.stride()
-            ) != tuple(prepared.mid_out_stride):
-                raise ValueError(
-                    f"prepared H24 split-KV mid_out stride {tuple(mid_out.stride())} "
-                    f"differs from compiled stride {prepared.mid_out_stride}"
-                )
-            if (
-                mid_lse.ndim != 3
-                or mid_lse.dtype != torch.float32
-                or mid_lse.device != q.device
-                or int(mid_lse.shape[0]) < rows
-                or tuple(int(d) for d in mid_lse.shape[1:]) != (HEADS, num_splits_i)
-            ):
-                raise ValueError(
-                    "prepared H24 split-KV mid_lse must be float32 on q.device with shape "
-                    f"(>={rows}, {HEADS}, {num_splits_i}), got "
-                    f"{tuple(mid_lse.shape)} {mid_lse.dtype} on {mid_lse.device}"
-                )
-            if prepared.mid_lse_stride is not None and tuple(
-                int(s) for s in mid_lse.stride()
-            ) != tuple(prepared.mid_lse_stride):
-                raise ValueError(
-                    f"prepared H24 split-KV mid_lse stride {tuple(mid_lse.stride())} "
-                    f"differs from compiled stride {prepared.mid_lse_stride}"
-                )
+            _validate_h24_split_buffers(
+                mid_out,
+                mid_lse,
+                rows=rows,
+                num_splits=num_splits_i,
+                device=q.device,
+                context="prepared H24 split-KV",
+                mid_out_stride=prepared.mid_out_stride,
+                mid_lse_stride=prepared.mid_lse_stride,
+            )
             mid_out_t = mid_out
             mid_lse_t = mid_lse
             arrive_src = (
@@ -7558,23 +7587,49 @@ def launch_h24_prefill(
     contig_pv = bool(contig_pv)
     predeq_pv = bool(predeq_pv) and contig_pv
     adaptive_s1 = bool(adaptive_s1)
-    adaptive_s1_min_live = max(1, int(adaptive_s1_min_live))
+    cuda_device = q.device.type == "cuda" and torch.cuda.is_available()
+    cap = tuple(torch.cuda.get_device_capability(q.device)) if cuda_device else None
+    active_sms = (
+        int(get_active_sm_count(q.device, available_sms=sm_count))
+        if cuda_device
+        else sm_count
+    )
+    adaptive_s1_min_live = (
+        resolve_adaptive_s1_min_live(
+            DEFAULT_ADAPTIVE_S1_MIN_LIVE,
+            compute_capability=cap,
+            sm_count=active_sms,
+        )
+        if adaptive_s1_min_live is None
+        else max(1, int(adaptive_s1_min_live))
+    )
 
+    split_rows = rows if planned_q_rows is None else int(planned_q_rows)
     num_splits_i = (
         1
         if fuse_mxfp8_wo
         else resolve_prefill_splits(
-            rows,
+            split_rows,
             int(num_tiles),
             num_splits=num_splits,
             use_v2=use_v2,
             split_kv=split_kv,
+            compute_capability=cap,
+            sm_count=active_sms,
         )
     )
 
     mid_out_t = mid_lse_t = arrive_t = None
     split_bounds = None
     if num_splits_i > 1:
+        _validate_h24_split_buffers(
+            mid_out,
+            mid_lse,
+            rows=rows,
+            num_splits=num_splits_i,
+            device=q.device,
+            context="H24 split-KV",
+        )
         main_tiles = int(num_main_tiles) if has_extra else int(num_tiles)
         extra_tiles = max(0, int(num_tiles) - main_tiles) if has_extra else 0
         split_bounds = compute_balanced_split_ranges(
@@ -7945,11 +8000,13 @@ def run_h24_prefill(
     contig_pv: bool = True,
     predeq_pv: bool = True,
     adaptive_s1: bool = True,
-    adaptive_s1_min_live: int = DEFAULT_ADAPTIVE_S1_MIN_LIVE,
+    adaptive_s1_min_live: int | None = None,
     mid_out: torch.Tensor | None = None,
     mid_lse: torch.Tensor | None = None,
     split_arrive: torch.Tensor | None = None,
     prepared: H24PrefillLaunch | None = None,
+    planned_q_rows: int | None = None,
+    sm_count: int | None = None,
 ):
     """High-level typed entrypoint for native SM120 24-head DSV4.1 BF16 MLA prefill."""
     from b12x._lib.compile_plan import compile_only_launches_enabled
@@ -8083,6 +8140,8 @@ def run_h24_prefill(
         mid_lse=mid_lse,
         split_arrive=split_arrive,
         prepared=prepared,
+        planned_q_rows=planned_q_rows,
+        sm_count=sm_count,
     )
     if compile_only_launches_enabled():
         return result

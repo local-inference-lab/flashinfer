@@ -437,10 +437,36 @@ def _fake(shape, *, dtype, device, stride=None):
     return torch.empty_strided(shape, stride, dtype=dtype, device=device)
 
 
-def _fake_binding(query: SparseMlaQuery, config: SparseMlaConfig, ordinal: int):
+def _fake_binding(
+    query: SparseMlaQuery,
+    config: SparseMlaConfig,
+    ordinal: int,
+    *,
+    sm_count: int | None = None,
+):
     caps = _caps(query, config, ordinal)
     device = torch.device("cuda", ordinal)
-    scratch_plan = plan_compressed_sparse_mla_scratch(caps, execution_config=config)
+    needs_h24_split_plan = (
+        bool(config.single_pass)
+        and query.cache_format == "deepseek_v41"
+        and config.v41_compute_mode != "fp8"
+        and int(query.num_q_heads) == 24
+        and not query.fused_mxfp8_wo
+    )
+    if needs_h24_split_plan and torch.cuda.is_available():
+        cap: tuple[int, int] | None = tuple(torch.cuda.get_device_capability(device))
+        active_sms: int | None = (
+            int(sm_count) if sm_count is not None else int(get_active_sm_count(device))
+        )
+    else:
+        cap = None
+        active_sms = sm_count
+    scratch_plan = plan_compressed_sparse_mla_scratch(
+        caps,
+        execution_config=config,
+        compute_capability=cap,
+        sm_count=active_sms,
+    )
     (spec,) = scratch_plan.scratch_specs()
     scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
     q = _fake(
@@ -533,7 +559,9 @@ def _lower_launch(
     )
 
     with torch.cuda.device(ordinal), FakeTensorMode():
-        device, binding, swa, indexed = _fake_binding(query, config, ordinal)
+        device, binding, swa, indexed = _fake_binding(
+            query, config, ordinal, sm_count=sm_count
+        )
         sink = (
             _fake((query.num_q_heads,), dtype=torch.float32, device=device)
             if query.attn_sink_present
@@ -684,7 +712,9 @@ def _lower_prefill_launch(
     )
 
     with torch.cuda.device(ordinal), FakeTensorMode(), compile_only_launches():
-        device, binding, swa, indexed = _fake_binding(query, config, ordinal)
+        device, binding, swa, indexed = _fake_binding(
+            query, config, ordinal, sm_count=sm_count
+        )
         sink = (
             _fake((query.num_q_heads,), dtype=torch.float32, device=device)
             if query.attn_sink_present
@@ -1364,18 +1394,24 @@ def plan(
     contract = contract_for_query(query)
     contract.validate_query(query, None)
 
+    from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
     def state_caps(config, device):
         return _caps(query, config, device.ordinal)
 
-    def scratch_plan(config, device):
+    def scratch_plan(config, device, *, sm_count: int | None = None):
+        resolved_sms = resolve_active_sm_count(device) if sm_count is None else sm_count
+        identity = getattr(device, "identity", device)
+        raw_cap = getattr(identity, "compute_capability", None)
+        cap = None if raw_cap is None else (int(raw_cap[0]), int(raw_cap[1]))
         return plan_compressed_sparse_mla_scratch(
             state_caps(config, device),
             execution_config=config,
+            compute_capability=cap,
+            sm_count=resolved_sms,
         )
 
     def compile_jobs(config, device):
-        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
-
         payload = contract.encode_query(query)
         del payload["autotune_effort"]
         return (
@@ -1392,8 +1428,6 @@ def plan(
         return MemoryRequirements(scratch=scratch_plan(config, device).scratch_specs())
 
     def materialize(selection, device):
-        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
-
         # Resolve process-local executable owners only after the pool has made
         # their artifacts available.  The returned launch is the sole runtime
         # dispatcher; program keys are never used as an execution surrogate.
@@ -1444,7 +1478,7 @@ def plan(
             _PreparedCompressedSparseMla(
                 query=query,
                 config=selection.config,
-                scratch_plan=scratch_plan(selection.config, device),
+                scratch_plan=scratch_plan(selection.config, device, sm_count=sm_count),
                 launch=programs.launch,
                 mapper=programs.mapper,
                 split_arrive=split_arrive,
