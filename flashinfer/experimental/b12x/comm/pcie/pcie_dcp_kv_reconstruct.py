@@ -58,7 +58,7 @@ from .pcie_oneshot import (
 )
 
 
-SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 16)
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 9, 16)
 DEFAULT_MAX_SHARD_BYTES = 8 << 20  # 8 MiB/peer slot (455 sp @ 18,432 B r=2 KV)
 DEFAULT_THREADS = 256
 DEFAULT_BLOCK_LIMIT = 128
@@ -213,12 +213,20 @@ def dcp_kv_reconstruct_reference(
         raise ValueError("max_superpages must be positive")
     if local_page_bytes <= 0 or local_page_bytes % 16 != 0:
         raise ValueError("local_page_bytes must be a positive multiple of 16")
-    if group_bytes <= 0 or group_bytes % 16 != 0 or local_page_bytes % group_bytes != 0:
+    planar_mode = int(planar_index)
+    if planar_mode == 2:
+        if local_page_bytes != 64 * 132 or group_bytes != 132:
+            raise ValueError(
+                "FP8 planar_index=2 requires local_page_bytes=8448 and group_bytes=132"
+            )
+    elif (
+        group_bytes <= 0 or group_bytes % 16 != 0 or local_page_bytes % group_bytes != 0
+    ):
         raise ValueError(
             f"group_bytes ({group_bytes}) must be a positive multiple of 16 dividing local_page_bytes ({local_page_bytes})"
         )
     cycles = local_page_bytes // group_bytes
-    is_planar_index = bool(planar_index)
+    is_planar_index = planar_mode == 1
     if is_planar_index:
         data_page_bytes, data_group_bytes, scale_group_bytes = (
             _validate_planar_index_geometry(
@@ -253,6 +261,53 @@ def dcp_kv_reconstruct_reference(
     e0 = int(end_sp.item()) if isinstance(end_sp, torch.Tensor) else int(end_sp)
     s0 = max(0, min(max_sp, s0))
     e0 = max(0, min(max_sp, e0))
+
+    if planar_mode == 2:
+        # GLM-5.4 FP8 planar unpooled index page: 64 * 128 B FP8 keys + 64 * 4 B FP32 scales.
+        data_page_bytes = 64 * 128
+        data_group_bytes = 128
+        scale_group_bytes = 4
+        dst_pages = dst_u8[:total_dst_bytes].view(max_sp * world_size, local_page_bytes)
+        if e0 <= s0:
+            return dst_pages
+        for r in range(world_size):
+            cache_flat = rank_caches[r].contiguous().view(torch.uint8).reshape(-1)
+            num_pages = int(cache_flat.numel()) // local_page_bytes
+            cache_pages = cache_flat[: num_pages * local_page_bytes].view(
+                num_pages, local_page_bytes
+            )
+            pt = rank_page_tables[r]
+            pt_row = pt[0] if pt.ndim == 2 else pt
+            for sp in range(s0, e0):
+                phys = int(pt_row[sp].item())
+                valid = 0 <= phys < num_pages
+                if valid:
+                    src_page = cache_pages[phys]
+                    src_data = src_page[:data_page_bytes].view(cycles, data_group_bytes)
+                    src_scale = src_page[data_page_bytes:].view(
+                        cycles, scale_group_bytes
+                    )
+                for cycle in range(cycles):
+                    global_group = cycle * world_size + r
+                    out_page = sp * world_size + (global_group // cycles)
+                    out_grp = global_group % cycles
+                    dst_data_off = out_grp * data_group_bytes
+                    dst_scale_off = data_page_bytes + out_grp * scale_group_bytes
+                    if valid:
+                        dst_pages[
+                            out_page, dst_data_off : dst_data_off + data_group_bytes
+                        ].copy_(src_data[cycle])
+                        dst_pages[
+                            out_page, dst_scale_off : dst_scale_off + scale_group_bytes
+                        ].copy_(src_scale[cycle])
+                    else:
+                        dst_pages[
+                            out_page, dst_data_off : dst_data_off + data_group_bytes
+                        ].zero_()
+                        dst_pages[
+                            out_page, dst_scale_off : dst_scale_off + scale_group_bytes
+                        ].zero_()
+        return dst_pages
 
     if is_planar_index:
         dst_pages = dst_u8[:total_dst_bytes].view(max_sp * world_size, local_page_bytes)
@@ -676,12 +731,13 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         self,
         *,
         bounds_i64: bool = False,
-        planar_index: bool = False,
+        planar_index: bool | int = False,
     ) -> None:
         """Eagerly compile and retain the CuTe DSL kernel across program-cache eviction."""
         if self._closed or self.device.type != "cuda":
             return
-        key = (bool(bounds_i64), bool(planar_index))
+        planar_mode = int(planar_index)
+        key = (bool(bounds_i64), planar_mode)
         if key in self._prepared_launchers:
             return
         with _device_guard(self.device):
@@ -763,7 +819,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
             raise ValueError(
                 "bounds dtype differs from the prepared DCP KV reconstruct plan"
             )
-        if bool(prepared_call.get("planar_index", False)) != bool(planar_index):
+        if int(prepared_call.get("planar_index", 0)) != int(planar_index):
             raise ValueError(
                 "planar_index differs from the prepared DCP KV reconstruct plan"
             )
@@ -809,7 +865,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         self._validate_prepared_state(
             state,
             bounds_i64=start_sp.dtype == torch.int64,
-            planar_index=bool(planar_index),
+            planar_index=int(planar_index),
             max_superpages=int(max_superpages),
             local_page_bytes=int(local_page_bytes),
             group_bytes=int(group_bytes),
@@ -911,17 +967,23 @@ class PCIeDCPKVReconstruct(_IPCChannel):
 
         lp_bytes = int(local_page_bytes)
         g_bytes = int(group_bytes)
+        planar_mode = int(planar_index)
         if lp_bytes <= 0 or lp_bytes % 16 != 0:
             raise ValueError(
                 f"local_page_bytes must be a positive multiple of 16, got {lp_bytes}"
             )
-        if g_bytes <= 0 or g_bytes % 16 != 0 or lp_bytes % g_bytes != 0:
+        if planar_mode == 2:
+            if lp_bytes != 64 * 132 or g_bytes != 132:
+                raise ValueError(
+                    f"FP8 planar_index=2 requires local_page_bytes=8448 and group_bytes=132, "
+                    f"got ({lp_bytes}, {g_bytes})"
+                )
+        elif g_bytes <= 0 or g_bytes % 16 != 0 or lp_bytes % g_bytes != 0:
             raise ValueError(
                 f"group_bytes ({g_bytes}) must be a positive multiple of 16 dividing local_page_bytes ({lp_bytes})"
             )
         cycles = lp_bytes // g_bytes
-        is_planar_index = bool(planar_index)
-        if is_planar_index:
+        if planar_mode == 1:
             _validate_planar_index_geometry(
                 local_page_bytes=lp_bytes,
                 group_bytes=g_bytes,
@@ -981,13 +1043,13 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                         f"PCIeDCPKVReconstruct requires {bound_align}-byte aligned start_sp and end_sp pointers"
                     )
 
-        launcher_key = (bounds_i64, is_planar_index)
+        launcher_key = (bounds_i64, planar_mode)
         if plan is not None:
             state = require_prepared(plan, "comm.pcie", self.device)
             self._validate_prepared_state(
                 state,
                 bounds_i64=bounds_i64,
-                planar_index=is_planar_index,
+                planar_index=planar_mode,
                 max_superpages=max_sp,
                 local_page_bytes=lp_bytes,
                 group_bytes=g_bytes,
@@ -1023,12 +1085,12 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                     if in_capture:
                         raise RuntimeError(
                             "PCIeDCPKVReconstruct requires prepare_kernel("
-                            f"bounds_i64={bounds_i64}, planar_index={is_planar_index}"
+                            f"bounds_i64={bounds_i64}, planar_index={planar_mode}"
                             ") before CUDA graph capture"
                         )
                     self.prepare_kernel(
                         bounds_i64=bounds_i64,
-                        planar_index=is_planar_index,
+                        planar_index=planar_mode,
                     )
                 launcher = self._prepared_launchers[launcher_key]
 

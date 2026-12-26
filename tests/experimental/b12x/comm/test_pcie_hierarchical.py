@@ -148,12 +148,12 @@ def test_hierarchical_query_preserves_tensor_metadata(strided: bool) -> None:
     assert hash(query.call) == hash(FrozenMapping(query.call.to_dict()))
 
 
-@pytest.mark.parametrize("world_size", [2, 3, 4, 6, 8])
+@pytest.mark.parametrize("world_size", [2, 3, 4, 6, 8, 9])
 def test_allreduce_uses_direct_path_for_peer_safe_worlds(world_size: int) -> None:
     assert _algorithm_for_world_size(world_size) == "oneshot"
 
 
-@pytest.mark.parametrize("world_size", [9, 10, 12, 16])
+@pytest.mark.parametrize("world_size", [10, 12, 16])
 def test_allreduce_uses_bounded_degree_path_for_large_worlds(
     world_size: int,
 ) -> None:
@@ -224,7 +224,7 @@ def test_allreduce_factory_keeps_tp16_equal_quarter_opt_in(
     [
         (2, "auto", 512 * 1024),
         (8, "auto", 84 * 1024),
-        (9, "auto", 32 * 1024),
+        (9, "auto", 84 * 1024),
         (10, "auto", 32 * 1024),
         (10, "island_rs", 32 * 1024),
         (12, "auto", 84 * 1024),

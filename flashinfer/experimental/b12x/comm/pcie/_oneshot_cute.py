@@ -2916,6 +2916,8 @@ class _FusedOneshotLaunch(_PackedMath):
         weight_dtype: str | None = None,
         output_dtype: str | None = None,
         zero_centered: bool = False,
+        round_before_weight: bool = False,
+        use_pdl: bool = False,
         reduction_dtype: str | None = None,
         input_addend: bool = False,
         group_size: int = 0,
@@ -2936,6 +2938,8 @@ class _FusedOneshotLaunch(_PackedMath):
                 f"unsupported reduction rounding dtype {reduction_dtype!r}"
             )
         self._zero_centered = bool(zero_centered)
+        self._round_before_weight = bool(round_before_weight)
+        self._pdl = bool(use_pdl)
         self._reduction_dtype = reduction_dtype
         self._group_size, self._group_id_limit = int(group_size), int(group_id_limit)
         self._group_ids_dtype = group_ids_dtype
@@ -3057,6 +3061,8 @@ class _FusedOneshotLaunch(_PackedMath):
     def _normalize(self, value: Float32, scale: Float32, inv_rms: Float32) -> Float32:
         if cutlass.const_expr(self._zero_centered):
             return (value * inv_rms) * (Float32(1.0) + scale)
+        if cutlass.const_expr(self._round_before_weight):
+            return (value * inv_rms).to(cutlass.BFloat16).to(Float32) * scale
         return value * (inv_rms * scale)
 
     @cute.jit
@@ -3103,6 +3109,7 @@ class _FusedOneshotLaunch(_PackedMath):
             block=[self._threads, 1, 1],
             cluster=(1, 1, 1),
             stream=stream,
+            use_pdl=self._pdl,
         )
 
     @cute.jit
@@ -3656,6 +3663,9 @@ class _FusedOneshotLaunch(_PackedMath):
         row_offset = Int64(row) * Int64(hidden_packs)
         total_packs = Int64(rows) * Int64(hidden_packs)
 
+        if cutlass.const_expr(self._pdl):
+            cute.arch.griddepcontrol_wait()
+
         input_base = Int64(input_ptr.toint())
         input_addend_base = Int64(input_addend_ptr.toint())
         group_weights_base = Int64(group_weights_ptr.toint())
@@ -4027,6 +4037,8 @@ class _FusedOneshotLaunch(_PackedMath):
                     self_signal + Int64(_GRAPH_ARRIVED_OFFSET),
                     Uint32(gdim),
                 )
+        if cutlass.const_expr(self._pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 # Release the dependent launch once this rank's outputs are written (or peer
@@ -4620,6 +4632,8 @@ def _fused_oneshot_process_key(
     weight_dtype: str | None = None,
     output_dtype: str | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: str | None = None,
     input_addend: bool = False,
     group_size: int = 0,
@@ -4644,6 +4658,8 @@ def _fused_oneshot_process_key(
         weight_dtype or dtype_name,
         output_dtype or dtype_name,
         bool(zero_centered),
+        bool(round_before_weight),
+        bool(use_pdl),
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4669,6 +4685,8 @@ def is_fused_oneshot_launcher_prepared(
     weight_dtype: str | None = None,
     output_dtype: str | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: str | None = None,
     input_addend: bool = False,
     group_size: int = 0,
@@ -4695,6 +4713,8 @@ def is_fused_oneshot_launcher_prepared(
             weight_dtype,
             output_dtype,
             zero_centered,
+            round_before_weight,
+            use_pdl,
             reduction_dtype,
             input_addend,
             group_size,
@@ -4723,6 +4743,8 @@ def _get_fused_oneshot_launcher_cached(
     weight_dtype: str | None,
     output_dtype: str | None,
     zero_centered: bool,
+    round_before_weight: bool,
+    use_pdl: bool,
     reduction_dtype: str | None,
     input_addend: bool,
     group_size: int,
@@ -4747,6 +4769,8 @@ def _get_fused_oneshot_launcher_cached(
         weight_dtype,
         output_dtype,
         zero_centered,
+        round_before_weight,
+        use_pdl,
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4771,6 +4795,8 @@ def _get_fused_oneshot_launcher_cached(
         weight_dtype,
         output_dtype,
         zero_centered,
+        round_before_weight,
+        use_pdl,
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4793,6 +4819,8 @@ def _get_fused_oneshot_launcher_cached(
         weight_dtype or dtype_name,
         output_dtype or dtype_name,
         bool(zero_centered),
+        bool(round_before_weight),
+        bool(use_pdl),
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4825,7 +4853,7 @@ def _get_fused_oneshot_launcher_cached(
         _dummy(cutlass.Uint32, 4),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_fused_rmsnorm", 14, cache_key
+            "comm.pcie.oneshot_fused_rmsnorm", 15, cache_key
         ),
     )
 
@@ -4936,6 +4964,8 @@ def get_fused_oneshot_launcher(
     weight_dtype: str | None = None,
     output_dtype: str | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: str | None = None,
     input_addend: bool = False,
     group_size: int = 0,
@@ -4960,6 +4990,8 @@ def get_fused_oneshot_launcher(
         weight_dtype,
         output_dtype,
         bool(zero_centered),
+        bool(round_before_weight),
+        bool(use_pdl),
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4985,6 +5017,8 @@ def _get_fused_oneshot_launcher_uncached(
     weight_dtype: str | None = None,
     output_dtype: str | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: str | None = None,
     input_addend: bool = False,
     group_size: int = 0,
@@ -5009,6 +5043,8 @@ def _get_fused_oneshot_launcher_uncached(
         weight_dtype,
         output_dtype,
         bool(zero_centered),
+        bool(round_before_weight),
+        bool(use_pdl),
         reduction_dtype,
         bool(input_addend),
         int(group_size),

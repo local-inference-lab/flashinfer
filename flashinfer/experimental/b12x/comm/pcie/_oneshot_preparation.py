@@ -70,6 +70,8 @@ def _fused_semantics(
     weight_dtype=None,
     output_dtype=None,
     zero_centered=False,
+    round_before_weight=False,
+    use_pdl=False,
     reduction_dtype=None,
     input_addend=False,
     group_size=0,
@@ -101,9 +103,13 @@ def _fused_semantics(
         )
     if type(zero_centered) is not bool:
         raise TypeError("zero_centered must be a boolean")
+    if type(round_before_weight) is not bool:
+        raise TypeError("round_before_weight must be a boolean")
+    if type(use_pdl) is not bool:
+        raise TypeError("use_pdl must be a boolean")
     if type(input_addend) is not bool:
         raise TypeError("input_addend must be a boolean")
-    return {
+    semantics = {
         "input_addend": input_addend,
         "group_size": int(group_size),
         "group_id_limit": int(group_id_limit),
@@ -114,6 +120,11 @@ def _fused_semantics(
             None if reduction_dtype is None else _dtype_name(reduction_dtype)
         ),
     }
+    if round_before_weight:
+        semantics["round_before_weight"] = True
+    if use_pdl:
+        semantics["use_pdl"] = True
+    return semantics
 
 
 def _check_input_addend(inp, input_addend):
@@ -294,6 +305,8 @@ def query_from_metadata(
     weight_dtype: torch.dtype | None = None,
     output_dtype: torch.dtype | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: torch.dtype | None = None,
     input_addend: bool = False,
     has_addend: bool = False,
@@ -372,7 +385,10 @@ def query_from_metadata(
                 "fused oneshot input must be nonempty and contiguous with 16-byte row packs"
             )
         mode, single_cta, register_normalize, threads = backend._fused_launch_config(
-            native, tensor, reduction_dtype=reduction_dtype
+            native,
+            tensor,
+            reduction_dtype=reduction_dtype,
+            residual_dtype=residual_dtype,
         )
         pack_elems = 16 // tensor.element_size()
         hidden_packs = int(tensor.shape[-1]) // pack_elems
@@ -388,6 +404,8 @@ def query_from_metadata(
                 weight_dtype=weight_dtype,
                 output_dtype=output_dtype,
                 zero_centered=zero_centered,
+                round_before_weight=round_before_weight,
+                use_pdl=use_pdl,
                 reduction_dtype=reduction_dtype,
                 input_addend=input_addend,
                 group_size=group_size,
@@ -517,7 +535,10 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         if (input_addend or group_size) and not stage_input:
             raise ValueError("input addend requires staged collective storage")
         mode, single_cta, register_normalize, threads = backend._fused_launch_config(
-            native, inp, reduction_dtype=values.get("reduction_dtype")
+            native,
+            inp,
+            reduction_dtype=values.get("reduction_dtype"),
+            residual_dtype=getattr(values.get("residual"), "dtype", inp.dtype),
         )
         pack_elems = 16 // inp.element_size()
         hidden_packs = int(inp.shape[-1]) // pack_elems
@@ -533,6 +554,8 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
                 weight_dtype=getattr(values.get("weight"), "dtype", inp.dtype),
                 output_dtype=getattr(values.get("out"), "dtype", inp.dtype),
                 zero_centered=values.get("zero_centered", False),
+                round_before_weight=values.get("round_before_weight", False),
+                use_pdl=values.get("use_pdl", False),
                 reduction_dtype=values.get("reduction_dtype"),
                 input_addend=input_addend,
                 group_size=group_size,
@@ -646,6 +669,8 @@ def compile_oneshot_surface(query_payload, ordinal):
                     weight_dtype=call["weight_dtype"],
                     output_dtype=call["output_dtype"],
                     zero_centered=call["zero_centered"],
+                    round_before_weight=bool(call.get("round_before_weight", False)),
+                    use_pdl=bool(call.get("use_pdl", False)),
                     reduction_dtype=call["reduction_dtype"],
                     input_addend=call["input_addend"],
                     group_size=call["group_size"],

@@ -37,8 +37,8 @@ SUPPORTED_DTYPES = {
     torch.float32: 2,
 }
 ALL_TO_ALL_DTYPES = frozenset((*SUPPORTED_DTYPES, torch.float8_e4m3fn, torch.uint8))
-ALL_TO_ALL_WORLD_SIZES = (2, 3, 4, 6, 8, 10)
-SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10, 16)
+ALL_TO_ALL_WORLD_SIZES = (2, 3, 4, 6, 8, 9, 10)
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 9, 10, 16)
 FLAG_STRIDE = 128
 FLAG_SLOTS = 272
 _CROSS_FLAG_BASE = 64
@@ -620,9 +620,9 @@ class PCIeDmaAllReduce:
         # Explicit argument wins over the environment so integrations can
         # plumb the mode through their own configuration.
         self._fp8 = _normalize_fp8_mode(fp8) if fp8 is not None else _fp8_mode()
-        if self.world_size == 16 and self._fp8:
+        if self.world_size in (9, 16) and self._fp8:
             raise ValueError(
-                "TP16 4x4 PCIe DMA ring supports lossless BF16/FP16/FP32 only; "
+                f"TP{self.world_size} PCIe DMA ring supports lossless BF16/FP16/FP32 only; "
                 f"got compressed mode {self._fp8!r}"
             )
         self._owned_streams: list[torch.cuda.ExternalStream] = []
@@ -704,8 +704,12 @@ class PCIeDmaAllReduce:
         else:
             min_slots = self.world_size - 1
             full_slots = 2 * min_slots
+            fp32_ring_tp9_slots = 23
             if scratch_slots is None:
-                steps = full_slots if all_reduce_capable else min_slots
+                if self.world_size == 9 and all_reduce_capable and not self._fp8:
+                    steps = fp32_ring_tp9_slots
+                else:
+                    steps = full_slots if all_reduce_capable else min_slots
             else:
                 steps = int(scratch_slots)
                 if steps < min_slots:
@@ -718,6 +722,12 @@ class PCIeDmaAllReduce:
                     )
             self._scratch_slots = steps
             self.all_reduce_capable = bool(all_reduce_capable) and steps >= full_slots
+            self._fp32_ring_tp9_ready = (
+                self.world_size == 9
+                and self.all_reduce_capable
+                and not self._fp8
+                and steps >= fp32_ring_tp9_slots
+            )
             self.half_slot_all_reduce = False
             self._ar_slot_stride = self.shard_capacity if self.all_reduce_capable else 0
             self.all_reduce_max_bytes = self.max_bytes if self.all_reduce_capable else 0
@@ -731,6 +741,12 @@ class PCIeDmaAllReduce:
             )
             self._flags_base = list(self._slab.peer_ptrs)
             self._scratch_base = [ptr + header_bytes for ptr in self._slab.peer_ptrs]
+            # Local-only FP32 partial-sum accumulators for the TP9 0-ULP FP32
+            # reduce-scatter ring (never IPC-exported; 7 steps x 2 slots each).
+            if self._fp32_ring_tp9_ready:
+                self._local_accum = torch.empty(
+                    14 * self.shard_capacity, dtype=torch.uint8, device=self.device
+                )
             # Pre-built zero-copy byte views over local scratch slots (allocated
             # once at channel init so consumer-direct all_gather is graph-capture safe).
             self._scratch_u8_views = tuple(
@@ -999,9 +1015,15 @@ class PCIeDmaAllReduce:
 
     def _pick_pieces(self, shard_elems: int, shard_bytes: int) -> int:
         override = self._pieces_override
-        # pieces=2 measured best at every size (deeper chunking pays an
-        # extra wait+add launch chain per piece on the main stream).
-        candidates = (override,) if 1 <= override <= MAX_PIECES else (2,)
+        if 1 <= override <= MAX_PIECES:
+            candidates = (override,)
+        elif self.world_size == 9 and shard_elems >= 1_500_000:
+            # TP9 prefill chunks >= 1.5M shard elements pipeline best at 4 pieces.
+            candidates = (4, 2)
+        else:
+            # pieces=2 measured best at smaller sizes (deeper chunking pays an
+            # extra wait+add launch chain per piece on the main stream).
+            candidates = (2,)
         for pieces in candidates:
             if shard_elems % (pieces * 8) == 0 and shard_bytes // pieces >= 512 << 10:
                 return pieces
@@ -1675,7 +1697,188 @@ class PCIeDmaAllReduce:
                     end = min(off + chunk_elems, total_elems)
                     self._run_prepared_ring(inp_flat[off:end], out_flat[off:end])
                 return out
+        if (
+            world == 9
+            and ar_capable
+            and not self._fp8
+            and inp.dtype == torch.bfloat16
+            and getattr(self, "_fp32_ring_tp9_ready", False)
+            and getattr(self, "_use_memop_sync", False)
+        ):
+            return self._run_prepared_fp32_ring_tp9(inp, out)
         return self._run_prepared_ring(inp, out)
+
+    def _run_prepared_fp32_ring_tp9(
+        self, inp: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        """0-ULP IEEE FP32 reduce-scatter + BF16 all-gather 9-GPU PCIe DMA ring.
+
+        Eliminates 8-hop BF16 rounding drift while keeping the PCIe ring saturated
+        with 0-SM stream-memop synchronization:
+          - RS k=0:    send BF16 (1x S), reduce sum2(inp, scratch) -> local FP32[0]
+          - RS k=1..6: send FP32 (2x S), reduce (scratch_fp32 + inp_bf16) -> local FP32[k]
+          - RS k=7:    send FP32 (2x S), reduce (scratch_fp32 + inp_bf16) -> out_bf16 (single round)
+          - AG k=8..15: forward final BF16 (1x S) directly from received scratch
+        """
+        kernels = self._kernels
+        world = 9
+        rank = self.rank
+        nxt = (rank + 1) % world
+        elem = 2
+        shard_elems = inp.numel() // world
+        shard_bytes = shard_elems * elem
+        in_base = inp.data_ptr()
+        out_base = out.data_ptr()
+        cap = self.shard_capacity
+
+        pieces = self._pick_pieces(shard_elems, shard_bytes)
+        piece_elems = shard_elems // pieces
+        piece_bytes = piece_elems * elem
+        piece_fp32_bytes = piece_elems * 4
+
+        main = torch.cuda.current_stream(self.device)
+        copy_stream = self._copy_stream
+        use_memop = getattr(self, "_use_memop_sync", False)
+        const_one = self._const_one.data_ptr() if use_memop else 0
+        flag_stream = self._flag_stream
+        add_done = self._piece_events
+        copied = self._copied_events
+        sent = self._sent_events
+
+        self._input_ready.record(main)
+        copy_stream.wait_event(self._input_ready)
+        if not use_memop:
+            flag_stream.wait_event(self._input_ready)
+
+        accum_base = self._local_accum.data_ptr()
+
+        def piece_ptr(chunk: int, p: int) -> int:
+            return out_base + chunk * shard_bytes + p * piece_bytes
+
+        def in_piece_ptr(chunk: int, p: int) -> int:
+            return in_base + chunk * shard_bytes + p * piece_bytes
+
+        def fp32_accum_ptr(step_k: int, p: int) -> int:
+            # 7 disjoint local FP32 shard buffers (steps k=0..6 -> 14 * cap bytes).
+            return accum_base + step_k * 2 * cap + p * piece_fp32_bytes
+
+        def scratch_slot_ptr(owner: int, step_k: int, p: int) -> int:
+            # 23 disjoint IPC scratch slots:
+            #   k=0:     slot 0 (BF16)
+            #   k=1..7:  slots 1 + 2*(k-1) .. 14 (FP32, 2 slots each)
+            #   k=8..15: slots 15 + (k-8) .. 22 (BF16)
+            if step_k == 0:
+                return self._scratch_base[owner] + p * piece_bytes
+            if step_k < world - 1:
+                return (
+                    self._scratch_base[owner]
+                    + (1 + 2 * (step_k - 1)) * cap
+                    + p * piece_fp32_bytes
+                )
+            return (
+                self._scratch_base[owner]
+                + (15 + (step_k - (world - 1))) * cap
+                + p * piece_bytes
+            )
+
+        def slot(step_k: int, p: int) -> int:
+            return step_k * pieces + p
+
+        steps = 2 * (world - 1)
+        for k in range(steps):
+            reduce_phase = k < world - 1
+            if reduce_phase:
+                send_chunk = (rank - k) % world
+                recv_chunk = (rank - k - 1) % world
+            else:
+                send_chunk = (rank + 1 - (k - (world - 1))) % world
+                recv_chunk = (rank - (k - (world - 1))) % world
+            for p in range(pieces):
+                if k == 0:
+                    send_src = in_piece_ptr(send_chunk, p)
+                    send_bytes = piece_bytes
+                elif reduce_phase:
+                    send_src = fp32_accum_ptr(k - 1, p)
+                    send_bytes = piece_fp32_bytes
+                elif k == world - 1:
+                    send_src = piece_ptr(send_chunk, p)
+                    send_bytes = piece_bytes
+                else:
+                    send_src = scratch_slot_ptr(rank, k - 1, p)
+                    send_bytes = piece_bytes
+                send_dst = scratch_slot_ptr(nxt, k, p)
+                s_idx = slot(k, p)
+
+                with torch.cuda.stream(copy_stream):
+                    if k > 0:
+                        copy_stream.wait_event(add_done[p])
+                    kernels.dma_copy(send_dst, send_src, send_bytes)
+                    if use_memop:
+                        kernels.dma_copy(self._flag_ptr(nxt, s_idx), const_one, 4)
+                        sent[s_idx].record(copy_stream)
+                    else:
+                        copied[s_idx].record(copy_stream)
+                if not use_memop:
+                    with torch.cuda.stream(flag_stream):
+                        flag_stream.wait_event(copied[s_idx])
+                        kernels.dma_set_flag(
+                            self._flag_ptr(nxt, s_idx),
+                            self._send_counter_ptr(s_idx),
+                        )
+                        sent[s_idx].record(flag_stream)
+                if not use_memop:
+                    main.wait_event(sent[s_idx])
+                elif not reduce_phase:
+                    main.wait_event(sent[slot(k - (world - 1), p)])
+                self._wait_flags((s_idx,), use_memop)
+
+                if k == 0:
+                    kernels.dma_sum2_bf16_to_fp32(
+                        fp32_accum_ptr(0, p),
+                        in_piece_ptr(recv_chunk, p),
+                        scratch_slot_ptr(rank, 0, p),
+                        piece_elems,
+                    )
+                    add_done[p].record(main)
+                elif k < world - 2:
+                    kernels.dma_add_fp32_bf16_to_fp32(
+                        fp32_accum_ptr(k, p),
+                        scratch_slot_ptr(rank, k, p),
+                        in_piece_ptr(recv_chunk, p),
+                        piece_elems,
+                    )
+                    add_done[p].record(main)
+                elif k == world - 2:
+                    # Final RS hop: exact FP32 sum with a single RN-BF16 round (0-ULP).
+                    kernels.dma_add_fp32_bf16_to_bf16(
+                        piece_ptr(recv_chunk, p),
+                        scratch_slot_ptr(rank, k, p),
+                        in_piece_ptr(recv_chunk, p),
+                        piece_elems,
+                    )
+                    add_done[p].record(main)
+                else:
+                    if k == steps - 1 and getattr(
+                        self, "_use_halfslot_direct_dst", True
+                    ):
+                        kernels.dma_copy(
+                            piece_ptr(recv_chunk, p),
+                            scratch_slot_ptr(rank, k, p),
+                            piece_bytes,
+                        )
+                    else:
+                        add_done[p].record(main)
+                        kernels.dma_sm_copy(
+                            piece_ptr(recv_chunk, p),
+                            scratch_slot_ptr(rank, k, p),
+                            piece_bytes,
+                        )
+
+        rs_p2p_ev = getattr(self, "_p2p_done_event", None)
+        if rs_p2p_ev is not None:
+            rs_p2p_ev.record(main)
+        self._finish_done_barrier(main, use_memop=use_memop)
+        return out
 
     def _run_prepared_ring(self, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         kernels = self._kernels
@@ -1882,7 +2085,13 @@ class PCIeDmaAllReduce:
                             self._send_counter_ptr(s_idx),
                         )
                         sent[s_idx].record(flag_stream)
-                main.wait_event(sent[s_idx])
+                if not use_memop or compressed_step:
+                    main.wait_event(sent[s_idx])
+                elif not reduce_phase:
+                    # Wait only for the RS send of `recv_chunk` from (world - 1) steps ago
+                    # so `out[recv_chunk]` is safe to overwrite (even if inp is out) without
+                    # self-serializing `main` on the current step's outgoing CE copy.
+                    main.wait_event(sent[slot(k - (world - 1), p)])
                 self._wait_flags((s_idx,), use_memop)
                 if reduce_phase:
                     if compressed_reduce:

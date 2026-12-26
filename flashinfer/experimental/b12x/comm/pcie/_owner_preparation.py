@@ -283,21 +283,30 @@ def query_from_runtime(
                 f"start_sp ({start_sp.dtype}) and end_sp ({end_sp.dtype}) must both be int32 or both be int64"
             )
         bounds_i64 = start_sp.dtype == torch.int64
-        planar_index = bool(raw.get("planar_index", False))
+        planar_index = int(raw.get("planar_index", 0))
+        if planar_index not in (0, 1, 2):
+            raise ValueError(f"planar_index must be in (0, 1, 2), got {planar_index}")
         max_superpages = int(raw["max_superpages"])
         local_page_bytes = int(raw["local_page_bytes"])
         group_bytes = int(raw["group_bytes"])
-        if (
-            local_page_bytes <= 0
-            or local_page_bytes % 16 != 0
-            or group_bytes <= 0
+        if local_page_bytes <= 0 or local_page_bytes % 16 != 0:
+            raise ValueError(
+                f"local_page_bytes must be a positive multiple of 16, got {local_page_bytes}"
+            )
+        if planar_index == 2:
+            if local_page_bytes != 64 * 132 or group_bytes != 132:
+                raise ValueError(
+                    "FP8 planar_index=2 requires local_page_bytes=8448 and group_bytes=132"
+                )
+        elif (
+            group_bytes <= 0
             or group_bytes % 16 != 0
             or local_page_bytes % group_bytes != 0
         ):
             raise ValueError(
                 f"group_bytes ({group_bytes}) must be a positive multiple of 16 dividing local_page_bytes ({local_page_bytes})"
             )
-        if planar_index:
+        if planar_index == 1:
             _validate_planar_index_geometry(
                 local_page_bytes=local_page_bytes,
                 group_bytes=group_bytes,
@@ -539,7 +548,7 @@ def compile_owner_surface(query_payload, ordinal):
                 rank=query.rank,
                 threads=int(call["threads"]),
                 bounds_i64=bool(call.get("bounds_i64", False)),
-                planar_index=bool(call.get("planar_index", False)),
+                planar_index=int(call.get("planar_index", 0)),
                 device_index=ordinal,
             )
         if query.surface == "VocabParallelArgmax.fused_add_argmax":
@@ -884,8 +893,8 @@ def prepared_call(state, **actual):
             actual.get("local_page_bytes", query.call["local_page_bytes"])
         )
         group_bytes = int(actual.get("group_bytes", query.call["group_bytes"]))
-        planar_index = bool(
-            actual.get("planar_index", query.call.get("planar_index", False))
+        planar_index = int(
+            actual.get("planar_index", query.call.get("planar_index", 0))
         )
         runtime._validate_prepared_state(
             state,
