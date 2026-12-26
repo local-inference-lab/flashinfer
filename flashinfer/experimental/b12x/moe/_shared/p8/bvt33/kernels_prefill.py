@@ -22,11 +22,9 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32, Uint64
 
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
 from b12x.moe._shared.p8.bvt32.ops import (
-    BVT3_RATE_SB_BYTES,
     b3_atomic_add_global_i32,
     b3_bar_arrive,
     b3_bar_sync,
-    b3_clamp10,
     b3_cp_async_16b_cg,
     b3_cp_async_16b_cg_zfill0,
     b3_cp_async_commit,
@@ -53,7 +51,6 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_pack_f32x2_to_h2,
     b3_pow2_ceil_ue8m0,
     b3_shfl_xor_f32,
-    b3_silu_cap10,
     b3_st_global_u32,
     b3_st_global_u8,
     b3_st_global_v2_u32,
@@ -63,12 +60,15 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_st_shared_i64,
     b3_st_shared_u32,
     b3_st_shared_u8,
-    b3_swiglu_cap10,
     b3_unpack_bf16x2_to_f32x2,
     b3_unpack_h2_to_f32x2,
     b3_warp_sched_fence,
 )
 from b12x.moe._shared.p8.bvt33.ops import (
+    P8K_RATE_SB_BYTES,
+    b3_act_gate,
+    b3_act_gated,
+    b3_act_up,
     b33_ld_nc_v4_u32,
     b33_mma_4x_e4m3_sfb127,
     b33_red_add_f32,
@@ -82,15 +82,22 @@ from b12x.moe._shared.p8.bvt33.ops import (
 
 
 @cute.jit
-def _load_pair8k_smem_v4_n(
-    s_pair: Uint32, lut_ptr: cute.Pointer, tid: Int32, n_threads: cutlass.Constexpr[int]
+def _load_codebook_smem_v4_n(
+    s_pair: Uint32,
+    lut_ptr: cute.Pointer,
+    lut_row: Int32,
+    tid: Int32,
+    n_threads: cutlass.Constexpr[int],
+    lut_entries: cutlass.Constexpr[int],
 ):
-    """Load 8 KiB PAIR8K table (512 x 16B) once per CTA lifetime via 128-bit vectorized v4 loads."""
-    lut_i64 = Int64(lut_ptr.toint())
-    n_iters = (512 + int(n_threads) - 1) // int(n_threads)
+    """Load one codebook LUT row (`lut_entries * 2` B, 16..16384 entries) into SMEM via 128-bit v4 loads."""
+    n_v4 = int(lut_entries) // 8
+    row_bytes = int(lut_entries) * 2
+    lut_i64 = Int64(lut_ptr.toint()) + Int64(lut_row) * Int64(row_bytes)
+    n_iters = (n_v4 + int(n_threads) - 1) // int(n_threads)
     for ii in cutlass.range_constexpr(n_iters):
         idx = tid + Int32(ii * int(n_threads))
-        if idx < Int32(512):
+        if idx < Int32(n_v4):
             v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
             b33_st_shared_v4_u32(s_pair + Uint32(idx << Int32(4)), v0, v1, v2, v3)
 
@@ -197,10 +204,12 @@ def _p8k_fc1_prod_loop_rate(
     hidden: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     n_k32 = Int32(hidden // 32)
     n_k128 = Int32(hidden // 128)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     n0 = pwarp * Int32(2)
     n1 = n0 + Int32(1)
     n8_0 = pwarp * Int32(4)
@@ -253,21 +262,37 @@ def _p8k_fc1_prod_loop_rate(
             g10, g11 = bvt33_extract_ks_pair8k_const(cg1, ks, rate)
             u00, u01 = bvt33_extract_ks_pair8k_const(cu0, ks, rate)
             u10, u11 = bvt33_extract_ks_pair8k_const(cu1, ks, rate)
-            p0, p1 = bvt33_unpack_qmma_pair8k(g00, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                g00, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_bg + b_off + Uint32(0 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(g01, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                g01, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_bg + b_off + Uint32(1 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(g10, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                g10, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_bg + b_off + Uint32(2 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(g11, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                g11, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_bg + b_off + Uint32(3 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(u00, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                u00, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_bu + b_off + Uint32(0 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(u01, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                u01, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_bu + b_off + Uint32(1 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(u10, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                u10, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_bu + b_off + Uint32(2 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(u11, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                u11, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_bu + b_off + Uint32(3 * 256), p0, p1)
             if k32 + Int32(1) < n_k32:
                 b3_cp_async_wait(1)
@@ -356,7 +381,11 @@ class Bvt33WsFc1M128SiluKernel:
         hidden: int = 5120,
         inter: int = 1152,
         apply_h128: bool = True,
-        grid_ctas: int = 188,
+        activation: str = "silu",
+        clamp_scale: float = 10.0,
+        lut_entries: int = 4096,
+        per_rate_lut: bool = False,
+        sign_xor_mode: str = "pair_msb",
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 168,
@@ -364,7 +393,11 @@ class Bvt33WsFc1M128SiluKernel:
         self.hidden = int(hidden)
         self.inter = int(inter)
         self.apply_h128 = bool(apply_h128)
-        self.grid_ctas = int(grid_ctas)
+        self.activation = str(activation)
+        self.clamp_scale = float(clamp_scale)
+        self.lut_entries = int(lut_entries)
+        self.per_rate_lut = bool(per_rate_lut)
+        self.sign_xor_mode = str(sign_xor_mode)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -386,6 +419,7 @@ class Bvt33WsFc1M128SiluKernel:
         d_meta_ptr: cute.Pointer,
         d_inter_a_ptr: cute.Pointer,
         d_inter_sf_ptr: cute.Pointer,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -403,7 +437,7 @@ class Bvt33WsFc1M128SiluKernel:
             d_meta_ptr,
             d_inter_a_ptr,
             d_inter_sf_ptr,
-        ).launch(grid=(self.grid_ctas, 1, 1), block=(384, 1, 1), stream=stream)
+        ).launch(grid=(grid_ctas, 1, 1), block=(384, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -425,7 +459,9 @@ class Bvt33WsFc1M128SiluKernel:
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        smem = cute.arch.alloc_smem(Uint32, 10512, alignment=16)
+        smem = cute.arch.alloc_smem(
+            Uint32, 8464 + (self.lut_entries // 2), alignment=16
+        )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(16384)
         s_bg = s_sfa + Uint32(512)
@@ -437,7 +473,11 @@ class Bvt33WsFc1M128SiluKernel:
 
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
-        _load_pair8k_smem_v4_n(s_pair, lut_ptr, tid, 384)
+        loaded_rate = Int32(-1)
+        if cutlass.const_expr(not self.per_rate_lut):
+            _load_codebook_smem_v4_n(
+                s_pair, lut_ptr, Int32(0), tid, 384, self.lut_entries
+            )
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
         g_id = lane >> Int32(2)
@@ -512,6 +552,12 @@ class Bvt33WsFc1M128SiluKernel:
                         else Int32(-1)
                     )
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
+                if cutlass.const_expr(self.per_rate_lut):
+                    if rate_m != loaded_rate:
+                        _load_codebook_smem_v4_n(
+                            s_pair, lut_ptr, rate_m, tid, 384, self.lut_entries
+                        )
+                        loaded_rate = rate_m
                 cute.arch.sync_threads()
 
                 if warp >= Int32(8):
@@ -532,7 +578,31 @@ class Bvt33WsFc1M128SiluKernel:
                         is_m64,
                         self.hidden,
                     )
-                    if rate_m == Int32(1):
+                    if rate_m == Int32(0):
+                        _p8k_fc1_prod_loop_rate(
+                            w1_base_e,
+                            n16_g_base,
+                            n16_u_base,
+                            pwarp,
+                            ptid,
+                            lane,
+                            is_m64,
+                            s_a,
+                            s_sfa,
+                            s_bg,
+                            s_bu,
+                            s_tok,
+                            s_pair,
+                            packed_a_i64,
+                            scale_flat_i64,
+                            l2_policy,
+                            self.hidden,
+                            0,
+                            self.use_noalloc,
+                            self.lut_entries,
+                            self.sign_xor_mode,
+                        )
+                    elif rate_m == Int32(1):
                         _p8k_fc1_prod_loop_rate(
                             w1_base_e,
                             n16_g_base,
@@ -553,6 +623,8 @@ class Bvt33WsFc1M128SiluKernel:
                             self.hidden,
                             1,
                             self.use_noalloc,
+                            self.lut_entries,
+                            self.sign_xor_mode,
                         )
                     elif rate_m == Int32(3):
                         _p8k_fc1_prod_loop_rate(
@@ -575,6 +647,8 @@ class Bvt33WsFc1M128SiluKernel:
                             self.hidden,
                             3,
                             self.use_noalloc,
+                            self.lut_entries,
+                            self.sign_xor_mode,
                         )
                     elif rate_m == Int32(5):
                         _p8k_fc1_prod_loop_rate(
@@ -597,6 +671,8 @@ class Bvt33WsFc1M128SiluKernel:
                             self.hidden,
                             5,
                             self.use_noalloc,
+                            self.lut_entries,
+                            self.sign_xor_mode,
                         )
                     elif rate_m == Int32(6):
                         _p8k_fc1_prod_loop_rate(
@@ -619,6 +695,8 @@ class Bvt33WsFc1M128SiluKernel:
                             self.hidden,
                             6,
                             self.use_noalloc,
+                            self.lut_entries,
+                            self.sign_xor_mode,
                         )
                     else:
                         _p8k_fc1_prod_loop_rate(
@@ -641,6 +719,8 @@ class Bvt33WsFc1M128SiluKernel:
                             self.hidden,
                             7,
                             self.use_noalloc,
+                            self.lut_entries,
+                            self.sign_xor_mode,
                         )
                     b3_bar_arrive(5, 384)
                 else:
@@ -715,19 +795,23 @@ class Bvt33WsFc1M128SiluKernel:
                                 v2 = g_acc[o + 2] * rs0[ni]
                                 v3 = g_acc[o + 3] * rs1[ni]
                                 if m_grp == Int32(0):
-                                    v0, v1, v2, v3 = (
-                                        b3_silu_cap10(v0),
-                                        b3_silu_cap10(v1),
-                                        b3_silu_cap10(v2),
-                                        b3_silu_cap10(v3),
+                                    v0 = b3_act_gate(
+                                        v0, self.activation, self.clamp_scale
+                                    )
+                                    v1 = b3_act_gate(
+                                        v1, self.activation, self.clamp_scale
+                                    )
+                                    v2 = b3_act_gate(
+                                        v2, self.activation, self.clamp_scale
+                                    )
+                                    v3 = b3_act_gate(
+                                        v3, self.activation, self.clamp_scale
                                     )
                                 else:
-                                    v0, v1, v2, v3 = (
-                                        b3_clamp10(v0),
-                                        b3_clamp10(v1),
-                                        b3_clamp10(v2),
-                                        b3_clamp10(v3),
-                                    )
+                                    v0 = b3_act_up(v0, self.clamp_scale)
+                                    v1 = b3_act_up(v1, self.clamp_scale)
+                                    v2 = b3_act_up(v2, self.clamp_scale)
+                                    v3 = b3_act_up(v3, self.clamp_scale)
                                 b3_st_shared_u32(
                                     s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
                                     b3_pack_f32x2_to_h2(v0, v1),
@@ -805,31 +889,41 @@ class Bvt33WsFc1M128SiluKernel:
                             for ni in cutlass.range_constexpr(4):
                                 c = c_base + Int32(ni * 8)
                                 o = mi * 16 + ni * 4
-                                b3_st_shared_u32(
-                                    s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
-                                    b3_pack_f32x2_to_h2(
-                                        b3_swiglu_cap10(
-                                            g_acc[o + 0] * sg0[ni],
-                                            u_acc[o + 0] * su0[ni],
-                                        ),
-                                        b3_swiglu_cap10(
-                                            g_acc[o + 1] * sg1[ni],
-                                            u_acc[o + 1] * su1[ni],
-                                        ),
+                                h_r0 = b3_pack_f32x2_to_h2(
+                                    b3_act_gated(
+                                        g_acc[o + 0] * sg0[ni],
+                                        u_acc[o + 0] * su0[ni],
+                                        self.activation,
+                                        self.clamp_scale,
+                                    ),
+                                    b3_act_gated(
+                                        g_acc[o + 1] * sg1[ni],
+                                        u_acc[o + 1] * su1[ni],
+                                        self.activation,
+                                        self.clamp_scale,
+                                    ),
+                                )
+                                h_r1 = b3_pack_f32x2_to_h2(
+                                    b3_act_gated(
+                                        g_acc[o + 2] * sg0[ni],
+                                        u_acc[o + 2] * su0[ni],
+                                        self.activation,
+                                        self.clamp_scale,
+                                    ),
+                                    b3_act_gated(
+                                        g_acc[o + 3] * sg1[ni],
+                                        u_acc[o + 3] * su1[ni],
+                                        self.activation,
+                                        self.clamp_scale,
                                     ),
                                 )
                                 b3_st_shared_u32(
+                                    s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
+                                    h_r0,
+                                )
+                                b3_st_shared_u32(
                                     s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
-                                    b3_pack_f32x2_to_h2(
-                                        b3_swiglu_cap10(
-                                            g_acc[o + 2] * sg0[ni],
-                                            u_acc[o + 2] * su0[ni],
-                                        ),
-                                        b3_swiglu_cap10(
-                                            g_acc[o + 3] * sg1[ni],
-                                            u_acc[o + 3] * su1[ni],
-                                        ),
-                                    ),
+                                    h_r1,
                                 )
                 cute.arch.sync_threads()
 
@@ -1005,10 +1099,12 @@ def _p8k_fc2_prod_2p_rate(
     inter: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     n_k32 = Int32(inter // 32)
     n_k128 = Int32(inter // 128)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     nb = n16_base + pwarp * Int32(4)
     n8_0 = pwarp * Int32(8)
     k128 = Int32(0)
@@ -1047,21 +1143,37 @@ def _p8k_fc2_prod_2p_rate(
             w10, w11 = bvt33_extract_ks_pair8k_const(c1, ks, rate)
             w20, w21 = bvt33_extract_ks_pair8k_const(c2, ks, rate)
             w30, w31 = bvt33_extract_ks_pair8k_const(c3, ks, rate)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w00, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w00, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(0 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w01, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w01, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(1 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w10, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w10, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(2 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w11, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w11, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(3 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w20, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w20, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(4 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w21, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w21, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(5 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w30, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w30, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(6 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w31, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w31, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(7 * 256), p0, p1)
             if k32 + Int32(1) < n_k32:
                 b3_cp_async_wait(1)
@@ -1093,10 +1205,12 @@ def _p8k_fc2_prod_4p_rate(
     inter: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     n_k32 = Int32(inter // 32)
     n_k128 = Int32(inter // 128)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     nb = n16_base + pwarp * Int32(2)
     n8_0 = pwarp * Int32(4)
     k128 = Int32(0)
@@ -1129,13 +1243,21 @@ def _p8k_fc2_prod_4p_rate(
             b_off = Uint32(b_stg * 4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
             w00, w01 = bvt33_extract_ks_pair8k_const(c0, ks, rate)
             w10, w11 = bvt33_extract_ks_pair8k_const(c1, ks, rate)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w00, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w00, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(0 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w01, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w01, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(1 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w10, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w10, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(2 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(w11, s_pair, rate)
+            p0, p1 = bvt33_unpack_qmma_pair8k(
+                w11, s_pair, rate, lut_entries, sign_xor_mode
+            )
             b33_st_shared_v2_u32(s_b + b_off + Uint32(3 * 256), p0, p1)
             if k32 + Int32(1) < n_k32:
                 b3_cp_async_wait(1)
@@ -1219,17 +1341,20 @@ def _p8k_fc2_cons_k32_8m(
 class Bvt33ZeroF32Kernel:
     """Fast vectorized zero-fill for L2-resident FP32 prefill accumulation buffer."""
 
-    def __init__(
-        self, *, hidden: int = 5120, grid_ctas: int = 188, use_pdl: bool = True
-    ):
+    def __init__(self, *, hidden: int = 5120, use_pdl: bool = True):
         self.hidden = int(hidden)
-        self.grid_ctas = int(grid_ctas)
         self.use_pdl = bool(use_pdl)
 
     @cute.jit
-    def __call__(self, buf_ptr: cute.Pointer, m_tok: Int32, stream: cuda.CUstream):
+    def __call__(
+        self,
+        buf_ptr: cute.Pointer,
+        m_tok: Int32,
+        grid_ctas: Int32,
+        stream: cuda.CUstream,
+    ):
         self.kernel(buf_ptr, m_tok).launch(
-            grid=(self.grid_ctas, 1, 1), block=(256, 1, 1), stream=stream
+            grid=(grid_ctas, 1, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
@@ -1261,12 +1386,10 @@ class Bvt33CastF32ToBf16Kernel:
         *,
         hidden: int = 5120,
         accumulate_output: bool = False,
-        grid_ctas: int = 188,
         use_pdl: bool = True,
     ):
         self.hidden = int(hidden)
         self.accumulate_output = bool(accumulate_output)
-        self.grid_ctas = int(grid_ctas)
         self.use_pdl = bool(use_pdl)
 
     @cute.jit
@@ -1275,10 +1398,11 @@ class Bvt33CastF32ToBf16Kernel:
         accum_f32_ptr: cute.Pointer,
         out_bf16_ptr: cute.Pointer,
         m_tok: Int32,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(accum_f32_ptr, out_bf16_ptr, m_tok).launch(
-            grid=(self.grid_ctas, 1, 1), block=(256, 1, 1), stream=stream
+            grid=(grid_ctas, 1, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
@@ -1324,7 +1448,9 @@ class Bvt33WsFc2M128Kernel:
         hidden: int = 5120,
         inter: int = 1152,
         topk: int = 6,
-        grid_ctas: int = 376,
+        lut_entries: int = 4096,
+        per_rate_lut: bool = False,
+        sign_xor_mode: str = "pair_msb",
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 168,
@@ -1332,7 +1458,9 @@ class Bvt33WsFc2M128Kernel:
         self.hidden = int(hidden)
         self.inter = int(inter)
         self.topk = int(topk)
-        self.grid_ctas = int(grid_ctas)
+        self.lut_entries = int(lut_entries)
+        self.per_rate_lut = bool(per_rate_lut)
+        self.sign_xor_mode = str(sign_xor_mode)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -1354,6 +1482,7 @@ class Bvt33WsFc2M128Kernel:
         d_tile_cnt_ptr: cute.Pointer,
         d_meta_ptr: cute.Pointer,
         accum_f32_ptr: cute.Pointer,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1371,7 +1500,7 @@ class Bvt33WsFc2M128Kernel:
             d_tile_cnt_ptr,
             d_meta_ptr,
             accum_f32_ptr,
-        ).launch(grid=(self.grid_ctas, 1, 1), block=(192, 1, 1), stream=stream)
+        ).launch(grid=(grid_ctas, 1, 1), block=(192, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -1393,7 +1522,9 @@ class Bvt33WsFc2M128Kernel:
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        smem = cute.arch.alloc_smem(Uint32, 8592, alignment=16)
+        smem = cute.arch.alloc_smem(
+            Uint32, 6544 + (self.lut_entries // 2), alignment=16
+        )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(16384)
         s_b = s_sfa + Uint32(512)
@@ -1405,7 +1536,11 @@ class Bvt33WsFc2M128Kernel:
 
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
-        _load_pair8k_smem_v4_n(s_pair, lut_ptr, tid, 192)
+        loaded_rate = Int32(-1)
+        if cutlass.const_expr(not self.per_rate_lut):
+            _load_codebook_smem_v4_n(
+                s_pair, lut_ptr, Int32(0), tid, 192, self.lut_entries
+            )
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
         g_id = lane >> Int32(2)
@@ -1485,6 +1620,12 @@ class Bvt33WsFc2M128Kernel:
                             wt_i = b3_ld_nc_f32(wts_i64 + Int64(rt) * Int64(4))
                     b3_st_shared_i32(s_route + Uint32(tid << Int32(2)), tok_i)
                     b3_st_shared_f32(s_wt + Uint32(tid << Int32(2)), wt_i)
+                if cutlass.const_expr(self.per_rate_lut):
+                    if rate_m != loaded_rate:
+                        _load_codebook_smem_v4_n(
+                            s_pair, lut_ptr, rate_m, tid, 192, self.lut_entries
+                        )
+                        loaded_rate = rate_m
                 cute.arch.sync_threads()
 
                 if is_m64 != Int32(0):
@@ -1507,7 +1648,29 @@ class Bvt33WsFc2M128Kernel:
                             Int32(0),
                             self.inter,
                         )
-                        if rate_m == Int32(1):
+                        if rate_m == Int32(0):
+                            _p8k_fc2_prod_4p_rate(
+                                w2_base_e,
+                                n16_base,
+                                pwarp,
+                                ptid,
+                                lane,
+                                t_off_m,
+                                t_cnt_m,
+                                s_a,
+                                s_sfa,
+                                s_b,
+                                s_pair,
+                                ia_i64,
+                                isf_i64,
+                                l2_policy,
+                                self.inter,
+                                0,
+                                self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
+                            )
+                        elif rate_m == Int32(1):
                             _p8k_fc2_prod_4p_rate(
                                 w2_base_e,
                                 n16_base,
@@ -1526,6 +1689,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 1,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         elif rate_m == Int32(3):
                             _p8k_fc2_prod_4p_rate(
@@ -1546,6 +1711,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 3,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         elif rate_m == Int32(5):
                             _p8k_fc2_prod_4p_rate(
@@ -1566,6 +1733,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 5,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         elif rate_m == Int32(6):
                             _p8k_fc2_prod_4p_rate(
@@ -1586,6 +1755,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 6,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         else:
                             _p8k_fc2_prod_4p_rate(
@@ -1606,6 +1777,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 7,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         b3_bar_arrive(5, 192)
                         b3_bar_sync(6, 192)
@@ -1788,7 +1961,29 @@ class Bvt33WsFc2M128Kernel:
                             Int32(0),
                             self.inter,
                         )
-                        if rate_m == Int32(1):
+                        if rate_m == Int32(0):
+                            _p8k_fc2_prod_2p_rate(
+                                w2_base_e,
+                                n16_base,
+                                pwarp,
+                                ptid,
+                                lane,
+                                t_off_m,
+                                t_cnt_m,
+                                s_a,
+                                s_sfa,
+                                s_b,
+                                s_pair,
+                                ia_i64,
+                                isf_i64,
+                                l2_policy,
+                                self.inter,
+                                0,
+                                self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
+                            )
+                        elif rate_m == Int32(1):
                             _p8k_fc2_prod_2p_rate(
                                 w2_base_e,
                                 n16_base,
@@ -1807,6 +2002,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 1,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         elif rate_m == Int32(3):
                             _p8k_fc2_prod_2p_rate(
@@ -1827,6 +2024,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 3,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         elif rate_m == Int32(5):
                             _p8k_fc2_prod_2p_rate(
@@ -1847,6 +2046,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 5,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         elif rate_m == Int32(6):
                             _p8k_fc2_prod_2p_rate(
@@ -1867,6 +2068,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 6,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         else:
                             _p8k_fc2_prod_2p_rate(
@@ -1887,6 +2090,8 @@ class Bvt33WsFc2M128Kernel:
                                 self.inter,
                                 7,
                                 self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
                             )
                         b3_bar_arrive(5, 192)
                         b3_bar_sync(6, 192)
