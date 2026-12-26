@@ -541,9 +541,9 @@ def test_fake_op_validates_plan_metadata_aliasing_autograd_and_lazy_views(monkey
 
         # Aliasing on FakeTensor (overlapping fails, disjoint same-storage succeeds)
         slab = torch.empty((2048,), dtype=torch.float32, device="cuda:0")
-        v_slice = slab[:1024].view(2, 512)
-        i_overlap = slab[512:1536].view(torch.int32).view(2, 512)
-        i_disjoint = slab[1024:2048].view(torch.int32).view(2, 512)
+        v_slice = slab.narrow(0, 0, 1024).view(2, 512)
+        i_overlap = slab.narrow(0, 512, 1024).view(torch.int32).view(2, 512)
+        i_disjoint = slab.narrow(0, 1024, 1024).view(torch.int32).view(2, 512)
         with pytest.raises(ValueError, match="overlap"):
             row_topk_api.topk(p, scores, lengths, gather, v_slice, i_overlap)
         row_topk_api.topk(p, scores, lengths, gather, v_slice, i_disjoint)
@@ -642,12 +642,12 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
         # 3) unresolved (u_off in [0, 1024], valid at endpoint u_off == 1024) records
         #    a deferred runtime check instead of rejecting valid endpoints at trace time
         slab = torch.empty((4096,), dtype=torch.float32, device="cuda:0")
-        i_fixed = slab[:1024].view(torch.int32).view(2, 512)
+        i_fixed = slab.narrow(0, 0, 1024).view(torch.int32).view(2, 512)
 
         u_provably_bad = env.create_unbacked_symint()
         torch._check(u_provably_bad >= 0)
         torch._check(u_provably_bad <= 1023)
-        v_bad = slab[u_provably_bad : u_provably_bad + 1024].view(2, 512)
+        v_bad = slab.narrow(0, u_provably_bad, 1024).view(2, 512)
         with pytest.raises(ValueError, match="overlap"):
             row_topk_api.topk(p, scores, lengths, gather, v_bad, i_fixed)
 
@@ -655,9 +655,9 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
         u_off_sym = u_off.node.expr
         torch._check(u_off >= 0)
         torch._check(u_off <= 1024)
-        v_sym = slab[u_off : u_off + 1024].view(2, 512)
+        v_sym = slab.narrow(0, u_off, 1024).view(2, 512)
         i_sym_disjoint = (
-            slab[u_off + 1024 : u_off + 2048].view(torch.int32).view(2, 512)
+            slab.narrow(0, u_off + 1024, 1024).view(torch.int32).view(2, 512)
         )
         before_disjoint_ids = {
             id(ra) for ras in env.deferred_runtime_asserts.values() for ra in ras
