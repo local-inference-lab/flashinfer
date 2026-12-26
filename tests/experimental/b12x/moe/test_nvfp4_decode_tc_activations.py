@@ -712,6 +712,7 @@ def test_nvfp4_decode_tc_compile_spec_isolation(
     monkeypatch.setattr(
         tc_mod, "sm120_consumer_pdl_enabled", lambda dev, default=True: True
     )
+    monkeypatch.setattr(tc_mod, "get_sm_version", lambda dev: 121)
     monkeypatch.setattr(torch.cuda, "device", lambda idx: nullcontext())
     monkeypatch.setattr(tc_mod, "_COMPILED_CACHE", {})
 
