@@ -292,7 +292,7 @@ def prepare_csf_block_weights(
         or (
             _ungated_mxfp4_a8_csf_eligible(
                 nonlinearity=plan.activation.nonlinearity,
-                source_format="modelopt_nvfp4" if nvfp4 else "fp4_e8m0_k32",
+                source_format="fp4_e8m0_k32",
                 mode=mode,
                 intermediate_size=n,
                 allowed_nonlinearities=("clamped_relu2",),

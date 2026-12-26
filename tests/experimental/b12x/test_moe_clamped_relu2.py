@@ -2424,9 +2424,6 @@ def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
             csf_inline_scales=True,
         )
 
-    # SM121 now enables full Phase-1+Phase-2 inline CSF for dynamic clamped_relu2
-    # once token count crosses the SM121 inline band, while keeping Phase-2-only
-    # eligible when csf_inline_scales is explicitly disabled.
     from b12x.moe.fused_moe._tuning import _csf_inline_eligible, _csf_inline_phase2_eligible
 
     # Explicit opt-in full Phase-1+Phase-2 inline CSF is eligible for 128-aligned
