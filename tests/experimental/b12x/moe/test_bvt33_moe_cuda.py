@@ -717,7 +717,7 @@ def test_bvt33_general_codebook_contracts_cpu():
         state_p = _TrellisMxP8State(
             experts=bundle_p,
             max_tokens=4,
-            config=P8LaunchConfig(rp2_stride=16),
+            config=P8LaunchConfig.serving(),
             scratch=_P8Scratch(specs_p),
         )
         arena_p = torch.zeros(specs_p[0].nbytes, dtype=torch.uint8)
