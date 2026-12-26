@@ -41,6 +41,48 @@ def _prepared(weight, ids, out, *, num_rows=None):
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
+@pytest.mark.parametrize(
+    "width,pad,src_offset,dst_offset",
+    [(5120, 0, 0, 0), (2048, 1, 0, 0), (2560, 0, 1, 0), (4096, 0, 0, 1)],
+)
+def test_wide_bf16_replay_preserves_bits_and_inactive_rows(
+    width, pad, src_offset, dst_offset
+):
+    from b12x.sequence import embedding
+
+    # Compare raw words, including signed zeros and NaN payloads.
+    bits = torch.arange(
+        17 * (width + pad) + src_offset, device="cuda", dtype=torch.int32
+    )
+    weight = (
+        bits.to(torch.int16)[src_offset:].view(torch.bfloat16).view(17, -1)[:, :width]
+    )
+    weight.view(torch.int16)[0, :4] = torch.tensor(
+        [0, -32768, 0x7F81, 0x7FC1], device="cuda", dtype=torch.int16
+    )
+    ids = torch.tensor([0, 16, 1, 1, 7], device="cuda", dtype=torch.int32)
+    count = torch.full((), ids.numel(), device="cuda", dtype=torch.int32)
+    storage = torch.empty(
+        ids.numel() * width + dst_offset, device="cuda", dtype=torch.bfloat16
+    )
+    out = storage[dst_offset:].view(-1, width)
+    with _prepared(weight, ids, out, num_rows=count) as plan:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            embedding.run(weight, ids, out=out, num_rows=count, plan=plan)
+        for live in (5, 2, 0):
+            count.fill_(live)
+            ids[live:].fill_(-1)
+            storage.fill_(-7)
+            expected = storage.view(torch.int16).clone()
+            expected[dst_offset:].view(-1, width)[:live] = weight.view(torch.int16)[
+                ids[:live]
+            ]
+            graph.replay()
+            assert torch.equal(storage.view(torch.int16), expected)
+        graph.reset()
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 def test_exact_rows_preserve_shape_dtype_and_strided_table(dtype, id_dtype):
