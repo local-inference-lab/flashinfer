@@ -19469,8 +19469,14 @@ def _validate_trellismx_binding(
         expected_limit = float(rep_contract.swiglu_limit)
     actual_limit = 0.0 if binding.swiglu_limit is None else float(binding.swiglu_limit)
     if actual_limit != expected_limit or binding.swiglu_clamp_after_silu:
+        if expected_limit == _TRELLISMX_SWIGLU_LIMIT:
+            raise ValueError(
+                "TrellisMX executes silu-cap10 (SwiGLU limit 10, clamp before SiLU); "
+                f"the binding declares limit={binding.swiglu_limit}, "
+                f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
+            )
         raise ValueError(
-            f"TrellisMX expects SwiGLU limit {expected_limit} (clamp before SiLU); "
+            f"TrellisMX expects SwiGLU limit {expected_limit} (clamp before activation); "
             f"the binding declares limit={binding.swiglu_limit}, "
             f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
         )

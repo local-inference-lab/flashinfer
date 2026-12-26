@@ -8,11 +8,14 @@ import pathlib
 import pytest
 import torch
 
-from b12x.moe._shared.p8.bvt32.ops import BVT3_RATE_SB_BYTES
+from b12x.moe._shared.p8.bvt33.ops import P8K_RATE_SB_BYTES
 from b12x.moe._shared.p8.bvt33.lut import (
+    CODEC_CONTRACT_PAIR_E4M3_V1,
     PAIR8K_RESERVED_RATE_IDS,
     build_canonical_pair8k_u16,
+    codebook_lut_sha256,
     pair8k_lut_sha256,
+    validate_codebook_lut_u16,
     validate_pair8k_lut_u16,
 )
 from b12x.moe._shared.p8.bvt33.runtime import (
@@ -27,7 +30,7 @@ from b12x.moe.fused_moe.trellismx_p8 import (
     trellismx_p8_attachment,
 )
 
-BVT33_RATES = (1, 3, 5, 6, 7)
+BVT33_RATES = (0, 1, 3, 5, 6, 7)
 
 
 def _is_sm12x() -> bool:
@@ -45,7 +48,11 @@ def _make_synthetic_bvt33_runtime(
     topk: int = 4,
     device: torch.device,
     use_pdl: bool = False,
+    activation: str = "silu",
     swiglu_limit: float = 10.0,
+    sign_xor_mode: str = "pair_msb",
+    lut_tensor: torch.Tensor | None = None,
+    rates_list: list[int] | None = None,
     regime1_max_m: int = 1024,
     deterministic_prefill: bool = False,
 ) -> tuple[Bvt33Pair8kNativeTPMoE, dict[str, str]]:
@@ -56,12 +63,16 @@ def _make_synthetic_bvt33_runtime(
     n_k128_w2 = inter // 128
     n_n16_w2 = hidden // 16
 
-    rates = [BVT33_RATES[e % len(BVT33_RATES)] for e in range(experts)]
+    rates = (
+        list(rates_list)
+        if rates_list is not None
+        else [BVT33_RATES[e % len(BVT33_RATES)] for e in range(experts)]
+    )
     w1_chunks, w2_chunks = [], []
     w1_offs, w2_offs = [], []
     c1, c2 = 0, 0
     for r in rates:
-        sb = BVT3_RATE_SB_BYTES[r]
+        sb = P8K_RATE_SB_BYTES[r]
         nb1 = n_n16_w1 * n_k128_w1 * sb
         nb2 = n_n16_w2 * n_k128_w2 * sb
         w1_offs.append(c1)
@@ -81,8 +92,13 @@ def _make_synthetic_bvt33_runtime(
         "w2_expert_rates": torch.tensor(rates, dtype=torch.uint8),
         "w2_row_scales": torch.ones((experts, hidden), dtype=torch.float16) * 0.05,
     }
+    if lut_tensor is not None:
+        tensors["codebook_lut_u16"] = lut_tensor
     meta = {
         "schema": "bvt33-pair8k-e4m3-tp2.v1",
+        "codec_contract": CODEC_CONTRACT_PAIR_E4M3_V1,
+        "activation": activation,
+        "sign_xor_mode": sign_xor_mode,
         "apply_h128_in": "1",
         "apply_h128_mid": "1",
         "num_experts": str(experts),
@@ -102,7 +118,9 @@ def _make_synthetic_bvt33_runtime(
         topk=topk,
         hidden=hidden,
         intermediate=inter,
+        activation=activation,
         swiglu_limit=swiglu_limit,
+        sign_xor_mode=sign_xor_mode,
         use_pdl=use_pdl,
         regime1_max_m=regime1_max_m,
         deterministic_prefill=deterministic_prefill,
@@ -168,8 +186,8 @@ def test_bvt33_contracts_bounds_alphabet_and_scratch_guards(monkeypatch):
             "intermediate % 128 == 0",
         ),
         (
-            {"experts": 8, "hidden": 512, "inter": 256, "swiglu_limit": 7.0},
-            r"swiglu_limit in \(0.0, 10.0\)",
+            {"experts": 8, "hidden": 512, "inter": 256, "swiglu_limit": -1.0},
+            r"swiglu_limit >= 0.0",
         ),
     ):
         with pytest.raises(ValueError, match=match):
@@ -581,6 +599,255 @@ def test_bvt33_sm_portability_40sms_reserve_sms_and_glm54_unclamped_cuda():
     assert (
         torch.nn.functional.cosine_similarity(
             g1.float().flatten(), g2.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )
+
+
+def test_bvt33_general_codebook_contracts_cpu():
+    """Verify bvt_pair_e4m3_v1 CPU contracts: R150, variable & per-rate LUTs, activation, cache keys."""
+    import numpy as np
+
+    # 1. Variable power-of-2 lut_entries (16..16384) and per-rate 2D [num_luts, lut_entries] validation.
+    base_lut = build_canonical_pair8k_u16()
+    arr2d, n_luts, n_ent = validate_codebook_lut_u16(
+        base_lut, active_rate_ids=(0, 1, 3, 5, 6, 7)
+    )
+    assert arr2d.shape == (1, 4096) and n_luts == 1 and n_ent == 4096
+
+    lut_256 = np.ascontiguousarray(base_lut[:256])
+    a256, nl, ne = validate_codebook_lut_u16(lut_256, active_rate_ids=(0, 1, 7))
+    assert a256.shape == (1, 256) and nl == 1 and ne == 256
+
+    lut_16k = np.ascontiguousarray(np.tile(base_lut, 4))
+    a16k, nl, ne = validate_codebook_lut_u16(lut_16k, active_rate_ids=(0, 7))
+    assert a16k.shape == (1, 16384) and nl == 1 and ne == 16384
+
+    per_rate = np.zeros((8, 4096), dtype=np.uint16)
+    for rid in (0, 1, 3, 5, 6, 7):
+        per_rate[rid] = np.roll(base_lut, rid * 17)
+    apr, nl, ne = validate_codebook_lut_u16(
+        per_rate, active_rate_ids=(0, 1, 3, 5, 6, 7)
+    )
+    assert apr.shape == (8, 4096) and nl == 8 and ne == 4096
+
+    # Fail-closed checks: non-power-of-2, out-of-range, short num_luts, NaN byte on active row
+    with pytest.raises(ValueError, match="power of 2"):
+        validate_codebook_lut_u16(np.zeros((300,), dtype=np.uint16))
+    with pytest.raises(ValueError, match="power of 2"):
+        validate_codebook_lut_u16(np.zeros((32768,), dtype=np.uint16))
+    with pytest.raises(ValueError, match="num_luts"):
+        validate_codebook_lut_u16(per_rate[:6], active_rate_ids=(0, 7))
+    bad_row = per_rate.copy()
+    bad_row[7, 42] = np.uint16(0x007F)
+    with pytest.raises(ValueError, match="NaN/Inf"):
+        validate_codebook_lut_u16(bad_row, active_rate_ids=(0, 7))
+
+    # 2. Cache-key identity distinguishes lut_entries, num_luts, sign_xor_mode, activation, clamp_scale, lut_sha256.
+    cpu = torch.device("cpu")
+    rt1, meta1 = _make_synthetic_bvt33_runtime(
+        experts=6,
+        hidden=512,
+        inter=256,
+        topk=2,
+        device=cpu,
+        activation="silu",
+        swiglu_limit=10.0,
+        lut_tensor=torch.from_numpy(lut_256.copy()),
+        sign_xor_mode="none",
+    )
+    rt2, meta2 = _make_synthetic_bvt33_runtime(
+        experts=6,
+        hidden=512,
+        inter=256,
+        topk=2,
+        device=cpu,
+        activation="relu2",
+        swiglu_limit=16.0,
+        lut_tensor=torch.from_numpy(per_rate.copy()),
+        sign_xor_mode="pair_msb",
+    )
+    b1 = prepare_trellismx_bvt32_experts(rt1, meta1, top_k=2)
+    b2 = prepare_trellismx_bvt32_experts(rt2, meta2, top_k=2)
+    c1 = trellismx_p8_attachment(b1).contract.computation()
+    c2 = trellismx_p8_attachment(b2).contract.computation()
+    assert c1["codec_contract"] == CODEC_CONTRACT_PAIR_E4M3_V1
+    assert (
+        c1["lut_entries"] == 256
+        and c1["num_luts"] == 1
+        and c1["sign_xor_mode"] == "none"
+    )
+    assert (
+        c2["lut_entries"] == 4096
+        and c2["num_luts"] == 8
+        and c2["sign_xor_mode"] == "pair_msb"
+    )
+    assert c2["activation"] == "relu2" and c2["swiglu_limit"] == 16.0
+    assert c1["lut_sha256"] != c2["lut_sha256"]
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+def test_bvt33_coalition_spec_r150_per_rate_lut_variable_size_relu2_cuda():
+    """SM120/SM121 cross-regime verification for R150, per-rate LUTs, lut_entries in {256, 16384}, sign_xor=none, relu2+cap16, and 0x7F scratch poisoning."""
+    import numpy as np
+
+    dev = torch.device("cuda:0")
+    base_lut = build_canonical_pair8k_u16()
+
+    # Case A: Per-rate [8, 4096] LUT + ALL 6 rates {0=R150, 1, 3, 5, 6, 7} + relu2 + clamp_scale=16.0 + 0x7F scratch poisoning.
+    per_rate = np.zeros((8, 4096), dtype=np.uint16)
+    for rid in (0, 1, 3, 5, 6, 7):
+        per_rate[rid] = np.roll(base_lut, rid * 31)
+    rt_pr, _ = _make_synthetic_bvt33_runtime(
+        experts=12,
+        hidden=512,
+        inter=256,
+        topk=4,
+        device=dev,
+        activation="relu2",
+        swiglu_limit=16.0,
+        sign_xor_mode="pair_msb",
+        lut_tensor=torch.from_numpy(per_rate.copy()),
+        use_pdl=True,
+        regime1_max_m=128,
+    )
+    progs_pr = compile_bvt33_programs(rt_pr.program_spec, 192, 0)
+    rt_pr.install_compiled_programs(progs_pr, 192, None)
+    scratch_pr = torch.full(
+        (bvt33_capacity_scratch_nbytes(rt_pr.program_spec, 192),),
+        0x7F,
+        dtype=torch.uint8,
+        device=dev,
+    )
+    torch.manual_seed(2026)
+    x = torch.randn((16, 512), dtype=torch.bfloat16, device=dev) * 0.5
+    ids = torch.randint(0, 12, (16, 4), dtype=torch.int32, device=dev)
+    wts = torch.softmax(torch.randn((16, 4), dtype=torch.float32, device=dev), dim=-1)
+    y0 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    y1 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    y2 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    rt_pr(x, wts, ids, y0, scratch=scratch_pr, force_regime=0)
+    scratch_pr.fill_(0x7F)
+    rt_pr(x, wts, ids, y1, scratch=scratch_pr, force_regime=1)
+    scratch_pr.fill_(0x7F)
+    rt_pr(x, wts, ids, y2, scratch=scratch_pr, force_regime=2)
+    torch.cuda.synchronize()
+    assert (
+        torch.isfinite(y0).all()
+        and torch.isfinite(y1).all()
+        and torch.isfinite(y2).all()
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            y0.float().flatten(), y1.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            y1.float().flatten(), y2.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )
+
+    # Case B: Pure R150 (rate_id=0, B=12, 384 B/SB) + 256-entry LUT + sign_xor_mode="none"
+    lut_256 = np.ascontiguousarray(base_lut[:256])
+    rt_r150, _ = _make_synthetic_bvt33_runtime(
+        experts=8,
+        hidden=512,
+        inter=256,
+        topk=4,
+        device=dev,
+        activation="silu",
+        swiglu_limit=0.0,
+        sign_xor_mode="none",
+        lut_tensor=torch.from_numpy(lut_256.copy()),
+        rates_list=[0] * 8,
+        use_pdl=True,
+        regime1_max_m=128,
+    )
+    progs_r150 = compile_bvt33_programs(rt_r150.program_spec, 192, 0)
+    rt_r150.install_compiled_programs(progs_r150, 192, None)
+    scratch_r150 = torch.full(
+        (bvt33_capacity_scratch_nbytes(rt_r150.program_spec, 192),),
+        0x7F,
+        dtype=torch.uint8,
+        device=dev,
+    )
+    ids8 = torch.randint(0, 8, (16, 4), dtype=torch.int32, device=dev)
+    r0 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    r1 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    r2 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    rt_r150(x, wts, ids8, r0, scratch=scratch_r150, force_regime=0)
+    rt_r150(x, wts, ids8, r1, scratch=scratch_r150, force_regime=1)
+    rt_r150(x, wts, ids8, r2, scratch=scratch_r150, force_regime=2)
+    torch.cuda.synchronize()
+    assert (
+        torch.isfinite(r0).all()
+        and torch.isfinite(r1).all()
+        and torch.isfinite(r2).all()
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            r0.float().flatten(), r1.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            r1.float().flatten(), r2.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )
+
+    # Case C: 16384-entry (32 KiB) LUT + sign_xor_mode="none" (exact direct 14-bit LUT lookup across R300/R350/R400)
+    lut_16k = np.ascontiguousarray(
+        np.concatenate([np.roll(base_lut, k * 13) for k in range(4)])
+    )
+    rt_16k, _ = _make_synthetic_bvt33_runtime(
+        experts=6,
+        hidden=512,
+        inter=256,
+        topk=2,
+        device=dev,
+        activation="silu",
+        swiglu_limit=10.0,
+        sign_xor_mode="none",
+        lut_tensor=torch.from_numpy(lut_16k.copy()),
+        rates_list=[0, 1, 3, 5, 6, 7],
+        use_pdl=True,
+        regime1_max_m=128,
+    )
+    progs_16k = compile_bvt33_programs(rt_16k.program_spec, 192, 0)
+    rt_16k.install_compiled_programs(progs_16k, 192, None)
+    scratch_16k = torch.empty(
+        bvt33_capacity_scratch_nbytes(rt_16k.program_spec, 192),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    ids6 = torch.randint(0, 6, (16, 2), dtype=torch.int32, device=dev)
+    wts2 = torch.softmax(torch.randn((16, 2), dtype=torch.float32, device=dev), dim=-1)
+    q0 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    q1 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    q2 = torch.empty((16, 512), dtype=torch.bfloat16, device=dev)
+    rt_16k(x, wts2, ids6, q0, scratch=scratch_16k, force_regime=0)
+    rt_16k(x, wts2, ids6, q1, scratch=scratch_16k, force_regime=1)
+    rt_16k(x, wts2, ids6, q2, scratch=scratch_16k, force_regime=2)
+    torch.cuda.synchronize()
+    assert (
+        torch.isfinite(q0).all()
+        and torch.isfinite(q1).all()
+        and torch.isfinite(q2).all()
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            q0.float().flatten(), q1.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            q1.float().flatten(), q2.float().flatten(), dim=0
         ).item()
         > 0.998
     )

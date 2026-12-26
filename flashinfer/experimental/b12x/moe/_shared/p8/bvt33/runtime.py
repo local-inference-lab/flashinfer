@@ -10,6 +10,8 @@ with 0 scale bytes (sfb=127), 0 dual-plane MMA doubling, L1::no_allocate L2::evi
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import math
 from typing import Mapping
 
 import torch
@@ -47,13 +49,17 @@ from b12x.moe._shared.p8.bvt33.kernels_prefill import (
     Bvt33ZeroF32Kernel,
 )
 from b12x.moe._shared.p8.bvt33.lut import (
+    CODEC_CONTRACT_PAIR_E4M3_V1,
+    SIGN_XOR_MODES,
+    SUPPORTED_ACTIVATIONS,
     build_canonical_pair8k_u16,
-    pair8k_lut_sha256,
+    codebook_lut_sha256,
+    validate_codebook_lut_u16,
     validate_pair8k_expert_rates,
-    validate_pair8k_lut_u16,
 )
 
-BVT33_COMPILE_VERSION = 11
+BVT33_COMPILE_VERSION = 12
+_SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
 
@@ -74,7 +80,11 @@ class Bvt33ProgramSpec:
     topk: int
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
-    clamp_swiglu: bool = True
+    activation: str = "silu"
+    clamp_scale: float = 10.0
+    lut_entries: int = 4096
+    per_rate_lut: bool = False
+    sign_xor_mode: str = "pair_msb"
     use_pdl: bool = True
     use_noalloc: bool = False
     dec_w1_pre_expand_x: bool = False
@@ -122,7 +132,11 @@ def _compile_bvt33_bundle(
     topk: int,
     apply_h128_in: bool,
     apply_h128_mid: bool,
-    clamp_swiglu: bool,
+    activation: str,
+    clamp_scale: float,
+    lut_entries: int,
+    per_rate_lut: bool,
+    sign_xor_mode: str,
     use_pdl: bool,
     use_noalloc: bool,
     dec_w1_pre_expand_x: bool,
@@ -140,7 +154,11 @@ def _compile_bvt33_bundle(
             topk,
             apply_h128_in,
             apply_h128_mid,
-            clamp_swiglu,
+            activation,
+            float(clamp_scale),
+            int(lut_entries),
+            bool(per_rate_lut),
+            str(sign_xor_mode),
             use_pdl,
             use_noalloc,
             dec_w1_pre_expand_x,
@@ -195,7 +213,11 @@ def _compile_bvt33_bundle(
                 topk=topk,
                 hidden=hidden,
                 inter=intermediate,
-                clamp_swiglu=clamp_swiglu,
+                activation=activation,
+                clamp_scale=clamp_scale,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
             ),
@@ -209,7 +231,11 @@ def _compile_bvt33_bundle(
                 topk=topk,
                 hidden=hidden,
                 inter=intermediate,
-                clamp_swiglu=clamp_swiglu,
+                activation=activation,
+                clamp_scale=clamp_scale,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
                 pre_expand_x=dec_w1_pre_expand_x,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
@@ -226,6 +252,9 @@ def _compile_bvt33_bundle(
                 n_tile=64,
                 out_is_fp16=True,
                 apply_h128=apply_h128_mid,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
             ),
@@ -241,6 +270,9 @@ def _compile_bvt33_bundle(
                 n_tile=32,
                 out_is_fp16=True,
                 apply_h128=apply_h128_mid,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
             ),
@@ -253,7 +285,11 @@ def _compile_bvt33_bundle(
                 hidden=hidden,
                 inter=intermediate,
                 apply_h128=apply_h128_mid,
-                clamp_swiglu=clamp_swiglu,
+                activation=activation,
+                clamp_scale=clamp_scale,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=128,
@@ -267,7 +303,11 @@ def _compile_bvt33_bundle(
                 hidden=hidden,
                 inter=intermediate,
                 apply_h128=apply_h128_mid,
-                clamp_swiglu=clamp_swiglu,
+                activation=activation,
+                clamp_scale=clamp_scale,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=128,
@@ -281,6 +321,9 @@ def _compile_bvt33_bundle(
                 hidden=hidden,
                 inter=intermediate,
                 out_is_fp16=True,
+                lut_entries=lut_entries,
+                per_rate_lut=per_rate_lut,
+                sign_xor_mode=sign_xor_mode,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=int(m16_w2_max_regs),
@@ -355,7 +398,11 @@ def _compile_bvt33_bundle(
                     hidden=hidden,
                     inter=intermediate,
                     apply_h128=apply_h128_mid,
-                    clamp_swiglu=clamp_swiglu,
+                    activation=activation,
+                    clamp_scale=clamp_scale,
+                    lut_entries=lut_entries,
+                    per_rate_lut=per_rate_lut,
+                    sign_xor_mode=sign_xor_mode,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
                 ),
@@ -368,6 +415,9 @@ def _compile_bvt33_bundle(
                     hidden=hidden,
                     inter=intermediate,
                     topk=topk,
+                    lut_entries=lut_entries,
+                    per_rate_lut=per_rate_lut,
+                    sign_xor_mode=sign_xor_mode,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
                 ),
@@ -436,7 +486,11 @@ def compile_bvt33_programs(
         spec.topk,
         spec.apply_h128_in,
         spec.apply_h128_mid,
-        spec.clamp_swiglu,
+        spec.activation,
+        spec.clamp_scale,
+        spec.lut_entries,
+        spec.per_rate_lut,
+        spec.sign_xor_mode,
         spec.use_pdl,
         spec.use_noalloc,
         spec.dec_w1_pre_expand_x,
@@ -541,7 +595,9 @@ class Bvt33Pair8kNativeTPMoE:
         topk: int,
         hidden: int,
         intermediate: int,
+        activation: str = "silu",
         swiglu_limit: float = 10.0,
+        sign_xor_mode: str | None = None,
         use_pdl: bool = True,
         use_noalloc: bool = False,
         dec_w1_pre_expand_x: bool = False,
@@ -565,7 +621,18 @@ class Bvt33Pair8kNativeTPMoE:
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
         self.topk = int(topk)
+        self.activation = str(metadata.get("activation", activation)).strip().lower()
+        if self.activation not in SUPPORTED_ACTIVATIONS:
+            raise ValueError(
+                f"Bvt33Pair8kNativeTPMoE supports activation in {sorted(SUPPORTED_ACTIVATIONS)}; "
+                f"got {self.activation!r}"
+            )
         self.swiglu_limit = float(swiglu_limit)
+        if not math.isfinite(self.swiglu_limit) or self.swiglu_limit < 0.0:
+            raise ValueError(
+                f"Bvt33Pair8kNativeTPMoE requires finite swiglu_limit >= 0.0; got {self.swiglu_limit}"
+            )
+        self.clamp_scale = self.swiglu_limit
         if not (1 <= self.experts <= 512):
             raise ValueError(
                 f"Bvt33Pair8kNativeTPMoE requires 1 <= experts <= 512, got {self.experts}"
@@ -583,10 +650,14 @@ class Bvt33Pair8kNativeTPMoE:
             raise ValueError(
                 f"Bvt33Pair8kNativeTPMoE requires 1 <= topk <= experts ({self.experts}), got {self.topk}"
             )
-        if self.swiglu_limit not in (0.0, 10.0):
+        codec_contract = str(
+            metadata.get("codec_contract", CODEC_CONTRACT_PAIR_E4M3_V1)
+        ).strip()
+        if codec_contract != CODEC_CONTRACT_PAIR_E4M3_V1:
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE supports swiglu_limit in (0.0, 10.0); got {self.swiglu_limit}"
+                f"Unsupported codec_contract={codec_contract!r}; expected {CODEC_CONTRACT_PAIR_E4M3_V1!r}"
             )
+        self.codec_contract = codec_contract
         if int(regime1_max_m) < 128:
             raise ValueError(
                 f"Bvt33Pair8kNativeTPMoE requires regime1_max_m >= 128, got {regime1_max_m}"
@@ -632,17 +703,102 @@ class Bvt33Pair8kNativeTPMoE:
             tensors["w2_row_scales"].to(device=dev, dtype=torch.float16).contiguous()
         )
 
-        validate_pair8k_expert_rates(self.w1_expert_rates, label="w1_expert_rates")
-        validate_pair8k_expert_rates(self.w2_expert_rates, label="w2_expert_rates")
-        if "pair8k_lut_u16" in tensors:
-            lut_np = validate_pair8k_lut_u16(tensors["pair8k_lut_u16"])
-        elif "pair8k_lut_u8" in tensors:
-            lut_np = validate_pair8k_lut_u16(tensors["pair8k_lut_u8"])
-        else:
-            lut_np = validate_pair8k_lut_u16(build_canonical_pair8k_u16().copy())
-        self.pair8k_lut_sha256 = pair8k_lut_sha256(lut_np)
+        w1_rates = validate_pair8k_expert_rates(
+            self.w1_expert_rates, label="w1_expert_rates"
+        )
+        w2_rates = validate_pair8k_expert_rates(
+            self.w2_expert_rates, label="w2_expert_rates"
+        )
+        active_rates = tuple(sorted(set(w1_rates) | set(w2_rates)))
+
+        lut_meta: dict[str, object] = {}
+        if "lut" in metadata:
+            raw_lut_meta = metadata["lut"]
+            if isinstance(raw_lut_meta, Mapping):
+                lut_meta = dict(raw_lut_meta)
+            elif isinstance(raw_lut_meta, str) and raw_lut_meta.strip():
+                try:
+                    parsed = json.loads(raw_lut_meta)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSON in metadata['lut']: {exc}") from exc
+                if isinstance(parsed, Mapping):
+                    lut_meta = dict(parsed)
+
+        resolved_xor = (
+            (
+                sign_xor_mode
+                if sign_xor_mode is not None
+                else str(
+                    lut_meta.get(
+                        "sign_xor_mode", metadata.get("sign_xor_mode", "pair_msb")
+                    )
+                )
+            )
+            .strip()
+            .lower()
+        )
+        if resolved_xor not in SIGN_XOR_MODES:
+            raise ValueError(
+                f"Unsupported sign_xor_mode={resolved_xor!r}; expected one of {sorted(SIGN_XOR_MODES)}"
+            )
+        self.sign_xor_mode = resolved_xor
+
+        lut_tensor_name = str(lut_meta.get("tensor_name", "")).strip()
+        lut_raw = None
+        for cand in (
+            lut_tensor_name,
+            "codebook_lut_u16",
+            "pair8k_lut_u16",
+            "codebook_lut_u8",
+            "pair8k_lut_u8",
+        ):
+            if cand and cand in tensors:
+                lut_raw = tensors[cand]
+                break
+        if lut_raw is None:
+            lut_raw = build_canonical_pair8k_u16().copy()
+
+        lut_2d, num_luts, lut_entries = validate_codebook_lut_u16(
+            lut_raw, active_rate_ids=active_rates
+        )
+        if "lut_entries" in lut_meta and int(lut_meta["lut_entries"]) != lut_entries:
+            raise ValueError(
+                f"metadata lut.lut_entries={lut_meta['lut_entries']} != tensor lut_entries={lut_entries}"
+            )
+        if "num_luts" in lut_meta and int(lut_meta["num_luts"]) != num_luts:
+            raise ValueError(
+                f"metadata lut.num_luts={lut_meta['num_luts']} != tensor num_luts={num_luts}"
+            )
+        self.lut_entries = int(lut_entries)
+        self.num_luts = int(num_luts)
+        self.per_rate_lut = self.num_luts > 1
+        self.codebook_lut_sha256 = codebook_lut_sha256(lut_2d)
+        self.pair8k_lut_sha256 = self.codebook_lut_sha256
+        if "sha256" in lut_meta and str(lut_meta["sha256"]).strip():
+            expected_sha = str(lut_meta["sha256"]).strip().lower()
+            if expected_sha != self.codebook_lut_sha256:
+                raise ValueError(
+                    f"Codebook LUT SHA-256 mismatch: metadata={expected_sha}, "
+                    f"tensor={self.codebook_lut_sha256}"
+                )
+
+        # Enforce SM120 99 KiB SMEM ceiling across all regimes before compilation.
+        lut_bytes = self.lut_entries * 2
+        max_smem_bytes = max(
+            (self.hidden + self.hidden // 32) + lut_bytes,
+            (self.hidden * 2 + 256) + lut_bytes,
+            (self.intermediate * 2 + 256) + lut_bytes,
+            (8464 * 4) + lut_bytes,
+        )
+        if max_smem_bytes > _SM120_MAX_SMEM_BYTES:
+            raise ValueError(
+                f"Bvt33 SMEM requirement {max_smem_bytes} B exceeds SM120 ceiling "
+                f"{_SM120_MAX_SMEM_BYTES} B (hidden={self.hidden}, inter={self.intermediate}, "
+                f"lut_entries={self.lut_entries})"
+            )
+
         self.pair8k_lut_u8 = (
-            torch.from_numpy(lut_np.copy())
+            torch.from_numpy(lut_2d.copy())
             .to(device=dev)
             .contiguous()
             .view(torch.uint8)
@@ -650,7 +806,7 @@ class Bvt33Pair8kNativeTPMoE:
 
         self.gate_up_suh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
         self.down_svh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
-        self.rate_set = ("r200", "r250", "r300", "r350", "r400")
+        self.rate_set = ("r150", "r200", "r250", "r300", "r350", "r400")
         self._compiled: Bvt33CompiledPrograms | None = None
         self._compiled_max_tokens: int = 0
 
@@ -663,7 +819,11 @@ class Bvt33Pair8kNativeTPMoE:
             topk=self.topk,
             apply_h128_in=self.apply_h128_in,
             apply_h128_mid=self.apply_h128_mid,
-            clamp_swiglu=(self.swiglu_limit > 0.0),
+            activation=self.activation,
+            clamp_scale=self.clamp_scale,
+            lut_entries=self.lut_entries,
+            per_rate_lut=self.per_rate_lut,
+            sign_xor_mode=self.sign_xor_mode,
             use_pdl=self.use_pdl,
             use_noalloc=self.use_noalloc,
             dec_w1_pre_expand_x=self.dec_w1_pre_expand_x,

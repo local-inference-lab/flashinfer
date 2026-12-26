@@ -426,6 +426,10 @@ class TrellisMxP8Contract:
     codebook: str = "procedural_npk"
     alphabet: str = "e4m3"
     scale_format: str = "e8m0_k32"
+    codec_contract: str = ""
+    lut_entries: int = 0
+    num_luts: int = 0
+    sign_xor_mode: str = ""
     lut_sha256: str = ""
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
@@ -450,6 +454,10 @@ class TrellisMxP8Contract:
             "scale_format": self.scale_format,
         }
         if self.lut_sha256 or self.codebook.startswith("bvt"):
+            out["codec_contract"] = self.codec_contract
+            out["lut_entries"] = int(self.lut_entries)
+            out["num_luts"] = int(self.num_luts)
+            out["sign_xor_mode"] = self.sign_xor_mode
             out["lut_sha256"] = self.lut_sha256
             out["apply_h128_in"] = bool(self.apply_h128_in)
             out["apply_h128_mid"] = bool(self.apply_h128_mid)
@@ -1993,11 +2001,26 @@ def prepare_trellismx_bvt32_experts(
     )
     outer_plan = plan_trellismx(meta)
     impl_plan = outer_plan._impl
+    rt_activation = str(getattr(runtime, "activation", "silu"))
     rt_swiglu_lim = float(getattr(runtime, "swiglu_limit", _SWIGLU_LIMIT))
-    if outer_plan.activation.swiglu_limit != rt_swiglu_lim:
+    if impl_plan.activation != rt_activation:
+        impl_plan = replace(
+            impl_plan,
+            specs=tuple(replace(s, activation=rt_activation) for s in impl_plan.specs),
+        )
+    if (
+        outer_plan.activation.nonlinearity != rt_activation
+        or outer_plan.activation.swiglu_limit != rt_swiglu_lim
+        or outer_plan._impl is not impl_plan
+    ):
         outer_plan = replace(
             outer_plan,
-            activation=replace(outer_plan.activation, swiglu_limit=rt_swiglu_lim),
+            activation=replace(
+                outer_plan.activation,
+                nonlinearity=rt_activation,
+                swiglu_limit=rt_swiglu_lim,
+            ),
+            _impl=impl_plan,
         )
     dev = torch.device(runtime.device)
     unit = torch.ones((experts,), dtype=torch.float32, device=dev)
@@ -2020,13 +2043,23 @@ def prepare_trellismx_bvt32_experts(
         bits=plan_bits,
         rate_set=tuple(runtime.rate_set),
         io_dtype=torch.bfloat16,
-        activation="silu",
-        swiglu_limit=float(getattr(runtime, "swiglu_limit", 10.0)),
+        activation=rt_activation,
+        swiglu_limit=rt_swiglu_lim,
         swiglu_clamp_after_silu=False,
         codebook=str(getattr(runtime, "codebook", "bvt32-e2m1")),
         alphabet=meta.alphabet,
         scale_format="fp16-row",
-        lut_sha256=str(getattr(runtime, "pair8k_lut_sha256", "")),
+        codec_contract=str(getattr(runtime, "codec_contract", "")),
+        lut_entries=int(getattr(runtime, "lut_entries", 0)),
+        num_luts=int(getattr(runtime, "num_luts", 0)),
+        sign_xor_mode=str(getattr(runtime, "sign_xor_mode", "")),
+        lut_sha256=str(
+            getattr(
+                runtime,
+                "codebook_lut_sha256",
+                getattr(runtime, "pair8k_lut_sha256", ""),
+            )
+        ),
         apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
         apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
         w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
