@@ -249,9 +249,7 @@ def compile_strided_sparse_mla(caps: Caps, ordinal: int):
             kv_scale=scale,
             q_scale=scale,
         )
-        metadata_check, forward, merge = dense_kernel._compile_program_entries(
-            binding.native
-        )
+        forward, merge = dense_kernel._compile_entries(binding.native)
         static_fp8_quant.compile(binding=binding.query_quant)
         physical_remap = _paged_index_remap.bind_physical_slots(
             physical_slots=indices,
@@ -278,7 +276,6 @@ def compile_strided_sparse_mla(caps: Caps, ordinal: int):
             "quantizer": static_fp8_quant.resolve_static_fp8_quant_launcher(
                 binding=binding.query_quant
             ).compiled,
-            "metadata_check": metadata_check,
             "decode": forward,
             "remap_physical": _paged_index_remap._compile(binding=physical_remap),
             "remap_indexed": _paged_index_remap._compile(binding=indexed_remap),

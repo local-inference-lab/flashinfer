@@ -127,13 +127,6 @@ def get_shared_storage_cls(layout: SmemLayout):
             cute.struct.MemRange[cutlass.Uint64, 2 * layout.kv_stages],
             16,
         ],
-        "bad_warp": cute.struct.Align[
-            cute.struct.MemRange[
-                cutlass.Int32,
-                MATH_WARPS_PER_QUERY * layout.query_tile + 1,
-            ],
-            16,
-        ],
         "reduce": cute.struct.Align[
             cute.struct.MemRange[cutlass.Float32, layout.reduce_bytes // 4],
             16,

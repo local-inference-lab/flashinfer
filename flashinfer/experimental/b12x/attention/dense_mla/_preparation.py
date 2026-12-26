@@ -463,11 +463,8 @@ def compile_dense_mla(query_payload, config_payload, ordinal):
                 active_splits=layout.num_splits,
                 query_quant=None,
             )
-            metadata_check, forward, merge = _kernel._compile_program_entries(binding)
-            programs = {
-                "metadata_check": metadata_check,
-                "forward": forward,
-            }
+            forward, merge = _kernel._compile_entries(binding)
+            programs = {"forward": forward}
             if merge is not None:
                 programs["merge"] = merge
             if caps.q_dtype != caps.kv_dtype:

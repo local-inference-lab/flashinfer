@@ -826,8 +826,8 @@ def test_compile_and_materialize_enter_target_cuda_device(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Live SM120 GPU tests: aliasing, scratch alignment, autograd, device guards,
-# visible NaN propagation, scale-independent softmax, and FP8 (1088, 1024)
+# Live SM120 GPU tests: aliasing, scratch alignment, autograd, scale-independent
+# masking, FP8 (1088, 1024), and strided preflight validation
 # ---------------------------------------------------------------------------
 
 
@@ -1038,192 +1038,6 @@ def test_gpu_kv_stride_padded_query_and_stale_quant_scale_checks():
             dense_mla.run(binding=b_shrink)
 
 
-@pytest.mark.parametrize("splits", [1, 4])
-@torch.no_grad()
-def test_gpu_malformed_metadata_and_trailing_rows_fail_closed(splits):
-    device = require_b12x()
-    plan, operands = _gpu_case(
-        device,
-        batch=2,
-        q_per_req=1,
-        pages_per_req=4,
-        num_pages=8,
-        splits=splits,
-    )
-    with _prepared_scope():
-        binding = _bind(plan, **operands)
-
-        def _check_poisoned_run():
-            operands["output"].fill_(float("nan"))
-            out, lse = dense_mla.run(binding=binding)
-            torch.cuda.synchronize(device)
-            return out, lse
-
-        # 1. Trailing rows beyond cu_seqlens_q[batch] overwrite poisoned NaNs with 0.0 / -inf.
-        operands["cu_seqlens_q"].copy_(
-            torch.tensor([0, 1, 1], device=device, dtype=torch.int32)
-        )
-        out, lse = _check_poisoned_run()
-        assert torch.isfinite(out[0]).all()
-        assert torch.isfinite(lse[0]).all()
-        assert not out[1].count_nonzero()
-        assert torch.isneginf(lse[1]).all()
-
-        # 2. Malformed cu_seqlens_q: non-monotonic, non-zero prefix, overflow.
-        for bad_cu in ([0, 2, 1], [1, 2, 2], [0, 1, 5]):
-            operands["cu_seqlens_q"].copy_(
-                torch.tensor(bad_cu, device=device, dtype=torch.int32)
-            )
-            out, lse = _check_poisoned_run()
-            assert not out.count_nonzero()
-            assert torch.isneginf(lse).all()
-
-        operands["cu_seqlens_q"].copy_(
-            torch.tensor([0, 1, 2], device=device, dtype=torch.int32)
-        )
-
-        # 3. cache_seqlens exceeding live page_table width (4 * 64 = 256 -> 320).
-        operands["cache_seqlens"].copy_(
-            torch.tensor([320, 128], device=device, dtype=torch.int32)
-        )
-        out, lse = _check_poisoned_run()
-        assert not out[0].count_nonzero()
-        assert torch.isneginf(lse[0]).all()
-        assert torch.isfinite(out[1]).all()
-        assert torch.isfinite(lse[1]).all()
-
-        # 4. Negative and OOB physical page IDs (-1 and num_pages=8).
-        operands["cache_seqlens"].fill_(128)
-        saved_pt = operands["page_table"].clone()
-        for bad_pid in (-1, 8):
-            operands["page_table"].copy_(saved_pt)
-            operands["page_table"][0, 1] = bad_pid
-            out, lse = _check_poisoned_run()
-            assert not out[0].count_nonzero()
-            assert torch.isneginf(lse[0]).all()
-            assert torch.isfinite(out[1]).all()
-            assert torch.isfinite(lse[1]).all()
-
-
-@torch.no_grad()
-def test_gpu_live_cache_len_exceeding_max_cache_tokens_fails_closed():
-    # max_cache_tokens=65 with page_size=64 and page_table_width=2:
-    # live cache_seqlens=128 fits page_table_width but exceeds max_cache_tokens -> fail closed.
-    device = require_b12x()
-    plan, operands = _gpu_case(
-        device,
-        batch=1,
-        pages_per_req=2,
-        num_pages=2,
-        max_cache_tokens=65,
-        splits=2,
-    )
-    with _prepared_scope():
-        binding = _bind(plan, **operands)
-        operands["cache_seqlens"].fill_(128)
-        operands["output"].fill_(float("nan"))
-        out, lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        assert not out.count_nonzero()
-        assert torch.isneginf(lse).all()
-
-
-@torch.no_grad()
-def test_gpu_windowed_evicted_prefix_page_outside_window_still_succeeds():
-    # Sub-chunk unaligned sliding window: page_size=16, cache_len=128 (pages 0..7),
-    # window_size=16 -> only page 7 (tokens [112, 128)) is visible, even though chunk 1
-    # spans tokens [64, 128) (pages 4..7). Poisoning evicted prefix pages 0..6 with -1
-    # must NOT fault or invalidate the active window in either kernel or reference.
-    device = require_b12x()
-    plan, operands = _gpu_case(
-        device,
-        batch=1,
-        page_size=16,
-        pages_per_req=8,
-        num_pages=8,
-        window_size=16,
-        splits=1,
-    )
-    operands["page_table"][0, :7] = -1
-    with _prepared_scope():
-        binding = _bind(plan, **operands)
-        out, lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        expected, expected_lse = dense_mla.reference(
-            operands["q"],
-            operands["kv_cache"],
-            operands["page_table"],
-            operands["cache_seqlens"],
-            operands["cu_seqlens_q"],
-            sm_scale=operands["sm_scale"],
-            window_size=16,
-        )
-        assert torch.isfinite(out).all()
-        assert torch.isfinite(lse).all()
-        torch.testing.assert_close(out.float(), expected.float(), atol=1e-2, rtol=2e-2)
-        torch.testing.assert_close(lse, expected_lse, atol=1e-3, rtol=1e-3)
-
-
-@torch.no_grad()
-def test_gpu_two_split_visible_nan_propagates_and_masked_nan_is_ignored():
-    # 65 visible tokens across 2 splits (split 0: tokens 0..63, split 1: token 64 + 63 masked).
-    # Poisoning ONLY visible token 64 with NaN must propagate NaN through split 1 and merge.
-    device = require_b12x()
-    plan, operands = _gpu_case(
-        device,
-        batch=1,
-        pages_per_req=2,
-        num_pages=2,
-        splits=2,
-        kv_dtype=torch.bfloat16,
-    )
-    operands["cache_seqlens"].fill_(65)
-    # Control: NaN on masked token 65 must be ignored.
-    operands["kv_cache"][1, 1, :].fill_(float("nan"))
-    with _prepared_scope():
-        binding = _bind(plan, **operands)
-        out_clean, lse_clean = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(out_clean).all()
-        assert torch.isfinite(lse_clean).all()
-
-        # Visible NaN on token 64 (sole visible token in split 1) must propagate NaN.
-        operands["kv_cache"][1, 0, :].fill_(float("nan"))
-        out_nan, lse_nan = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        assert torch.isnan(lse_nan).all()
-        assert torch.isnan(out_nan).all()
-
-
-@torch.no_grad()
-def test_gpu_query_tile_gt_1_trailing_rows_overwrite_poison():
-    device = require_b12x()
-    plan, operands = _gpu_case(
-        device,
-        mode="extend",
-        batch=1,
-        q_per_req=4,
-        pages_per_req=2,
-        num_pages=2,
-        kv_dtype=FP8,
-        q_dtype=FP8,
-        splits=1,
-    )
-    with _prepared_scope():
-        binding = _bind(plan, **operands)
-        assert binding.runtime.scratch.query_tile == 4
-        operands["cu_seqlens_q"].copy_(
-            torch.tensor([0, 2], device=device, dtype=torch.int32)
-        )
-        operands["output"].fill_(float("nan"))
-        out, lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(out[:2]).all()
-        assert torch.isfinite(lse[:2]).all()
-        assert not out[2:].count_nonzero()
-        assert torch.isneginf(lse[2:]).all()
-
-
 def test_gpu_autograd_version_bump_and_post_bind_revalidation():
     device = require_b12x()
     plan, operands = _gpu_case(device, batch=1, pages_per_req=1, splits=1)
@@ -1368,155 +1182,6 @@ def test_gpu_scale_independent_masking_and_extreme_scales(kv_dtype, sm_scale):
 
 
 @torch.no_grad()
-def test_gpu_extreme_natural_log_score_and_cancelling_fp8_scales():
-    device = require_b12x()
-
-    # 1. Natural-log BF16 score -1.5 * 2**127 is representable in FP32, whereas
-    # pre-multiplying by log2(e) would overflow to -inf and falsely mask the token.
-    plan_bf16, ops_bf16 = _gpu_case(
-        device,
-        batch=1,
-        q_per_req=1,
-        heads=8,
-        page_size=64,
-        pages_per_req=1,
-        num_pages=1,
-        kv_dtype=torch.bfloat16,
-        q_dtype=torch.bfloat16,
-        splits=1,
-    )
-    ops_bf16["q"].zero_()
-    ops_bf16["kv_cache"].zero_()
-    ops_bf16["q"][:, :, 512].fill_(float(2**30))
-    ops_bf16["kv_cache"][0, 0, :512].fill_(0.5)
-    ops_bf16["kv_cache"][0, 0, 512].fill_(-1.5 * float(2**31))
-    ops_bf16["cache_seqlens"].fill_(1)
-    ops_bf16["sm_scale"] = float(2**66)
-    with _prepared_scope():
-        binding_bf16 = _bind(plan_bf16, **ops_bf16)
-        out_bf16, lse_bf16 = dense_mla.run(binding=binding_bf16)
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(out_bf16).all()
-        assert torch.isfinite(lse_bf16).all()
-        torch.testing.assert_close(
-            out_bf16.float(),
-            torch.full_like(out_bf16.float(), 0.5),
-            atol=1e-3,
-            rtol=1e-2,
-        )
-        torch.testing.assert_close(
-            lse_bf16,
-            torch.full_like(lse_bf16, -1.5 * float(2**127)),
-            atol=0.0,
-            rtol=1e-5,
-        )
-
-    # 2. Cancelling FP8 scales (sm_scale=2**64, kv_scale=2**64, q_scale=2**-126 -> 4.0)
-    # must not overflow intermediate FP32 multiplication before cancellation.
-    plan_fp8, ops_fp8 = _gpu_case(
-        device,
-        batch=1,
-        q_per_req=1,
-        heads=8,
-        page_size=64,
-        pages_per_req=1,
-        num_pages=1,
-        kv_dtype=FP8,
-        q_dtype=FP8,
-        splits=1,
-    )
-    ops_fp8["q"].zero_()
-    ops_fp8["kv_cache"].zero_()
-    ops_fp8["q"][:, :, 512].fill_(1.0)
-    ops_fp8["kv_cache"][0, 0, :512].fill_(1.0)
-    ops_fp8["kv_cache"][0, 0, 512].fill_(1.0)
-    ops_fp8["cache_seqlens"].fill_(1)
-    ops_fp8["sm_scale"] = float(2**64)
-    ops_fp8["kv_scale"].fill_(float(2**64))
-    ops_fp8["q_scale"].fill_(float(2**-126))
-    with _prepared_scope():
-        binding_fp8 = _bind(plan_fp8, **ops_fp8)
-        out_fp8, lse_fp8 = dense_mla.run(binding=binding_fp8)
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(out_fp8).all()
-        assert torch.isfinite(lse_fp8).all()
-        torch.testing.assert_close(
-            out_fp8.float(),
-            torch.full_like(out_fp8.float(), float(2**64)),
-            atol=0.0,
-            rtol=1e-2,
-        )
-        torch.testing.assert_close(
-            lse_fp8, torch.full_like(lse_fp8, 4.0), atol=1e-3, rtol=1e-3
-        )
-
-    # 3. FP8 combined scale exceeding FP32 (sm_scale=2**64, kv_scale=2**64, q_scale=1.0 -> 2**128)
-    # multiplied by raw dot product -0.5 yields representable FP32 score -2**127.
-    # Keeping score_scale in FP64 through dot-product scaling avoids premature overflow.
-    ops_fp8["q"][:, :, 512].fill_(0.5)
-    ops_fp8["kv_cache"][0, 0, :512].fill_(1.0)
-    ops_fp8["kv_cache"][0, 0, 512].fill_(-1.0)
-    ops_fp8["sm_scale"] = float(2**64)
-    ops_fp8["kv_scale"].fill_(float(2**64))
-    ops_fp8["q_scale"].fill_(1.0)
-    with _prepared_scope():
-        binding_fp8_hi = _bind(plan_fp8, **ops_fp8)
-        out_fp8_hi, lse_fp8_hi = dense_mla.run(binding=binding_fp8_hi)
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(out_fp8_hi).all()
-        assert torch.isfinite(lse_fp8_hi).all()
-        torch.testing.assert_close(
-            out_fp8_hi.float(),
-            torch.full_like(out_fp8_hi.float(), float(2**64)),
-            atol=0.0,
-            rtol=1e-2,
-        )
-        torch.testing.assert_close(
-            lse_fp8_hi,
-            torch.full_like(lse_fp8_hi, -float(2**127)),
-            atol=0.0,
-            rtol=1e-5,
-        )
-
-    # 4. Two equally weighted splits each outputting large finite BF16 partial 1.5 * 2**127
-    # must normalize split weights before accumulation so the merged output stays finite.
-    large_val = 1.5 * float(2**127)
-    plan_merge, ops_merge = _gpu_case(
-        device,
-        batch=1,
-        q_per_req=1,
-        heads=8,
-        page_size=64,
-        pages_per_req=2,
-        num_pages=2,
-        kv_dtype=torch.bfloat16,
-        q_dtype=torch.bfloat16,
-        splits=2,
-    )
-    ops_merge["q"].zero_()
-    ops_merge["kv_cache"].zero_()
-    ops_merge["q"][:, :, 512].fill_(10.0)
-    ops_merge["kv_cache"][0, 0, :512].fill_(large_val)
-    ops_merge["kv_cache"][0, 0, 512].fill_(10.0)
-    ops_merge["kv_cache"][1, 0, :512].fill_(large_val)
-    ops_merge["kv_cache"][1, 0, 512].fill_(10.0)
-    ops_merge["cache_seqlens"].fill_(128)
-    ops_merge["sm_scale"] = 1.0
-    with _prepared_scope():
-        binding_merge = _bind(plan_merge, **ops_merge)
-        out_merge, lse_merge = dense_mla.run(binding=binding_merge)
-        torch.cuda.synchronize(device)
-        assert torch.isfinite(out_merge).all()
-        assert torch.isfinite(lse_merge).all()
-        torch.testing.assert_close(
-            out_merge.float(),
-            torch.full_like(out_merge.float(), large_val),
-            atol=0.0,
-            rtol=1e-2,
-        )
-
-
-@torch.no_grad()
 def test_gpu_fp8_1088_nonwindowed_extend_matches_reference():
     device = require_b12x()
     plan, operands = _gpu_case(
@@ -1555,28 +1220,6 @@ def test_gpu_fp8_1088_nonwindowed_extend_matches_reference():
             actual.float(), expected.float(), atol=1e-2, rtol=2e-2
         )
         torch.testing.assert_close(actual_lse, expected_lse, atol=1e-3, rtol=1e-3)
-
-
-@torch.no_grad()
-def test_gpu_merge_kernel_guards_out_of_range_active_splits():
-    device = require_b12x()
-    plan, operands = _gpu_case(device, batch=1, pages_per_req=2, splits=2)
-    with _prepared_scope():
-        binding = _bind(plan, **operands)
-        runtime = binding.runtime
-        _, merge_entry = _kernel._compile_entries(runtime)
-        assert merge_entry is not None
-        operands["output"].fill_(0.5)
-        runtime.scratch.final_lse.fill_(1.25)
-        bad_runtime = replace(runtime, active_splits=99)
-        merge_launch = _kernel._merge_launch(bad_runtime)
-        assert merge_launch is not None
-        from b12x._lib.compiler import run_compiled
-
-        run_compiled(merge_entry, merge_launch.args)
-        torch.cuda.synchronize(device)
-        assert torch.all(operands["output"] == 0.5)
-        assert torch.all(runtime.scratch.final_lse == 1.25)
 
 
 def test_pooled_arena_disjoint_tail_binding_and_prefix_overlap_rejection():
@@ -1750,7 +1393,6 @@ def test_gpu_strided_compile_factory_succeeds_without_fake_data_ptr(monkeypatch)
         int(device.index) if device.index is not None else torch.cuda.current_device()
     )
     programs = sparse_mla_strided.compile_strided_sparse_mla(caps, ordinal)
-    assert "metadata_check" in programs
     assert "decode" in programs
     assert "quantizer" in programs
 
@@ -1950,87 +1592,6 @@ def test_gpu_mixed_bf16_fp8_midpoint_rounding_parity():
         )
 
 
-@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, FP8])
-@torch.no_grad()
-def test_gpu_causal_extend_future_invalid_page_preserves_earlier_tiles(kv_dtype):
-    device = require_b12x()
-    plan, ops = _gpu_case(
-        device,
-        mode="extend",
-        batch=1,
-        q_per_req=32,
-        heads=8,
-        page_size=16,
-        pages_per_req=2,
-        num_pages=2,
-        kv_dtype=kv_dtype,
-        q_dtype=kv_dtype,
-        causal=True,
-        splits=1,
-    )
-    ops["cache_seqlens"].fill_(32)
-    ops["page_table"][0, 0] = 0
-    ops["page_table"][0, 1] = -1
-    ops["output"].fill_(1.25)
-
-    valid_page_table = ops["page_table"].clone()
-    valid_page_table[0, 1] = 1
-    expected, expected_lse = dense_mla.reference(
-        ops["q"],
-        ops["kv_cache"],
-        valid_page_table,
-        ops["cache_seqlens"],
-        ops["cu_seqlens_q"],
-        sm_scale=ops["sm_scale"],
-        kv_scale=ops.get("kv_scale"),
-        q_scale=ops.get("q_scale"),
-        causal=True,
-    )
-    with _prepared_scope():
-        binding = _bind(plan, **ops)
-        actual, actual_lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        # Rows 0..15 only attend to page 0 and must retain valid results.
-        torch.testing.assert_close(
-            actual[:16].float(), expected[:16].float(), atol=2e-2, rtol=2e-2
-        )
-        torch.testing.assert_close(
-            actual_lse[:16], expected_lse[:16], atol=1e-3, rtol=1e-3
-        )
-        # Rows 16..31 require invalid page 1 and must fail closed.
-        assert torch.all(actual[16:] == 0.0)
-        assert torch.all(torch.isneginf(actual_lse[16:]))
-
-
-@pytest.mark.parametrize("splits", [1, 2])
-@torch.no_grad()
-def test_gpu_short_nonempty_causal_cache_fails_closed_single_and_multi_split(splits):
-    device = require_b12x()
-    plan, ops = _gpu_case(
-        device,
-        mode="extend",
-        batch=1,
-        q_per_req=2,
-        heads=8,
-        page_size=64,
-        pages_per_req=2,
-        num_pages=2,
-        kv_dtype=torch.bfloat16,
-        q_dtype=torch.bfloat16,
-        causal=True,
-        splits=splits,
-    )
-    ops["cache_seqlens"].fill_(1)
-    ops["output"].fill_(2.5)
-    with _prepared_scope():
-        binding = _bind(plan, **ops)
-        binding.runtime.scratch.final_lse.fill_(3.0)
-        actual, actual_lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        assert torch.all(actual == 0.0)
-        assert torch.all(torch.isneginf(actual_lse))
-
-
 @torch.no_grad()
 def test_gpu_mixed_preflight_rejects_mutated_stride_before_quantizer_write():
     device = require_b12x()
@@ -2062,66 +1623,6 @@ def test_gpu_mixed_preflight_rejects_mutated_stride_before_quantizer_write():
         torch.cuda.synchronize(device)
         assert torch.equal(sentinel_u8, before_bytes)
         assert int(binding.runtime.scratch.shared_scratch._version) == before_ver
-
-
-@pytest.mark.parametrize("splits", [1, 2])
-@torch.no_grad()
-def test_gpu_overflowing_scores_preserve_signed_inf_lse_across_splits(splits):
-    device = require_b12x()
-    plan, ops = _gpu_case(
-        device,
-        batch=1,
-        q_per_req=1,
-        heads=8,
-        page_size=64,
-        pages_per_req=2,
-        num_pages=2,
-        kv_dtype=FP8,
-        q_dtype=FP8,
-        splits=splits,
-    )
-    ops["q"].zero_()
-    ops["kv_cache"].zero_()
-    ops["q"][:, :, 512].fill_(1.0)
-    ops["kv_cache"][0, 0, :512].fill_(1.0)
-    ops["kv_cache"][0, 0, 512].fill_(1.0)
-    if splits > 1:
-        ops["kv_cache"][1, 0, :512].fill_(1.0)
-        ops["kv_cache"][1, 0, 512].fill_(1.0)
-        ops["cache_seqlens"].fill_(128)
-    else:
-        ops["cache_seqlens"].fill_(1)
-    ops["sm_scale"] = float(2**64)
-    ops["kv_scale"].fill_(float(2**64))
-    ops["q_scale"].fill_(1.0)
-
-    # Positive score overflow -> +inf LSE (never NaN).
-    with _prepared_scope():
-        binding = _bind(plan, **ops)
-        _, pos_lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        _, ref_pos_lse = dense_mla.reference(
-            ops["q"],
-            ops["kv_cache"],
-            ops["page_table"],
-            ops["cache_seqlens"],
-            ops["cu_seqlens_q"],
-            sm_scale=ops["sm_scale"],
-            kv_scale=ops["kv_scale"],
-            q_scale=ops["q_scale"],
-        )
-        assert torch.all(torch.isposinf(ref_pos_lse))
-        assert torch.all(torch.isposinf(pos_lse))
-
-    # Negative score overflow (distinct from empty mask) -> -inf LSE, 0.0 output.
-    ops["kv_cache"][:, :, 512].fill_(-1.0)
-    ops["output"].fill_(1.5)
-    with _prepared_scope():
-        binding = _bind(plan, **ops)
-        neg_out, neg_lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        assert torch.all(neg_out == 0.0)
-        assert torch.all(torch.isneginf(neg_lse))
 
 
 def test_strided_and_quantizer_reject_misaligned_bf16_source():
@@ -2333,121 +1834,7 @@ def test_strided_and_dense_reference_saturate_overflowing_scaled_queries():
 
 
 @torch.no_grad()
-def test_gpu_mixed_bf16_fp8_subnormal_q_scale_reciprocal_overflow_parity():
-    device = require_b12x()
-    plan, ops = _gpu_case(
-        device,
-        batch=1,
-        q_per_req=1,
-        heads=8,
-        page_size=64,
-        pages_per_req=1,
-        num_pages=1,
-        kv_dtype=FP8,
-        q_dtype=torch.bfloat16,
-        splits=1,
-    )
-    # 1. q=0 with subnormal q_scale=2**-128 must stay 0 (never 0 * inf = NaN).
-    ops["q"].zero_()
-    ops["kv_cache"].zero_()
-    ops["kv_cache"][0, 0, :512].fill_(1.0)
-    ops["kv_cache"][0, 0, 512].fill_(1.0)
-    ops["cache_seqlens"].fill_(1)
-    ops["sm_scale"] = 1.0
-    ops["q_scale"].fill_(float(2**-128))
-    ops["kv_scale"].fill_(1.0)
-    with _prepared_scope():
-        binding = _bind(plan, **ops)
-        actual, actual_lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        expected, expected_lse = dense_mla.reference(
-            ops["q"],
-            ops["kv_cache"],
-            ops["page_table"],
-            ops["cache_seqlens"],
-            ops["cu_seqlens_q"],
-            sm_scale=1.0,
-            kv_scale=ops["kv_scale"],
-            q_scale=ops["q_scale"],
-        )
-        assert torch.isfinite(actual).all()
-        assert torch.isfinite(actual_lse).all()
-        torch.testing.assert_close(
-            actual.float(), expected.float(), atol=1e-2, rtol=1e-2
-        )
-        torch.testing.assert_close(actual_lse, expected_lse, atol=1e-3, rtol=1e-3)
-
-    # 2. Nonzero finite q=1.0 with subnormal q_scale=2**-128 overflows to +inf before
-    # E4M3 conversion and must saturate to +448.0 (zero NaNs, matching reference).
-    ops["q"].zero_()
-    ops["q"][:, :, 0].fill_(1.0)
-    ops["kv_cache"].zero_()
-    ops["kv_cache"][0, 0, 0] = 1.0
-    ops["sm_scale"] = float(2**120)
-    ops["q_scale"].fill_(float(2**-128))
-    ops["kv_scale"].fill_(1.0)
-    with _prepared_scope():
-        binding = _bind(plan, **ops)
-        actual, actual_lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        expected, expected_lse = dense_mla.reference(
-            ops["q"],
-            ops["kv_cache"],
-            ops["page_table"],
-            ops["cache_seqlens"],
-            ops["cu_seqlens_q"],
-            sm_scale=ops["sm_scale"],
-            kv_scale=ops["kv_scale"],
-            q_scale=ops["q_scale"],
-        )
-        assert torch.isfinite(actual).all()
-        assert torch.isfinite(actual_lse).all()
-        torch.testing.assert_close(actual_lse, expected_lse, atol=1e-4, rtol=1e-4)
-        torch.testing.assert_close(
-            actual_lse,
-            torch.full_like(actual_lse, 448.0 * float(2**-8)),
-            atol=1e-4,
-            rtol=1e-4,
-        )
-
-    # 3. Exact interior E4M3 midpoint in the subnormal-fallback branch:
-    # q = 175 * 2**-131, q_scale = 7 * 2**-131 -> exact quotient 25.0 rounds
-    # ties-to-even to E4M3 24.0 under IEEE div.rn.f32 (not 26.0).
-    q_mid = float(175 * (2.0**-131))
-    s_mid = float(7 * (2.0**-131))
-    ops["q"].zero_()
-    ops["q"][:, :, 0].fill_(q_mid)
-    ops["kv_cache"].zero_()
-    ops["kv_cache"][0, 0, 0] = 1.0
-    ops["sm_scale"] = float(2**120)
-    ops["q_scale"].fill_(s_mid)
-    ops["kv_scale"].fill_(1.0)
-    with _prepared_scope():
-        binding = _bind(plan, **ops)
-        actual, actual_lse = dense_mla.run(binding=binding)
-        torch.cuda.synchronize(device)
-        expected, expected_lse = dense_mla.reference(
-            ops["q"],
-            ops["kv_cache"],
-            ops["page_table"],
-            ops["cache_seqlens"],
-            ops["cu_seqlens_q"],
-            sm_scale=ops["sm_scale"],
-            kv_scale=ops["kv_scale"],
-            q_scale=ops["q_scale"],
-        )
-        expected_mid_lse = 24.0 * s_mid * float(2**120)
-        torch.testing.assert_close(
-            expected_lse,
-            torch.full_like(expected_lse, expected_mid_lse),
-            atol=1e-6,
-            rtol=1e-5,
-        )
-        torch.testing.assert_close(actual_lse, expected_lse, atol=1e-5, rtol=1e-5)
-
-
-@torch.no_grad()
-def test_gpu_matching_precision_failure_after_metadata_write_bumps_scratch_version(
+def test_gpu_matching_precision_failure_after_forward_bumps_scratch_version(
     monkeypatch,
 ):
     device = require_b12x()
@@ -2457,20 +1844,20 @@ def test_gpu_matching_precision_failure_after_metadata_write_bumps_scratch_versi
         q_per_req=1,
         heads=8,
         page_size=64,
-        pages_per_req=1,
-        num_pages=1,
+        pages_per_req=2,
+        num_pages=2,
         kv_dtype=torch.bfloat16,
         q_dtype=torch.bfloat16,
-        splits=1,
+        splits=2,
     )
     with _prepared_scope():
         binding = _bind(plan, **ops)
         ver_before = int(binding.runtime.scratch.shared_scratch._version)
 
         def _boom(_binding):
-            raise RuntimeError("injected forward launch failure")
+            raise RuntimeError("injected merge launch failure")
 
-        monkeypatch.setattr(_kernel, "_forward_launch", _boom)
-        with pytest.raises(RuntimeError, match="injected forward launch failure"):
+        monkeypatch.setattr(_kernel, "_merge_launch", _boom)
+        with pytest.raises(RuntimeError, match="injected merge launch failure"):
             dense_mla.run(binding=binding)
         assert int(binding.runtime.scratch.shared_scratch._version) > ver_before

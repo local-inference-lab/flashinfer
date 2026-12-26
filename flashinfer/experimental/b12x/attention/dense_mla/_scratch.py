@@ -339,13 +339,11 @@ class _ScratchLayout:
     partial_lse_offset_bytes: int | None
     final_lse_offset_bytes: int
     quantized_q_offset_bytes: int | None
-    meta_status_offset_bytes: int
 
 
 def _compute_scratch_layout(
     *,
     max_total_q: int,
-    max_batch: int,
     num_q_heads: int,
     head_dim: int,
     v_head_dim: int,
@@ -381,9 +379,6 @@ def _compute_scratch_layout(
         quantized_q_offset_bytes = cursor
         cursor += max_total_q * num_q_heads * head_dim * dtype_nbytes(_FP8)
     cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-    meta_status_offset_bytes = cursor
-    cursor += (max_batch + 1) * dtype_nbytes(torch.int32)
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
     return _ScratchLayout(
         nbytes=max(cursor, SCRATCH_ALIGN_BYTES),
         num_splits=num_splits,
@@ -392,7 +387,6 @@ def _compute_scratch_layout(
         partial_lse_offset_bytes=partial_lse_offset_bytes,
         final_lse_offset_bytes=final_lse_offset_bytes,
         quantized_q_offset_bytes=quantized_q_offset_bytes,
-        meta_status_offset_bytes=meta_status_offset_bytes,
     )
 
 
@@ -460,7 +454,6 @@ def _dense_mla_scratch_layout(
 
     return _compute_scratch_layout(
         max_total_q=caps.max_total_q,
-        max_batch=caps.max_batch,
         num_q_heads=caps.num_q_heads,
         head_dim=caps.head_dim,
         v_head_dim=caps.v_head_dim,
@@ -500,7 +493,6 @@ class Scratch:
     partial_lse: torch.Tensor | None
     final_lse: torch.Tensor
     quantized_q: torch.Tensor | None
-    meta_status: torch.Tensor
     layout: _ScratchLayout
     external_lse: bool = False
 
@@ -1102,7 +1094,6 @@ def _validate_scratch_subview(
 def _expected_layout_for_scratch(scratch: Scratch) -> _ScratchLayout:
     return _compute_scratch_layout(
         max_total_q=scratch.max_total_q,
-        max_batch=scratch.max_batch,
         num_q_heads=scratch.num_q_heads,
         head_dim=scratch.head_dim,
         v_head_dim=scratch.v_head_dim,
@@ -1195,15 +1186,6 @@ def _validate_scratch_contract(
         offset_bytes=layout.quantized_q_offset_bytes,
         shape=(scratch.max_total_q, scratch.num_q_heads, scratch.head_dim),
         dtype=_FP8,
-        device=scratch.device,
-    )
-    _validate_scratch_subview(
-        name="meta_status",
-        tensor=scratch.meta_status,
-        storage=storage,
-        offset_bytes=layout.meta_status_offset_bytes,
-        shape=(scratch.max_batch + 1,),
-        dtype=torch.int32,
         device=scratch.device,
     )
     if not scratch.external_lse:
@@ -1435,7 +1417,6 @@ def _validate_binding(
         ("partial_output", scratch.partial_output),
         ("partial_lse", scratch.partial_lse),
         ("quantized_q", scratch.quantized_q),
-        ("meta_status", scratch.meta_status),
     ):
         if sub_tensor is not None:
             autograd_writable.append((sub_name, sub_tensor))
@@ -1628,12 +1609,6 @@ def _materialize(
             shape=(caps.max_total_q, caps.num_q_heads, caps.head_dim),
             dtype=_FP8,
         )
-    meta_status, _ = materialize_scratch_view(
-        scratch_storage,
-        offset_bytes=layout.meta_status_offset_bytes,
-        shape=(caps.max_batch + 1,),
-        dtype=torch.int32,
-    )
     query_tile = _query_tile(caps)
     return Scratch(
         shared_scratch=scratch_storage,
@@ -1662,7 +1637,6 @@ def _materialize(
         partial_lse=partial_lse,
         final_lse=final_lse,
         quantized_q=quantized_q,
-        meta_status=meta_status,
         layout=layout,
         external_lse=external_lse,
     )

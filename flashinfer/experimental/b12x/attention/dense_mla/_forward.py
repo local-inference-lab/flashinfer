@@ -6,7 +6,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
-from cutlass import BFloat16, Float32, Float64, Int32, Int64
+from cutlass import BFloat16, Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
@@ -55,293 +55,8 @@ def _exit_thread(*, loc=None, ip=None):
     )
 
 
-class DenseMlaMetadataCheckKernel:
-    """Validate batch prefix sums and per-request page tables once per invocation."""
-
-    def __init__(
-        self,
-        *,
-        page_size: int,
-        window_size: int | None = None,
-        causal: bool = True,
-    ):
-        page_size = _require_exact_int("page_size", page_size)
-        causal = _require_exact_bool("causal", causal)
-        if window_size is not None:
-            window_size = _require_exact_int("window_size", window_size)
-            if window_size <= 0 or window_size > _MAX_INT32:
-                raise ValueError("window_size must be positive or None")
-        if (
-            page_size <= 0
-            or page_size > _MAX_INT32
-            or (page_size != 1 and page_size % 16)
-        ):
-            raise ValueError("page_size must be 1 or a positive multiple of 16")
-        self.page_size = page_size
-        self.window_size = window_size
-        self.causal = causal
-        self.num_warps = 4
-        self.block_threads = self.num_warps * 32
-
-    def _get_shared_storage_cls(self):
-        class SharedStorage:
-            pass
-
-        SharedStorage.__annotations__ = {
-            "warp_val": cute.struct.Align[
-                cute.struct.MemRange[Int32, self.num_warps],
-                16,
-            ],
-        }
-        return cute.struct(SharedStorage)
-
-    @cute.jit
-    def __call__(
-        self,
-        page_table: cute.Tensor,
-        cache_seqlens: cute.Tensor,
-        cu_seqlens_q: cute.Tensor,
-        meta_status: cute.Tensor,
-        page_table_stride: Int64,
-        total_q: Int32,
-        batch: Int32,
-        num_cache_pages: Int32,
-        page_table_width: Int32,
-        max_cache_tokens: Int32,
-        grid_x: Int32,
-        stream: cuda.CUstream,
-    ):
-        self.kernel(
-            page_table,
-            cache_seqlens,
-            cu_seqlens_q,
-            meta_status,
-            page_table_stride,
-            total_q,
-            batch,
-            num_cache_pages,
-            page_table_width,
-            max_cache_tokens,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.block_threads, 1, 1],
-            stream=stream,
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        page_table: cute.Tensor,
-        cache_seqlens: cute.Tensor,
-        cu_seqlens_q: cute.Tensor,
-        meta_status: cute.Tensor,
-        page_table_stride: Int64,
-        total_q: Int32,
-        batch: Int32,
-        num_cache_pages: Int32,
-        page_table_width: Int32,
-        max_cache_tokens: Int32,
-    ):
-        tid = Int32(cute.arch.thread_idx()[0])
-        lane = cute.arch.lane_idx()
-        warp = tid >> Int32(5)
-        cta_id = Int32(cute.arch.block_idx()[0])
-        grid_dim = Int32(cute.arch.grid_dim()[0])
-
-        if (
-            total_q < Int32(1)
-            or batch < Int32(1)
-            or num_cache_pages < Int32(1)
-            or page_table_width < Int32(1)
-            or max_cache_tokens < Int32(1)
-        ):
-            _exit_thread()
-
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(self._get_shared_storage_cls())
-        sWarp = storage.warp_val.get_tensor(
-            cute.make_layout((self.num_warps,), stride=(1,))
-        )
-
-        total_q64 = Int64(total_q)
-        batch64 = Int64(batch)
-        block_stride64 = Int64(self.block_threads)
-        num_pages64 = Int64(num_cache_pages)
-
-        # CTA 0 validates cu_seqlens_q monotonicity and bounds once for the batch.
-        if cta_id == Int32(0):
-            bad_cu_local = Int32(0)
-            cu0_64 = Int64(cu_seqlens_q[Int32(0)])
-            cu_last64 = Int64(cu_seqlens_q[batch])
-            if tid == Int32(0):
-                if cu0_64 != Int64(0) or cu_last64 < Int64(0) or cu_last64 > total_q64:
-                    bad_cu_local = Int32(1)
-            r_chk64 = Int64(tid)
-            while r_chk64 < batch64:
-                r_i32 = Int32(r_chk64)
-                c0_64 = Int64(cu_seqlens_q[r_i32])
-                c1_64 = Int64(cu_seqlens_q[r_i32 + Int32(1)])
-                if c0_64 < Int64(0) or c1_64 < c0_64 or c1_64 > total_q64:
-                    bad_cu_local = Int32(1)
-                r_chk64 += block_stride64
-            warp_bad_cu = cute.arch.warp_reduction_sum(bad_cu_local)
-            if lane == Int32(0):
-                sWarp[warp] = warp_bad_cu
-            cute.arch.barrier()
-            if tid == Int32(0):
-                cta_bad_cu = Int32(0)
-                for w_idx in cutlass.range_constexpr(self.num_warps):
-                    cta_bad_cu = cta_bad_cu | sWarp[w_idx]
-                meta_status[Int32(0)] = cutlass.select_(
-                    cta_bad_cu != Int32(0), Int32(1), Int32(0)
-                )
-            cute.arch.barrier()
-
-        # Compact thread-per-request mode for short-page large batches (avoids
-        # launching one full CTA per single-page request).
-        if grid_dim < batch:
-            req = cta_id * Int32(self.block_threads) + tid
-            grid_threads = grid_dim * Int32(self.block_threads)
-            while req < batch:
-                c0_64 = Int64(cu_seqlens_q[req])
-                c1_64 = Int64(cu_seqlens_q[req + Int32(1)])
-                q_len64 = c1_64 - c0_64
-                cache_len64 = Int64(cache_seqlens[req])
-                req_invalid = Int32(0)
-                if (
-                    c0_64 < Int64(0)
-                    or c1_64 < c0_64
-                    or c1_64 > total_q64
-                    or cache_len64 < Int64(0)
-                    or cache_len64 > Int64(max_cache_tokens)
-                ):
-                    req_invalid = Int32(1)
-                if req_invalid == Int32(0) and cache_len64 == Int64(0):
-                    meta_status[Int32(1) + req] = Int32(0)
-                else:
-                    if cutlass.const_expr(self.causal):
-                        if req_invalid == Int32(0) and cache_len64 < q_len64:
-                            req_invalid = Int32(1)
-                    needed_pages64 = (cache_len64 + Int64(self.page_size - 1)) // Int64(
-                        self.page_size
-                    )
-                    if req_invalid == Int32(0) and needed_pages64 > Int64(
-                        page_table_width
-                    ):
-                        req_invalid = Int32(1)
-                    if req_invalid != Int32(0):
-                        meta_status[Int32(1) + req] = Int32(-1)
-                    else:
-                        first_page64 = Int64(0)
-                        if cutlass.const_expr(self.window_size is not None):
-                            first_vis_end64 = cache_len64 - q_len64 + Int64(1)
-                            if first_vis_end64 < Int64(0):
-                                first_vis_end64 = Int64(0)
-                            if first_vis_end64 > cache_len64:
-                                first_vis_end64 = cache_len64
-                            vis_begin64 = first_vis_end64 - Int64(self.window_size)
-                            if vis_begin64 > Int64(0):
-                                first_page64 = vis_begin64 // Int64(self.page_size)
-                        first_bad = Int32(needed_pages64)
-                        req_pt_base = Int64(req) * page_table_stride
-                        p64 = first_page64
-                        while p64 < needed_pages64:
-                            pid64 = Int64(page_table[req_pt_base + p64])
-                            if pid64 < Int64(0) or pid64 >= num_pages64:
-                                first_bad = Int32(p64)
-                                p64 = needed_pages64
-                            else:
-                                p64 += Int64(1)
-                        meta_status[Int32(1) + req] = first_bad
-                req += grid_threads
-            _exit_thread()
-
-        # CTA-per-request mode: each CTA scans its request's visible page range
-        # in parallel and records the earliest invalid page index.
-        if cta_id >= batch:
-            _exit_thread()
-        request = cta_id
-        c0_64 = Int64(cu_seqlens_q[request])
-        c1_64 = Int64(cu_seqlens_q[request + Int32(1)])
-        q_len64 = c1_64 - c0_64
-        cache_len64 = Int64(cache_seqlens[request])
-
-        req_invalid = Int32(0)
-        if (
-            c0_64 < Int64(0)
-            or c1_64 < c0_64
-            or c1_64 > total_q64
-            or cache_len64 < Int64(0)
-            or cache_len64 > Int64(max_cache_tokens)
-        ):
-            req_invalid = Int32(1)
-        if req_invalid == Int32(0) and cache_len64 == Int64(0):
-            if tid == Int32(0):
-                meta_status[Int32(1) + request] = Int32(0)
-            _exit_thread()
-
-        if cutlass.const_expr(self.causal):
-            if req_invalid == Int32(0) and cache_len64 < q_len64:
-                req_invalid = Int32(1)
-
-        needed_pages64 = (cache_len64 + Int64(self.page_size - 1)) // Int64(
-            self.page_size
-        )
-        if req_invalid == Int32(0) and needed_pages64 > Int64(page_table_width):
-            req_invalid = Int32(1)
-
-        if req_invalid != Int32(0):
-            if tid == Int32(0):
-                meta_status[Int32(1) + request] = Int32(-1)
-            _exit_thread()
-
-        first_page64 = Int64(0)
-        if cutlass.const_expr(self.window_size is not None):
-            first_vis_end64 = cache_len64 - q_len64 + Int64(1)
-            if first_vis_end64 < Int64(0):
-                first_vis_end64 = Int64(0)
-            if first_vis_end64 > cache_len64:
-                first_vis_end64 = cache_len64
-            vis_begin64 = first_vis_end64 - Int64(self.window_size)
-            if vis_begin64 > Int64(0):
-                first_page64 = vis_begin64 // Int64(self.page_size)
-
-        needed_pages_i32 = Int32(needed_pages64)
-        local_first_bad = needed_pages_i32
-        req_pt_base = Int64(request) * page_table_stride
-        p_chk64 = first_page64 + Int64(tid)
-        while p_chk64 < needed_pages64:
-            pid64 = Int64(page_table[req_pt_base + p_chk64])
-            if pid64 < Int64(0) or pid64 >= num_pages64:
-                p_i32 = Int32(p_chk64)
-                if p_i32 < local_first_bad:
-                    local_first_bad = p_i32
-            p_chk64 += block_stride64
-
-        for offset in (16, 8, 4, 2, 1):
-            other = cute.arch.shuffle_sync_bfly(local_first_bad, offset=offset)
-            local_first_bad = Int32(
-                cutlass.select_(other < local_first_bad, other, local_first_bad)
-            )
-        if lane == Int32(0):
-            sWarp[warp] = local_first_bad
-        cute.arch.barrier()
-        if tid == Int32(0):
-            cta_first_bad = needed_pages_i32
-            for w_idx in cutlass.range_constexpr(self.num_warps):
-                val = sWarp[w_idx]
-                cta_first_bad = Int32(
-                    cutlass.select_(val < cta_first_bad, val, cta_first_bad)
-                )
-            meta_status[Int32(1) + request] = cta_first_bad
-
-
 class DenseMlaForwardKernel:
-    """A K3-specialized dense page traversal and attention pipeline.
-
-    Callers must launch ``DenseMlaMetadataCheckKernel`` beforehand on the same
-    stream to populate ``meta_status``.
-    """
+    """A K3-specialized dense page traversal and attention pipeline."""
 
     def __init__(
         self,
@@ -421,14 +136,13 @@ class DenseMlaForwardKernel:
         page_table: cute.Tensor,
         cache_seqlens: cute.Tensor,
         cu_seqlens_q: cute.Tensor,
-        meta_status: cute.Tensor,
         output: cute.Tensor,
         final_lse: cute.Tensor,
         partial_output: cute.Tensor,
         partial_lse: cute.Tensor,
         kv_scale: cute.Tensor,
         q_scale: cute.Tensor,
-        sm_scale: Float32,
+        sm_scale_log2: Float32,
         q_stride_row_bytes: Int64,
         q_stride_head_bytes: Int64,
         page_stride_bytes: Int64,
@@ -437,9 +151,6 @@ class DenseMlaForwardKernel:
         total_q: Int32,
         batch: Int32,
         active_splits: Int32,
-        num_cache_pages: Int32,
-        page_table_width: Int32,
-        max_cache_tokens: Int32,
         stream: cuda.CUstream,
     ):
         query_tiles = (total_q + Int32(self.query_tile - 1)) // Int32(self.query_tile)
@@ -449,14 +160,13 @@ class DenseMlaForwardKernel:
             page_table,
             cache_seqlens,
             cu_seqlens_q,
-            meta_status,
             output,
             final_lse,
             partial_output,
             partial_lse,
             kv_scale,
             q_scale,
-            sm_scale,
+            sm_scale_log2,
             q_stride_row_bytes,
             q_stride_head_bytes,
             page_stride_bytes,
@@ -465,9 +175,6 @@ class DenseMlaForwardKernel:
             total_q,
             batch,
             active_splits,
-            num_cache_pages,
-            page_table_width,
-            max_cache_tokens,
         ).launch(
             grid=(query_tiles, self.head_tiles, active_splits),
             block=[self.block_threads, 1, 1],
@@ -497,8 +204,7 @@ class DenseMlaForwardKernel:
         lane: Int32,
         local_tid: Int32,
         query_valid: Int32,
-        row_in_bounds: Int32,
-        score_scale: Float64,
+        score_scale_log2: Float32,
         value_scale: Float32,
         output: cute.Tensor,
         final_lse: cute.Tensor,
@@ -512,8 +218,8 @@ class DenseMlaForwardKernel:
         global_sum_fragment = cute.make_rmem_tensor(2, Float32)
         for idx in cutlass.range_constexpr(self.value_dim // 16):
             accumulator_fragment[idx] = Float32(0.0)
-        global_max_fragment[0] = Float32(-Float32.inf)
-        global_max_fragment[1] = Float32(-Float32.inf)
+        global_max_fragment[0] = Float32(-1.0e30)
+        global_max_fragment[1] = Float32(-1.0e30)
         global_sum_fragment[0] = Float32(0.0)
         global_sum_fragment[1] = Float32(0.0)
 
@@ -584,10 +290,9 @@ class DenseMlaForwardKernel:
                     chunk_begin,
                     visible_begin,
                     visible_end,
-                    score_scale,
+                    score_scale_log2,
                     local_warp,
                     lane,
-                    fp8=self.fp8,
                 )
                 probability = [
                     Float32(0.0),
@@ -698,7 +403,7 @@ class DenseMlaForwardKernel:
                     local_warp,
                     lane,
                     value_scale,
-                    row_in_bounds,
+                    query_valid,
                     num_heads=self.num_heads,
                     has_splits=True,
                     fp8=self.fp8,
@@ -718,7 +423,7 @@ class DenseMlaForwardKernel:
                     local_warp,
                     lane,
                     value_scale,
-                    row_in_bounds,
+                    query_valid,
                     num_heads=self.num_heads,
                     has_splits=False,
                     fp8=self.fp8,
@@ -738,7 +443,7 @@ class DenseMlaForwardKernel:
                 local_warp,
                 lane,
                 value_scale,
-                row_in_bounds,
+                query_valid,
                 num_heads=self.num_heads,
                 has_splits=False,
                 fp8=self.fp8,
@@ -754,14 +459,13 @@ class DenseMlaForwardKernel:
         page_table: cute.Tensor,
         cache_seqlens: cute.Tensor,
         cu_seqlens_q: cute.Tensor,
-        meta_status: cute.Tensor,
         output: cute.Tensor,
         final_lse: cute.Tensor,
         partial_output: cute.Tensor,
         partial_lse: cute.Tensor,
         kv_scale: cute.Tensor,
         q_scale: cute.Tensor,
-        sm_scale: Float32,
+        sm_scale_log2: Float32,
         q_stride_row_bytes: Int64,
         q_stride_head_bytes: Int64,
         page_stride_bytes: Int64,
@@ -770,9 +474,6 @@ class DenseMlaForwardKernel:
         total_q: Int32,
         batch: Int32,
         active_splits: Int32,
-        num_cache_pages: Int32,
-        page_table_width: Int32,
-        max_cache_tokens: Int32,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = cute.arch.lane_idx()
@@ -784,162 +485,57 @@ class DenseMlaForwardKernel:
         query_start = query_tile_index * Int32(self.query_tile)
         head_base = head_tile * Int32(HEADS_PER_TILE)
 
-        if (
-            active_splits < Int32(1)
-            or active_splits > Int32(self.num_splits)
-            or total_q < Int32(1)
-            or batch < Int32(1)
-            or num_cache_pages < Int32(1)
-            or page_table_width < Int32(1)
-            or max_cache_tokens < Int32(1)
-        ):
-            _exit_thread()
-
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(get_shared_storage_cls(self.layout))
-        num_warps_total = self.math_warps + 1
-        sBadWarp = storage.bad_warp.get_tensor(
-            cute.make_layout((num_warps_total,), stride=(1,))
-        )
-
-        # Read batch-level cu_seqlens_q validity computed once by the metadata check kernel.
-        cta_bad_cu = Int32(meta_status[Int32(0)])
-        cu_last64 = Int64(cu_seqlens_q[batch])
-
-        active_chunks = Int32(0)
-        split_first_chunk = Int32(0)
         request = Int32(0)
-        query_begin = Int32(0)
-        query_end = Int32(0)
-        query_length = Int32(0)
-        cache_length = Int32(0)
-        visible_valid_begin = Int32(0)
-        visible_valid_end = Int32(0)
-
-        if cta_bad_cu == Int32(0) and Int64(query_start) < cu_last64:
-            if cutlass.const_expr(self.query_tile == 1):
-                lower = Int32(0)
-                upper = batch
-                while lower + Int32(1) < upper:
-                    middle = (lower + upper) // Int32(2)
-                    if query_start >= Int32(cu_seqlens_q[middle]):
-                        lower = middle
-                    else:
-                        upper = middle
-                request = lower
-            query_begin = Int32(cu_seqlens_q[request])
-            query_end = Int32(cu_seqlens_q[request + Int32(1)])
-            query_length = query_end - query_begin
-            cache_length = Int32(cache_seqlens[request])
-            req_first_bad = Int32(meta_status[Int32(1) + request])
-
-            # Compute this tile's exact visible token interval using the last live
-            # query row in the tile so future invalid pages never taint earlier
-            # causal tiles.
-            cta_bad_page = Int32(0)
-            first_valid_chunk = Int32(0)
-            valid_chunks = Int32(0)
-            if req_first_bad < Int32(0):
-                cta_bad_page = Int32(1)
-            elif cache_length > Int32(0):
-                tile_last_row = query_start + Int32(self.query_tile) - Int32(1)
-                if tile_last_row >= query_end:
-                    tile_last_row = query_end - Int32(1)
-                if tile_last_row >= total_q:
-                    tile_last_row = total_q - Int32(1)
-                tile_last_local_q = tile_last_row - query_begin
-
-                visible_chunks_begin = Int32(0)
-                if cutlass.const_expr(self.causal):
-                    visible_chunks_end = (
-                        cache_length - query_length + tile_last_local_q + Int32(1)
-                    )
-                    if visible_chunks_end < Int32(0):
-                        visible_chunks_end = Int32(0)
-                    if visible_chunks_end > cache_length:
-                        visible_chunks_end = cache_length
+        if cutlass.const_expr(self.query_tile == 1):
+            lower = Int32(0)
+            upper = batch
+            while lower + Int32(1) < upper:
+                middle = (lower + upper) // Int32(2)
+                if query_start >= Int32(cu_seqlens_q[middle]):
+                    lower = middle
                 else:
-                    visible_chunks_end = cache_length
+                    upper = middle
+            request = lower
+        query_begin = Int32(cu_seqlens_q[request])
+        query_end = Int32(cu_seqlens_q[request + Int32(1)])
+        query_length = query_end - query_begin
+        cache_length = Int32(cache_seqlens[request])
 
-                if cutlass.const_expr(self.window_size is not None):
-                    tile_first_local_q = query_start - query_begin
-                    first_row_vis_end = (
-                        cache_length - query_length + tile_first_local_q + Int32(1)
-                    )
-                    if first_row_vis_end < Int32(0):
-                        first_row_vis_end = Int32(0)
-                    if first_row_vis_end > cache_length:
-                        first_row_vis_end = cache_length
-                    visible_chunks_begin = first_row_vis_end - Int32(self.window_size)
-                    if visible_chunks_begin < Int32(0):
-                        visible_chunks_begin = Int32(0)
-                    first_valid_chunk = visible_chunks_begin // Int32(
-                        CANDIDATES_PER_CHUNK
-                    )
-
-                visible_valid_begin = visible_chunks_begin
-                visible_valid_end = visible_chunks_end
-                valid_chunks64 = (
-                    Int64(visible_chunks_end) + Int64(CANDIDATES_PER_CHUNK - 1)
-                ) // Int64(CANDIDATES_PER_CHUNK)
-                valid_chunks = Int32(valid_chunks64)
-
-                if visible_chunks_end > visible_chunks_begin:
-                    tile_first_page = visible_chunks_begin // Int32(self.page_size)
-                    tile_last_page = (visible_chunks_end - Int32(1)) // Int32(
-                        self.page_size
-                    )
-                    if req_first_bad > tile_last_page:
-                        cta_bad_page = Int32(0)
-                    elif req_first_bad >= tile_first_page:
-                        cta_bad_page = Int32(1)
-                    elif cutlass.const_expr(self.window_size is not None):
-                        # Only reachable when a malformed page precedes this tile's
-                        # sliding window; verify the tile's own window pages directly.
-                        bad_page_local = Int32(0)
-                        first_page64 = Int64(tile_first_page)
-                        last_page64 = Int64(tile_last_page)
-                        p_chk64 = first_page64 + Int64(tid)
-                        req_pt_base = Int64(request) * page_table_stride
-                        num_pages64 = Int64(num_cache_pages)
-                        block_stride64 = Int64(self.block_threads)
-                        while p_chk64 <= last_page64:
-                            pid64 = Int64(page_table[req_pt_base + p_chk64])
-                            if pid64 < Int64(0) or pid64 >= num_pages64:
-                                bad_page_local = Int32(1)
-                            p_chk64 += block_stride64
-                        warp_bad_page = cute.arch.warp_reduction_sum(bad_page_local)
-                        if lane == Int32(0):
-                            sBadWarp[warp] = warp_bad_page
-                        cute.arch.barrier()
-                        for w_idx in cutlass.range_constexpr(num_warps_total):
-                            cta_bad_page = cta_bad_page | sBadWarp[w_idx]
-
-            if (
-                cta_bad_page == Int32(0)
-                and visible_valid_end > visible_valid_begin
-                and valid_chunks > first_valid_chunk
-            ):
-                # Spread each request's visible chunks over every launched split. The
-                # capture-static count is sized for the planned capacity, so fixed
-                # capacity-sized ranges would leave short contexts on a few CTAs.
-                chunks_per_split = Int32(
-                    (
-                        Int64(valid_chunks - first_valid_chunk)
-                        + Int64(active_splits)
-                        - Int64(1)
-                    )
-                    // Int64(active_splits)
-                )
-                if chunks_per_split < Int32(1):
-                    chunks_per_split = Int32(1)
-                split_first_chunk = first_valid_chunk + split * chunks_per_split
-                split_last_chunk = split_first_chunk + chunks_per_split
-                if split_last_chunk > valid_chunks:
-                    split_last_chunk = valid_chunks
-                active_chunks = split_last_chunk - split_first_chunk
-                if active_chunks < Int32(0):
-                    active_chunks = Int32(0)
+        first_valid_chunk = Int32(0)
+        visible_chunks_end = cache_length
+        if cutlass.const_expr(self.window_size is not None):
+            tile_local_query = query_start - query_begin
+            visible_chunks_end = (
+                cache_length - query_length + tile_local_query + Int32(1)
+            )
+            if visible_chunks_end < Int32(0):
+                visible_chunks_end = Int32(0)
+            if visible_chunks_end > cache_length:
+                visible_chunks_end = cache_length
+            visible_chunks_begin = visible_chunks_end - Int32(self.window_size)
+            if visible_chunks_begin < Int32(0):
+                visible_chunks_begin = Int32(0)
+            first_valid_chunk = visible_chunks_begin // Int32(CANDIDATES_PER_CHUNK)
+        if cutlass.const_expr(not self.causal):
+            visible_chunks_end = cache_length
+        valid_chunks = (visible_chunks_end + Int32(CANDIDATES_PER_CHUNK - 1)) // Int32(
+            CANDIDATES_PER_CHUNK
+        )
+        # Spread each request's visible chunks over every launched split. The
+        # capture-static count is sized for the planned capacity, so fixed
+        # capacity-sized ranges would leave short contexts on a few CTAs.
+        chunks_per_split = (
+            valid_chunks - first_valid_chunk + active_splits - Int32(1)
+        ) // active_splits
+        if chunks_per_split < Int32(1):
+            chunks_per_split = Int32(1)
+        split_first_chunk = first_valid_chunk + split * chunks_per_split
+        split_last_chunk = split_first_chunk + chunks_per_split
+        if split_last_chunk > valid_chunks:
+            split_last_chunk = valid_chunks
+        active_chunks = split_last_chunk - split_first_chunk
+        if active_chunks < Int32(0):
+            active_chunks = Int32(0)
 
         if active_chunks == Int32(0):
             # Without a split merge this CTA owns the final output, including an empty row.
@@ -998,6 +594,8 @@ class DenseMlaForwardKernel:
                 entry += Int32(self.block_threads)
             _exit_thread()
 
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(get_shared_storage_cls(self.layout))
         q_smem_addr = shared_ptr_to_u32(storage.q.data_ptr())
         kv_smem_addr = shared_ptr_to_u32(storage.kv.data_ptr())
         reduce_smem_addr = shared_ptr_to_u32(storage.reduce.data_ptr())
@@ -1039,8 +637,7 @@ class DenseMlaForwardKernel:
                     mbar_base + buffer,
                     request,
                     token_begin,
-                    visible_valid_begin,
-                    visible_valid_end,
+                    cache_length,
                     io_lane,
                     page_stride_bytes,
                     cache_record_stride_bytes,
@@ -1073,7 +670,6 @@ class DenseMlaForwardKernel:
             local_warp = warp - group * Int32(MATH_WARPS_PER_QUERY)
             local_tid = local_warp * Int32(32) + lane
             query_row = query_start + group
-            row_in_bounds = cutlass.select_(query_row < total_q, Int32(1), Int32(0))
             query_valid = Int32(1)
             if (
                 query_row >= total_q
@@ -1096,15 +692,11 @@ class DenseMlaForwardKernel:
             if cutlass.const_expr(not self.causal):
                 visible_end = cache_length
 
-            score_scale = Float64(sm_scale)
+            score_scale = sm_scale_log2
             value_scale = Float32(1.0)
             if cutlass.const_expr(self.fp8):
                 value_scale = Float32(kv_scale[Int32(0)])
-                score_scale = (
-                    Float64(sm_scale)
-                    * Float64(value_scale)
-                    * Float64(q_scale[Int32(0)])
-                )
+                score_scale = score_scale * value_scale * Float32(q_scale[Int32(0)])
 
             group_q_addr = q_smem_addr + group * Int32(
                 HEADS_PER_TILE * self.layout.record_stride_bytes
@@ -1143,7 +735,6 @@ class DenseMlaForwardKernel:
                     lane,
                     local_tid,
                     query_valid,
-                    row_in_bounds,
                     score_scale,
                     value_scale,
                     output,
@@ -1173,7 +764,6 @@ class DenseMlaForwardKernel:
                     lane,
                     local_tid,
                     query_valid,
-                    row_in_bounds,
                     score_scale,
                     value_scale,
                     output,
@@ -1203,7 +793,6 @@ class DenseMlaForwardKernel:
                     lane,
                     local_tid,
                     query_valid,
-                    row_in_bounds,
                     score_scale,
                     value_scale,
                     output,
@@ -1233,7 +822,6 @@ class DenseMlaForwardKernel:
                     lane,
                     local_tid,
                     query_valid,
-                    row_in_bounds,
                     score_scale,
                     value_scale,
                     output,
@@ -1244,4 +832,4 @@ class DenseMlaForwardKernel:
                 )
 
 
-__all__ = ["DenseMlaForwardKernel", "DenseMlaMetadataCheckKernel"]
+__all__ = ["DenseMlaForwardKernel"]

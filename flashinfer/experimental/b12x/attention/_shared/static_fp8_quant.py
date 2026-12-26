@@ -95,30 +95,12 @@ class _StaticFp8QuantKernel:
         word = Int32(block) * Int32(_THREADS) + Int32(thread)
         element = word * Int32(_VALUES_PER_THREAD)
         if element < active_numel:
-            scale_val = Float32(scale[0])
-            inverse_scale = div_rn_f32(Float32(1.0), scale_val)
+            inverse_scale = div_rn_f32(Float32(1.0), Float32(scale[0]))
             lo, hi = ld_global_v2_u32(
                 get_ptr_as_int64(source_bytes, element.to(Int64) * Int64(2))
             )
-            finite_inv = (
-                inverse_scale == inverse_scale
-                and inverse_scale < Float32.inf
-                and inverse_scale > Float32(-Float32.inf)
-            )
-            value0 = Float32(0.0)
-            value1 = Float32(0.0)
-            value2 = Float32(0.0)
-            value3 = Float32(0.0)
-            if finite_inv:
-                value0, value1 = bfloat2_to_float2_scaled(lo, inverse_scale)
-                value2, value3 = bfloat2_to_float2_scaled(hi, inverse_scale)
-            else:
-                raw0, raw1 = bfloat2_to_float2_scaled(lo, Float32(1.0))
-                raw2, raw3 = bfloat2_to_float2_scaled(hi, Float32(1.0))
-                value0 = div_rn_f32(raw0, scale_val)
-                value1 = div_rn_f32(raw1, scale_val)
-                value2 = div_rn_f32(raw2, scale_val)
-                value3 = div_rn_f32(raw3, scale_val)
+            value0, value1 = bfloat2_to_float2_scaled(lo, inverse_scale)
+            value2, value3 = bfloat2_to_float2_scaled(hi, inverse_scale)
             packed = cvt_f32x4_to_e4m3x4(value0, value1, value2, value3)
             st_global_u32(
                 get_ptr_as_int64(output_bytes, element.to(Int64)),
@@ -187,7 +169,7 @@ def _launch(binding: Binding):
     )
     spec = KernelCompileSpec.from_fields(
         "attention.static_fp8_query_quant",
-        3,
+        4,
         key_field("max_numel", binding.max_numel),
     )
     return entry, args, spec
