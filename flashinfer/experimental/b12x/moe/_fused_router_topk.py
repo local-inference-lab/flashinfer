@@ -54,6 +54,8 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
     ld_global_nc_v4_u32,
+    ld_global_u8,
+    ld_global_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
     st_global_v4_f32,
@@ -1079,7 +1081,9 @@ class FusedRouterTopKKernel:
             logits_base = logits_base_i64
             valid_rows = rows
             if cutlass.const_expr(self.has_valid_tokens):
-                valid_rows = Int32(num_valid_tokens[Int64(0)])
+                valid_rows = Int32(
+                    ld_global_u32(get_ptr_as_int64(num_valid_tokens, Int64(0)))
+                )
 
             row = (
                 Int32(k_split) * Int32(self.warps) + warp
@@ -1200,7 +1204,9 @@ class FusedRouterTopKKernel:
                     # packed into uint64 (key_u32 << 16 | expert_id) matching routing.py bit-for-bit.
                     is_img = cutlass.Boolean(False)
                     if cutlass.const_expr(self.has_image_bias):
-                        is_img = Uint8(image_mask[Int64(row)]) != Uint8(0)
+                        is_img = ld_global_u8(
+                            get_ptr_as_int64(image_mask, Int64(row))
+                        ) != Uint8(0)
 
                     vec4_bias = vec4_e and (not self.bias_is_bf16)
                     if cutlass.const_expr(

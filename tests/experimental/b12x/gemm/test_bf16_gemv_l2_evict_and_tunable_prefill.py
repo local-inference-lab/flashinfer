@@ -301,13 +301,21 @@ def test_prefill_evict_b_validation_and_l2_transition_band_choices():
 
 
 def test_sm120_default_space_remains_unchanged_while_audit_exposes_knobs():
-    # On SM120, prefill_large keeps its existing N >= 8192 floor at default effort.
+    # On SM120+, prefill_large covers N >= 1024 and K >= 256 while non-SM12x retains N >= 8192.
     for n in (1024, 2048, 4096):
         q = _q(max_rows=256, out_features=n, in_features=4096)
-        for dev in (SM120_188, SM120_110, SM120_GC48, SM120_GC24, SM103, SM89, None):
+        for dev in (SM120_188, SM120_110, SM120_GC48, SM120_GC24):
+            assert _assert_contract_invariants(q, dev) == GemvConfig(backend="torch")
+            backends = {c.backend for _, c in TUNING.choices(q, dev)}
+            assert "prefill" in backends
+        for dev in (SM103, SM89, None):
             assert _assert_contract_invariants(q, dev) == GemvConfig(backend="torch")
             backends = {c.backend for _, c in TUNING.choices(q, dev)}
             assert "prefill" not in backends
+    # SM120+ also unlocks K >= 256 prefill GEMM candidates (e.g. N=2048, K=512).
+    q_narrow_k = _q(max_rows=256, out_features=2048, in_features=512)
+    assert "prefill" in {c.backend for _, c in TUNING.choices(q_narrow_k, SM120_188)}
+    assert "prefill" not in {c.backend for _, c in TUNING.choices(q_narrow_k, SM89)}
 
     # On SM120 for N >= 8192 inside the 96 MiB L2 band (80 MiB), default keeps prefill_evict_b=None
     # only (1x, unchanged), while audit exposes (None, False, True).

@@ -2288,7 +2288,11 @@ def _csf_default_config(query, config, device):
     # A4 prefill over W4A16 weights uses inline CSF across prefill sizes up to
     # 128 routed rows/expert.
     a4_active = _w4a16_a4_prefill_active(query)
-    min_tokens = 8 if query.quant_mode == "w4a8_mx" else 16
+    min_tokens = (
+        1
+        if query.quant_mode == "w4a16"
+        else (8 if query.quant_mode == "w4a8_mx" else 16)
+    )
     max_rows_per_expert = (
         128
         if a4_active

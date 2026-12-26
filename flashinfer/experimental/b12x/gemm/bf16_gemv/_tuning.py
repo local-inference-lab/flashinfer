@@ -854,8 +854,8 @@ def _parameters(query, device):
     sm120_plus = cap is not None and cap[0] >= 12
     prefill_large = (
         query.max_rows >= 17
-        and query.out_features >= (1024 if sm121 else 8192)
-        and query.in_features >= 1024
+        and query.out_features >= (1024 if sm120_plus else 8192)
+        and query.in_features >= (256 if sm120_plus else 1024)
     )
     candidate_prefill_tiles = (
         (None, *_PREFILL_TK128_TILES)
