@@ -36,7 +36,6 @@ class ParallelBinding:
     local_state: Binding
     output: Binding
     seq_segments: torch.Tensor
-    accepted_seqs: torch.Tensor
     pool: torch.Tensor
     packed_transfer: torch.Tensor
     transfer_flags: torch.Tensor
@@ -70,7 +69,6 @@ def materialize(plan: _Layout, *, segment_tokens: int) -> _Layout:
         ("packed_transfer", (segments, caps.heads, 128, 128), torch.bfloat16),
         ("transfer_flags", (segments, caps.heads), torch.int32),
         ("seq_segments", (caps.max_seqs + 1,), torch.int32),
-        ("accepted_seqs", (1,), torch.int32),
         ("cu_seqlens", (segments + 1,), torch.int32),
         ("zero_indices", (segments,), torch.int32),
         ("identity_indices", (segments,), torch.int32),
@@ -155,7 +153,6 @@ def bind(binding: Binding) -> ParallelBinding:
         local,
         output,
         views["seq_segments"],
-        views["accepted_seqs"],
         views["pool"],
         views["packed_transfer"],
         views["transfer_flags"],

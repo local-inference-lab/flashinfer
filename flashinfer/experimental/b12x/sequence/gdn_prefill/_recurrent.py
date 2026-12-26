@@ -238,15 +238,13 @@ class _RecurrentPrefill:
             Int32(0), cutlass.min(Int32(num_tokens[0]), token_capacity)
         )
 
-        tail = block.to(Int64) * Int64(256) + thread.to(Int64)
-        tail_elements = (token_capacity - live_tokens).to(Int64) * Int64(
-            self.heads * 128
-        )
+        tail = block * Int32(256) + thread
+        tail_elements = (token_capacity - live_tokens) * Int32(self.heads * 128)
         while tail < tail_elements:
-            token = live_tokens.to(Int64) + tail // Int64(self.heads * 128)
-            column = tail % Int64(self.heads * 128)
-            output[token * output_stride + column] = BFloat16(0)
-            tail += Int64(self.ctas * 256)
+            token = live_tokens + tail // Int32(self.heads * 128)
+            column = tail % Int32(self.heads * 128)
+            output[token.to(Int64) * output_stride + column.to(Int64)] = BFloat16(0)
+            tail += Int32(self.ctas * 256)
 
         shared = cutlass.utils.SmemAllocator()
         q_shared = shared.allocate_tensor(
@@ -425,7 +423,7 @@ def compile_binding(binding):
             Float32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdn_prefill.recurrent_fp32", 3, key[:-1]
+                "sequence.gdn_prefill.recurrent_fp32", 2, key[:-1]
             ),
         )
 

@@ -56,25 +56,14 @@ class _PartitionKernel:
         original: tuple,
         segments: tuple,
         pool: cute.Pointer,
-        accepted_seqs: cute.Pointer,
-        seq_capacity: Int32,
-        token_capacity: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
-            original, segments, pool, accepted_seqs, seq_capacity, token_capacity
-        ).launch(grid=(self.heads * 16, 1, 1), block=(256, 1, 1), stream=stream)
+        self.kernel(original, segments, pool).launch(
+            grid=(self.heads * 16, 1, 1), block=(256, 1, 1), stream=stream
+        )
 
     @cute.kernel
-    def kernel(
-        self,
-        original: tuple,
-        segments: tuple,
-        pool: cute.Pointer,
-        accepted_seqs: cute.Pointer,
-        seq_capacity: Int32,
-        token_capacity: Int32,
-    ):
+    def kernel(self, original: tuple, segments: tuple, pool: cute.Pointer):
         block, _, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
         thread, block = Int32(thread), Int32(block)
@@ -116,73 +105,39 @@ class _PartitionKernel:
             pool[Int64(self.heads * 128 * 128) + element.to(Int64)] = value
         cute.arch.sync_threads()
         if (thread == Int32(0)) & (block == Int32(0)):
-            live = cutlass.max(
-                Int32(0),
-                cutlass.min(
-                    num_seqs[Int32(0)].to(Int32),
-                    cutlass.min(seq_capacity, Int32(self.max_seqs)),
-                ),
-            )
-            tokens = cutlass.max(
-                Int32(0),
-                cutlass.min(num_tokens[Int32(0)].to(Int32), token_capacity),
-            )
+            live = num_seqs[Int32(0)].to(Int32)
+            tokens = num_tokens[Int32(0)].to(Int32)
             count = Int32(0)
-            accepted = Int32(0)
-            last_end = Int32(0)
-            valid_prefix = cutlass.Boolean(True)
             for seq in cutlass.range(self.max_seqs, unroll=1):
                 seq_segments[seq] = count
-                if (seq < live) & valid_prefix:
+                if seq < live:
                     start = cu[seq].to(Int32)
                     end = cu[seq + Int32(1)].to(Int32)
                     checkpoint_offset = checkpoint_offsets[seq].to(Int32)
-                    in_bounds = (start >= Int32(0)) & (end >= start) & (end <= tokens)
-                    contiguous = (accepted == Int32(0)) | (start == last_end)
-                    if in_bounds & contiguous:
-                        if end > start:
-                            relative = Int32(0)
-                            while (start + relative < end) & (
-                                count < Int32(self.max_segments)
-                            ):
-                                seg_cu[count] = start + relative
-                                length = cutlass.min(
-                                    Int32(self.segment_tokens),
-                                    end - start - relative,
-                                )
-                                if (
-                                    (checkpoint_offset > relative)
-                                    & (checkpoint_offset <= relative + length)
-                                    & ((checkpoint_offset & Int32(15)) == Int32(0))
-                                ):
-                                    checkpoint[count] = (
-                                        Int32(self.checkpoint_base) + seq
-                                    )
-                                    offsets[count] = checkpoint_offset - relative
-                                relative += length
-                                last_end = start + relative
-                                if start + relative == end:
-                                    transfer[count] = Int32(0)
-                                    if cutlass.const_expr(not self.reuse_outputs):
-                                        local[count] = Int32(0)
-                                count += Int32(1)
-                            if start + relative == end:
-                                accepted = seq + Int32(1)
-                            else:
-                                valid_prefix = cutlass.Boolean(False)
-                        else:
-                            last_end = end
-                            accepted = seq + Int32(1)
-                    else:
-                        valid_prefix = cutlass.Boolean(False)
+                    relative = Int32(0)
+                    while start + relative < end:
+                        seg_cu[count] = start + relative
+                        length = cutlass.min(
+                            Int32(self.segment_tokens), end - start - relative
+                        )
+                        if (checkpoint_offset > relative) & (
+                            checkpoint_offset <= relative + length
+                        ):
+                            checkpoint[count] = Int32(self.checkpoint_base) + seq
+                            offsets[count] = checkpoint_offset - relative
+                        relative += length
+                        if start + relative == end:
+                            transfer[count] = Int32(0)
+                            if cutlass.const_expr(not self.reuse_outputs):
+                                local[count] = Int32(0)
+                        count += Int32(1)
             seq_segments[Int32(self.max_seqs)] = count
             item = count
             while item <= Int32(self.max_segments):
-                seg_cu[item] = last_end
+                seg_cu[item] = tokens
                 item += Int32(1)
             seg_count[Int32(0)] = count
             token_count[Int32(0)] = tokens
-            accepted_seqs[Int32(0)] = accepted
 
 
 class _PackTransferKernel:
@@ -298,7 +253,6 @@ class _BoundaryKernel(_RecurrenceKernel):
             null_state_index=null_state_index,
             index_type=Int32,
         )
-        self.max_seqs = max_seqs
         self.max_segments = max_segments
 
     @cute.jit
@@ -329,18 +283,10 @@ class _BoundaryKernel(_RecurrenceKernel):
         transfer_flags: cute.Pointer,
         source: cute.Pointer,
         source_stride: Int64,
-        seq_capacity: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
-            original,
-            segments,
-            pool,
-            packed,
-            transfer_flags,
-            source,
-            source_stride,
-            seq_capacity,
+            original, segments, pool, packed, transfer_flags, source, source_stride
         ).launch(
             grid=(self.heads * self.splits, self.max_segments, 1),
             block=(self.mma_threads, 1, 1),
@@ -357,7 +303,6 @@ class _BoundaryKernel(_RecurrenceKernel):
         transfer_flags: cute.Pointer,
         source: cute.Pointer,
         source_stride: Int64,
-        seq_capacity: Int32,
     ):
         block, target_segment, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
@@ -372,15 +317,9 @@ class _BoundaryKernel(_RecurrenceKernel):
         matrix, matrix_row = lane >> Int32(3), lane & Int32(7)
         _, initial, _, _, _, num_seqs, _ = original
         seq_segments = segments[0]
-        high = cutlass.max(
-            Int32(0),
-            cutlass.min(
-                num_seqs[Int32(0)].to(Int32),
-                cutlass.min(seq_capacity, Int32(self.max_seqs)),
-            ),
-        )
-        if (target_segment < segments[10][Int32(0)]) & (high > Int32(0)):
+        if target_segment < segments[10][Int32(0)]:
             seq = Int32(0)
+            high = num_seqs[Int32(0)].to(Int32)
             while high > seq + Int32(1):
                 mid = (seq + high) >> Int32(1)
                 if seq_segments[mid] <= target_segment:
@@ -676,8 +615,6 @@ class _CommitKernel:
         state_stride: Int64,
         final_stride: Int64,
         output_stride: Int64,
-        accepted_seqs: cute.Pointer,
-        seq_capacity: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -689,8 +626,6 @@ class _CommitKernel:
             state_stride,
             final_stride,
             output_stride,
-            accepted_seqs,
-            seq_capacity,
         ).launch(grid=(self.heads, self.max_seqs, 16), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
@@ -704,79 +639,49 @@ class _CommitKernel:
         state_stride: Int64,
         final_stride: Int64,
         output_stride: Int64,
-        accepted_seqs: cute.Pointer,
-        seq_capacity: Int32,
     ):
         head, seq, tile = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
         head, seq, tile, thread = Int32(head), Int32(seq), Int32(tile), Int32(thread)
-        cu, initial, final, checkpoint, offsets, num_seqs, _ = original
-        live = cutlass.max(
-            Int32(0),
-            cutlass.min(
-                num_seqs[Int32(0)].to(Int32),
-                cutlass.min(seq_capacity, Int32(self.max_seqs)),
-            ),
-        )
-        accepted = cutlass.max(
-            Int32(0),
-            cutlass.min(accepted_seqs[Int32(0)].to(Int32), live),
-        )
-        if seq < accepted:
+        _, initial, final, checkpoint, offsets, num_seqs, _ = original
+        if seq < num_seqs[Int32(0)]:
             seq_segments = segments[0]
-            tokens = segments[11][Int32(0)].to(Int32)
             begin, end = (
                 seq_segments[seq].to(Int32),
                 seq_segments[seq + Int32(1)].to(Int32),
             )
             target = Int64(final[seq.to(Int64) * final_stride])
             source = Int64(initial[seq])
-            cp = Int64(checkpoint[seq])
-            seq_start = cu[seq].to(Int32)
-            seq_end = cu[seq + Int32(1)].to(Int32)
-            valid_seq = (
-                (seq_start >= Int32(0)) & (seq_end >= seq_start) & (seq_end <= tokens)
-            )
-            commit_final = valid_seq & ((begin < end) | (seq_start == seq_end))
-            export = (
-                valid_seq
-                & (begin < end)
-                & (offsets[seq] > Int32(0))
-                & (offsets[seq] <= seq_end - seq_start)
-                & ((offsets[seq] & Int32(15)) == Int32(0))
-            )
+            cp = Int64(0)
+            export = cutlass.Boolean(False)
+            if cutlass.const_expr(self.checkpoint_export):
+                cp = Int64(checkpoint[seq])
+                export = offsets[seq] > Int32(0)
             pool_stride = Int64(self.heads * 128 * 128)
             head_base = head.to(Int64) * Int64(128 * 128)
-            if commit_final:
-                for step in cutlass.range_constexpr(4):
-                    element = (
-                        tile.to(Int64) * Int64(1024)
-                        + thread.to(Int64)
-                        + Int64(step * 256)
-                    )
-                    if not self._is_null(target):
-                        value = Float32(0.0)
-                        if begin < end:
-                            slot = Int64(2 + 2 * self.max_segments) + (
-                                end - Int32(1)
-                            ).to(Int64)
-                            value = Float32(
+            for step in cutlass.range_constexpr(4):
+                element = (
+                    tile.to(Int64) * Int64(1024) + thread.to(Int64) + Int64(step * 256)
+                )
+                if not self._is_null(target):
+                    value = Float32(0.0)
+                    if begin < end:
+                        slot = Int64(2 + 2 * self.max_segments) + (end - Int32(1)).to(
+                            Int64
+                        )
+                        value = Float32(pool[slot * pool_stride + head_base + element])
+                    elif not self._is_null(source):
+                        value = Float32(
+                            state[source * state_stride + head_base + element]
+                        )
+                    state[target * state_stride + head_base + element] = value
+                if cutlass.const_expr(self.checkpoint_export):
+                    if export:
+                        if not self._is_null(cp):
+                            slot = Int64(self.checkpoint_base) + seq.to(Int64)
+                            state[cp * state_stride + head_base + element] = Float32(
                                 pool[slot * pool_stride + head_base + element]
                             )
-                        elif not self._is_null(source):
-                            value = Float32(
-                                state[source * state_stride + head_base + element]
-                            )
-                        state[target * state_stride + head_base + element] = value
-                    if cutlass.const_expr(self.checkpoint_export):
-                        if export:
-                            if not self._is_null(cp):
-                                slot = Int64(self.checkpoint_base) + seq.to(Int64)
-                                state[cp * state_stride + head_base + element] = (
-                                    Float32(
-                                        pool[slot * pool_stride + head_base + element]
-                                    )
-                                )
 
 
 @dataclass(frozen=True)
@@ -875,7 +780,7 @@ def compile_auxiliary(binding) -> Auxiliary:
     original, segments = _metadata(binding, fake=True)
     common = (original, segments, _fake_pointer(Float32))
     arguments = (
-        (*common, _fake_pointer(Int32), Int32(1), Int32(1)),
+        common,
         (*common, _fake_pointer(BFloat16), _fake_pointer(Int32)),
         (
             *common,
@@ -883,7 +788,6 @@ def compile_auxiliary(binding) -> Auxiliary:
             _fake_pointer(Int32),
             _fake_pointer(Float32),
             Int64(1),
-            Int32(1),
         ),
         (
             *common,
@@ -892,16 +796,8 @@ def compile_auxiliary(binding) -> Auxiliary:
             Int64(1),
             Int64(1),
             Int64(1),
-            _fake_pointer(Int32),
-            Int32(1),
         ),
     )
-    spec_versions = {
-        "partition": 5,
-        "pack_transfer": 3,
-        "boundaries": 5,
-        "commit": 5,
-    }
     compiled = []
     with torch.cuda.device(binding.output.device):
         for name, kernel, args in zip(
@@ -917,7 +813,7 @@ def compile_auxiliary(binding) -> Auxiliary:
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         f"sequence.gdn_prefill.{name}",
-                        spec_versions[name],
+                        4 if name in ("boundaries", "commit") else 3,
                         compile_key,
                     ),
                 )
@@ -929,13 +825,7 @@ def compile_auxiliary(binding) -> Auxiliary:
 
     def partition(active):
         with torch.cuda.device(active.output.device):
-            compiled[0](
-                *args(active),
-                _pointer(active.parallel.accepted_seqs, Int32),
-                int(active.seq_capacity),
-                int(active.token_capacity),
-                current_cuda_stream(),
-            )
+            compiled[0](*args(active), current_cuda_stream())
 
     def pack_transfer(active):
         with torch.cuda.device(active.output.device):
@@ -954,7 +844,6 @@ def compile_auxiliary(binding) -> Auxiliary:
                 _pointer(active.parallel.transfer_flags, Int32),
                 _pointer(active.recurrent_state, Float32),
                 int(active.recurrent_state.stride(0)),
-                int(active.seq_capacity),
                 current_cuda_stream(),
             )
 
@@ -967,8 +856,6 @@ def compile_auxiliary(binding) -> Auxiliary:
                 int(active.recurrent_state.stride(0)),
                 int(active.final_state_indices.stride(0)),
                 int(active.output.stride(0)),
-                _pointer(active.parallel.accepted_seqs, Int32),
-                int(active.seq_capacity),
                 current_cuda_stream(),
             )
 
