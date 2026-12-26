@@ -125,18 +125,12 @@ def relative_scratch_specs(
     max_splits: int,
     head_dim: int,
     device: torch.device,
-    lse_last_dim: int | None = None,
     o_alignment: int = 1,
     lse_alignment: int = 1,
 ) -> tuple[ScratchBufferSpec, ...]:
     """FP32 split-KV partial buffer specifications sized for planned row capacity."""
     if not split_kv:
         return ()
-    lse_shape = (
-        (max_total_q, num_q_heads, max_splits)
-        if lse_last_dim is None
-        else (max_total_q, num_q_heads, max_splits, lse_last_dim)
-    )
     return (
         ScratchBufferSpec(
             name=f"{prefix}.o_part",
@@ -147,7 +141,7 @@ def relative_scratch_specs(
         ),
         ScratchBufferSpec(
             name=f"{prefix}.lse_part",
-            shape=lse_shape,
+            shape=(max_total_q, num_q_heads, max_splits),
             dtype=torch.float32,
             device=device,
             alignment=lse_alignment,
@@ -156,23 +150,16 @@ def relative_scratch_specs(
 
 
 def make_dummy_part(
-    num_q_heads: int,
-    head_dim: int,
-    device: torch.device,
-    *,
-    lse_last_dim: int | None = None,
+    num_q_heads: int, head_dim: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Minimal FP32 partial-buffer stand-ins used when split_kv is disabled."""
-    lse_shape = (
-        (1, num_q_heads, 1)
-        if lse_last_dim is None
-        else (1, num_q_heads, 1, lse_last_dim)
-    )
     return (
         allocate_constant(
             (1, num_q_heads, 1, head_dim), dtype=torch.float32, device=device
         ).zero_(),
-        allocate_constant(lse_shape, dtype=torch.float32, device=device).zero_(),
+        allocate_constant(
+            (1, num_q_heads, 1), dtype=torch.float32, device=device
+        ).zero_(),
     )
 
 

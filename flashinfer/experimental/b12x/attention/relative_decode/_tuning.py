@@ -251,22 +251,19 @@ def _round_up_256(nbytes: int) -> int:
 
 
 def _split_kv_budget_cap(query: RelativeDecodeQuery) -> int:
-    # Account for per-buffer 256-byte rounding across o_part, lse_part, and meta_status.
-    meta_bytes = _round_up_256((1 + query.max_batch) * 4)
+    # Account for per-buffer 256-byte rounding across o_part and lse_part.
     o_per_split = query.max_total_q * query.num_q_heads * query.head_dim * 4
-    lse_per_split = query.max_total_q * query.num_q_heads * 2 * 4
+    lse_per_split = query.max_total_q * query.num_q_heads * 4
     if o_per_split <= 0 and lse_per_split <= 0:
         return MAX_SPLITS
-    avail = max(0, _SPLIT_SCRATCH_BUDGET_BYTES - meta_bytes)
     mem_cap = min(
         MAX_SPLITS,
-        max(1, avail // (o_per_split + lse_per_split)),
+        max(1, _SPLIT_SCRATCH_BUDGET_BYTES // (o_per_split + lse_per_split)),
     )
     while (
         mem_cap > 1
         and _round_up_256(o_per_split * mem_cap)
         + _round_up_256(lse_per_split * mem_cap)
-        + meta_bytes
         > _SPLIT_SCRATCH_BUDGET_BYTES
     ):
         mem_cap -= 1

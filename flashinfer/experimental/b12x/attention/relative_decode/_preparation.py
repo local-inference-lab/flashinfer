@@ -9,7 +9,7 @@ import weakref
 import cuda.bindings.driver as cuda
 import cutlass
 import torch
-from cutlass import Float32, Int32
+from cutlass import Float32
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
@@ -17,7 +17,6 @@ from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
-from b12x._lib.scratch import ScratchBufferSpec
 from b12x._lib.utils.device import (
     _offline_compile_active,
     current_cuda_stream,
@@ -45,18 +44,11 @@ from ._tuning import (
 )
 
 _COMPONENT = "attention.relative_decode"
-_META_CHECK_ID = "attention.relative_decode.meta_check"
 _FORWARD_ID = "attention.relative_decode.forward"
 _MERGE_ID = "attention.relative_decode.merge"
-_COMPILE_VERSION = 8
+_COMPILE_VERSION = 9
 _TMA_MAX_BYTE_STRIDE = 1 << 40
 _FLOAT32_MAX = float(torch.finfo(torch.float32).max)
-
-_META_CHECK_OPERANDS = (
-    ("cu_seqlens_q", 1, cutlass.Int32, 4),
-    ("state_rows", 1, cutlass.Int64, 8),
-    ("meta_status", 1, cutlass.Int32, 16),
-)
 
 _FORWARD_OPERANDS = (
     ("q", 3, cutlass.BFloat16, 16),
@@ -75,19 +67,17 @@ _FORWARD_OPERANDS = (
     ("sink", 2, cutlass.BFloat16, 2),
     ("gated", 3, cutlass.BFloat16, 8),
     ("o_part", 4, cutlass.Float32, 16),
-    ("lse_part", 4, cutlass.Float32, 8),
-    ("meta_status", 1, cutlass.Int32, 16),
+    ("lse_part", 3, cutlass.Float32, 4),
 )
 
 _MERGE_OPERANDS = (
     ("o_part", 4, cutlass.Float32, 16),
-    ("lse_part", 4, cutlass.Float32, 8),
+    ("lse_part", 3, cutlass.Float32, 4),
     ("starts", 1, cutlass.Int64, 8),
     ("cu_seqlens_q", 1, cutlass.Int32, 4),
     ("gate", 3, cutlass.BFloat16, 8),
     ("sink", 2, cutlass.BFloat16, 2),
     ("gated", 3, cutlass.BFloat16, 8),
-    ("meta_status", 1, cutlass.Int32, 16),
 )
 
 
@@ -534,18 +524,6 @@ def _bump_versions(tensors: tuple[torch.Tensor, ...]) -> None:
             torch.autograd.graph.increment_version(tensor)
 
 
-def _meta_check_kernel(query: RelativeDecodeQuery, config: RelativeDecodeConfig):
-    from ._kernel import RelativeDecodeMetadataCheckKernel
-
-    return RelativeDecodeMetadataCheckKernel(
-        group_size=query.group_size,
-        max_q_per_req=query.max_q_per_req,
-        is_window=query.is_window,
-        commit_ring=query.commit_ring,
-        num_consumer_warps=config.num_consumer_warps,
-    )
-
-
 def _forward_kernel(query: RelativeDecodeQuery, config: RelativeDecodeConfig):
     from ._kernel import RelativeDecodeKernel
 
@@ -583,7 +561,7 @@ def _merge_kernel(query: RelativeDecodeQuery, config: RelativeDecodeConfig):
 
 @program_cache(scope="preparation")
 def compile_relative_decode(query_payload, config_payload, ordinal):
-    """Compile the metadata check, forward kernel, and optional split merge from metadata only."""
+    """Compile the forward kernel and optional split merge from metadata only."""
     idx = _validate_cuda_ordinal(ordinal, name="ordinal")
     query = RelativeDecodeQuery(**dict(query_payload))
     config = RelativeDecodeConfig.from_config(FrozenMapping(config_payload))
@@ -593,18 +571,6 @@ def compile_relative_decode(query_payload, config_payload, ordinal):
     programs = {}
     with torch.cuda.device(idx):
         stream = cuda.CUstream(0)
-        meta_args = [
-            fake_operand(dt, rank, align) for _, rank, dt, align in _META_CHECK_OPERANDS
-        ]
-        programs["meta_check"] = b12x_compile(
-            _meta_check_kernel(query, config),
-            *meta_args,
-            Int32(1),
-            stream,
-            compile_spec=KernelCompileSpec.from_key(
-                _META_CHECK_ID, _COMPILE_VERSION, key
-            ),
-        )
         fwd_args = [
             fake_operand(dt, rank, align) for _, rank, dt, align in _FORWARD_OPERANDS
         ]
@@ -631,7 +597,7 @@ def compile_relative_decode(query_payload, config_payload, ordinal):
 
 
 def scratch_specs(query: RelativeDecodeQuery, config: RelativeDecodeConfig, device):
-    """Plan-sized scratch buffers: optional FP32 split partials plus batch metadata status."""
+    """Plan-sized scratch buffers: optional FP32 split partials."""
     if isinstance(device, str) and device == "cpu":
         dev = torch.device("cpu")
     elif isinstance(device, torch.device) and device.type == "cpu":
@@ -640,7 +606,7 @@ def scratch_specs(query: RelativeDecodeQuery, config: RelativeDecodeConfig, devi
         dev = _resolve_cuda_device(device, name="device", check_available=False)
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
-    split_specs = relative_scratch_specs(
+    return relative_scratch_specs(
         "relative_decode",
         split_kv=config.split_kv,
         max_total_q=query.max_total_q,
@@ -648,18 +614,9 @@ def scratch_specs(query: RelativeDecodeQuery, config: RelativeDecodeConfig, devi
         max_splits=config.max_splits,
         head_dim=query.head_dim,
         device=dev,
-        lse_last_dim=2,
         o_alignment=16,
-        lse_alignment=8,
+        lse_alignment=4,
     )
-    meta_spec = ScratchBufferSpec(
-        name="relative_decode.meta_status",
-        shape=(1 + query.max_batch,),
-        dtype=torch.int32,
-        device=dev,
-        alignment=16,
-    )
-    return (*split_specs, meta_spec)
 
 
 def _normalize_scratch_buffer(
@@ -719,7 +676,6 @@ _BINDING_TENSOR_ATTRS = (
     "gated",
     "o_part",
     "lse_part",
-    "meta_status",
 )
 
 
@@ -820,7 +776,6 @@ class Binding:
     gated: torch.Tensor
     o_part: torch.Tensor
     lse_part: torch.Tensor
-    meta_status: torch.Tensor
     softmax_scale: float
     _validated_state_ref: weakref.ReferenceType | None = field(
         default=None, repr=False, compare=False
@@ -858,7 +813,6 @@ class PreparedRelativeDecode:
     dummy_state_rows: torch.Tensor
     o_part_shape: tuple[int, ...] | None = field(default=None, init=False, repr=False)
     lse_part_shape: tuple[int, ...] | None = field(default=None, init=False, repr=False)
-    meta_status_shape: tuple[int, ...] = field(default=(1,), init=False, repr=False)
     _owner_plan_ref: weakref.ReferenceType[Plan] | None = field(
         default=None, repr=False, compare=False
     )
@@ -870,7 +824,6 @@ class PreparedRelativeDecode:
     def __post_init__(self) -> None:
         q = self.query
         c = self.config
-        object.__setattr__(self, "meta_status_shape", (1 + q.max_batch,))
         if c.split_kv:
             object.__setattr__(
                 self,
@@ -880,7 +833,7 @@ class PreparedRelativeDecode:
             object.__setattr__(
                 self,
                 "lse_part_shape",
-                (q.max_total_q, q.num_q_heads, c.max_splits, 2),
+                (q.max_total_q, q.num_q_heads, c.max_splits),
             )
 
     def _is_registered_user(self, plan: Plan, prepared: object) -> bool:
@@ -960,11 +913,9 @@ class PreparedRelativeDecode:
         scratch: object | None = None,
         o_part: object | None = None,
         lse_part: object | None = None,
-        meta_status: object | None = None,
         binding_prepared: object | None = None,
         already_bound: bool = False,
     ) -> tuple[
-        torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -1175,17 +1126,7 @@ class PreparedRelativeDecode:
 
         raw_o_part: torch.Tensor | None = None
         raw_lse_part: torch.Tensor | None = None
-        raw_meta_status: torch.Tensor
         if already_bound:
-            raw_meta_status = _require_tensor("meta_status", meta_status)
-            meta_status_t = _normalize_scratch_buffer(
-                "meta_status",
-                raw_meta_status,
-                expected_shape=self.meta_status_shape,
-                expected_dtype=torch.int32,
-                device=self.device,
-                align=16,
-            )
             if cfg.split_kv:
                 assert self.o_part_shape is not None and self.lse_part_shape is not None
                 raw_o_part = _require_tensor("o_part", o_part)
@@ -1204,7 +1145,7 @@ class PreparedRelativeDecode:
                     expected_shape=self.lse_part_shape,
                     expected_dtype=torch.float32,
                     device=self.device,
-                    align=8,
+                    align=4,
                 )
             else:
                 o_part_t = _require_tensor("o_part", o_part)
@@ -1223,27 +1164,26 @@ class PreparedRelativeDecode:
                     "lse_part",
                     lse_part_t,
                     device=self.device,
-                    rank=4,
+                    rank=3,
                     dtype=cutlass.Float32,
-                    align=8,
+                    align=4,
                 )
         else:
             if scratch is None or isinstance(scratch, torch.Tensor):
-                expected_count = 3 if cfg.split_kv else 1
+                expected_count = 2 if cfg.split_kv else 0
                 raise TypeError(
                     f"relative_decode requires a {expected_count}-buffer scratch sequence"
                 )
             buffers = tuple(scratch)
             if cfg.split_kv:
                 assert self.o_part_shape is not None and self.lse_part_shape is not None
-                if len(buffers) != 3:
+                if len(buffers) != 2:
                     raise ValueError(
-                        "split relative_decode binds three scratch buffers "
-                        "(o_part, lse_part, meta_status)"
+                        "split relative_decode binds two scratch buffers "
+                        "(o_part, lse_part)"
                     )
                 raw_o_part = _require_tensor("o_part", buffers[0])
                 raw_lse_part = _require_tensor("lse_part", buffers[1])
-                raw_meta_status = _require_tensor("meta_status", buffers[2])
                 o_part_t = _normalize_scratch_buffer(
                     "o_part",
                     raw_o_part,
@@ -1258,30 +1198,13 @@ class PreparedRelativeDecode:
                     expected_shape=self.lse_part_shape,
                     expected_dtype=torch.float32,
                     device=self.device,
-                    align=8,
-                )
-                meta_status_t = _normalize_scratch_buffer(
-                    "meta_status",
-                    raw_meta_status,
-                    expected_shape=self.meta_status_shape,
-                    expected_dtype=torch.int32,
-                    device=self.device,
-                    align=16,
+                    align=4,
                 )
             else:
-                if len(buffers) != 1:
+                if len(buffers) != 0:
                     raise ValueError(
-                        "non-split relative_decode binds one scratch buffer (meta_status)"
+                        "non-split relative_decode binds no scratch buffers"
                     )
-                raw_meta_status = _require_tensor("meta_status", buffers[0])
-                meta_status_t = _normalize_scratch_buffer(
-                    "meta_status",
-                    raw_meta_status,
-                    expected_shape=self.meta_status_shape,
-                    expected_dtype=torch.int32,
-                    device=self.device,
-                    align=16,
-                )
                 o_part_t, lse_part_t = self.dummy_part
 
         scale = _validate_softmax_scale(softmax_scale, query.head_dim)
@@ -1299,11 +1222,9 @@ class PreparedRelativeDecode:
             ("gate", gate_t),
             ("sink", sink_t),
             ("gated", gated_t),
-            ("meta_status", raw_meta_status),
         ]
         writable_list: list[tuple[str, torch.Tensor]] = [
             ("gated", gated_t),
-            ("meta_status", raw_meta_status),
         ]
         if query.is_window:
             active_list.append(("state_rows", state_rows_t))
@@ -1317,9 +1238,7 @@ class PreparedRelativeDecode:
         else:
             active_list.append(("page_table", page_table_t))
             writable_list.extend((("k_cache", k_cache_t), ("v_cache", v_cache_t)))
-        raw_scratch_list: list[tuple[str, torch.Tensor]] = [
-            ("meta_status", raw_meta_status)
-        ]
+        raw_scratch_list: list[tuple[str, torch.Tensor]] = []
         if cfg.split_kv:
             # Check raw caller scratch tensors so dtype-reinterpretation views cannot
             # drop requires_grad or forward-AD metadata before autograd validation.
@@ -1345,7 +1264,6 @@ class PreparedRelativeDecode:
             state_rows_t,
             o_part_t,
             lse_part_t,
-            meta_status_t,
             scale,
             tuple(raw_scratch_list),
             has_grad,
@@ -1451,7 +1369,6 @@ class PreparedRelativeDecode:
             state_rows_t,
             o_part_t,
             lse_part_t,
-            meta_status_t,
             scale,
             raw_scratch,
             has_grad,
@@ -1497,11 +1414,10 @@ class PreparedRelativeDecode:
             gated=gated,
             o_part=o_part_t,
             lse_part=lse_part_t,
-            meta_status=meta_status_t,
             softmax_scale=scale,
             _validated_state_ref=weakref.ref(self),
             _validated_scale=scale,
-            _validated_raw_scratch=raw_scratch,
+            _validated_raw_scratch=raw_scratch or None,
             _validated_raw_sink=sink if sink is not sink_norm else None,
             _validated_sink_view=sink_norm if sink is not sink_norm else None,
             _validated_sink_view_layout=(
@@ -1537,7 +1453,6 @@ class PreparedRelativeDecode:
             state_rows_t = binding.state_rows
             o_part_t = binding.o_part
             lse_part_t = binding.lse_part
-            meta_status_t = binding.meta_status
             scale = binding.softmax_scale
         else:
             if binding._validated_prepared is not None:
@@ -1563,7 +1478,6 @@ class PreparedRelativeDecode:
                 state_rows_t,
                 o_part_t,
                 lse_part_t,
-                meta_status_t,
                 scale,
                 _,
                 has_grad,
@@ -1589,7 +1503,6 @@ class PreparedRelativeDecode:
                 softmax_scale=binding.softmax_scale,
                 o_part=binding.o_part,
                 lse_part=binding.lse_part,
-                meta_status=binding.meta_status,
                 binding_prepared=binding._validated_prepared,
                 already_bound=True,
             )
@@ -1620,7 +1533,6 @@ class PreparedRelativeDecode:
                 bound_slots = {
                     "o_part": o_part_t,
                     "lse_part": lse_part_t,
-                    "meta_status": meta_status_t,
                 }
                 for slot_name, raw_buf in binding._validated_raw_scratch:
                     bound_buf = bound_slots.get(slot_name)
@@ -1653,7 +1565,6 @@ class PreparedRelativeDecode:
                 and state_rows_t is binding.state_rows
                 and o_part_t is binding.o_part
                 and lse_part_t is binding.lse_part
-                and meta_status_t is binding.meta_status
             ):
                 refreshed_raw_scratch = (
                     tuple(active_raw_scratch) if active_raw_scratch else None
@@ -1694,9 +1605,8 @@ class PreparedRelativeDecode:
             "gated": binding.gated,
             "o_part": o_part_t,
             "lse_part": lse_part_t,
-            "meta_status": meta_status_t,
         }
-        fwd_mutated: list[torch.Tensor] = [meta_status_t]
+        fwd_mutated: list[torch.Tensor] = []
         if not self.query.is_window or self.query.commit_ring:
             fwd_mutated.extend((binding.k_cache, binding.v_cache))
         else:
@@ -1708,17 +1618,6 @@ class PreparedRelativeDecode:
 
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
-            run_compiled(
-                self.programs["meta_check"],
-                (
-                    *(
-                        _to_kernel_operand(exec_tensors[name], dt, align)
-                        for name, _, dt, align in _META_CHECK_OPERANDS
-                    ),
-                    Int32(int(binding.gated.shape[0])),
-                    stream,
-                ),
-            )
             run_compiled(
                 self.programs["forward"],
                 (
@@ -1855,9 +1754,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
                 config=config,
                 device=dev,
                 programs=programs,
-                dummy_part=make_dummy_part(
-                    query.num_q_heads, query.head_dim, dev, lse_last_dim=2
-                ),
+                dummy_part=make_dummy_part(query.num_q_heads, query.head_dim, dev),
                 dummy_staged=allocate_constant(
                     (1, 1, query.num_kv_heads, query.head_dim),
                     dtype=torch.uint8,
