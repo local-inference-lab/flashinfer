@@ -24,7 +24,11 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import FrozenMapping
 
-from ._mxfp4_tuning import effective_device_sms, resolve_mxfp4_serial_merge
+from ._mxfp4_tuning import (
+    effective_device_sms,
+    mq_hierarchical_within_capacity,
+    resolve_mxfp4_serial_merge,
+)
 
 _UNSET = object()
 
@@ -216,10 +220,6 @@ def _kernel(query, config, device, *, sms: int | None = None):
     )
 
 
-_MAX_MQ_HIER_BLOCKS = 131072
-_MAX_MQ_HIER_BLOCK_ELEMENTS = 67108864  # <= 128 MiB uint16 block-max buffer
-
-
 def _single_row_page_table(query) -> bool:
     pt = query.operands.get("page_table")
     if pt is None:
@@ -356,29 +356,24 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
 
 def _multiquery_hierarchical_eligible(query, device) -> bool:
     """Return whether ``query`` qualifies for the direct multi-query Layer-20 path."""
-    from ._mxfp4_tuning import is_sm120_device
+    from ._mxfp4_tuning import is_sm120_device, is_sm121_device
 
-    sm120_small_q = is_sm120_device(device)
+    sm12x_small_q = is_sm120_device(device) or is_sm121_device(device)
     if not query.candidate_topk_blocks or query.max_q_rows < (
-        1 if sm120_small_q else 2
+        1 if sm12x_small_q else 2
     ):
         return False
     if (
-        not sm120_small_q
+        not sm12x_small_q
         and query.max_q_rows < 16
         and _single_row_page_table(query)
         and not _explicit_request_page_table(query)
     ):
         return False
-    width = query.max_page_table_width * query.page_size
-    max_blocks = max(1, (width + 7) // 8)
     # Keep direct uint16 block-max buffer bounded (<= 1M context / 131072 blocks
     # and <= 128 MiB total uint16 scratch); larger capacities fall back to the
     # bounded streaming HierarchicalFusedMXFP4 path.
-    return (
-        max_blocks <= _MAX_MQ_HIER_BLOCKS
-        and query.max_q_rows * max_blocks <= _MAX_MQ_HIER_BLOCK_ELEMENTS
-    )
+    return mq_hierarchical_within_capacity(query)
 
 
 def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = None):
@@ -402,6 +397,7 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
     fused = config.mxfp4
+    cap = device_compute_capability(device)
     q_tile = (
         int(fused.mxfp4_mq_q_tile)
         if fused.mxfp4_mq_q_tile != 0
@@ -413,7 +409,7 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
             sms=sms,
             num_requests=num_requests,
             request_aligned=req_aligned,
-            compute_capability=device_compute_capability(device),
+            compute_capability=cap,
         )
     )
     if fused.ctas_per_row == default_ctas(query.max_q_rows, tuning_width, sms):
@@ -424,6 +420,7 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
             q_tile,
             hierarchical=True,
             num_groups=num_requests if req_aligned and q_tile <= 6 else None,
+            compute_capability=cap,
         )
     else:
         ctas = max(1, min((width + 255) // 256, fused.ctas_per_row))

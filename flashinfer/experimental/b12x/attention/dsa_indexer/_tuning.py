@@ -847,13 +847,14 @@ def _parameters(query, device):
             )
             cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
         elif query.max_q_rows >= 512 and not query.max_candidates:
+            cap = device_compute_capability(device)
             mq_qt = multiquery_q_tile(
                 query.max_q_rows,
                 query.num_q_heads,
                 width=tuning_width,
                 hierarchical=bool(query.candidate_topk_blocks),
                 sms=eff_sms,
-                compute_capability=device_compute_capability(device),
+                compute_capability=cap,
             )
             mq_cap = multiquery_ctas(
                 query.max_q_rows,
@@ -861,6 +862,7 @@ def _parameters(query, device):
                 eff_sms,
                 mq_qt,
                 hierarchical=bool(query.candidate_topk_blocks),
+                compute_capability=cap,
             )
             if mq_cap == 1:
                 cta_values = tuple(sorted({1, def_c}))

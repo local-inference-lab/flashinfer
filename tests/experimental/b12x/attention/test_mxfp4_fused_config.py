@@ -1629,7 +1629,7 @@ def test_sm120_hierarchical_multiquery_q1_to_15_gating_and_contracts():
         multiquery_q_tile(
             1, 32, hierarchical=True, num_requests=1, compute_capability=(12, 1)
         )
-        == 2
+        == 1
     )
     assert (
         multiquery_q_tile(
@@ -1684,42 +1684,45 @@ def test_sm120_hierarchical_multiquery_q1_to_15_gating_and_contracts():
             {"shape": (rows, 512), "strides": (0, 1)},
         ):
             qh = make_query(rows, pt_desc, hier=True)
-            cfg120 = TUNING.default_config(qh, dev120)
-            choices120 = [
-                c[-1] if isinstance(c, tuple) else c for c in TUNING.choices(qh, dev120)
-            ]
-            assert cfg120 in choices120
-            for choice in choices120:
-                TUNING.validate_config(qh, choice, dev120)
-            assert _multiquery_hierarchical_eligible(qh, dev120) is True
-            spec120 = _multiquery_hierarchical_spec(
-                qh, cfg120, SimpleNamespace(identity=dev120)
-            )
-            assert spec120 is not None
-            assert spec120[0] == want_qt
-            assert spec120[2] == 8192
-            assert _partial_bytes_per_cta(qh, dev120) == rows * (512 * 6 + 4)
-
-            # Dense single-row/broadcast Q < 16 stays on single-query fused path on SM120.
-            qd = make_query(rows, pt_desc, hier=False)
-            assert _multiquery_hierarchical_eligible(qd, dev120) is False
-            assert (
-                _multiquery_dense_spec(
-                    qd,
-                    TUNING.default_config(qd, dev120),
-                    SimpleNamespace(identity=dev120),
+            # SM120 and SM121 both route Q < 16 hierarchical queries to direct MQ.
+            for sm12x_dev in (dev120, dev121):
+                cfg_x = TUNING.default_config(qh, sm12x_dev)
+                choices_x = [
+                    c[-1] if isinstance(c, tuple) else c
+                    for c in TUNING.choices(qh, sm12x_dev)
+                ]
+                assert cfg_x in choices_x
+                for choice in choices_x:
+                    TUNING.validate_config(qh, choice, sm12x_dev)
+                assert _multiquery_hierarchical_eligible(qh, sm12x_dev) is True
+                spec_x = _multiquery_hierarchical_spec(
+                    qh, cfg_x, SimpleNamespace(identity=sm12x_dev)
                 )
-                is None
-            )
+                assert spec_x is not None
+                assert spec_x[0] == want_qt
+                assert spec_x[2] == 8192
+                assert _partial_bytes_per_cta(qh, sm12x_dev) == rows * (512 * 6 + 4)
 
-            # Non-SM120 architectures remain strictly unchanged.
-            for non_sm120 in (dev121, dev103, dev188_unknown):
-                assert _multiquery_hierarchical_eligible(qh, non_sm120) is False
-                cfg_other = TUNING.default_config(qh, non_sm120)
+                # Dense single-row/broadcast Q < 16 stays on single-query fused path.
+                qd = make_query(rows, pt_desc, hier=False)
+                assert _multiquery_hierarchical_eligible(qd, sm12x_dev) is False
                 assert (
-                    _multiquery_hierarchical_spec(
-                        qh, cfg_other, SimpleNamespace(identity=non_sm120)
+                    _multiquery_dense_spec(
+                        qd,
+                        TUNING.default_config(qd, sm12x_dev),
+                        SimpleNamespace(identity=sm12x_dev),
                     )
                     is None
                 )
-                assert _partial_bytes_per_cta(qh, non_sm120) == rows * (2560 * 8 + 8)
+
+            # Non-SM12x architectures remain strictly unchanged.
+            for non_sm12x in (dev103, dev188_unknown):
+                assert _multiquery_hierarchical_eligible(qh, non_sm12x) is False
+                cfg_other = TUNING.default_config(qh, non_sm12x)
+                assert (
+                    _multiquery_hierarchical_spec(
+                        qh, cfg_other, SimpleNamespace(identity=non_sm12x)
+                    )
+                    is None
+                )
+                assert _partial_bytes_per_cta(qh, non_sm12x) == rows * (2560 * 8 + 8)

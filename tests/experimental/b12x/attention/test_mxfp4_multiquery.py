@@ -1490,8 +1490,8 @@ def test_b1_w8_one_row_page_table_dispatches_fused_both_dense_and_hierarchical(
     """B1_W8 (rows=8, pt_rows=1 or stride0=0) dispatch for dense and Layer 20.
 
     Dense stays on the single-query fused path on all architectures. Layer 20
-    hierarchical dispatches MultiQueryHierarchicalMXFP4 on SM120 and remains on
-    the single-query hierarchical path on non-SM120 architectures (such as SM121).
+    hierarchical dispatches MultiQueryHierarchicalMXFP4 on SM120/SM121 and
+    remains on the single-query hierarchical path on non-SM12x architectures.
     """
     device = torch.device("cuda:0")
     rows = 8
@@ -1559,7 +1559,7 @@ def test_b1_w8_one_row_page_table_dispatches_fused_both_dense_and_hierarchical(
     )
     state, _, scratch = _prepare_and_run(caps, args, public_bind=True)
     assert state.multiquery_dense is None
-    if hierarchical and torch.cuda.get_device_capability(device) == (12, 0):
+    if hierarchical and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)):
         assert state.multiquery_hierarchical == (8, 8, 512)
     else:
         assert state.multiquery_hierarchical is None
@@ -1708,7 +1708,7 @@ def test_multiquery_hierarchical_small_q1_to_15_one_row_and_broadcast(
     )
     state, binding, _ = _prepare_and_run(caps, args, public_bind=True)
     expected_qt = {1: 1, 2: 2, 4: 4, 8: 8, 15: 4}[rows]
-    if torch.cuda.get_device_capability(device) == (12, 0):
+    if torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)):
         assert state.multiquery_hierarchical is not None
         assert state.multiquery_hierarchical[0] == expected_qt
         assert state.multiquery_hierarchical[2] == 2560
@@ -1798,7 +1798,7 @@ def test_multiquery_hierarchical_small_q_heads64(rows: int):
         candidate_output_lengths=cand_n,
     )
     state, binding, _ = _prepare_and_run(caps, args, public_bind=True)
-    if torch.cuda.get_device_capability(device) == (12, 0):
+    if torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)):
         assert state.multiquery_hierarchical is not None
         assert state.multiquery_hierarchical[0] == (1 if rows == 1 else 4)
         assert state.multiquery_hierarchical[2] == 2560
