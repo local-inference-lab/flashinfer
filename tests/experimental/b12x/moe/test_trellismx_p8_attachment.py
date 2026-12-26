@@ -423,6 +423,7 @@ def test_a_runtime_built_for_other_coupled_signs_is_rejected(fake_backend) -> No
     "override,match",
     [
         ({"swiglu_limit": 7.0}, "10.0"),
+        ({"swiglu_limit": 0.0}, "10.0"),
         ({"trellis_bits": 3}, "trellis_bits"),
         ({"experts": _E + 1}, "experts"),
         ({"hidden": 2 * _H}, "hidden"),

@@ -10,6 +10,7 @@ from b12x._lib.quant.csf_inline import Nvfp4CsfStageReader
 from b12x.moe._shared.kernels.nvfp4_phase1 import Nvfp4MaterializedPhase1Kernel
 from b12x.moe._shared.kernels.nvfp4_phase2 import Nvfp4MaterializedPhase2Kernel
 from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
+from b12x.moe._shared.kernels.activations import GATED_RELU2
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
 from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
@@ -428,6 +429,10 @@ class MoEDynamicKernelBackend:
             raise ValueError(
                 f"unsupported work_source {work_source!r}; "
                 f"expected one of {sorted(_WORK_SOURCES)}"
+            )
+        if activation == GATED_RELU2:
+            raise NotImplementedError(
+                "activation='gated_relu2' is only supported by BVT33 P8 MoE"
             )
         if quant_recipe != "nvfp4" and activation == SWIGLUOAI_UNINTERLEAVE:
             raise NotImplementedError(

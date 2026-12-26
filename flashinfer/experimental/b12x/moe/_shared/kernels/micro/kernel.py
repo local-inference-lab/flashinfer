@@ -10,6 +10,7 @@ from cutlass.cutlass_dsl import Int64
 from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import dsl_user_op
 from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
+from b12x.moe._shared.kernels.activations import GATED_RELU2
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
 from b12x.moe._shared.kernels.activations import GEGLU_SQRT_2_OVER_PI
@@ -254,6 +255,10 @@ class MoEMicroKernelBackend:
         _native_packed_m1: bool = False,
     ):
         activation = normalize_moe_activation(activation)
+        if activation == GATED_RELU2:
+            raise NotImplementedError(
+                "activation='gated_relu2' is only supported by BVT33 P8 MoE"
+            )
         if int(compile_time_phase) not in {0, 1, 2, 3}:
             raise ValueError(f"unsupported direct micro phase {compile_time_phase!r}")
         if int(compile_time_phase) == 3 and not w4a16_mode:

@@ -12,6 +12,7 @@ from b12x._lib.env import env_flag
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x._lib.utils.device import get_active_sm_count
 from b12x.moe._shared.kernels.activations import (
+    GATED_RELU2,
     SUPPORTED_MOE_ACTIVATIONS,
     is_gated_moe_activation,
     normalize_moe_activation,
@@ -20,7 +21,7 @@ from b12x.moe._shared.kernels.activations import (
 
 _W4A16_ALLOWED_ROUTED_SIZES = (8, 16, 32, 48, 64)
 _ROUTED_SIZE_TARGET_FILL = 0.9
-_SUPPORTED_ACTIVATIONS = SUPPORTED_MOE_ACTIVATIONS
+_SUPPORTED_ACTIVATIONS = SUPPORTED_MOE_ACTIVATIONS - {GATED_RELU2}
 
 
 def trellis_decode_table() -> str:

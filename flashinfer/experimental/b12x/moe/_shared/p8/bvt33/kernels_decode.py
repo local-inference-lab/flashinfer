@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """100% Pure-CuTeDSL SM120 BVT v3.3 PAIR8K Decode & Mid-M Rooftop Kernels (Zero .cu/.so/ctypes).
 
-Single-plane E4M3xE4M3 8 KiB SMEM pair LUT (0 IMAD in R200/R250, 0 palette regs,
-0 dual-plane MMA doubling, 0 scale bytes sfb=127) across rates {1=R200, 3=R250, 5=R300, 6=R350, 7=R400}.
+Single-plane E4M3xE4M3 variable/per-rate SMEM pair LUT (default 8 KiB; 0 IMAD in R150/R200/R250,
+0 palette regs, 0 dual-plane MMA doubling, 0 scale bytes sfb=127) across rates {0=R150, 1=R200, 3=R250, 5=R300, 6=R350, 7=R400}.
 
 Rooftop optimizations:
   - SM120 L1::no_allocate + L2::evict_first streaming weight loads (0 R-regs via UR policy)
@@ -21,15 +21,12 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32, Uint64
 
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
 from b12x.moe._shared.p8.bvt32.kernels_decode import (
-    _b3_sb_bytes_dyn,
     _m16_stage_a_inter,
     _m16_stage_a_tok,
     _m16_stage_a_tok_256,
 )
 from b12x.moe._shared.p8.bvt32.ops import (
-    BVT3_RATE_SB_BYTES,
     b3_atomic_add_global_i32,
-    b3_clamp10,
     b3_cp_async_wait,
     b3_e4m3x4_scale_to_h2x2,
     b3_f32x4_to_e4m3x4,
@@ -52,7 +49,6 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_pack_f32x2_to_h2,
     b3_pow2_ceil_ue8m0,
     b3_shfl_xor_f32,
-    b3_silu_cap10,
     b3_st_global_f16_from_f32,
     b3_st_global_f32,
     b3_st_global_u32,
@@ -62,19 +58,24 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_st_shared_f32,
     b3_st_shared_i32,
     b3_st_shared_u32,
-    b3_swiglu_cap10,
     b3_unpack_h2_to_f32x2,
 )
 from b12x.moe._shared.p8.bvt33.ops import (
+    P8K_RATE_SB_BYTES,
+    _p8k_sb_bytes_dyn,
+    b3_act_gate,
+    b3_act_gated,
+    b3_act_up,
     b33_e4m3x8_to_h2x4_unscaled,
     b33_fma_f32,
     b33_ld_nc_v4_u32,
-    b33_mma_4x_e4m3_sfb127,
     b33_st_shared_v4_u32,
+    b33_mma_4x_e4m3_sfb127,
     b33_ue8m0_to_f32,
     bvt33_dot_h2x4_pair8k,
     bvt33_extract_ks_half_pair8k_const,
     bvt33_extract_ks_pair8k_const,
+    bvt33_load_codebook_smem_v4_n,
     bvt33_load_raw_const,
     bvt33_load_raw_half_const,
     bvt33_unpack_qmma_pair8k,
@@ -82,24 +83,35 @@ from b12x.moe._shared.p8.bvt33.ops import (
 )
 
 
-@cute.jit
-def _load_pair8k_smem_128(s_pair: Uint32, lut_ptr: cute.Pointer, tid: Int32):
-    """Load 8 KiB PAIR8K table (512 x 16B) with 128 threads via 4x vectorized ld.nc.v4 + st.shared.v4."""
-    lut_i64 = Int64(lut_ptr.toint())
-    for ii in cutlass.range_constexpr(4):
-        idx = tid + Int32(ii * 128)
-        v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
-        b33_st_shared_v4_u32(s_pair + Uint32(idx << Int32(4)), v0, v1, v2, v3)
+def _align4_u32(n_u32: int) -> int:
+    """Round a uint32 count up to a 16-byte (4 x uint32) boundary for v4.b32 SMEM stores."""
+    return (int(n_u32) + 3) & ~3
 
 
-@cute.jit
-def _load_pair8k_smem_256(s_pair: Uint32, lut_ptr: cute.Pointer, tid: Int32):
-    """Load 8 KiB PAIR8K table (512 x 16B) with 256 threads via 2x vectorized ld.nc.v4 + st.shared.v4."""
-    lut_i64 = Int64(lut_ptr.toint())
-    for ii in cutlass.range_constexpr(2):
-        idx = tid + Int32(ii * 256)
-        v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
-        b33_st_shared_v4_u32(s_pair + Uint32(idx << Int32(4)), v0, v1, v2, v3)
+def dec_w1_n8_smem_u32(hidden: int, lut_entries: int) -> int:
+    return (
+        (int(hidden) // 4) + _align4_u32(int(hidden) // 128) + (int(lut_entries) // 2)
+    )
+
+
+def dec_w1_n16_smem_u32(hidden: int, lut_entries: int, pre_expand_x: bool) -> int:
+    if pre_expand_x:
+        return (int(hidden) // 2) + 64 + (int(lut_entries) // 2)
+    return (
+        (int(hidden) // 4)
+        + _align4_u32(int(hidden) // 128)
+        + 64
+        + (int(lut_entries) // 2)
+    )
+
+
+def dec_w2_smem_u32(inter: int, lut_entries: int) -> int:
+    return (int(inter) // 2) + 64 + (int(lut_entries) // 2)
+
+
+M16_W1_4W_BASE_SMEM_U32 = 1584 + 20
+M16_W1_8W_BASE_SMEM_U32 = 2048 + 20
+M16_W2_BASE_SMEM_U32 = 1584 + 20
 
 
 # =============================================================================
@@ -121,9 +133,11 @@ def _p8k_dec_half_loop(
     l2_policy: Uint64,
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ) -> Float32:
     t_in_4 = lane & Int32(3)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     acc = Float32(0.0)
     k128 = k_start
     while k128 < n_k128:
@@ -138,7 +152,9 @@ def _p8k_dec_half_loop(
             u4_hi = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb + Int32(16)))
             x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(u4_lo, u4_hi)
             wp = bvt33_extract_ks_half_pair8k_const(raw, ks, rate)
-            dot = bvt33_dot_h2x4_pair8k(wp, s_pair, x0, x1, x2, x3, rate)
+            dot = bvt33_dot_h2x4_pair8k(
+                wp, s_pair, x0, x1, x2, x3, rate, lut_entries, sign_xor_mode
+            )
             acc = b33_fma_f32(dot, b33_ue8m0_to_f32(ue), acc)
         k128 = k128 + k_step
     return acc
@@ -158,9 +174,28 @@ def _p8k_dec_half_dispatch(
     rate: Int32,
     l2_policy: Uint64,
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ) -> Float32:
     acc = Float32(0.0)
-    if rate == Int32(1):
+    if rate == Int32(0):
+        acc = _p8k_dec_half_loop(
+            base_sb,
+            s_x_e4m3,
+            s_sf_u8,
+            s_pair,
+            k_start,
+            k_step,
+            n_k128,
+            lane,
+            half,
+            l2_policy,
+            0,
+            use_noalloc,
+            lut_entries,
+            sign_xor_mode,
+        )
+    elif rate == Int32(1):
         acc = _p8k_dec_half_loop(
             base_sb,
             s_x_e4m3,
@@ -174,6 +209,8 @@ def _p8k_dec_half_dispatch(
             l2_policy,
             1,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(3):
         acc = _p8k_dec_half_loop(
@@ -189,6 +226,8 @@ def _p8k_dec_half_dispatch(
             l2_policy,
             3,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(5):
         acc = _p8k_dec_half_loop(
@@ -204,6 +243,8 @@ def _p8k_dec_half_dispatch(
             l2_policy,
             5,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(6):
         acc = _p8k_dec_half_loop(
@@ -219,6 +260,8 @@ def _p8k_dec_half_dispatch(
             l2_policy,
             6,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     else:
         acc = _p8k_dec_half_loop(
@@ -234,6 +277,8 @@ def _p8k_dec_half_dispatch(
             l2_policy,
             7,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     return acc
 
@@ -251,10 +296,12 @@ def _p8k_dec_full_compact_loop(
     l2_policy: Uint64,
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     """N=16 compact MXFP8 SMEM loop: converts (u4_lo, u4_hi) & ue ONCE and shares across both n8 halves!"""
     t_in_4 = lane & Int32(3)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
     k128 = k_start
@@ -271,10 +318,18 @@ def _p8k_dec_full_compact_loop(
             x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(u4_lo, u4_hi)
             wp0, wp1 = bvt33_extract_ks_pair8k_const(raw, ks, rate)
             acc0 = b33_fma_f32(
-                bvt33_dot_h2x4_pair8k(wp0, s_pair, x0, x1, x2, x3, rate), sa, acc0
+                bvt33_dot_h2x4_pair8k(
+                    wp0, s_pair, x0, x1, x2, x3, rate, lut_entries, sign_xor_mode
+                ),
+                sa,
+                acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_h2x4_pair8k(wp1, s_pair, x0, x1, x2, x3, rate), sa, acc1
+                bvt33_dot_h2x4_pair8k(
+                    wp1, s_pair, x0, x1, x2, x3, rate, lut_entries, sign_xor_mode
+                ),
+                sa,
+                acc1,
             )
         k128 = k128 + k_step
     return acc0, acc1
@@ -293,10 +348,28 @@ def _p8k_dec_full_compact_dispatch(
     rate: Int32,
     l2_policy: Uint64,
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
-    if rate == Int32(1):
+    if rate == Int32(0):
+        acc0, acc1 = _p8k_dec_full_compact_loop(
+            base_sb,
+            s_x_e4m3,
+            s_sf_u8,
+            s_pair,
+            k_start,
+            k_step,
+            n_k128,
+            lane,
+            l2_policy,
+            0,
+            use_noalloc,
+            lut_entries,
+            sign_xor_mode,
+        )
+    elif rate == Int32(1):
         acc0, acc1 = _p8k_dec_full_compact_loop(
             base_sb,
             s_x_e4m3,
@@ -309,6 +382,8 @@ def _p8k_dec_full_compact_dispatch(
             l2_policy,
             1,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(3):
         acc0, acc1 = _p8k_dec_full_compact_loop(
@@ -323,6 +398,8 @@ def _p8k_dec_full_compact_dispatch(
             l2_policy,
             3,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(5):
         acc0, acc1 = _p8k_dec_full_compact_loop(
@@ -337,6 +414,8 @@ def _p8k_dec_full_compact_dispatch(
             l2_policy,
             5,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(6):
         acc0, acc1 = _p8k_dec_full_compact_loop(
@@ -351,6 +430,8 @@ def _p8k_dec_full_compact_dispatch(
             l2_policy,
             6,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     else:
         acc0, acc1 = _p8k_dec_full_compact_loop(
@@ -365,6 +446,8 @@ def _p8k_dec_full_compact_dispatch(
             l2_policy,
             7,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     return acc0, acc1
 
@@ -381,9 +464,11 @@ def _p8k_dec_full_loop(
     l2_policy: Uint64,
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     t_in_4 = lane & Int32(3)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
     k128 = k_start
@@ -398,8 +483,12 @@ def _p8k_dec_full_loop(
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb0))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb0 + Int32(32)))
             wp0, wp1 = bvt33_extract_ks_pair8k_const(raw, ks, rate)
-            acc0 = acc0 + bvt33_dot_h2x4_pair8k(wp0, s_pair, x0, x1, x2, x3, rate)
-            acc1 = acc1 + bvt33_dot_h2x4_pair8k(wp1, s_pair, x0, x1, x2, x3, rate)
+            acc0 = acc0 + bvt33_dot_h2x4_pair8k(
+                wp0, s_pair, x0, x1, x2, x3, rate, lut_entries, sign_xor_mode
+            )
+            acc1 = acc1 + bvt33_dot_h2x4_pair8k(
+                wp1, s_pair, x0, x1, x2, x3, rate, lut_entries, sign_xor_mode
+            )
         k128 = k128 + k_step
     return acc0, acc1
 
@@ -416,10 +505,27 @@ def _p8k_dec_full_dispatch(
     rate: Int32,
     l2_policy: Uint64,
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
-    if rate == Int32(1):
+    if rate == Int32(0):
+        acc0, acc1 = _p8k_dec_full_loop(
+            base_sb,
+            s_x_h2,
+            s_pair,
+            k_start,
+            k_step,
+            n_k128,
+            lane,
+            l2_policy,
+            0,
+            use_noalloc,
+            lut_entries,
+            sign_xor_mode,
+        )
+    elif rate == Int32(1):
         acc0, acc1 = _p8k_dec_full_loop(
             base_sb,
             s_x_h2,
@@ -431,6 +537,8 @@ def _p8k_dec_full_dispatch(
             l2_policy,
             1,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(3):
         acc0, acc1 = _p8k_dec_full_loop(
@@ -444,6 +552,8 @@ def _p8k_dec_full_dispatch(
             l2_policy,
             3,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(5):
         acc0, acc1 = _p8k_dec_full_loop(
@@ -457,6 +567,8 @@ def _p8k_dec_full_dispatch(
             l2_policy,
             5,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     elif rate == Int32(6):
         acc0, acc1 = _p8k_dec_full_loop(
@@ -470,6 +582,8 @@ def _p8k_dec_full_dispatch(
             l2_policy,
             6,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     else:
         acc0, acc1 = _p8k_dec_full_loop(
@@ -483,6 +597,8 @@ def _p8k_dec_full_dispatch(
             l2_policy,
             7,
             use_noalloc,
+            lut_entries,
+            sign_xor_mode,
         )
     return acc0, acc1
 
@@ -499,6 +615,11 @@ class Bvt33DecW1N8FusedSiluKernel:
         topk: int = 8,
         hidden: int = 5120,
         inter: int = 1152,
+        activation: str = "silu",
+        clamp_scale: float = 10.0,
+        lut_entries: int = 4096,
+        per_rate_lut: bool = False,
+        sign_xor_mode: str = "pair_msb",
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 64,
@@ -507,6 +628,11 @@ class Bvt33DecW1N8FusedSiluKernel:
         self.topk = int(topk)
         self.hidden = int(hidden)
         self.inter = int(inter)
+        self.activation = str(activation)
+        self.clamp_scale = float(clamp_scale)
+        self.lut_entries = int(lut_entries)
+        self.per_rate_lut = bool(per_rate_lut)
+        self.sign_xor_mode = str(sign_xor_mode)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -553,10 +679,14 @@ class Bvt33DecW1N8FusedSiluKernel:
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        smem = cute.arch.alloc_smem(Uint32, 1280 + 40 + 2048, alignment=16)
+        x_u32 = self.hidden // 4
+        sf_u32_pad = _align4_u32(self.hidden // 128)
+        smem = cute.arch.alloc_smem(
+            Uint32, dec_w1_n8_smem_u32(self.hidden, self.lut_entries), alignment=16
+        )
         s_x_e4m3 = shared_ptr_to_u32(smem)
-        s_sf_u8 = s_x_e4m3 + Uint32(1280 * 4)
-        s_pair = s_sf_u8 + Uint32(40 * 4)
+        s_sf_u8 = s_x_e4m3 + Uint32(x_u32 * 4)
+        s_pair = s_sf_u8 + Uint32(sf_u32_pad * 4)
 
         bidx, bidy, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
@@ -582,7 +712,11 @@ class Bvt33DecW1N8FusedSiluKernel:
                     Float32(0.0),
                 )
         else:
-            _load_pair8k_smem_128(s_pair, lut_ptr, tid)
+            rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
+            lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
+            bvt33_load_codebook_smem_v4_n(
+                s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
+            )
             tok = route // Int32(self.topk)
             a_base = Int64(packed_a_ptr.toint()) + Int64(tok) * Int64(self.hidden)
             sf_base = Int64(scale_flat_ptr.toint()) + Int64(tok) * Int64(
@@ -603,8 +737,6 @@ class Bvt33DecW1N8FusedSiluKernel:
                     b3_ld_nc_u32(sf_base + Int64(tid) * Int64(4)),
                 )
             cute.arch.sync_threads()
-
-            rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             is_up = warp >> Int32(1)
             k_half = warp & Int32(1)
             n16_idx = n8_idx >> Int32(1)
@@ -617,7 +749,7 @@ class Bvt33DecW1N8FusedSiluKernel:
             base_sb = (
                 Int64(w1_codes_ptr.toint())
                 + e_off
-                + Int64(n16_tot) * Int64(n_k128) * _b3_sb_bytes_dyn(rate)
+                + Int64(n16_tot) * Int64(n_k128) * _p8k_sb_bytes_dyn(rate)
             )
 
             acc = _p8k_dec_half_dispatch(
@@ -633,6 +765,8 @@ class Bvt33DecW1N8FusedSiluKernel:
                 rate,
                 l2_policy,
                 self.use_noalloc,
+                self.lut_entries,
+                self.sign_xor_mode,
             )
             acc = acc + b3_shfl_xor_f32(acc, 1)
             acc = acc + b3_shfl_xor_f32(acc, 2)
@@ -657,10 +791,11 @@ class Bvt33DecW1N8FusedSiluKernel:
                     b3_ld_shared_f32(s_x_e4m3 + Uint32((Int32(16) + tid) << Int32(2)))
                     + b3_ld_shared_f32(s_x_e4m3 + Uint32((Int32(24) + tid) << Int32(2)))
                 ) * rsu
+                act_v = b3_act_gated(g, u, self.activation, self.clamp_scale)
                 b3_st_global_f16_from_f32(
                     Int64(d_act_raw_ptr.toint())
                     + (Int64(route) * Int64(self.inter) + Int64(col)) * Int64(2),
-                    b3_swiglu_cap10(g, u),
+                    act_v,
                 )
         cute.arch.sync_threads()
         if cutlass.const_expr(self.use_pdl):
@@ -683,6 +818,11 @@ class Bvt33DecW1N16FusedSiluKernel:
         topk: int = 8,
         hidden: int = 5120,
         inter: int = 1152,
+        activation: str = "silu",
+        clamp_scale: float = 10.0,
+        lut_entries: int = 4096,
+        per_rate_lut: bool = False,
+        sign_xor_mode: str = "pair_msb",
         pre_expand_x: bool = False,
         use_noalloc: bool = True,
         use_pdl: bool = True,
@@ -692,6 +832,11 @@ class Bvt33DecW1N16FusedSiluKernel:
         self.topk = int(topk)
         self.hidden = int(hidden)
         self.inter = int(inter)
+        self.activation = str(activation)
+        self.clamp_scale = float(clamp_scale)
+        self.lut_entries = int(lut_entries)
+        self.per_rate_lut = bool(per_rate_lut)
+        self.sign_xor_mode = str(sign_xor_mode)
         self.pre_expand_x = bool(pre_expand_x)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
@@ -744,20 +889,27 @@ class Bvt33DecW1N16FusedSiluKernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.pre_expand_x):
+            x_h2_u32 = self.hidden // 2
             smem = cute.arch.alloc_smem(
-                Uint32, 2560 + 64 + 2048, alignment=16
-            )  # 18.25 KiB (5 CTAs/SM)
+                Uint32,
+                dec_w1_n16_smem_u32(self.hidden, self.lut_entries, True),
+                alignment=16,
+            )
             s_x = shared_ptr_to_u32(smem)
             s_sf_u8 = s_x  # unused
-            s_part = s_x + Uint32(2560 * 4)
+            s_part = s_x + Uint32(x_h2_u32 * 4)
             s_pair = s_part + Uint32(64 * 4)
         else:
+            x_u32 = self.hidden // 4
+            sf_u32_pad = _align4_u32(self.hidden // 128)
             smem = cute.arch.alloc_smem(
-                Uint32, 1280 + 40 + 64 + 2048, alignment=16
-            )  # 13.4 KiB (7 CTAs/SM)
+                Uint32,
+                dec_w1_n16_smem_u32(self.hidden, self.lut_entries, False),
+                alignment=16,
+            )
             s_x = shared_ptr_to_u32(smem)
-            s_sf_u8 = s_x + Uint32(1280 * 4)
-            s_part = s_sf_u8 + Uint32(40 * 4)
+            s_sf_u8 = s_x + Uint32(x_u32 * 4)
+            s_part = s_sf_u8 + Uint32(sf_u32_pad * 4)
             s_pair = s_part + Uint32(64 * 4)
 
         bidx, bidy, _ = cute.arch.block_idx()
@@ -788,20 +940,26 @@ class Bvt33DecW1N16FusedSiluKernel:
                     )
                 rep = rep + Int32(1)
         else:
-            _load_pair8k_smem_128(s_pair, lut_ptr, tid)
+            rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
+            lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
+            bvt33_load_codebook_smem_v4_n(
+                s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
+            )
             tok = route // Int32(self.topk)
             a_base = Int64(packed_a_ptr.toint()) + Int64(tok) * Int64(self.hidden)
             sf_base = Int64(scale_flat_ptr.toint()) + Int64(tok) * Int64(
                 self.hidden // 32
             )
             if cutlass.const_expr(self.pre_expand_x):
-                for it in cutlass.range_constexpr(self.hidden // (4 * 128)):
+                n_u4 = self.hidden // 4
+                for it in cutlass.range_constexpr((n_u4 + 127) // 128):
                     i = Int32(it * 128) + tid
-                    u4 = b3_ld_nc_u32(a_base + Int64(i << Int32(2)))
-                    ue = b3_ld_nc_u8(sf_base + Int64(i >> Int32(3)))
-                    h0, h1 = b3_e4m3x4_scale_to_h2x2(u4, ue)
-                    b3_st_shared_u32(s_x + Uint32((i << Int32(3)) + Int32(0)), h0)
-                    b3_st_shared_u32(s_x + Uint32((i << Int32(3)) + Int32(4)), h1)
+                    if i < Int32(n_u4):
+                        u4 = b3_ld_nc_u32(a_base + Int64(i << Int32(2)))
+                        ue = b3_ld_nc_u8(sf_base + Int64(i >> Int32(3)))
+                        h0, h1 = b3_e4m3x4_scale_to_h2x2(u4, ue)
+                        b3_st_shared_u32(s_x + Uint32((i << Int32(3)) + Int32(0)), h0)
+                        b3_st_shared_u32(s_x + Uint32((i << Int32(3)) + Int32(4)), h1)
             else:
                 n_v4 = self.hidden // 16
                 for it in cutlass.range_constexpr((n_v4 + 127) // 128):
@@ -820,13 +978,11 @@ class Bvt33DecW1N16FusedSiluKernel:
                         b3_ld_nc_u32(sf_base + Int64(tid) * Int64(4)),
                     )
             cute.arch.sync_threads()
-
-            rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             is_up = warp >> Int32(1)
             k_half = warp & Int32(1)
             n_k128 = Int32(self.hidden // 128)
             e_off = b3_ld_nc_i64(Int64(w1_offs_ptr.toint()) + Int64(eid) * Int64(8))
-            sb_stride = Int64(n_k128) * _b3_sb_bytes_dyn(rate)
+            sb_stride = Int64(n_k128) * _p8k_sb_bytes_dyn(rate)
             w1_base_e = Int64(w1_codes_ptr.toint()) + e_off
             rs_base = Int64(w1_scales_ptr.toint()) + Int64(eid) * Int64(
                 2 * self.inter * 2
@@ -857,6 +1013,8 @@ class Bvt33DecW1N16FusedSiluKernel:
                         rate,
                         l2_policy,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 else:
                     acc0, acc1 = _p8k_dec_full_compact_dispatch(
@@ -871,6 +1029,8 @@ class Bvt33DecW1N16FusedSiluKernel:
                         rate,
                         l2_policy,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 acc0 = acc0 + b3_shfl_xor_f32(acc0, 1)
                 acc0 = acc0 + b3_shfl_xor_f32(acc0, 2)
@@ -904,8 +1064,9 @@ class Bvt33DecW1N16FusedSiluKernel:
                             s_part + Uint32((Int32(48) + tid) << Int32(2))
                         )
                     ) * rsu
+                    act_v = b3_act_gated(g, u, self.activation, self.clamp_scale)
                     b3_st_global_f16_from_f32(
-                        act_route_base + Int64(col) * Int64(2), b3_swiglu_cap10(g, u)
+                        act_route_base + Int64(col) * Int64(2), act_v
                     )
                 cute.arch.sync_threads()
                 rep = rep + Int32(1)
@@ -928,6 +1089,9 @@ class Bvt33DecW2FusedH128Kernel:
         n_tile: int = 32,
         out_is_fp16: bool = True,
         apply_h128: bool = True,
+        lut_entries: int = 4096,
+        per_rate_lut: bool = False,
+        sign_xor_mode: str = "pair_msb",
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 64,
@@ -938,6 +1102,9 @@ class Bvt33DecW2FusedH128Kernel:
         self.n_tile = int(n_tile)
         self.out_is_fp16 = bool(out_is_fp16)
         self.apply_h128 = bool(apply_h128)
+        self.lut_entries = int(lut_entries)
+        self.per_rate_lut = bool(per_rate_lut)
+        self.sign_xor_mode = str(sign_xor_mode)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -985,11 +1152,12 @@ class Bvt33DecW2FusedH128Kernel:
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        x_h2_u32 = self.inter // 2
         smem = cute.arch.alloc_smem(
-            Uint32, 576 + 64 + 2048, alignment=16
-        )  # 2304B X + 256B part + 8192B PAIR8K = 10.5 KiB (8 CTAs/SM!)
+            Uint32, dec_w2_smem_u32(self.inter, self.lut_entries), alignment=16
+        )
         s_x_h2 = shared_ptr_to_u32(smem)
-        s_part = s_x_h2 + Uint32(576 * 4)
+        s_part = s_x_h2 + Uint32(x_h2_u32 * 4)
         s_pair = s_part + Uint32(64 * 4)
 
         bidx, bidy, _ = cute.arch.block_idx()
@@ -1026,7 +1194,11 @@ class Bvt33DecW2FusedH128Kernel:
                         )
                 rep = rep + Int32(1)
         else:
-            _load_pair8k_smem_128(s_pair, lut_ptr, tid)
+            rate = Int32(b3_ld_nc_u8(Int64(w2_rates_ptr.toint()) + Int64(eid)))
+            lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
+            bvt33_load_codebook_smem_v4_n(
+                s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
+            )
             n_i128 = Int32(self.inter // 128)
             act_base = Int64(d_act_raw_ptr.toint()) + Int64(route) * Int64(
                 self.inter * 2
@@ -1050,11 +1222,9 @@ class Bvt33DecW2FusedH128Kernel:
                 )
                 blk = blk + Int32(4)
             cute.arch.sync_threads()
-
-            rate = Int32(b3_ld_nc_u8(Int64(w2_rates_ptr.toint()) + Int64(eid)))
             n_k128 = Int32(self.inter // 128)
             e_off = b3_ld_nc_i64(Int64(w2_offs_ptr.toint()) + Int64(eid) * Int64(8))
-            sb_stride = Int64(n_k128) * _b3_sb_bytes_dyn(rate)
+            sb_stride = Int64(n_k128) * _p8k_sb_bytes_dyn(rate)
             w2_base_e = Int64(w2_codes_ptr.toint()) + e_off
             rs_base = Int64(w2_scales_ptr.toint()) + Int64(eid) * Int64(self.hidden * 2)
 
@@ -1082,6 +1252,8 @@ class Bvt33DecW2FusedH128Kernel:
                     rate,
                     l2_policy,
                     self.use_noalloc,
+                    self.lut_entries,
+                    self.sign_xor_mode,
                 )
                 acc0 = acc0 + b3_shfl_xor_f32(acc0, 1)
                 acc0 = acc0 + b3_shfl_xor_f32(acc0, 2)
@@ -1197,9 +1369,11 @@ def _p8k_m16_w1_4w_kloop(
     hidden: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     n_k128 = Int32(hidden // 128)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     stg = Int32(0)
     k128 = Int32(0)
     while k128 < n_k128:
@@ -1248,10 +1422,18 @@ def _p8k_m16_w1_4w_kloop(
             sfa = sfa4 >> Uint32(ks * 8)
             wp0, wp1 = bvt33_extract_ks_pair8k_const(rg0, ks, rate)
             wp2, wp3 = bvt33_extract_ks_pair8k_const(rg1, ks, rate)
-            b00, b01 = bvt33_unpack_qmma_pair8k(wp0, s_pair, rate)
-            b10, b11 = bvt33_unpack_qmma_pair8k(wp1, s_pair, rate)
-            b20, b21 = bvt33_unpack_qmma_pair8k(wp2, s_pair, rate)
-            b30, b31 = bvt33_unpack_qmma_pair8k(wp3, s_pair, rate)
+            b00, b01 = bvt33_unpack_qmma_pair8k(
+                wp0, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b10, b11 = bvt33_unpack_qmma_pair8k(
+                wp1, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b20, b21 = bvt33_unpack_qmma_pair8k(
+                wp2, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b30, b31 = bvt33_unpack_qmma_pair8k(
+                wp3, s_pair, rate, lut_entries, sign_xor_mode
+            )
             out_g = b33_mma_4x_e4m3_sfb127(
                 g_acc[0],
                 g_acc[1],
@@ -1287,10 +1469,18 @@ def _p8k_m16_w1_4w_kloop(
                 g_acc[ii] = out_g[ii]
             wp0, wp1 = bvt33_extract_ks_pair8k_const(ru0, ks, rate)
             wp2, wp3 = bvt33_extract_ks_pair8k_const(ru1, ks, rate)
-            b00, b01 = bvt33_unpack_qmma_pair8k(wp0, s_pair, rate)
-            b10, b11 = bvt33_unpack_qmma_pair8k(wp1, s_pair, rate)
-            b20, b21 = bvt33_unpack_qmma_pair8k(wp2, s_pair, rate)
-            b30, b31 = bvt33_unpack_qmma_pair8k(wp3, s_pair, rate)
+            b00, b01 = bvt33_unpack_qmma_pair8k(
+                wp0, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b10, b11 = bvt33_unpack_qmma_pair8k(
+                wp1, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b20, b21 = bvt33_unpack_qmma_pair8k(
+                wp2, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b30, b31 = bvt33_unpack_qmma_pair8k(
+                wp3, s_pair, rate, lut_entries, sign_xor_mode
+            )
             out_u = b33_mma_4x_e4m3_sfb127(
                 u_acc[0],
                 u_acc[1],
@@ -1339,7 +1529,11 @@ class Bvt33M16W1Fused4WarpKernel:
         hidden: int = 5120,
         inter: int = 1152,
         apply_h128: bool = True,
-        grid_ctas: int = 752,
+        activation: str = "silu",
+        clamp_scale: float = 10.0,
+        lut_entries: int = 4096,
+        per_rate_lut: bool = False,
+        sign_xor_mode: str = "pair_msb",
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 128,
@@ -1347,7 +1541,11 @@ class Bvt33M16W1Fused4WarpKernel:
         self.hidden = int(hidden)
         self.inter = int(inter)
         self.apply_h128 = bool(apply_h128)
-        self.grid_ctas = int(grid_ctas)
+        self.activation = str(activation)
+        self.clamp_scale = float(clamp_scale)
+        self.lut_entries = int(lut_entries)
+        self.per_rate_lut = bool(per_rate_lut)
+        self.sign_xor_mode = str(sign_xor_mode)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -1369,6 +1567,7 @@ class Bvt33M16W1Fused4WarpKernel:
         d_meta_ptr: cute.Pointer,
         d_inter_a_ptr: cute.Pointer,
         d_inter_sf_ptr: cute.Pointer,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1386,7 +1585,7 @@ class Bvt33M16W1Fused4WarpKernel:
             d_meta_ptr,
             d_inter_a_ptr,
             d_inter_sf_ptr,
-        ).launch(grid=(self.grid_ctas, 1, 1), block=(128, 1, 1), stream=stream)
+        ).launch(grid=(grid_ctas, 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -1409,8 +1608,8 @@ class Bvt33M16W1Fused4WarpKernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         smem = cute.arch.alloc_smem(
-            Uint32, 1584 + 20 + 2048, alignment=16
-        )  # 6416B + 8192B PAIR8K = 14.3 KiB
+            Uint32, M16_W1_4W_BASE_SMEM_U32 + (self.lut_entries // 2), alignment=16
+        )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(6144)
         s_tok = s_sfa + Uint32(192)
@@ -1419,7 +1618,11 @@ class Bvt33M16W1Fused4WarpKernel:
 
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
-        _load_pair8k_smem_128(s_pair, lut_ptr, tid)
+        loaded_rate = Int32(-1)
+        if cutlass.const_expr(not self.per_rate_lut):
+            bvt33_load_codebook_smem_v4_n(
+                s_pair, lut_ptr, Int32(0), tid, 128, self.lut_entries
+            )
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
         g_id = lane >> Int32(2)
@@ -1471,6 +1674,12 @@ class Bvt33M16W1Fused4WarpKernel:
                         else Int32(-1)
                     )
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
+                if cutlass.const_expr(self.per_rate_lut):
+                    if rate != loaded_rate:
+                        bvt33_load_codebook_smem_v4_n(
+                            s_pair, lut_ptr, rate, tid, 128, self.lut_entries
+                        )
+                        loaded_rate = rate
                 cute.arch.sync_threads()
 
                 g_acc = cute.make_rmem_tensor((16,), Float32)
@@ -1493,7 +1702,33 @@ class Bvt33M16W1Fused4WarpKernel:
                 w_n16_u0 = Int32(self.inter // 16) + w_n16_g0
                 w1_base_e = Int64(w1_codes_ptr.toint()) + e_off
 
-                if rate == Int32(1):
+                if rate == Int32(0):
+                    _p8k_m16_w1_4w_kloop(
+                        g_acc,
+                        u_acc,
+                        w1_base_e,
+                        w_n16_g0,
+                        w_n16_u0,
+                        s_a,
+                        s_sfa,
+                        s_tok,
+                        s_pair,
+                        packed_a_i64,
+                        scale_flat_i64,
+                        tid,
+                        lane,
+                        ld_r,
+                        ld_c_hi,
+                        ld_swz,
+                        sfa_row_lane,
+                        l2_policy,
+                        self.hidden,
+                        0,
+                        self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
+                    )
+                elif rate == Int32(1):
                     _p8k_m16_w1_4w_kloop(
                         g_acc,
                         u_acc,
@@ -1516,6 +1751,8 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.hidden,
                         1,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(3):
                     _p8k_m16_w1_4w_kloop(
@@ -1540,6 +1777,8 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.hidden,
                         3,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(5):
                     _p8k_m16_w1_4w_kloop(
@@ -1564,6 +1803,8 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.hidden,
                         5,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(6):
                     _p8k_m16_w1_4w_kloop(
@@ -1588,6 +1829,8 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.hidden,
                         6,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 else:
                     _p8k_m16_w1_4w_kloop(
@@ -1612,6 +1855,8 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.hidden,
                         7,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 cute.arch.sync_threads()
 
@@ -1629,19 +1874,31 @@ class Bvt33M16W1Fused4WarpKernel:
                     su0 = b3_ld_nc_f16_as_f32(rsu_base + Int64(c) * Int64(2))
                     su1 = b3_ld_nc_f16_as_f32(rsu_base + Int64(c + Int32(1)) * Int64(2))
                     h_r0 = b3_pack_f32x2_to_h2(
-                        b3_swiglu_cap10(
-                            g_acc[ni * 4 + 0] * sg0, u_acc[ni * 4 + 0] * su0
+                        b3_act_gated(
+                            g_acc[ni * 4 + 0] * sg0,
+                            u_acc[ni * 4 + 0] * su0,
+                            self.activation,
+                            self.clamp_scale,
                         ),
-                        b3_swiglu_cap10(
-                            g_acc[ni * 4 + 1] * sg1, u_acc[ni * 4 + 1] * su1
+                        b3_act_gated(
+                            g_acc[ni * 4 + 1] * sg1,
+                            u_acc[ni * 4 + 1] * su1,
+                            self.activation,
+                            self.clamp_scale,
                         ),
                     )
                     h_r1 = b3_pack_f32x2_to_h2(
-                        b3_swiglu_cap10(
-                            g_acc[ni * 4 + 2] * sg0, u_acc[ni * 4 + 2] * su0
+                        b3_act_gated(
+                            g_acc[ni * 4 + 2] * sg0,
+                            u_acc[ni * 4 + 2] * su0,
+                            self.activation,
+                            self.clamp_scale,
                         ),
-                        b3_swiglu_cap10(
-                            g_acc[ni * 4 + 3] * sg1, u_acc[ni * 4 + 3] * su1
+                        b3_act_gated(
+                            g_acc[ni * 4 + 3] * sg1,
+                            u_acc[ni * 4 + 3] * su1,
+                            self.activation,
+                            self.clamp_scale,
                         ),
                     )
                     b3_st_shared_u32(
@@ -1714,9 +1971,11 @@ def _p8k_m16_w1_8w_kloop(
     hidden: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     n_k128 = Int32(hidden // 128)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     stg = Int32(0)
     k128 = Int32(0)
     while k128 < n_k128:
@@ -1758,10 +2017,18 @@ def _p8k_m16_w1_8w_kloop(
             sfa = sfa4 >> Uint32(ks * 8)
             wp0, wp1 = bvt33_extract_ks_pair8k_const(r0, ks, rate)
             wp2, wp3 = bvt33_extract_ks_pair8k_const(r1, ks, rate)
-            b00, b01 = bvt33_unpack_qmma_pair8k(wp0, s_pair, rate)
-            b10, b11 = bvt33_unpack_qmma_pair8k(wp1, s_pair, rate)
-            b20, b21 = bvt33_unpack_qmma_pair8k(wp2, s_pair, rate)
-            b30, b31 = bvt33_unpack_qmma_pair8k(wp3, s_pair, rate)
+            b00, b01 = bvt33_unpack_qmma_pair8k(
+                wp0, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b10, b11 = bvt33_unpack_qmma_pair8k(
+                wp1, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b20, b21 = bvt33_unpack_qmma_pair8k(
+                wp2, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b30, b31 = bvt33_unpack_qmma_pair8k(
+                wp3, s_pair, rate, lut_entries, sign_xor_mode
+            )
             out_d = b33_mma_4x_e4m3_sfb127(
                 acc[0],
                 acc[1],
@@ -1810,7 +2077,11 @@ class Bvt33M16W1Fused8WarpKernel:
         hidden: int = 5120,
         inter: int = 1152,
         apply_h128: bool = True,
-        grid_ctas: int = 376,
+        activation: str = "silu",
+        clamp_scale: float = 10.0,
+        lut_entries: int = 4096,
+        per_rate_lut: bool = False,
+        sign_xor_mode: str = "pair_msb",
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 128,
@@ -1818,7 +2089,11 @@ class Bvt33M16W1Fused8WarpKernel:
         self.hidden = int(hidden)
         self.inter = int(inter)
         self.apply_h128 = bool(apply_h128)
-        self.grid_ctas = int(grid_ctas)
+        self.activation = str(activation)
+        self.clamp_scale = float(clamp_scale)
+        self.lut_entries = int(lut_entries)
+        self.per_rate_lut = bool(per_rate_lut)
+        self.sign_xor_mode = str(sign_xor_mode)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -1840,6 +2115,7 @@ class Bvt33M16W1Fused8WarpKernel:
         d_meta_ptr: cute.Pointer,
         d_inter_a_ptr: cute.Pointer,
         d_inter_sf_ptr: cute.Pointer,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1857,7 +2133,7 @@ class Bvt33M16W1Fused8WarpKernel:
             d_meta_ptr,
             d_inter_a_ptr,
             d_inter_sf_ptr,
-        ).launch(grid=(self.grid_ctas, 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(grid=(grid_ctas, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -1879,7 +2155,9 @@ class Bvt33M16W1Fused8WarpKernel:
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        smem = cute.arch.alloc_smem(Uint32, 2048 + 20 + 2048, alignment=16)
+        smem = cute.arch.alloc_smem(
+            Uint32, M16_W1_8W_BASE_SMEM_U32 + (self.lut_entries // 2), alignment=16
+        )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(6144)
         s_tok = s_a + Uint32(8192)
@@ -1888,7 +2166,11 @@ class Bvt33M16W1Fused8WarpKernel:
 
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
-        _load_pair8k_smem_256(s_pair, lut_ptr, tid)
+        loaded_rate = Int32(-1)
+        if cutlass.const_expr(not self.per_rate_lut):
+            bvt33_load_codebook_smem_v4_n(
+                s_pair, lut_ptr, Int32(0), tid, 256, self.lut_entries
+            )
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
         is_up = warp >> Int32(2)
@@ -1942,6 +2224,12 @@ class Bvt33M16W1Fused8WarpKernel:
                         else Int32(-1)
                     )
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
+                if cutlass.const_expr(self.per_rate_lut):
+                    if rate != loaded_rate:
+                        bvt33_load_codebook_smem_v4_n(
+                            s_pair, lut_ptr, rate, tid, 256, self.lut_entries
+                        )
+                        loaded_rate = rate
                 cute.arch.sync_threads()
 
                 acc = cute.make_rmem_tensor((16,), Float32)
@@ -1965,7 +2253,31 @@ class Bvt33M16W1Fused8WarpKernel:
                 )
                 w1_base_e = Int64(w1_codes_ptr.toint()) + e_off
 
-                if rate == Int32(1):
+                if rate == Int32(0):
+                    _p8k_m16_w1_8w_kloop(
+                        acc,
+                        w1_base_e,
+                        w_n16_0,
+                        s_a,
+                        s_sfa,
+                        s_tok,
+                        s_pair,
+                        packed_a_i64,
+                        scale_flat_i64,
+                        tid,
+                        lane,
+                        ld_r,
+                        ld_c_hi,
+                        ld_swz,
+                        sfa_row_lane,
+                        l2_policy,
+                        self.hidden,
+                        0,
+                        self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
+                    )
+                elif rate == Int32(1):
                     _p8k_m16_w1_8w_kloop(
                         acc,
                         w1_base_e,
@@ -1986,6 +2298,8 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.hidden,
                         1,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(3):
                     _p8k_m16_w1_8w_kloop(
@@ -2008,6 +2322,8 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.hidden,
                         3,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(5):
                     _p8k_m16_w1_8w_kloop(
@@ -2030,6 +2346,8 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.hidden,
                         5,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(6):
                     _p8k_m16_w1_8w_kloop(
@@ -2052,6 +2370,8 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.hidden,
                         6,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 else:
                     _p8k_m16_w1_8w_kloop(
@@ -2074,6 +2394,8 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.hidden,
                         7,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 cute.arch.sync_threads()
 
@@ -2093,19 +2415,15 @@ class Bvt33M16W1Fused8WarpKernel:
                     v0, v1 = acc[ni * 4 + 0] * s0, acc[ni * 4 + 1] * s1
                     v2, v3 = acc[ni * 4 + 2] * s0, acc[ni * 4 + 3] * s1
                     if is_up == Int32(0):
-                        v0, v1, v2, v3 = (
-                            b3_silu_cap10(v0),
-                            b3_silu_cap10(v1),
-                            b3_silu_cap10(v2),
-                            b3_silu_cap10(v3),
-                        )
+                        v0 = b3_act_gate(v0, self.activation, self.clamp_scale)
+                        v1 = b3_act_gate(v1, self.activation, self.clamp_scale)
+                        v2 = b3_act_gate(v2, self.activation, self.clamp_scale)
+                        v3 = b3_act_gate(v3, self.activation, self.clamp_scale)
                     else:
-                        v0, v1, v2, v3 = (
-                            b3_clamp10(v0),
-                            b3_clamp10(v1),
-                            b3_clamp10(v2),
-                            b3_clamp10(v3),
-                        )
+                        v0 = b3_act_up(v0, self.clamp_scale)
+                        v1 = b3_act_up(v1, self.clamp_scale)
+                        v2 = b3_act_up(v2, self.clamp_scale)
+                        v3 = b3_act_up(v3, self.clamp_scale)
                     b3_st_shared_u32(
                         s_a + plane_off + Uint32((r0 * Int32(128) + c) * Int32(2)),
                         b3_pack_f32x2_to_h2(v0, v1),
@@ -2185,9 +2503,11 @@ def _p8k_m16_w2_kloop(
     inter: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
     use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     n_k128 = Int32(inter // 128)
-    sb_bytes = Int64(BVT3_RATE_SB_BYTES[int(rate)])
+    sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     stg = Int32(0)
     k128 = Int32(0)
     while k128 < n_k128:
@@ -2230,10 +2550,18 @@ def _p8k_m16_w2_kloop(
             sfa = sfa4 >> Uint32(ks * 8)
             wp0, wp1 = bvt33_extract_ks_pair8k_const(r0, ks, rate)
             wp2, wp3 = bvt33_extract_ks_pair8k_const(r1, ks, rate)
-            b00, b01 = bvt33_unpack_qmma_pair8k(wp0, s_pair, rate)
-            b10, b11 = bvt33_unpack_qmma_pair8k(wp1, s_pair, rate)
-            b20, b21 = bvt33_unpack_qmma_pair8k(wp2, s_pair, rate)
-            b30, b31 = bvt33_unpack_qmma_pair8k(wp3, s_pair, rate)
+            b00, b01 = bvt33_unpack_qmma_pair8k(
+                wp0, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b10, b11 = bvt33_unpack_qmma_pair8k(
+                wp1, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b20, b21 = bvt33_unpack_qmma_pair8k(
+                wp2, s_pair, rate, lut_entries, sign_xor_mode
+            )
+            b30, b31 = bvt33_unpack_qmma_pair8k(
+                wp3, s_pair, rate, lut_entries, sign_xor_mode
+            )
             out_d = b33_mma_4x_e4m3_sfb127(
                 d_acc[0],
                 d_acc[1],
@@ -2282,7 +2610,9 @@ class Bvt33M16W2Kernel:
         hidden: int = 5120,
         inter: int = 1152,
         out_is_fp16: bool = True,
-        grid_ctas: int = 940,
+        lut_entries: int = 4096,
+        per_rate_lut: bool = False,
+        sign_xor_mode: str = "pair_msb",
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 96,
@@ -2290,7 +2620,9 @@ class Bvt33M16W2Kernel:
         self.hidden = int(hidden)
         self.inter = int(inter)
         self.out_is_fp16 = bool(out_is_fp16)
-        self.grid_ctas = int(grid_ctas)
+        self.lut_entries = int(lut_entries)
+        self.per_rate_lut = bool(per_rate_lut)
+        self.sign_xor_mode = str(sign_xor_mode)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -2311,6 +2643,7 @@ class Bvt33M16W2Kernel:
         d_tile_cnt_ptr: cute.Pointer,
         d_meta_ptr: cute.Pointer,
         routes_out_ptr: cute.Pointer,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -2327,7 +2660,7 @@ class Bvt33M16W2Kernel:
             d_tile_cnt_ptr,
             d_meta_ptr,
             routes_out_ptr,
-        ).launch(grid=(self.grid_ctas, 1, 1), block=(128, 1, 1), stream=stream)
+        ).launch(grid=(grid_ctas, 1, 1), block=(128, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -2349,8 +2682,8 @@ class Bvt33M16W2Kernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         smem = cute.arch.alloc_smem(
-            Uint32, 1584 + 20 + 2048, alignment=16
-        )  # 6416B + 8192B PAIR8K = 14.3 KiB
+            Uint32, M16_W2_BASE_SMEM_U32 + (self.lut_entries // 2), alignment=16
+        )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(6144)
         s_route = s_sfa + Uint32(192)
@@ -2359,7 +2692,11 @@ class Bvt33M16W2Kernel:
 
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
-        _load_pair8k_smem_128(s_pair, lut_ptr, tid)
+        loaded_rate = Int32(-1)
+        if cutlass.const_expr(not self.per_rate_lut):
+            bvt33_load_codebook_smem_v4_n(
+                s_pair, lut_ptr, Int32(0), tid, 128, self.lut_entries
+            )
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
         g_id = lane >> Int32(2)
@@ -2411,6 +2748,12 @@ class Bvt33M16W2Kernel:
                         else Int32(-1)
                     )
                     b3_st_shared_i32(s_route + Uint32(tid << Int32(2)), rt)
+                if cutlass.const_expr(self.per_rate_lut):
+                    if rate != loaded_rate:
+                        bvt33_load_codebook_smem_v4_n(
+                            s_pair, lut_ptr, rate, tid, 128, self.lut_entries
+                        )
+                        loaded_rate = rate
                 cute.arch.sync_threads()
 
                 d_acc = cute.make_rmem_tensor((16,), Float32)
@@ -2431,7 +2774,32 @@ class Bvt33M16W2Kernel:
                 w_n16_0 = n128_i * Int32(8) + warp * Int32(2)
                 w2_base_e = Int64(w2_codes_ptr.toint()) + e_off
 
-                if rate == Int32(1):
+                if rate == Int32(0):
+                    _p8k_m16_w2_kloop(
+                        d_acc,
+                        w2_base_e,
+                        w_n16_0,
+                        s_a,
+                        s_sfa,
+                        s_pair,
+                        ia_i64,
+                        isf_i64,
+                        t_off,
+                        t_cnt,
+                        tid,
+                        lane,
+                        ld_r,
+                        ld_c_hi,
+                        ld_swz,
+                        sfa_row_lane,
+                        l2_policy,
+                        self.inter,
+                        0,
+                        self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
+                    )
+                elif rate == Int32(1):
                     _p8k_m16_w2_kloop(
                         d_acc,
                         w2_base_e,
@@ -2453,6 +2821,8 @@ class Bvt33M16W2Kernel:
                         self.inter,
                         1,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(3):
                     _p8k_m16_w2_kloop(
@@ -2476,6 +2846,8 @@ class Bvt33M16W2Kernel:
                         self.inter,
                         3,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(5):
                     _p8k_m16_w2_kloop(
@@ -2499,6 +2871,8 @@ class Bvt33M16W2Kernel:
                         self.inter,
                         5,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 elif rate == Int32(6):
                     _p8k_m16_w2_kloop(
@@ -2522,6 +2896,8 @@ class Bvt33M16W2Kernel:
                         self.inter,
                         6,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 else:
                     _p8k_m16_w2_kloop(
@@ -2545,6 +2921,8 @@ class Bvt33M16W2Kernel:
                         self.inter,
                         7,
                         self.use_noalloc,
+                        self.lut_entries,
+                        self.sign_xor_mode,
                     )
                 cute.arch.sync_threads()
 
