@@ -56,43 +56,66 @@ def _assert_contract_invariants(
     return cfg
 
 
+def _expected_sm121_tc_split2(rows: int, n: int, k: int) -> bool:
+    if not (32320 <= n <= 1048560 and 2048 <= k <= 5120 and k % 128 == 0):
+        return False
+    if 9 <= rows <= 16:
+        return True
+    if not (17 <= rows <= 64):
+        return False
+    if n >= 131072 and k <= 4096:
+        return True
+    if rows <= 32:
+        return True
+    if rows <= 48:
+        return k == 2048 or 4096 <= k <= 5120
+    return k == 4096
+
+
 def test_sm121_wide_lm_head_defaults_and_boundaries():
     for output_dtype in ("bfloat16", "float32"):
-        for n in (32768, 43136, 131072, 151936, 248320, 262144):
+        for n in (
+            32320,
+            32768,
+            43094,
+            43136,
+            64640,
+            129280,
+            131072,
+            151936,
+            248320,
+            262144,
+        ):
             for k in (1024, 2048, 3072, 4096, 5120):
-                in_tc_vocab_band = n >= 131072 and 2048 <= k <= 4096
-                if in_tc_vocab_band:
-                    for rows in (9, 12, 16, 17, 24, 32, 48, 49, 64):
-                        q = _lm_query(
-                            max_rows=rows,
-                            out_features=n,
-                            in_features=k,
-                            output_dtype=output_dtype,
-                        )
-                        cfg_121 = _assert_contract_invariants(q, SM121)
+                for rows in (9, 12, 16, 17, 24, 32, 33, 48, 49, 64):
+                    q = _lm_query(
+                        max_rows=rows,
+                        out_features=n,
+                        in_features=k,
+                        output_dtype=output_dtype,
+                    )
+                    cfg_121 = _assert_contract_invariants(q, SM121)
+                    choices_121 = {c for _, c in TUNING.choices(q, SM121)}
+                    assert GemvConfig(backend="torch") in choices_121
+                    if _expected_sm121_tc_split2(rows, n, k):
                         assert cfg_121 == GemvConfig(backend="tc", split_k=2)
-                        choices_121 = {c for _, c in TUNING.choices(q, SM121)}
-                        assert GemvConfig(backend="torch") in choices_121
                         if rows >= 17:
                             assert any(c.backend == "prefill" for c in choices_121)
-                prefill_rows = (
-                    (
-                        (65, (64, 64, 128, 4, 2)),
-                        (128, (64, 64, 128, 4, 2)),
-                        (129, (128, 64, 128, 4, 2)),
-                        (256, (128, 64, 128, 4, 2)),
-                    )
-                    if in_tc_vocab_band
-                    else (
-                        (17, (48, 64, 128, 3, 2)),
-                        (48, (48, 64, 128, 3, 2)),
-                        (49, (64, 64, 128, 4, 2)),
-                        (128, (64, 64, 128, 4, 2)),
-                        (129, (128, 64, 128, 4, 2)),
-                        (256, (128, 64, 128, 4, 2)),
-                    )
-                )
-                for rows, expected_tile in prefill_rows:
+                    elif rows >= 17:
+                        expected_tile = (
+                            (48, 64, 128, 3, 2) if rows <= 48 else (64, 64, 128, 4, 2)
+                        )
+                        assert cfg_121 == GemvConfig(
+                            backend="prefill", prefill_tile=expected_tile
+                        )
+                    else:
+                        assert cfg_121 == GemvConfig(backend="torch")
+                for rows, expected_tile in (
+                    (65, (64, 64, 128, 4, 2)),
+                    (128, (64, 64, 128, 4, 2)),
+                    (129, (128, 64, 128, 4, 2)),
+                    (256, (128, 64, 128, 4, 2)),
+                ):
                     q = _lm_query(
                         max_rows=rows,
                         out_features=n,
@@ -106,6 +129,28 @@ def test_sm121_wide_lm_head_defaults_and_boundaries():
                     # SM121 keeps backend="torch" unpruned for autotuning.
                     choices_121 = {c for _, c in TUNING.choices(q, SM121)}
                     assert GemvConfig(backend="torch") in choices_121
+
+    # Literal assertions pinning key measured SM121 row/K tier transitions.
+    for rows, n, k, expected_cfg in (
+        (32, 32320, 3072, GemvConfig(backend="tc", split_k=2)),
+        (
+            33,
+            32320,
+            3072,
+            GemvConfig(backend="prefill", prefill_tile=(48, 64, 128, 3, 2)),
+        ),
+        (48, 32320, 5120, GemvConfig(backend="tc", split_k=2)),
+        (
+            49,
+            32320,
+            5120,
+            GemvConfig(backend="prefill", prefill_tile=(64, 64, 128, 4, 2)),
+        ),
+        (64, 32320, 4096, GemvConfig(backend="tc", split_k=2)),
+        (64, 131072, 3072, GemvConfig(backend="tc", split_k=2)),
+    ):
+        q = _lm_query(max_rows=rows, out_features=n, in_features=k)
+        assert _assert_contract_invariants(q, SM121) == expected_cfg
 
     # _CUDA_MAX_GRID_Y * 16 = 1048560 boundary: non-DSMEM split-K uses grid.y = ceil(N / 16).
     q_max_ok = _lm_query(max_rows=16, out_features=1048560, in_features=3072)
@@ -128,7 +173,10 @@ def test_sm121_wide_lm_head_defaults_and_boundaries():
 
     # Boundary exclusions stay on torch (or pre-existing defaults).
     for overrides in (
-        {"max_rows": 16},
+        {"max_rows": 16, "out_features": 16384},
+        {"max_rows": 16, "out_features": 32319},
+        {"max_rows": 16, "in_features": 1024},
+        {"max_rows": 16, "in_features": 6144},
         {"max_rows": 257},
         {"max_rows": 512},
         {"out_features": 512},
@@ -156,9 +204,9 @@ def test_sm121_wide_lm_head_defaults_and_boundaries():
     "rows,n,k,out_dtype,expected_tile",
     [
         (24, 32768, 1024, torch.bfloat16, (48, 64, 128, 3, 2)),
-        (64, 32768, 4096, torch.bfloat16, (64, 64, 128, 4, 2)),
+        (64, 32768, 3072, torch.bfloat16, (64, 64, 128, 4, 2)),
         (160, 32768, 2048, torch.bfloat16, (128, 64, 128, 4, 2)),
-        (32, 32768, 2048, torch.float32, (48, 64, 128, 3, 2)),
+        (64, 32768, 2048, torch.float32, (64, 64, 128, 4, 2)),
         (96, 32768, 2048, torch.float32, (64, 64, 128, 4, 2)),
     ],
 )
@@ -217,6 +265,10 @@ def test_sm121_wide_lm_head_default_cuda_graph_parity(
 @pytest.mark.parametrize(
     "rows,n,k,out_dtype",
     [
+        (12, 32320, 5120, torch.bfloat16),
+        (48, 32320, 5120, torch.float32),
+        (48, 43094, 5120, torch.bfloat16),
+        (64, 32320, 4096, torch.float32),
         (12, 131072, 3072, torch.float32),
         (16, 131072, 3072, torch.bfloat16),
         (48, 131072, 3072, torch.float32),

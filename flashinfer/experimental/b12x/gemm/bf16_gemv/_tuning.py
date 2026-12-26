@@ -359,17 +359,30 @@ def _sm121_wide_lm_tc_split2(query, sm121: bool) -> bool:
     caller scratch when auto-DSMEM is active on full-device SM121 (falling back
     to split-K workspace when B12X_TC_GEMV_DSMEM_SPLIT=0 or under a partitioned
     green context) and beats cuBLAS (M=9..16) and Bf16PrefillKernel (bias-free
-    M=17..64) across measured vocab-scale heads (131072 <= N <= 1048560,
-    2048 <= K <= 4096, K % 128 == 0)."""
+    M=17..64) across measured vocab-scale and TP-sharded LM heads:
+    - Full-vocab band (131072 <= N <= 1048560, 2048 <= K <= 4096, K % 128 == 0):
+      M=9..16 (all) and bias-free M=17..64.
+    - TP-sharded / K=5120 band (32320 <= N <= 1048560, 2048 <= K <= 5120,
+      K % 128 == 0): M=9..16 (all), bias-free M=17..32 (2048 <= K <= 5120),
+      bias-free M=33..48 (K == 2048 or 4096 <= K <= 5120), and bias-free
+      M=49..64 (K == 4096)."""
     if not (sm121 and _tc_eligible(query) and query.in_features % 128 == 0):
         return False
     if (query.out_features + 15) // 16 > _CUDA_MAX_GRID_Y:
         return False
-    if not (query.out_features >= 131072 and 2048 <= query.in_features <= 4096):
+    if not (query.out_features >= 32320 and 2048 <= query.in_features <= 5120):
         return False
     if 9 <= query.max_rows <= 16:
         return True
-    return query.bias_dtype is None and 17 <= query.max_rows <= 64
+    if query.bias_dtype is not None or not (17 <= query.max_rows <= 64):
+        return False
+    if query.out_features >= 131072 and query.in_features <= 4096:
+        return True
+    if query.max_rows <= 32:
+        return True
+    if query.max_rows <= 48:
+        return query.in_features == 2048 or 4096 <= query.in_features <= 5120
+    return query.in_features == 4096
 
 
 def _sm121_dense_prefill_default(
@@ -1098,7 +1111,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "tc"}),
         ),
     ),
-    candidate_contract_version=39,
+    candidate_contract_version=40,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
