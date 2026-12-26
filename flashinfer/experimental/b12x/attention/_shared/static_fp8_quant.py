@@ -12,11 +12,13 @@ import torch
 from cutlass import Float32, Int32, Int64
 from cutlass.cute.runtime import from_dlpack
 
+from b12x._lib.compile_plan import compile_only_launches_enabled
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
 from b12x._lib.compiler import key_field, run_compiled
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
+from b12x._lib.intrinsics.math import div_rn_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_v2_u32,
@@ -31,13 +33,25 @@ _CACHE: dict[tuple[int, int], object] = {}
 register_program_cache(_CACHE, lock=_LOCK)
 
 
+def _is_fake_tensor(tensor: torch.Tensor) -> bool:
+    return getattr(tensor, "fake_mode", None) is not None
+
+
+def _alignment_ok(tensor: torch.Tensor, alignment: int) -> bool:
+    if _is_fake_tensor(tensor):
+        return (
+            int(tensor.storage_offset()) * int(tensor.element_size())
+        ) % alignment == 0
+    return int(tensor.data_ptr()) % alignment == 0
+
+
 def _byte_base_pointer(tensor: torch.Tensor) -> torch.Tensor:
     byte_view = tensor.view(torch.uint8)
     return torch.as_strided(byte_view, size=(1,), stride=(1,))
 
 
 def _to_cute(tensor: torch.Tensor, dtype, *, align: int):
-    if hasattr(tensor, "fake_mode"):
+    if _is_fake_tensor(tensor):
         from cutlass.cute.runtime import make_fake_tensor
 
         return make_fake_tensor(dtype, (cute.sym_int(32),), (1,), assumed_align=align)
@@ -81,7 +95,7 @@ class _StaticFp8QuantKernel:
         word = Int32(block) * Int32(_THREADS) + Int32(thread)
         element = word * Int32(_VALUES_PER_THREAD)
         if element < active_numel:
-            inverse_scale = Float32(1.0) / Float32(scale[0])
+            inverse_scale = div_rn_f32(Float32(1.0), Float32(scale[0]))
             lo, hi = ld_global_v2_u32(
                 get_ptr_as_int64(source_bytes, element.to(Int64) * Int64(2))
             )
@@ -115,10 +129,16 @@ def bind(
         raise TypeError("query quant output must be E4M3 with the source shape")
     if not output.is_contiguous() or output.device != source.device:
         raise ValueError("query quant output must be contiguous on the source device")
+    if not _alignment_ok(source, 16):
+        raise ValueError("query quant source must be 16-byte aligned")
+    if not _alignment_ok(output, 16):
+        raise ValueError("query quant output must be 16-byte aligned")
     if scale.dtype != torch.float32 or scale.numel() != 1:
         raise TypeError("query quant scale must be a scalar float32 tensor")
     if scale.device != source.device:
         raise ValueError("query quant scale must be on the source device")
+    if not _alignment_ok(scale, 4):
+        raise ValueError("query quant scale must be 4-byte aligned")
     if source.numel() % _VALUES_PER_THREAD:
         raise ValueError("query element count must be divisible by four")
     if not 0 < source.numel() <= int(max_numel):
@@ -134,7 +154,11 @@ def bind(
 def _launch(binding: Binding):
     source_bytes = _byte_base_pointer(binding.source)
     output_bytes = _byte_base_pointer(binding.output)
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = (
+        cuda.CUstream(0)
+        if compile_only_launches_enabled()
+        else cuda.CUstream(torch.cuda.current_stream(binding.source.device).cuda_stream)
+    )
     entry = _StaticFp8QuantKernel(binding.max_numel)
     args = (
         _to_cute(source_bytes, cutlass.Uint8, align=16),
@@ -145,7 +169,7 @@ def _launch(binding: Binding):
     )
     spec = KernelCompileSpec.from_fields(
         "attention.static_fp8_query_quant",
-        1,
+        4,
         key_field("max_numel", binding.max_numel),
     )
     return entry, args, spec
@@ -163,8 +187,9 @@ def compile(*, binding: Binding) -> None:
     with _LOCK:
         compiled = _CACHE.get(signature)
     if compiled is None:
-        entry, args, spec = _launch(binding)
-        compiled = compile_cute(entry, *args, compile_spec=spec)
+        with torch.cuda.device(binding.source.device):
+            entry, args, spec = _launch(binding)
+            compiled = compile_cute(entry, *args, compile_spec=spec)
         with _LOCK:
             _CACHE[signature] = compiled
 
@@ -183,8 +208,9 @@ class StaticFp8QuantLauncher:
             raise ValueError(
                 "static FP8 quant binding differs from its prepared launcher"
             )
-        _, args, _ = _launch(binding)
-        run_compiled(self.compiled, args)
+        with torch.cuda.device(binding.source.device):
+            _, args, _ = _launch(binding)
+            run_compiled(self.compiled, args)
         return binding.output
 
 
@@ -206,8 +232,9 @@ def run(*, binding: Binding) -> torch.Tensor:
         raise RuntimeError(
             "static FP8 quantizer is not prepared; prepare its execution before run"
         )
-    _, args, _ = _launch(binding)
-    run_compiled(compiled, args)
+    with torch.cuda.device(binding.source.device):
+        _, args, _ = _launch(binding)
+        run_compiled(compiled, args)
     return binding.output
 
 
