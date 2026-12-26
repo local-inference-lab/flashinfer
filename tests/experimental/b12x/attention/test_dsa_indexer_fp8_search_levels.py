@@ -315,7 +315,9 @@ def test_fp8_decode_search_space_races_route_and_ctas_across_sm_variants(
 
 
 @pytest.mark.parametrize("device", [SM121_48, SM121_44, SM121_40, SM120_188])
-@pytest.mark.parametrize("heads,topk", [(4, 2048), (8, 512), (14, 2048)])
+@pytest.mark.parametrize(
+    "heads,topk", [(4, 2048), (8, 512), (14, 2048), (15, 2048), (32, 2048)]
+)
 def test_fp8_prefill_search_space_races_prefill_fused_without_env_var(
     monkeypatch, device: DeviceIdentity, heads: int, topk: int
 ) -> None:
@@ -374,7 +376,8 @@ def test_fp8_prefill_ineligible_shapes_do_not_admit_prefill_fused() -> None:
         effort="default",
     )
     ineligible_queries = [
-        replace(base, num_q_heads=32),
+        replace(base, num_q_heads=33),
+        replace(base, num_q_heads=64),
         replace(base, score_mode="msa"),
         replace(base, page_size=128),
         replace(base, shared_page_table=False),
