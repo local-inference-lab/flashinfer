@@ -207,7 +207,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                 input_row_stride=q.input_row_stride,
                 max_seqs=q.max_seqs,
                 max_tokens=q.max_tokens,
-                max_state_slots=q.max_state_slots,
                 round_before_silu=q.round_before_silu,
                 weight_is_fp32=q.weight_dtype == "float32",
                 has_bias=q.bias_dtype is not None,
@@ -230,7 +229,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                 q.input_row_stride,
                 q.max_seqs,
                 q.max_tokens,
-                q.max_state_slots,
                 q.round_before_silu,
                 q.weight_dtype,
                 q.bias_dtype,
@@ -267,7 +265,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                     *_speculative_args(q, c.block_c),
                     conv_bias_ptr=p["conv_bias"],
                     ROUND_CONV=q.round_before_silu,
-                    MAX_STATE_SLOTS=q.max_state_slots,
                     num_warps=c.num_warps,
                     grid=(q.max_seqs + 1, channel_grid),
                 ),
@@ -297,8 +294,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                     c.block_c,
                     conv_bias_ptr=p["conv_bias"],
                     ROUND_CONV=q.round_before_silu,
-                    MAX_SEQS=q.max_seqs,
-                    MAX_STATE_SLOTS=q.max_state_slots,
                     num_warps=c.num_warps,
                     grid=(q.max_tokens, channel_grid),
                 ),
@@ -311,7 +306,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["num_tokens"],
                 p["request_ids"],
                 q.max_tokens,
-                MAX_SEQS=q.max_seqs,
                 num_warps=1,
                 grid=(q.max_tokens,),
             ),
@@ -324,7 +318,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["num_seqs"],
                 p["gathered_state"],
                 *_state_args(q, c.block_c),
-                MAX_STATE_SLOTS=q.max_state_slots,
                 num_warps=state_warps,
                 grid=(q.max_seqs, channel_grid),
             ),
@@ -347,7 +340,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                 q.max_tokens,
                 conv_bias_ptr=p["conv_bias"],
                 ROUND_CONV=q.round_before_silu,
-                MAX_STATE_SLOTS=q.max_state_slots,
                 num_warps=c.num_warps,
                 grid=(token_tiles, channel_grid),
             )
@@ -370,8 +362,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                 q.input_row_stride,
                 conv_bias_ptr=p["conv_bias"],
                 ROUND_CONV=q.round_before_silu,
-                MAX_STATE_SLOTS=q.max_state_slots,
-                MAX_TOKENS=q.max_tokens,
                 num_warps=c.num_warps,
                 grid=(q.max_tokens, channel_grid),
             ),
@@ -385,8 +375,6 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["conv_state"],
                 *_state_args(q, c.block_c),
                 q.input_row_stride,
-                MAX_STATE_SLOTS=q.max_state_slots,
-                MAX_TOKENS=q.max_tokens,
                 num_warps=state_warps,
                 grid=(q.max_seqs, channel_grid),
             ),
@@ -829,7 +817,6 @@ class PreparedShortConv:
                     *_speculative_args(q, c.block_c),
                     conv_bias,
                     q.round_before_silu,
-                    q.max_state_slots,
                 )
                 return
             if q.mode == "decode" and q.max_speculative_tokens == 0:
@@ -851,8 +838,6 @@ class PreparedShortConv:
                     c.block_c,
                     conv_bias,
                     q.round_before_silu,
-                    q.max_seqs,
-                    q.max_state_slots,
                 )
                 return
             p[0][(q.max_tokens, 1, 1)](
@@ -861,7 +846,6 @@ class PreparedShortConv:
                 num_tokens,
                 request_ids,
                 q.max_tokens,
-                q.max_seqs,
             )
             p[1][(q.max_seqs, channels, 1)](
                 conv_state,
@@ -872,7 +856,6 @@ class PreparedShortConv:
                 num_seqs,
                 gathered_state,
                 *_state_args(q, c.block_c),
-                q.max_state_slots,
             )
             token_block = c.token_block
             if token_block > 1:
@@ -895,7 +878,6 @@ class PreparedShortConv:
                     q.max_tokens,
                     conv_bias,
                     q.round_before_silu,
-                    q.max_state_slots,
                 )
             else:
                 p[2][(q.max_tokens, channels, 1)](
@@ -916,8 +898,6 @@ class PreparedShortConv:
                     q.input_row_stride,
                     conv_bias,
                     q.round_before_silu,
-                    q.max_state_slots,
-                    q.max_tokens,
                 )
             p[3][(q.max_seqs, channels, 1)](
                 x,
@@ -929,8 +909,6 @@ class PreparedShortConv:
                 conv_state,
                 *_state_args(q, c.block_c),
                 q.input_row_stride,
-                q.max_state_slots,
-                q.max_tokens,
             )
 
 

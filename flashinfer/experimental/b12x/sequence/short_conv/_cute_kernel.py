@@ -247,7 +247,6 @@ class SpeculativeDecodeShortConvKernel:
         input_row_stride: int,
         max_seqs: int,
         max_tokens: int,
-        max_state_slots: int,
         round_before_silu: bool,
         weight_is_fp32: bool,
         has_bias: bool,
@@ -270,7 +269,6 @@ class SpeculativeDecodeShortConvKernel:
         self.input_row_stride = int(input_row_stride)
         self.max_seqs = int(max_seqs)
         self.max_tokens = int(max_tokens)
-        self.max_state_slots = int(max_state_slots)
         self.round_before_silu = bool(round_before_silu)
         self.weight_is_fp32 = bool(weight_is_fp32)
         self.has_bias = bool(has_bias)
@@ -386,15 +384,19 @@ class SpeculativeDecodeShortConvKernel:
         qsl_addr = _ptr_to_i64(qsl_ptr)
         if const_expr(self.max_seqs == 1 and self.qsl_align8):
             query_start, query_end = _ld_global_nc_v2_i32(qsl_addr)
+            num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
         elif const_expr(self.max_seqs == 1):
             query_start = _ld_global_nc_i32(qsl_addr)
             query_end = _ld_global_nc_i32(qsl_addr + Int64(4))
+            num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
         else:
             query_start = _ld_global_nc_i32(qsl_addr + Int64(request) * Int64(4))
             query_end = _ld_global_nc_i32(
                 qsl_addr + Int64(request + Int32(1)) * Int64(4)
             )
-        num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
+            num_tokens = Int32(self.max_tokens)
+            if request == Int32(0):
+                num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
 
         w0_raw = Uint32(0)
         w1_raw = Uint32(0)
@@ -448,27 +450,16 @@ class SpeculativeDecodeShortConvKernel:
                     )
                 query[rel] = px
 
-        eff_tokens = num_tokens
-        if eff_tokens < Int32(0):
-            eff_tokens = Int32(0)
-        if eff_tokens > Int32(self.max_tokens):
-            eff_tokens = Int32(self.max_tokens)
-
         if request < num_seqs:
             fresh = fresh_i != Int32(0)
-            live = (slot >= Int64(0)) and (slot < Int64(self.max_state_slots))
+            live = slot >= Int64(0)
             rollback = Int32(0)
             if accepted > Int32(1):
                 rollback = accepted - Int32(1)
             if rollback > Int32(self.max_speculative):
                 rollback = Int32(self.max_speculative)
-            query_start_i64 = Int64(query_start)
-            query_length = Int64(query_end) - query_start_i64
-            full_q = (
-                query_length == Int64(self.max_q_len)
-                and query_start_i64 >= Int64(0)
-                and query_start_i64 <= Int64(eff_tokens) - Int64(self.max_q_len)
-            )
+            query_length = query_end - query_start
+            full_q = query_length == Int32(self.max_q_len)
 
             hist = cute.make_rmem_tensor(
                 cute.make_layout((self.state_length,), stride=(1,)), Uint32
@@ -519,12 +510,8 @@ class SpeculativeDecodeShortConvKernel:
                     ) * Int64(2)
                     for rel in cutlass.range_constexpr(self.max_q_len):
                         qx = Uint32(0)
-                        tok_i = query_start_i64 + Int64(rel)
-                        if (
-                            Int64(rel) < query_length
-                            and tok_i >= Int64(0)
-                            and tok_i < Int64(eff_tokens)
-                            and (const_expr(self.exact_channels) or c_ok)
+                        if Int32(rel) < query_length and (
+                            const_expr(self.exact_channels) or c_ok
                         ):
                             qx = _ld_global_nc_b16(
                                 x_base_addr
@@ -534,9 +521,7 @@ class SpeculativeDecodeShortConvKernel:
                         query[rel] = qx
                 elif not full_q:
                     for rel in cutlass.range_constexpr(self.max_q_len):
-                        if Int64(rel) >= query_length or Int64(rel) >= Int64(
-                            eff_tokens
-                        ):
+                        if Int32(rel) >= query_length:
                             query[rel] = Uint32(0)
             else:
                 q_row_base = (
@@ -556,12 +541,8 @@ class SpeculativeDecodeShortConvKernel:
                 else:
                     for rel in cutlass.range_constexpr(self.max_q_len):
                         qval = Uint32(0)
-                        tok_i = query_start_i64 + Int64(rel)
-                        if (
-                            Int64(rel) < query_length
-                            and tok_i >= Int64(0)
-                            and tok_i < Int64(eff_tokens)
-                            and (const_expr(self.exact_channels) or c_ok)
+                        if Int32(rel) < query_length and (
+                            const_expr(self.exact_channels) or c_ok
                         ):
                             qval = _ld_global_nc_b16(
                                 x_base_addr
@@ -584,12 +565,7 @@ class SpeculativeDecodeShortConvKernel:
             # Write updated conv_state before conv+SiLU so state stores overlap with math.
             sval = Uint32(0)
             scval = Uint32(0)
-            if (
-                live
-                and query_length > Int64(0)
-                and query_start_i64 >= Int64(0)
-                and query_start_i64 < Int64(eff_tokens)
-            ):
+            if live and query_length > Int32(0):
                 if const_expr(self.direct_cap4):
                     if const_expr(self.exact_channels) or c_ok:
                         n0 = hist[1]
@@ -717,12 +693,8 @@ class SpeculativeDecodeShortConvKernel:
                         )
             else:
                 for rel in cutlass.range_constexpr(self.max_q_len):
-                    tok_o = query_start_i64 + Int64(rel)
-                    if (
-                        Int64(rel) < query_length
-                        and tok_o >= Int64(0)
-                        and tok_o < Int64(eff_tokens)
-                        and (const_expr(self.exact_channels) or c_ok)
+                    if Int32(rel) < query_length and (
+                        const_expr(self.exact_channels) or c_ok
                     ):
                         acc = Float32(0.0)
                         for tap in cutlass.range_constexpr(self.kernel_size):
@@ -746,8 +718,8 @@ class SpeculativeDecodeShortConvKernel:
                         )
 
         # Request 0 zeroes any padded output rows beyond num_tokens.
-        if request == Int32(0) and eff_tokens < Int32(self.max_tokens):
-            tok = eff_tokens
+        if request == Int32(0) and num_tokens < Int32(self.max_tokens):
+            tok = num_tokens
             while tok < Int32(self.max_tokens):
                 if const_expr(self.exact_channels) or c_ok:
                     st_global_u16(
