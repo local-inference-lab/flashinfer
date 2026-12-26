@@ -616,7 +616,7 @@ def validate_decode_geometry(
     if backend == "trellismx_p8":
         if not has_attn_fn:
             raise ValueError("trellismx_p8 backend requires has_attn_fn=True")
-        if p8_input_mode not in ("1plane", "rp2"):
+        if p8_input_mode not in ("1plane", "rp2", "bvt32_h128"):
             raise ValueError(f"unsupported p8_input_mode {p8_input_mode!r}")
         if p8_input_mode == "rp2" and int(rp2_stride) < mt:
             raise ValueError(
