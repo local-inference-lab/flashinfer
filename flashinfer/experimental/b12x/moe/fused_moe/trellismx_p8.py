@@ -1915,7 +1915,15 @@ def prepare_trellismx_bvt32_experts(
     import uuid
     from ._impl import PreparedWeightLayout, _TRELLISMX_PRE_QUANTIZED_A
     from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
-    from b12x.moe._shared.p8.bvt32.runtime import BVT32_PROGRAM_FACTORY
+
+    if bool(getattr(runtime, "is_bvt33_pair8k", False)):
+        from b12x.moe._shared.p8.bvt33.runtime import (
+            BVT33_PROGRAM_FACTORY as _bvt_program_factory,
+        )
+    else:
+        from b12x.moe._shared.p8.bvt32.runtime import (
+            BVT32_PROGRAM_FACTORY as _bvt_program_factory,
+        )
 
     if not bool(getattr(runtime, "is_bvt32", False)):
         raise ValueError(
@@ -1935,12 +1943,19 @@ def prepare_trellismx_bvt32_experts(
             f"top_k={int(top_k)} does not match BVT32 runtime topk={runtime_topk}"
         )
 
+    from b12x.moe._shared.p8.rates import COMPANDER_SCALE_BY_ALPHABET
+
+    runtime_alphabet = str(getattr(runtime, "alphabet", "e2m1"))
+    if runtime_alphabet not in COMPANDER_SCALE_BY_ALPHABET:
+        raise ValueError(
+            f"Unsupported BVT runtime alphabet {runtime_alphabet!r}; expected one of "
+            f"{sorted(COMPANDER_SCALE_BY_ALPHABET)!r}"
+        )
     meta_compat = {
         "schema": "trellismx-p8-coupled-per-expert-rank.v2",
         "law": "procedural-npk",
-        "alphabet": "e2m1",
-        "compander_scale": "1.4",
-        "pregain_e2m1": "1.4",
+        "alphabet": runtime_alphabet,
+        "compander_scale": str(COMPANDER_SCALE_BY_ALPHABET[runtime_alphabet]),
         "pair_mix_multiplier": "1664525",
         "pair_mix_increment": "1013904223",
         "experts_k2": str(experts),
@@ -1956,6 +1971,8 @@ def prepare_trellismx_bvt32_experts(
         "hidden_size": str(hidden),
         "local_intermediate_size": str(local),
     }
+    if runtime_alphabet == "e2m1":
+        meta_compat["pregain_e2m1"] = "1.4"
     meta = TrellisMxMetadata.from_sidecar(
         meta_compat,
         num_experts=experts,
@@ -1990,8 +2007,8 @@ def prepare_trellismx_bvt32_experts(
         activation="silu",
         swiglu_limit=float(getattr(runtime, "swiglu_limit", 10.0)),
         swiglu_clamp_after_silu=False,
-        codebook="bvt32-e2m1",
-        alphabet="e2m1",
+        codebook=str(getattr(runtime, "codebook", "bvt32-e2m1")),
+        alphabet=meta.alphabet,
         scale_format="fp16-row",
     )
     attachment = TrellisMxP8Attachment(
@@ -2005,7 +2022,7 @@ def prepare_trellismx_bvt32_experts(
         _settings=(),
         resident_nbytes=int(runtime.resident_nbytes),
         token=uuid.uuid4().hex,
-        programs=(BVT32_PROGRAM_FACTORY, runtime.program_spec),
+        programs=(_bvt_program_factory, runtime.program_spec),
     )
     w13_view = runtime.w1_codes.view(torch.int16)
     w2_view = runtime.w2_codes.view(torch.int16)
@@ -2028,7 +2045,7 @@ def prepare_trellismx_bvt32_experts(
         params_dtype=torch.bfloat16,
         trellis_bits=plan_bits,
         trellis_codebook=impl_plan.trellis_codebook,
-        trellis_alphabet="e2m1",
+        trellis_alphabet=meta.alphabet,
         per_expert_rates=True,
         per_expert_assignment_digest=None,
         trellis_pre_quantized_a=_TRELLISMX_PRE_QUANTIZED_A,
@@ -2706,7 +2723,11 @@ def _scratch_specs(
 ) -> tuple:
     """The caller-owned arena one capacity's calls need, from the runtime's layout."""
 
-    if getattr(spec, "is_bvt32", False):
+    if getattr(spec, "is_bvt33_pair8k", False):
+        from b12x.moe._shared.p8.bvt33.runtime import bvt33_capacity_scratch_nbytes
+
+        nbytes = bvt33_capacity_scratch_nbytes(spec, int(tokens))
+    elif getattr(spec, "is_bvt32", False):
         from b12x.moe._shared.p8.bvt32.runtime import bvt32_capacity_scratch_nbytes
 
         nbytes = bvt32_capacity_scratch_nbytes(spec, int(tokens))
