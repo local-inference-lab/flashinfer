@@ -9,7 +9,12 @@ import pytest
 import torch
 
 from b12x.moe._shared.p8.bvt32.ops import BVT3_RATE_SB_BYTES
-from b12x.moe._shared.p8.bvt33.lut import build_canonical_pair8k_u16
+from b12x.moe._shared.p8.bvt33.lut import (
+    PAIR8K_RESERVED_RATE_IDS,
+    build_canonical_pair8k_u16,
+    pair8k_lut_sha256,
+    validate_pair8k_lut_u16,
+)
 from b12x.moe._shared.p8.bvt33.runtime import (
     Bvt33Pair8kNativeTPMoE,
     Bvt33ProgramSpec,
@@ -40,6 +45,7 @@ def _make_synthetic_bvt33_runtime(
     topk: int = 4,
     device: torch.device,
     use_pdl: bool = False,
+    swiglu_limit: float = 10.0,
     regime1_max_m: int = 1024,
     deterministic_prefill: bool = False,
 ) -> tuple[Bvt33Pair8kNativeTPMoE, dict[str, str]]:
@@ -96,7 +102,7 @@ def _make_synthetic_bvt33_runtime(
         topk=topk,
         hidden=hidden,
         intermediate=inter,
-        swiglu_limit=10.0,
+        swiglu_limit=swiglu_limit,
         use_pdl=use_pdl,
         regime1_max_m=regime1_max_m,
         deterministic_prefill=deterministic_prefill,
@@ -125,7 +131,6 @@ def test_bvt33_pure_cutedsl_and_canonical_lut():
 def test_bvt33_contracts_bounds_alphabet_and_scratch_guards(monkeypatch):
     import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt_mod
 
-    monkeypatch.setattr(bvt33_rt_mod, "get_visible_sm_count", lambda _dev: 48)
     cpu = torch.device("cpu")
 
     def _min_tensors(experts: int = 8, hidden: int = 512, inter: int = 256):
@@ -147,16 +152,16 @@ def test_bvt33_contracts_bounds_alphabet_and_scratch_guards(monkeypatch):
             "experts <= 512",
         ),
         (
-            {"experts": 8, "hidden": 6144, "inter": 256, "swiglu_limit": 10.0},
-            "hidden <= 5120",
+            {"experts": 8, "hidden": 8320, "inter": 256, "swiglu_limit": 10.0},
+            "hidden <= 8192",
         ),
         (
-            {"experts": 8, "hidden": 768, "inter": 256, "swiglu_limit": 10.0},
-            "hidden % 512 == 0",
+            {"experts": 8, "hidden": 576, "inter": 256, "swiglu_limit": 10.0},
+            "hidden % 128 == 0",
         ),
         (
-            {"experts": 8, "hidden": 512, "inter": 1280, "swiglu_limit": 10.0},
-            "intermediate <= 1152",
+            {"experts": 8, "hidden": 512, "inter": 4224, "swiglu_limit": 10.0},
+            "intermediate <= 4096",
         ),
         (
             {"experts": 8, "hidden": 512, "inter": 192, "swiglu_limit": 10.0},
@@ -164,7 +169,7 @@ def test_bvt33_contracts_bounds_alphabet_and_scratch_guards(monkeypatch):
         ),
         (
             {"experts": 8, "hidden": 512, "inter": 256, "swiglu_limit": 7.0},
-            "swiglu_limit=10.0",
+            r"swiglu_limit in \(0.0, 10.0\)",
         ),
     ):
         with pytest.raises(ValueError, match=match):
@@ -249,7 +254,7 @@ def test_bvt33_contracts_bounds_alphabet_and_scratch_guards(monkeypatch):
         )[1],
     )
     spec = Bvt33ProgramSpec(
-        experts=10, hidden=512, intermediate=256, topk=4, n_sms=48, regime1_max_m=1024
+        experts=10, hidden=512, intermediate=256, topk=4, regime1_max_m=1024
     )
     compile_bvt33_programs(spec, 512, ordinal=2)
     compile_bvt33_programs(spec, 1024, ordinal=2)
@@ -360,3 +365,222 @@ def test_bvt33_all_regimes_parity_and_scatter_cuda(use_pdl: bool):
     torch.cuda.synchronize()
     expected = (base.float() + out_r2.float()).to(torch.bfloat16)
     assert (out_r2_acc.float() - expected.float()).abs().max().item() <= 5e-2
+
+
+def test_bvt33_lut_validation_reserved_rates_cache_key_and_host_guards():
+    import numpy as np
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    cpu = torch.device("cpu")
+    base_lut = build_canonical_pair8k_u16().copy()
+    assert validate_pair8k_lut_u16(base_lut).shape == (4096,)
+
+    # Reject bad shape/dtype and OCP FP8 E4M3 NaN/Inf bytes (0x7F / 0xFF).
+    with pytest.raises(ValueError, match=r"uint16\[4096\]"):
+        validate_pair8k_lut_u16(np.zeros((1024,), dtype=np.uint16))
+    bad_lo = base_lut.copy()
+    bad_lo[0] = np.uint16(0x007F)
+    with pytest.raises(ValueError, match="NaN/Inf"):
+        validate_pair8k_lut_u16(bad_lo)
+    bad_hi = base_lut.copy()
+    bad_hi[3] = np.uint16(0xFF00)
+    with pytest.raises(ValueError, match="NaN/Inf"):
+        validate_pair8k_lut_u16(bad_hi)
+
+    def _base_tensors(rate: int = 1, lut_np=None):
+        t = {
+            "w1_codes": torch.zeros((64,), dtype=torch.uint8),
+            "w1_expert_offsets": torch.zeros((8,), dtype=torch.int64),
+            "w1_expert_rates": torch.full((8,), rate, dtype=torch.uint8),
+            "w1_row_scales": torch.ones((8, 512), dtype=torch.float16),
+            "w2_codes": torch.zeros((64,), dtype=torch.uint8),
+            "w2_expert_offsets": torch.zeros((8,), dtype=torch.int64),
+            "w2_expert_rates": torch.full((8,), rate, dtype=torch.uint8),
+            "w2_row_scales": torch.ones((8, 512), dtype=torch.float16),
+        }
+        if lut_np is not None:
+            t["pair8k_lut_u16"] = torch.from_numpy(lut_np.copy())
+        return t
+
+    # Fail closed on every reserved and unknown rate_id.
+    for bad_rate in (*sorted(PAIR8K_RESERVED_RATE_IDS), 99):
+        with pytest.raises(ValueError, match="unsupported PAIR8K rate_id"):
+            Bvt33Pair8kNativeTPMoE(
+                _base_tensors(rate=bad_rate),
+                {"num_experts": "8"},
+                layer=0,
+                tp_rank=0,
+                world_size=2,
+                device=cpu,
+                topk=4,
+                hidden=512,
+                intermediate=256,
+            )
+
+    # Distinct LUT or metadata produces distinct TrellisMxP8Contract computation digest.
+    alt_lut = base_lut.copy()
+    alt_lut[0] = np.uint16(0x0000)
+    assert pair8k_lut_sha256(alt_lut) != pair8k_lut_sha256(base_lut)
+    rt_a = Bvt33Pair8kNativeTPMoE(
+        _base_tensors(1, base_lut),
+        {"num_experts": "8", "tp_size": "2", "rank": "0", "layer": "0"},
+        layer=0,
+        tp_rank=0,
+        world_size=2,
+        device=cpu,
+        topk=4,
+        hidden=512,
+        intermediate=256,
+        swiglu_limit=0.0,
+    )
+    rt_b = Bvt33Pair8kNativeTPMoE(
+        _base_tensors(1, alt_lut),
+        {"num_experts": "8", "tp_size": "2", "rank": "0", "layer": "0"},
+        layer=0,
+        tp_rank=0,
+        world_size=2,
+        device=cpu,
+        topk=4,
+        hidden=512,
+        intermediate=256,
+        swiglu_limit=0.0,
+    )
+    att_a = trellismx_p8_attachment(
+        prepare_trellismx_bvt32_experts(
+            rt_a, {"tp_size": "2", "rank": "0", "layer": "0"}, top_k=4
+        )
+    )
+    att_b = trellismx_p8_attachment(
+        prepare_trellismx_bvt32_experts(
+            rt_b, {"tp_size": "2", "rank": "0", "layer": "0"}, top_k=4
+        )
+    )
+    assert att_a is not None and att_b is not None
+    assert att_a.contract.computation() != att_b.contract.computation()
+    assert att_a.contract.swiglu_limit == 0.0
+    assert att_a.contract.w2_output_h512_fused is False
+
+    # Host guards: M == 0 early return, invalid reserve_sms, FakeTensorMode M == 0.
+    dummy_scratch = torch.empty((1024,), dtype=torch.uint8)
+    out0 = rt_a(
+        torch.empty((0, 512), dtype=torch.bfloat16),
+        torch.empty((0, 4), dtype=torch.float32),
+        torch.empty((0, 4), dtype=torch.int32),
+        scratch=dummy_scratch,
+    )
+    assert out0.shape == (0, 512)
+    with pytest.raises(ValueError, match="reserve_sms"):
+        rt_a(
+            torch.empty((0, 512), dtype=torch.bfloat16),
+            torch.empty((0, 4), dtype=torch.float32),
+            torch.empty((0, 4), dtype=torch.int32),
+            scratch=dummy_scratch,
+            reserve_sms=-1,
+        )
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        fx = torch.empty((0, 512), dtype=torch.bfloat16)
+        fw = torch.empty((0, 4), dtype=torch.float32)
+        fi = torch.empty((0, 4), dtype=torch.int32)
+        fout = rt_a(fx, fw, fi, scratch=dummy_scratch)
+        assert fout.shape == (0, 512)
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+def test_bvt33_sm_portability_40sms_reserve_sms_and_glm54_unclamped_cuda():
+    from b12x._lib.utils.device import limit_active_sm_count
+
+    dev = torch.device("cuda:0")
+    # 1. SM-portability (full SMs vs limit_active_sm_count(40)) + reserve_sms=16 with ONE compiled bundle.
+    rt, _meta = _make_synthetic_bvt33_runtime(
+        device=dev, use_pdl=True, regime1_max_m=256
+    )
+    max_m = 384
+    progs = compile_bvt33_programs(rt.program_spec, max_m, 0)
+    rt.install_compiled_programs(progs, max_m, None)
+    scratch = torch.empty(
+        bvt33_capacity_scratch_nbytes(rt.program_spec, max_m),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    torch.manual_seed(777)
+    for m_tok, force_reg in ((4, 0), (64, 1), (320, 2)):
+        x = torch.randn((m_tok, 512), dtype=torch.bfloat16, device=dev) * 0.25
+        ids = torch.randint(0, 10, (m_tok, 4), dtype=torch.int32, device=dev)
+        wts = torch.softmax(
+            torch.randn((m_tok, 4), dtype=torch.float32, device=dev), dim=-1
+        )
+        out_full = torch.empty((m_tok, 512), dtype=torch.bfloat16, device=dev)
+        out_resv = torch.empty((m_tok, 512), dtype=torch.bfloat16, device=dev)
+        out_sm40 = torch.empty((m_tok, 512), dtype=torch.bfloat16, device=dev)
+        rt(x, wts, ids, out_full, scratch=scratch, force_regime=force_reg)
+        rt(
+            x,
+            wts,
+            ids,
+            out_resv,
+            scratch=scratch,
+            reserve_sms=16,
+            force_regime=force_reg,
+        )
+        with limit_active_sm_count(40, device=dev):
+            rt(x, wts, ids, out_sm40, scratch=scratch, force_regime=force_reg)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_resv).all() and torch.isfinite(out_sm40).all()
+        cos_resv = torch.nn.functional.cosine_similarity(
+            out_full.float().flatten(), out_resv.float().flatten(), dim=0
+        ).item()
+        cos_sm40 = torch.nn.functional.cosine_similarity(
+            out_full.float().flatten(), out_sm40.float().flatten(), dim=0
+        ).item()
+        assert cos_resv > 0.9999, f"reserve_sms=16 mismatch reg={force_reg}: {cos_resv}"
+        assert cos_sm40 > 0.9999, f"sm=40 mismatch reg={force_reg}: {cos_sm40}"
+
+    # 2. GLM-5.4 shape (H=6144, I=640, swiglu_limit=0.0 unclamped) across Regimes 0/1/2.
+    rt_glm, meta_glm = _make_synthetic_bvt33_runtime(
+        experts=8,
+        hidden=6144,
+        inter=640,
+        topk=4,
+        device=dev,
+        use_pdl=True,
+        swiglu_limit=0.0,
+        regime1_max_m=128,
+    )
+    bundle_glm = prepare_trellismx_bvt32_experts(rt_glm, meta_glm, top_k=4)
+    assert bundle_glm.plan.activation.swiglu_limit == 0.0
+    progs_glm = compile_bvt33_programs(rt_glm.program_spec, 192, 0)
+    rt_glm.install_compiled_programs(progs_glm, 192, None)
+    scratch_glm = torch.empty(
+        bvt33_capacity_scratch_nbytes(rt_glm.program_spec, 192),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    x_glm = torch.randn((16, 6144), dtype=torch.bfloat16, device=dev) * 1.5
+    ids_glm = torch.randint(0, 8, (16, 4), dtype=torch.int32, device=dev)
+    wts_glm = torch.softmax(
+        torch.randn((16, 4), dtype=torch.float32, device=dev), dim=-1
+    )
+    g0 = torch.empty((16, 6144), dtype=torch.bfloat16, device=dev)
+    g1 = torch.empty((16, 6144), dtype=torch.bfloat16, device=dev)
+    g2 = torch.empty((16, 6144), dtype=torch.bfloat16, device=dev)
+    rt_glm(x_glm, wts_glm, ids_glm, g0, scratch=scratch_glm, force_regime=0)
+    rt_glm(x_glm, wts_glm, ids_glm, g1, scratch=scratch_glm, force_regime=1)
+    rt_glm(x_glm, wts_glm, ids_glm, g2, scratch=scratch_glm, force_regime=2)
+    torch.cuda.synchronize()
+    assert (
+        torch.isfinite(g0).all()
+        and torch.isfinite(g1).all()
+        and torch.isfinite(g2).all()
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            g0.float().flatten(), g1.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            g1.float().flatten(), g2.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )

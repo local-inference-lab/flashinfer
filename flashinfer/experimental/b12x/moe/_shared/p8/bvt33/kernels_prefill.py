@@ -69,6 +69,8 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_warp_sched_fence,
 )
 from b12x.moe._shared.p8.bvt33.ops import (
+    b3_silu_uncapped,
+    b3_swiglu_uncapped,
     b33_ld_nc_v4_u32,
     b33_mma_4x_e4m3_sfb127,
     b33_red_add_f32,
@@ -356,7 +358,7 @@ class Bvt33WsFc1M128SiluKernel:
         hidden: int = 5120,
         inter: int = 1152,
         apply_h128: bool = True,
-        grid_ctas: int = 188,
+        clamp_swiglu: bool = True,
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 168,
@@ -364,7 +366,7 @@ class Bvt33WsFc1M128SiluKernel:
         self.hidden = int(hidden)
         self.inter = int(inter)
         self.apply_h128 = bool(apply_h128)
-        self.grid_ctas = int(grid_ctas)
+        self.clamp_swiglu = bool(clamp_swiglu)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -386,6 +388,7 @@ class Bvt33WsFc1M128SiluKernel:
         d_meta_ptr: cute.Pointer,
         d_inter_a_ptr: cute.Pointer,
         d_inter_sf_ptr: cute.Pointer,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -403,7 +406,7 @@ class Bvt33WsFc1M128SiluKernel:
             d_meta_ptr,
             d_inter_a_ptr,
             d_inter_sf_ptr,
-        ).launch(grid=(self.grid_ctas, 1, 1), block=(384, 1, 1), stream=stream)
+        ).launch(grid=(grid_ctas, 1, 1), block=(384, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -715,13 +718,21 @@ class Bvt33WsFc1M128SiluKernel:
                                 v2 = g_acc[o + 2] * rs0[ni]
                                 v3 = g_acc[o + 3] * rs1[ni]
                                 if m_grp == Int32(0):
-                                    v0, v1, v2, v3 = (
-                                        b3_silu_cap10(v0),
-                                        b3_silu_cap10(v1),
-                                        b3_silu_cap10(v2),
-                                        b3_silu_cap10(v3),
-                                    )
-                                else:
+                                    if cutlass.const_expr(self.clamp_swiglu):
+                                        v0, v1, v2, v3 = (
+                                            b3_silu_cap10(v0),
+                                            b3_silu_cap10(v1),
+                                            b3_silu_cap10(v2),
+                                            b3_silu_cap10(v3),
+                                        )
+                                    else:
+                                        v0, v1, v2, v3 = (
+                                            b3_silu_uncapped(v0),
+                                            b3_silu_uncapped(v1),
+                                            b3_silu_uncapped(v2),
+                                            b3_silu_uncapped(v3),
+                                        )
+                                elif cutlass.const_expr(self.clamp_swiglu):
                                     v0, v1, v2, v3 = (
                                         b3_clamp10(v0),
                                         b3_clamp10(v1),
@@ -805,9 +816,8 @@ class Bvt33WsFc1M128SiluKernel:
                             for ni in cutlass.range_constexpr(4):
                                 c = c_base + Int32(ni * 8)
                                 o = mi * 16 + ni * 4
-                                b3_st_shared_u32(
-                                    s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
-                                    b3_pack_f32x2_to_h2(
+                                if cutlass.const_expr(self.clamp_swiglu):
+                                    h_r0 = b3_pack_f32x2_to_h2(
                                         b3_swiglu_cap10(
                                             g_acc[o + 0] * sg0[ni],
                                             u_acc[o + 0] * su0[ni],
@@ -816,11 +826,8 @@ class Bvt33WsFc1M128SiluKernel:
                                             g_acc[o + 1] * sg1[ni],
                                             u_acc[o + 1] * su1[ni],
                                         ),
-                                    ),
-                                )
-                                b3_st_shared_u32(
-                                    s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
-                                    b3_pack_f32x2_to_h2(
+                                    )
+                                    h_r1 = b3_pack_f32x2_to_h2(
                                         b3_swiglu_cap10(
                                             g_acc[o + 2] * sg0[ni],
                                             u_acc[o + 2] * su0[ni],
@@ -829,7 +836,35 @@ class Bvt33WsFc1M128SiluKernel:
                                             g_acc[o + 3] * sg1[ni],
                                             u_acc[o + 3] * su1[ni],
                                         ),
-                                    ),
+                                    )
+                                else:
+                                    h_r0 = b3_pack_f32x2_to_h2(
+                                        b3_swiglu_uncapped(
+                                            g_acc[o + 0] * sg0[ni],
+                                            u_acc[o + 0] * su0[ni],
+                                        ),
+                                        b3_swiglu_uncapped(
+                                            g_acc[o + 1] * sg1[ni],
+                                            u_acc[o + 1] * su1[ni],
+                                        ),
+                                    )
+                                    h_r1 = b3_pack_f32x2_to_h2(
+                                        b3_swiglu_uncapped(
+                                            g_acc[o + 2] * sg0[ni],
+                                            u_acc[o + 2] * su0[ni],
+                                        ),
+                                        b3_swiglu_uncapped(
+                                            g_acc[o + 3] * sg1[ni],
+                                            u_acc[o + 3] * su1[ni],
+                                        ),
+                                    )
+                                b3_st_shared_u32(
+                                    s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
+                                    h_r0,
+                                )
+                                b3_st_shared_u32(
+                                    s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
+                                    h_r1,
                                 )
                 cute.arch.sync_threads()
 
@@ -1219,17 +1254,20 @@ def _p8k_fc2_cons_k32_8m(
 class Bvt33ZeroF32Kernel:
     """Fast vectorized zero-fill for L2-resident FP32 prefill accumulation buffer."""
 
-    def __init__(
-        self, *, hidden: int = 5120, grid_ctas: int = 188, use_pdl: bool = True
-    ):
+    def __init__(self, *, hidden: int = 5120, use_pdl: bool = True):
         self.hidden = int(hidden)
-        self.grid_ctas = int(grid_ctas)
         self.use_pdl = bool(use_pdl)
 
     @cute.jit
-    def __call__(self, buf_ptr: cute.Pointer, m_tok: Int32, stream: cuda.CUstream):
+    def __call__(
+        self,
+        buf_ptr: cute.Pointer,
+        m_tok: Int32,
+        grid_ctas: Int32,
+        stream: cuda.CUstream,
+    ):
         self.kernel(buf_ptr, m_tok).launch(
-            grid=(self.grid_ctas, 1, 1), block=(256, 1, 1), stream=stream
+            grid=(grid_ctas, 1, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
@@ -1261,12 +1299,10 @@ class Bvt33CastF32ToBf16Kernel:
         *,
         hidden: int = 5120,
         accumulate_output: bool = False,
-        grid_ctas: int = 188,
         use_pdl: bool = True,
     ):
         self.hidden = int(hidden)
         self.accumulate_output = bool(accumulate_output)
-        self.grid_ctas = int(grid_ctas)
         self.use_pdl = bool(use_pdl)
 
     @cute.jit
@@ -1275,10 +1311,11 @@ class Bvt33CastF32ToBf16Kernel:
         accum_f32_ptr: cute.Pointer,
         out_bf16_ptr: cute.Pointer,
         m_tok: Int32,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(accum_f32_ptr, out_bf16_ptr, m_tok).launch(
-            grid=(self.grid_ctas, 1, 1), block=(256, 1, 1), stream=stream
+            grid=(grid_ctas, 1, 1), block=(256, 1, 1), stream=stream
         )
 
     @cute.kernel
@@ -1324,7 +1361,6 @@ class Bvt33WsFc2M128Kernel:
         hidden: int = 5120,
         inter: int = 1152,
         topk: int = 6,
-        grid_ctas: int = 376,
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 168,
@@ -1332,7 +1368,6 @@ class Bvt33WsFc2M128Kernel:
         self.hidden = int(hidden)
         self.inter = int(inter)
         self.topk = int(topk)
-        self.grid_ctas = int(grid_ctas)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -1354,6 +1389,7 @@ class Bvt33WsFc2M128Kernel:
         d_tile_cnt_ptr: cute.Pointer,
         d_meta_ptr: cute.Pointer,
         accum_f32_ptr: cute.Pointer,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1371,7 +1407,7 @@ class Bvt33WsFc2M128Kernel:
             d_tile_cnt_ptr,
             d_meta_ptr,
             accum_f32_ptr,
-        ).launch(grid=(self.grid_ctas, 1, 1), block=(192, 1, 1), stream=stream)
+        ).launch(grid=(grid_ctas, 1, 1), block=(192, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(

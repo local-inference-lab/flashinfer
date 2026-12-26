@@ -812,6 +812,37 @@ def bvt33_dot_h2x4_pair8k(
     return b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, x0, x1, x2, x3)
 
 
+@dsl_user_op
+def b3_silu_uncapped(x: Float32, *, loc=None, ip=None) -> Float32:
+    """Uncapped FP32 SiLU: x / (1 + exp(-x)) via fast ex2.approx.f32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n\t"
+            ".reg .f32 %neg, %e, %den;\n\t"
+            "mul.f32 %neg, $1, 0fBFB8AA3B;\n\t"
+            "ex2.approx.f32 %e, %neg;\n\t"
+            "add.f32 %den, %e, 0f3F800000;\n\t"
+            "div.approx.f32 %den, 0f3F800000, %den;\n\t"
+            "mul.f32 $0, $1, %den;\n\t"
+            "}",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b3_swiglu_uncapped(g: Float32, u: Float32, *, loc=None, ip=None) -> Float32:
+    """Uncapped FP32 SwiGLU: silu(g) * u."""
+    return b3_silu_uncapped(g, loc=loc, ip=ip) * Float32(u)
+
+
 __all__ = [
     "BVT3_RATE_SB_BYTES",
     "P8K_RATE_KSTEP",
@@ -821,6 +852,8 @@ __all__ = [
     "RATE_300",
     "RATE_350",
     "RATE_400_RAW",
+    "b3_silu_uncapped",
+    "b3_swiglu_uncapped",
     "b33_e4m3x2x4_dot_h2x4_f32",
     "b33_e4m3x8_to_h2x4_unscaled",
     "b33_fma_f32",

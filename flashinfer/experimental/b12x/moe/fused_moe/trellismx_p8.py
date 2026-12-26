@@ -426,11 +426,15 @@ class TrellisMxP8Contract:
     codebook: str = "procedural_npk"
     alphabet: str = "e4m3"
     scale_format: str = "e8m0_k32"
+    lut_sha256: str = ""
+    apply_h128_in: bool = True
+    apply_h128_mid: bool = True
+    w2_output_h512_fused: bool = False
 
     def computation(self) -> dict[str, object]:
         """Every field but the device (a descriptor may be relocated)."""
 
-        return {
+        out: dict[str, object] = {
             "num_experts": int(self.num_experts),
             "hidden_size": int(self.hidden_size),
             "intermediate_size": int(self.intermediate_size),
@@ -445,6 +449,12 @@ class TrellisMxP8Contract:
             "alphabet": self.alphabet,
             "scale_format": self.scale_format,
         }
+        if self.lut_sha256 or self.codebook.startswith("bvt"):
+            out["lut_sha256"] = self.lut_sha256
+            out["apply_h128_in"] = bool(self.apply_h128_in)
+            out["apply_h128_mid"] = bool(self.apply_h128_mid)
+            out["w2_output_h512_fused"] = bool(self.w2_output_h512_fused)
+        return out
 
 
 @dataclass(frozen=True)
@@ -1518,7 +1528,7 @@ def _check_activation(experts: PreparedExperts) -> None:
     activation = experts.plan.activation
     _require(
         activation.nonlinearity == "silu"
-        and activation.swiglu_limit == _SWIGLU_LIMIT
+        and activation.swiglu_limit in (0.0, _SWIGLU_LIMIT)
         and not activation.swiglu_clamp_after_silu
         and activation.swiglu_alpha in (None, 1.0)
         and activation.swiglu_beta in (None, 0.0)
@@ -1626,7 +1636,7 @@ def attach_trellismx_p8_runtime(
             f"the P8 runtime's {name}={actual} does not match the bundle's {expected}",
         )
     _require(
-        float(_attribute(runtime, "swiglu_limit")) == _SWIGLU_LIMIT,
+        float(_attribute(runtime, "swiglu_limit")) in (0.0, _SWIGLU_LIMIT),
         "the P8 runtime must clamp SwiGLU at 10.0 (silu-cap10); got "
         f"{_attribute(runtime, 'swiglu_limit')}",
     )
@@ -1983,6 +1993,12 @@ def prepare_trellismx_bvt32_experts(
     )
     outer_plan = plan_trellismx(meta)
     impl_plan = outer_plan._impl
+    rt_swiglu_lim = float(getattr(runtime, "swiglu_limit", _SWIGLU_LIMIT))
+    if outer_plan.activation.swiglu_limit != rt_swiglu_lim:
+        outer_plan = replace(
+            outer_plan,
+            activation=replace(outer_plan.activation, swiglu_limit=rt_swiglu_lim),
+        )
     dev = torch.device(runtime.device)
     unit = torch.ones((experts,), dtype=torch.float32, device=dev)
     gate_suh = runtime.gate_up_suh
@@ -2010,6 +2026,10 @@ def prepare_trellismx_bvt32_experts(
         codebook=str(getattr(runtime, "codebook", "bvt32-e2m1")),
         alphabet=meta.alphabet,
         scale_format="fp16-row",
+        lut_sha256=str(getattr(runtime, "pair8k_lut_sha256", "")),
+        apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
+        apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
+        w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
     )
     attachment = TrellisMxP8Attachment(
         runtime=runtime,

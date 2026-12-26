@@ -19457,13 +19457,20 @@ def _validate_trellismx_binding(
         raise ValueError("TrellisMX does not take expert route maps")
     if binding.activation_amax is not None:
         raise NotImplementedError("TrellisMX cannot collect activation amax")
+    expected_limit = _TRELLISMX_SWIGLU_LIMIT
+    rep = getattr(experts, "representation", None)
+    rep_val = getattr(rep, "value", None) if rep is not None else None
+    rep_p8 = getattr(rep_val, "p8", None) if rep_val is not None else None
+    rep_contract = getattr(rep_p8, "contract", None) if rep_p8 is not None else None
     if (
-        binding.swiglu_limit is None
-        or float(binding.swiglu_limit) != _TRELLISMX_SWIGLU_LIMIT
-        or binding.swiglu_clamp_after_silu
+        rep_contract is not None
+        and getattr(rep_contract, "swiglu_limit", None) is not None
     ):
+        expected_limit = float(rep_contract.swiglu_limit)
+    actual_limit = 0.0 if binding.swiglu_limit is None else float(binding.swiglu_limit)
+    if actual_limit != expected_limit or binding.swiglu_clamp_after_silu:
         raise ValueError(
-            "TrellisMX executes silu-cap10 (SwiGLU limit 10, clamp before SiLU); "
+            f"TrellisMX expects SwiGLU limit {expected_limit} (clamp before SiLU); "
             f"the binding declares limit={binding.swiglu_limit}, "
             f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
         )
