@@ -260,7 +260,7 @@ def _bf16_up_smallm_n32_cta(
     out_base = Int64(out_ptr.toint())
     row_b = Int64(in_features * 2)
 
-    if const_expr(max_tokens <= 8):
+    if const_expr(max_tokens <= 8 and in_features % 128 == 0):
         n_half = warp >> Int32(2)
         wk = warp & Int32(3)
         k32_per_w = (in_features // 32) // 4  # 3 exact for K=384!
@@ -1276,7 +1276,7 @@ def _m5_finish_epilogue_and_drain(
                     vi += Int32(256)
                 cute.arch.sync_threads()
 
-        # UNCONDITIONAL RACE GUARD (Carbon Catch #1): drain all p4b_tile_sync flags on row_c == 0
+        # UNCONDITIONAL RACE GUARD: drain all p4b_tile_sync flags on row_c == 0
         # regardless of row_act before fin_addr advances Lamport epoch & replay_tag!
         if row_c == Int32(0):
             dt = unit_in_cta
@@ -1553,7 +1553,7 @@ class Mistral5LatentArNormKernel:
                     peer_ptrs, gen_u32, bank_stride_packs, slot_mode, self.num_banks
                 )
 
-            # ALL 12 tiles pushed first, then launch_dependents() BEFORE PCIe recv spin (Carbon Win #2)
+            # ALL 12 tiles pushed first, then launch_dependents() BEFORE PCIe recv spin
             # so K2 prefetches 4.33 MB static up_w into L2 on idle SMs DURING our 7-14 us PCIe AR15 wait!
             sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
             if unit_in_cta < Int32(self.num_latent_tiles128):
@@ -1801,7 +1801,7 @@ class Mistral5UpAddArWideResKernel:
         work_base = Int64(work_scratch.toint())
         valid_base = Int64(valid_or_pos.toint())
 
-        # PRE-WAIT PDL PROLOGUE (Carbon Catch #3):
+        # PRE-WAIT PDL PROLOGUE:
         # 1) Read epoch (K1 never mutates _LAMPORT_GRAPH_EPOCH_OFFSET!) & replay_tag.
         # 2) Prefetch static up_w [32, 384] (4.33 MB total across 176 CTAs) into L2
         #    while K1 waits on PCIe AR15 -> hides ~2.5 us of weight DRAM read for FREE!
@@ -2093,22 +2093,24 @@ class Mistral5Sh1LatentArNormKernel:
                         peer_ptrs, gen_u32, bank_stride_packs, slot_mode, self.num_banks
                     )
 
-                # Push ALL 12 tiles first (0..7 then 8..11) so all 12 cross PCIe in 1 single RTT!
+                # Push ALL latent tiles first (0..min(7,N-1) then 8..N-1) so all cross PCIe in 1 single RTT!
                 t0 = unit_in_cta
-                col8_0 = t0 * Int32(TILE_COLS_128) + lane_16 * Int32(8)
-                pidx_0 = Int64(row_a) * Int64(self.latent_dim // 8) + Int64(col8_0 >> Int32(3))
-                a0, a1, a2, a3 = ld_global_v4_u32(local_lat_base + pidx_0 * Int64(16))
-                if const_expr(self.world_size > 1):
-                    if const_expr(self.latent_transport == "oneshot"):
-                        tile_ar_push_pack_oneshot(
-                            slot_table_0, region_bytes, shard_packs, bank_off_0,
-                            pidx_0, a0, a1, a2, a3, rank, self.world_size,
-                        )
-                    else:
-                        tile_ar_push_pack_rs(
-                            slot_table_0, region_bytes, shard_packs, bank_off_0,
-                            pidx_0, t0, a0, a1, a2, a3, rank, self.world_size,
-                        )
+                a0, a1, a2, a3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                if t0 < Int32(self.num_latent_tiles128):
+                    col8_0 = t0 * Int32(TILE_COLS_128) + lane_16 * Int32(8)
+                    pidx_0 = Int64(row_a) * Int64(self.latent_dim // 8) + Int64(col8_0 >> Int32(3))
+                    a0, a1, a2, a3 = ld_global_v4_u32(local_lat_base + pidx_0 * Int64(16))
+                    if const_expr(self.world_size > 1):
+                        if const_expr(self.latent_transport == "oneshot"):
+                            tile_ar_push_pack_oneshot(
+                                slot_table_0, region_bytes, shard_packs, bank_off_0,
+                                pidx_0, a0, a1, a2, a3, rank, self.world_size,
+                            )
+                        else:
+                            tile_ar_push_pack_rs(
+                                slot_table_0, region_bytes, shard_packs, bank_off_0,
+                                pidx_0, t0, a0, a1, a2, a3, rank, self.world_size,
+                            )
                 t1 = unit_in_cta + Int32(8)
                 b0, b1, b2, b3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                 if t1 < Int32(self.num_latent_tiles128):
@@ -2127,16 +2129,19 @@ class Mistral5Sh1LatentArNormKernel:
                                 pidx_1, t1, b0, b1, b2, b3, rank, self.world_size,
                             )
 
-                r0, r1, r2, r3 = tile_ar_recv_tile128_halfwarp(
-                    slot_table_0, region_bytes, shard_packs, bank_off_0, ag_off_packs,
-                    row_a, t0, lane_16, a0, a1, a2, a3,
-                    num_tiles=self.num_latent_tiles128, rank=rank,
-                    world_size=self.world_size, transport=self.latent_transport,
-                )
-                st_shared_v4_u32(smem_base + (col8_0 << Int32(1)), r0, r1, r2, r3)
-                f0, f1 = unpack_bf16x2(r0); f2, f3 = unpack_bf16x2(r1)
-                f4, f5 = unpack_bf16x2(r2); f6, f7 = unpack_bf16x2(r3)
-                my_sq = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3 + f4 * f4 + f5 * f5 + f6 * f6 + f7 * f7
+                my_sq = Float32(0.0)
+                if t0 < Int32(self.num_latent_tiles128):
+                    col8_0 = t0 * Int32(TILE_COLS_128) + lane_16 * Int32(8)
+                    r0, r1, r2, r3 = tile_ar_recv_tile128_halfwarp(
+                        slot_table_0, region_bytes, shard_packs, bank_off_0, ag_off_packs,
+                        row_a, t0, lane_16, a0, a1, a2, a3,
+                        num_tiles=self.num_latent_tiles128, rank=rank,
+                        world_size=self.world_size, transport=self.latent_transport,
+                    )
+                    st_shared_v4_u32(smem_base + (col8_0 << Int32(1)), r0, r1, r2, r3)
+                    f0, f1 = unpack_bf16x2(r0); f2, f3 = unpack_bf16x2(r1)
+                    f4, f5 = unpack_bf16x2(r2); f6, f7 = unpack_bf16x2(r3)
+                    my_sq = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3 + f4 * f4 + f5 * f5 + f6 * f6 + f7 * f7
 
                 if t1 < Int32(self.num_latent_tiles128):
                     col8_1 = t1 * Int32(TILE_COLS_128) + lane_16 * Int32(8)
@@ -2604,19 +2609,35 @@ class Mistral5FusedSh2UpArWideResKernel:
                     a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(a0, a1, a2, a3, wa0, wb0, wa1, wb1, x0, x1)
                     a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(a0, a1, a2, a3, wa2, wb2, wa3, wb3, x2, x3)
 
-                k32_up = (self.up_k_local // 32) // 4  # 3 exact for 384!
-                w_beg_up = wk * Int32(k32_up)
-                k_col_up = Int64((w_beg_up * Int32(32) + quad * Int32(8)) * Int32(2))
-                uwa_p = up_w_base + Int64(row_a) * up_row_b + k_col_up
-                uwb_p = up_w_base + Int64(row_b) * up_row_b + k_col_up
-                ux_p = normed_slice_base + Int64(r0) * up_row_b + k_col_up
-                for ks in cutlass.range_constexpr(k32_up):
-                    kb = Int64(ks * 64)
-                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(uwa_p + kb)
-                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(uwb_p + kb)
-                    x0, x1, x2, x3 = ld_global_v4_u32(ux_p + kb)
-                    a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(a0, a1, a2, a3, wa0, wb0, wa1, wb1, x0, x1)
-                    a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(a0, a1, a2, a3, wa2, wb2, wa3, wb3, x2, x3)
+                if const_expr(self.up_k_local % 128 == 0):
+                    k32_up = (self.up_k_local // 32) // 4  # 3 exact for 384!
+                    w_beg_up = wk * Int32(k32_up)
+                    k_col_up = Int64((w_beg_up * Int32(32) + quad * Int32(8)) * Int32(2))
+                    uwa_p = up_w_base + Int64(row_a) * up_row_b + k_col_up
+                    uwb_p = up_w_base + Int64(row_b) * up_row_b + k_col_up
+                    ux_p = normed_slice_base + Int64(r0) * up_row_b + k_col_up
+                    for ks in cutlass.range_constexpr(k32_up):
+                        kb = Int64(ks * 64)
+                        wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(uwa_p + kb)
+                        wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(uwb_p + kb)
+                        x0, x1, x2, x3 = ld_global_v4_u32(ux_p + kb)
+                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(a0, a1, a2, a3, wa0, wb0, wa1, wb1, x0, x1)
+                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(a0, a1, a2, a3, wa2, wb2, wa3, wb3, x2, x3)
+                else:
+                    k32_up = (self.up_k_local // 32) // 2  # exact for % 64 == 0 (e.g. Nano TP4 K=192 -> 3)
+                    if wk < Int32(2):
+                        w_beg_up = wk * Int32(k32_up)
+                        k_col_up = Int64((w_beg_up * Int32(32) + quad * Int32(8)) * Int32(2))
+                        uwa_p = up_w_base + Int64(row_a) * up_row_b + k_col_up
+                        uwb_p = up_w_base + Int64(row_b) * up_row_b + k_col_up
+                        ux_p = normed_slice_base + Int64(r0) * up_row_b + k_col_up
+                        for ks in cutlass.range_constexpr(k32_up):
+                            kb = Int64(ks * 64)
+                            wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(uwa_p + kb)
+                            wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(uwb_p + kb)
+                            x0, x1, x2, x3 = ld_global_v4_u32(ux_p + kb)
+                            a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(a0, a1, a2, a3, wa0, wb0, wa1, wb1, x0, x1)
+                            a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(a0, a1, a2, a3, wa2, wb2, wa3, wb3, x2, x3)
 
                 ep_smem = cute.make_tensor(
                     cute.make_ptr(Float32, smem_base, cute.AddressSpace.smem, assumed_align=16),
@@ -3361,7 +3382,7 @@ def _compile_mistral5_finish_cubin(
             )
             c_k2 = b12x_compile(
                 k2, *fake_k2, current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key("decode.mistral5_up_add_ar_wr", 5, key_k2),
+                compile_spec=KernelCompileSpec.from_key("decode.mistral5_up_add_ar_wr", 6, key_k2),
                 options=f"--opt-level 3 --ptxas-options=--maxrregcount={k2.max_rregcount}",
             )
         measured = query_persistent_blocks_per_sm(c_k2, threads=k2.threads, dynamic_smem_bytes=0)
@@ -3418,12 +3439,12 @@ def _compile_mistral5_finish_cubin(
         with torch.cuda.device(device_index):
             c_k1 = b12x_compile(
                 k1, *fake_k1, current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key("decode.m5_sh1_lat_ar_norm", 2, key_k1),
+                compile_spec=KernelCompileSpec.from_key("decode.m5_sh1_lat_ar_norm", 3, key_k1),
                 options=f"--opt-level 3 --ptxas-options=--maxrregcount={k1.max_rregcount}",
             )
             c_k2 = b12x_compile(
                 k2, *fake_k2, current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key("decode.m5_fused_sh2_up_ar_wr", 2, key_k2),
+                compile_spec=KernelCompileSpec.from_key("decode.m5_fused_sh2_up_ar_wr", 3, key_k2),
                 options=f"--opt-level 3 --ptxas-options=--maxrregcount={k2.max_rregcount}",
             )
         measured = query_persistent_blocks_per_sm(c_k2, threads=k2.threads, dynamic_smem_bytes=0)
@@ -3526,17 +3547,7 @@ def compile_mistral5_finish_combine_decode(
     dev = torch.device("cuda", device_index)
     active_sms = get_active_sm_count(dev)
     max_resident = active_sms * max(1, min(bundle.measured_blocks_per_sm, kernel.target_ctas_per_sm))
-    fallback_buf = torch.zeros((256,), dtype=torch.uint8, device=dev)
-    fallback_addr = int(fallback_buf.data_ptr())
     ep_cap_ctas = 64
-
-    def _p(t: torch.Tensor | None, dtype) -> cute.Pointer:
-        return make_ptr(
-            dtype,
-            fallback_addr if t is None else int(t.data_ptr()),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        )
 
     def run(
         *,
@@ -3586,9 +3597,18 @@ def compile_mistral5_finish_combine_decode(
             work_scratch = torch.empty((layout.work_bytes,), dtype=torch.uint8, device=local_latent.device)
         if kernel.world_size > 1 and (peer_table_address == 0 or signal_table_address == 0):
             raise ValueError("world_size > 1 requires peer_table_address and signal_table_address")
-        pt_addr = fallback_addr if peer_table_address == 0 else int(peer_table_address)
-        sg_addr = fallback_addr if signal_table_address == 0 else int(signal_table_address)
+        sb_fallback = int(scratch.data_ptr())
+        pt_addr = sb_fallback if peer_table_address == 0 else int(peer_table_address)
+        sg_addr = sb_fallback if signal_table_address == 0 else int(signal_table_address)
         cu_stream = cuda_stream_from_int_or_current(stream)
+
+        def _p(t: torch.Tensor | None, dtype) -> cute.Pointer:
+            return make_ptr(
+                dtype,
+                sb_fallback if t is None else int(t.data_ptr()),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
 
         if compiled_k1 is not None:
             wb_ptr = int(work_scratch.data_ptr())

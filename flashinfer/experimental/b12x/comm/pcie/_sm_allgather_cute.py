@@ -52,6 +52,7 @@ class _SmP2PAllGatherLaunch:
         world_size: int,
         rank: int,
         threads: int = 256,
+        has_gate: bool = False,
     ) -> None:
         if world_size < 2 or world_size > _MAX_PEERS:
             raise ValueError(
@@ -66,12 +67,14 @@ class _SmP2PAllGatherLaunch:
         self._world_size = int(world_size)
         self._rank = int(rank)
         self._threads = int(threads)
+        self._has_gate = bool(has_gate)
 
     @cute.jit
     def __call__(
         self,
         src: cute.Pointer,
         dst: cute.Pointer,
+        gate: cute.Pointer,
         staging0: cute.Pointer,
         staging1: cute.Pointer,
         staging2: cute.Pointer,
@@ -112,6 +115,7 @@ class _SmP2PAllGatherLaunch:
         self.kernel(
             src,
             dst,
+            gate,
             staging0,
             staging1,
             staging2,
@@ -158,6 +162,7 @@ class _SmP2PAllGatherLaunch:
         self,
         src: cute.Pointer,
         dst: cute.Pointer,
+        gate: cute.Pointer,
         staging0: cute.Pointer,
         staging1: cute.Pointer,
         staging2: cute.Pointer,
@@ -230,70 +235,75 @@ class _SmP2PAllGatherLaunch:
             signal15,
         )
 
-        tidx_u, _, _ = cute.arch.thread_idx()
-        bidx_u, _, _ = cute.arch.block_idx()
-        gdim_u, _, _ = cute.arch.grid_dim()
-        tidx = Int64(tidx_u)
-        bidx = Int64(bidx_u)
-        gdim = Int64(gdim_u)
+        run_exchange = Int32(1)
+        if cutlass.const_expr(self._has_gate):
+            run_exchange = Int32(cute.arch.load(gate, Int32))
 
-        # Entry barrier: ensure every peer's matching CTA finished reading its
-        # staging slot from any prior call before we overwrite peer staging.
-        block_pair_barrier(
-            signals,
-            self_signal=signals[self._rank],
-            rank=self._rank,
-            world_size=self._world_size,
-            max_blocks=_MAX_BLOCKS,
-        )
+        if run_exchange != Int32(0):
+            tidx_u, _, _ = cute.arch.thread_idx()
+            bidx_u, _, _ = cute.arch.block_idx()
+            gdim_u, _, _ = cute.arch.grid_dim()
+            tidx = Int64(tidx_u)
+            bidx = Int64(bidx_u)
+            gdim = Int64(gdim_u)
 
-        num_vec16 = shard_bytes >> Int64(4)
-        vec_start = bidx * Int64(self._threads) + tidx
-        vec_stride = gdim * Int64(self._threads)
-        src_base = Int64(src.toint())
-        dst_base = Int64(dst.toint())
-        own_dst_base = dst_base + Int64(self._rank) * shard_bytes
+            # Entry barrier: ensure every peer's matching CTA finished reading its
+            # staging slot from any prior call before we overwrite peer staging.
+            block_pair_barrier(
+                signals,
+                self_signal=signals[self._rank],
+                rank=self._rank,
+                world_size=self._world_size,
+                max_blocks=_MAX_BLOCKS,
+            )
 
-        # Phase 1: push local shard to every remote peer's staging slot via
-        # posted 128-bit PCIe stores and directly copy our own shard into dst[rank].
-        vec_idx = vec_start
-        while vec_idx < num_vec16:
-            byte_off = vec_idx << Int64(4)
-            v0, v1, v2, v3 = ld_global_nc_v4_u32(src_base + byte_off)
-            for step in cutlass.range_constexpr(1, self._world_size):
-                peer = (self._rank + step) % self._world_size
-                remote_slot = self._rank if self._rank < peer else (self._rank - 1)
-                remote_base = (
-                    Int64(stagings[peer].toint()) + Int64(remote_slot) * shard_capacity
-                )
-                st_global_v4_u32(remote_base + byte_off, v0, v1, v2, v3)
-            st_global_v4_u32(own_dst_base + byte_off, v0, v1, v2, v3)
-            vec_idx += vec_stride
+            num_vec16 = shard_bytes >> Int64(4)
+            vec_start = bidx * Int64(self._threads) + tidx
+            vec_stride = gdim * Int64(self._threads)
+            src_base = Int64(src.toint())
+            dst_base = Int64(dst.toint())
+            own_dst_base = dst_base + Int64(self._rank) * shard_bytes
 
-        # Mid barrier: flush all posted PCIe writes to system scope and acquire
-        # peer writes into our local Memory::Peer staging slab.
-        block_pair_barrier(
-            signals,
-            self_signal=signals[self._rank],
-            rank=self._rank,
-            world_size=self._world_size,
-            max_blocks=_MAX_BLOCKS,
-        )
-
-        # Phase 2: copy every remote peer's received shard from local L2-coherent
-        # staging (ld.global.cg bypasses L1) into dst[peer].
-        my_stage_base = Int64(stagings[self._rank].toint())
-        for step in cutlass.range_constexpr(1, self._world_size):
-            peer = (self._rank + step) % self._world_size
-            local_slot = peer if peer < self._rank else (peer - 1)
-            peer_stage_base = my_stage_base + Int64(local_slot) * shard_capacity
-            peer_dst_base = dst_base + Int64(peer) * shard_bytes
+            # Phase 1: push local shard to every remote peer's staging slot via
+            # posted 128-bit PCIe stores and directly copy our own shard into dst[rank].
             vec_idx = vec_start
             while vec_idx < num_vec16:
                 byte_off = vec_idx << Int64(4)
-                v0, v1, v2, v3 = ld_global_cg_v4_u32(peer_stage_base + byte_off)
-                st_global_v4_u32(peer_dst_base + byte_off, v0, v1, v2, v3)
+                v0, v1, v2, v3 = ld_global_nc_v4_u32(src_base + byte_off)
+                for step in cutlass.range_constexpr(1, self._world_size):
+                    peer = (self._rank + step) % self._world_size
+                    remote_slot = self._rank if self._rank < peer else (self._rank - 1)
+                    remote_base = (
+                        Int64(stagings[peer].toint()) + Int64(remote_slot) * shard_capacity
+                    )
+                    st_global_v4_u32(remote_base + byte_off, v0, v1, v2, v3)
+                st_global_v4_u32(own_dst_base + byte_off, v0, v1, v2, v3)
                 vec_idx += vec_stride
+
+            # Mid barrier: flush all posted PCIe writes to system scope and acquire
+            # peer writes into our local Memory::Peer staging slab.
+            block_pair_barrier(
+                signals,
+                self_signal=signals[self._rank],
+                rank=self._rank,
+                world_size=self._world_size,
+                max_blocks=_MAX_BLOCKS,
+            )
+
+            # Phase 2: copy every remote peer's received shard from local L2-coherent
+            # staging (ld.global.cg bypasses L1) into dst[peer].
+            my_stage_base = Int64(stagings[self._rank].toint())
+            for step in cutlass.range_constexpr(1, self._world_size):
+                peer = (self._rank + step) % self._world_size
+                local_slot = peer if peer < self._rank else (peer - 1)
+                peer_stage_base = my_stage_base + Int64(local_slot) * shard_capacity
+                peer_dst_base = dst_base + Int64(peer) * shard_bytes
+                vec_idx = vec_start
+                while vec_idx < num_vec16:
+                    byte_off = vec_idx << Int64(4)
+                    v0, v1, v2, v3 = ld_global_cg_v4_u32(peer_stage_base + byte_off)
+                    st_global_v4_u32(peer_dst_base + byte_off, v0, v1, v2, v3)
+                    vec_idx += vec_stride
 
 
 @program_cache
@@ -301,27 +311,32 @@ def _get_compiled_sm_p2p_all_gather(
     world_size: int,
     rank: int,
     threads: int = 256,
+    has_gate: bool = False,
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one SM-P2P AllGather launcher specialization."""
     del device_index  # keep device-local program handles distinct in @program_cache
+    gated = bool(has_gate)
     launch = _SmP2PAllGatherLaunch(
         world_size=world_size,
         rank=rank,
         threads=threads,
+        has_gate=gated,
     )
-    key = (int(world_size), int(rank), int(threads))
+    key = (int(world_size), int(rank), int(threads), gated) if gated else (int(world_size), int(rank), int(threads))
     raise_if_kernel_resolution_frozen(
         "cute.compile",
         target=launch,
         cache_key=key,
     )
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    i32_ptr = make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
     raw = b12x_compile(
         launch,
         u8_ptr,
         u8_ptr,
+        i32_ptr,
         *(u8_ptr for _ in range(_MAX_PEERS)),
         *(u32_ptr for _ in range(_MAX_PEERS)),
         256,
@@ -330,9 +345,9 @@ def _get_compiled_sm_p2p_all_gather(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.sm_p2p_all_gather",
-            1,
+            2 if gated else 1,
             key,
-            labels=("world_size", "rank", "threads"),
+            labels=("world_size", "rank", "threads", "has_gate") if gated else ("world_size", "rank", "threads"),
         ),
     )
 
@@ -345,6 +360,7 @@ def _get_compiled_sm_p2p_all_gather(
         shard_bytes: int,
         shard_capacity: int,
         blocks: int,
+        gate_ptr: int = 0,
     ) -> None:
         stagings = pad_ptrs(staging_ptrs, world_size, max_peers=_MAX_PEERS)
         signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
@@ -357,6 +373,7 @@ def _get_compiled_sm_p2p_all_gather(
         raw(
             make_ptr(Uint8, int(src_ptr), cute.AddressSpace.gmem, assumed_align=16),
             make_ptr(Uint8, int(dst_ptr), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, int(gate_ptr) if gated else 16, cute.AddressSpace.gmem, assumed_align=4),
             *(
                 make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
                 for ptr in stagings

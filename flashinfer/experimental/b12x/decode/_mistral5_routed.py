@@ -152,7 +152,7 @@ _TINY_MAX_TOKENS = 2
 def max_possible_routed_groups(
     max_tokens: int, *, experts: int = 512, top_k: int = 10, max_group_rows: int = 16
 ) -> int:
-    """Exact mathematical upper bound on ``num_groups`` after Dedup/LPT (Carbon Catch #5).
+    """Exact mathematical upper bound on ``num_groups`` after Dedup/LPT.
 
     Every non-empty expert contributes at least 1 group; when ``P = max_tokens * top_k > experts``,
     the remaining ``P - experts`` pairs can create at most ``(P - experts) // max_group_rows``
@@ -613,11 +613,11 @@ class Mistral5TinyFC1InlineCsfKernel:
 
         self.num_warps = 4
         self.threads = 128
-        self.k_splits = 4 if self.max_tokens <= 4 else 2
+        self.kt13 = self.latent_dim // 128                  # 12 (Flash) or 6 (Nano)
+        self.k_splits = 4 if (self.max_tokens <= 4 and self.kt13 % 4 == 0) else 2
         self.n_per_cta = self.num_warps // self.k_splits   # 1 (N32) or 2 (N64)
         self.tile_n = self.n_per_cta * 32                  # 32 or 64
         self.n_tiles_sub = self.inter_local // self.tile_n  # 56 or 28
-        self.kt13 = self.latent_dim // 128                  # 12
         self.kt_per_warp = self.kt13 // self.k_splits       # 3 or 6
         self.nt13_rp = self.inter_local // 256              # 7
         self.w13_words = self.nt13_rp * self.kt13 * 4096
@@ -2683,11 +2683,6 @@ def compile_mistral5_routed_local_decode(
     is_tiny = bundle.is_tiny
     dev = torch.device("cuda", device_index)
     active_sms = get_active_sm_count(dev)
-    fallback_buf = torch.zeros((256,), dtype=torch.uint8, device=dev)
-    fallback_addr = int(fallback_buf.data_ptr())
-
-    def _p(t: torch.Tensor | None, dtype) -> cute.Pointer:
-        return make_ptr(dtype, fallback_addr if t is None else int(t.data_ptr()), cute.AddressSpace.gmem, assumed_align=16)
 
     def _off(base_addr: int, off: int, dtype) -> cute.Pointer:
         return make_ptr(dtype, base_addr + off, cute.AddressSpace.gmem, assumed_align=16)
@@ -2720,6 +2715,9 @@ def compile_mistral5_routed_local_decode(
         cu_stream = cuda_stream_from_int_or_current(stream)
         sb = int(scratch.data_ptr())
         wb = int(work_scratch.data_ptr())
+
+        def _p(t: torch.Tensor | None, dtype) -> cute.Pointer:
+            return make_ptr(dtype, sb if t is None else int(t.data_ptr()), cute.AddressSpace.gmem, assumed_align=16)
 
         logits_p = _off(wb, layout.router_logits_off, Float32)
         tids_p = _off(wb, layout.topk_ids_off, Int32)

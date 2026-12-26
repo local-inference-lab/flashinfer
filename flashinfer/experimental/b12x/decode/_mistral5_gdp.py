@@ -1603,7 +1603,7 @@ class Mistral5GdpWoArWideResKernel:
                             vi += Int32(self.threads)
                         cute.arch.sync_threads()
 
-                # UNCONDITIONAL RACE GUARD (Carbon Catch #1): on row_c == 0, drain ALL
+                # UNCONDITIONAL RACE GUARD: on row_c == 0, drain ALL
                 # wo_tile_sync flags (regardless of row_act and including non-owned rsag tiles)
                 # BEFORE fin_addr can advance Lamport epoch & replay_tag!
                 if row_c == Int32(0):
@@ -1784,17 +1784,7 @@ def compile_mistral5_gdp_wo_ar_decode(
     compiled = bundle.compiled
     dev = torch.device("cuda", device_index)
     active_sms = get_active_sm_count(dev)
-    fallback_buf = torch.zeros((256,), dtype=torch.uint8, device=dev)
-    fallback_addr = int(fallback_buf.data_ptr())
     ep_cap_ctas = 64
-
-    def _p(t: torch.Tensor | None, dtype) -> cute.Pointer:
-        return make_ptr(
-            dtype,
-            fallback_addr if t is None else int(t.data_ptr()),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        )
 
     def run(
         *,
@@ -1836,11 +1826,20 @@ def compile_mistral5_gdp_wo_ar_decode(
             work_scratch = torch.empty((layout.work_bytes,), dtype=torch.uint8, device=gated.device)
         if kernel.world_size > 1 and (peer_table_address == 0 or signal_table_address == 0):
             raise ValueError("world_size > 1 requires peer_table_address and signal_table_address")
-        pt_addr = fallback_addr if peer_table_address == 0 else int(peer_table_address)
-        sg_addr = fallback_addr if signal_table_address == 0 else int(signal_table_address)
+        sb_fallback = int(scratch.data_ptr())
+        pt_addr = sb_fallback if peer_table_address == 0 else int(peer_table_address)
+        sg_addr = sb_fallback if signal_table_address == 0 else int(signal_table_address)
         n_ep_ctas = min(rows * kernel.ep_parts, ep_cap_ctas)
         grid_ctas = kernel.n_wo_tasks + n_ep_ctas
         cu_stream = cuda_stream_from_int_or_current(stream)
+
+        def _p(t: torch.Tensor | None, dtype) -> cute.Pointer:
+            return make_ptr(
+                dtype,
+                sb_fallback if t is None else int(t.data_ptr()),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
         run_compiled(
             compiled,
             (

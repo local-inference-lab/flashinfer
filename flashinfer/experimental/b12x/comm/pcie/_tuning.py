@@ -52,6 +52,7 @@ SURFACES = {
     "SmP2PAllGather.all_gather_to_dst": (2, 3, 4, 6, 8, 16),
     "DcpKvGather.gather": (2, 3, 4, 6, 8, 16),
     "DcpKvReconstruct.reconstruct": (2, 3, 4, 6, 8, 16),
+    "DcpKvReconstruct.reconstruct_m5_kv": (2, 3, 4, 6, 8, 16),
     "VocabParallelArgmax.fused_add_argmax": (8, 12, 16),
     "PCIeHierarchicalAllReduce.all_reduce": (9, 10, 12, 16),
     "PCIeIslandRSAllReduce.all_reduce": (16,),
@@ -346,6 +347,18 @@ def _validate_query(query: PcieQuery, device) -> None:
                 raise ValueError(
                     "DCP KV reconstruct local_page_bytes and group_bytes must be positive multiples of 16 with group_bytes dividing local_page_bytes"
                 )
+    if query.surface == "DcpKvReconstruct.reconstruct_m5_kv":
+        from ._dcp_kv_reconstruct_cute import _MAX_BLOCKS
+
+        _validate_sm_p2p_launch_geometry(
+            query, label="DCP KV reconstruct M5", max_blocks=_MAX_BLOCKS
+        )
+        bounds_i64 = query.call.get("bounds_i64", False)
+        if type(bounds_i64) is not bool:
+            raise TypeError("DCP KV reconstruct M5 bounds_i64 must be a bool")
+        max_sp = query.call.get("max_superpages")
+        if type(max_sp) is not int or max_sp <= 0:
+            raise ValueError("DCP KV reconstruct M5 max_superpages must be positive")
     if query.surface == "kimi_topk16":
         if query.topology != "local":
             raise ValueError("stateless kimi_topk16 uses one local device")

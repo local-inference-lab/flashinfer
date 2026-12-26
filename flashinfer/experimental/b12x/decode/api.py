@@ -12,6 +12,13 @@ from ._mhc_norm import (
     mhc_fn_sinkhorn_reference,
     mhc_post_contract_norm_reference,
 )
+from ._mistral5_compact import (
+    Mistral5CompactMoEWeights,
+    W2_COMPACT_AUTO,
+    W2_COMPACT_E3M1,
+    W2_COMPACT_E4M1,
+    pack_mistral5_compact_moe,
+)
 from ._mistral5_finish import (
     Mistral5FinishCombineKernel,
     Mistral5FinishScratchLayout,
@@ -30,6 +37,12 @@ from ._mistral5_gdp import (
     compute_mistral5_gdp_wo_ar_scratch_layout,
     init_mistral5_gdp_wo_ar_scratch,
 )
+from ._mistral5_prefill_sparse import (
+    Mistral5SparsePrefillScratchLayout,
+    _compile_mistral5_sparse_prefill_cubin,
+    compile_mistral5_sparse_prefill_experts,
+    compute_mistral5_sparse_prefill_scratch_layout,
+)
 from ._mistral5_routed import (
     Mistral5RoutedLocalKernel,
     Mistral5RoutedScratchLayout,
@@ -37,6 +50,12 @@ from ._mistral5_routed import (
     compile_mistral5_routed_local_decode,
     compute_mistral5_routed_scratch_layout,
     init_mistral5_routed_scratch,
+)
+from ._mistral5_routed_sparse import (
+    Mistral5SparseRoutedScratchLayout,
+    _compile_mistral5_sparse_routed_cubin,
+    compile_mistral5_sparse_routed_local_decode,
+    compute_mistral5_sparse_routed_scratch_layout,
 )
 from ._mistral5_moe import (
     M5_ACTIVE_ALL,
@@ -188,6 +207,10 @@ def clear_caches() -> None:
     compile_mistral5_gdp_wo_ar_decode.cache_clear()
     _compile_mistral5_routed_cubin.cache_clear()
     compile_mistral5_routed_local_decode.cache_clear()
+    _compile_mistral5_sparse_routed_cubin.cache_clear()
+    compile_mistral5_sparse_routed_local_decode.cache_clear()
+    _compile_mistral5_sparse_prefill_cubin.cache_clear()
+    compile_mistral5_sparse_prefill_experts.cache_clear()
     _compile_mistral5_finish_cubin.cache_clear()
     compile_mistral5_finish_combine_decode.cache_clear()
     _compile_mistral5_moe_cubin.cache_clear()
@@ -218,6 +241,7 @@ __all__ = [
     "M5_EPILOGUE_WIDE_RES_3STREAM",
     "M5_GDP_EPILOGUE_OUTPUT_ONLY",
     "M5_GDP_EPILOGUE_WIDE_RES_3STREAM",
+    "Mistral5CompactMoEWeights",
     "Mistral5FinishCombineKernel",
     "Mistral5FinishScratchLayout",
     "Mistral5GdpWoArScratchLayout",
@@ -226,6 +250,8 @@ __all__ = [
     "Mistral5MoEScratchLayout",
     "Mistral5RoutedLocalKernel",
     "Mistral5RoutedScratchLayout",
+    "Mistral5SparsePrefillScratchLayout",
+    "Mistral5SparseRoutedScratchLayout",
     "PreparedDecodeState",
     "SUPPORTS_PERSISTENT_MISTRAL5_GDP_DECODE",
     "SUPPORTS_PERSISTENT_MISTRAL5_MOE_DECODE",
@@ -241,6 +267,9 @@ __all__ = [
     "TrellisMXDecodeScratchLayout",
     "TrellisMXPostFfnKernel",
     "TrellisMXPreFfnKernel",
+    "W2_COMPACT_AUTO",
+    "W2_COMPACT_E3M1",
+    "W2_COMPACT_E4M1",
     "W4A8DecodeFfnKernel",
     "W4A8DecodeLayerKernel",
     "W4A8DecodeScratchLayout",
@@ -250,6 +279,8 @@ __all__ = [
     "compile_mistral5_gdp_wo_ar_decode",
     "compile_mistral5_moe_decode",
     "compile_mistral5_routed_local_decode",
+    "compile_mistral5_sparse_prefill_experts",
+    "compile_mistral5_sparse_routed_local_decode",
     "compile_tile_allreduce",
     "compile_trellismx_decode_post_ffn",
     "compile_trellismx_decode_pre_ffn",
@@ -258,6 +289,8 @@ __all__ = [
     "compute_mistral5_gdp_wo_ar_scratch_layout",
     "compute_mistral5_moe_scratch_layout",
     "compute_mistral5_routed_scratch_layout",
+    "compute_mistral5_sparse_prefill_scratch_layout",
+    "compute_mistral5_sparse_routed_scratch_layout",
     "compute_trellismx_decode_scratch_layout",
     "compute_w4a8_decode_scratch_layout",
     "configure_l2_persistence",
@@ -272,6 +305,7 @@ __all__ = [
     "is_supported",
     "mhc_fn_sinkhorn_reference",
     "mhc_post_contract_norm_reference",
+    "pack_mistral5_compact_moe",
     "peek_decode_channel_sentinel_params",
     "plan_decode_layer",
     "query_persistent_blocks_per_sm",

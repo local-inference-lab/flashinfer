@@ -359,14 +359,18 @@ class PCIeSmP2PAllGather(_IPCChannel):
         inp: torch.Tensor,
         *,
         out: Optional[torch.Tensor] = None,
+        has_gate: bool = False,
     ):
         """Return an immutable ``PcieQuery`` describing this SM-P2P all-gather call."""
         from ._owner_preparation import query_from_runtime
 
+        call = {"inp": inp, "out": out}
+        if has_gate:
+            call["has_gate"] = True
         return query_from_runtime(
             self,
             surface="SmP2PAllGather.all_gather_to_dst",
-            call={"inp": inp, "out": out},
+            call=call,
         )
 
     def plan(
@@ -374,11 +378,12 @@ class PCIeSmP2PAllGather(_IPCChannel):
         inp: torch.Tensor,
         *,
         out: Optional[torch.Tensor] = None,
+        has_gate: bool = False,
     ) -> Plan:
         """Declare a ``b12x.preparation.Plan`` for this SM-P2P all-gather channel."""
         from ._owner_preparation import plan
 
-        return plan(self.query_from_runtime(inp, out=out), runtime=self)
+        return plan(self.query_from_runtime(inp, out=out, has_gate=has_gate), runtime=self)
 
     def collective(self, *, key: str) -> CollectiveRequirement:
         """Return the ``CollectiveRequirement`` for this channel's process group."""
@@ -393,12 +398,13 @@ class PCIeSmP2PAllGather(_IPCChannel):
         *,
         name: str,
         out: Optional[torch.Tensor] = None,
+        has_gate: bool = False,
         coordinator=None,
     ) -> Plan:
         """Declare and prepare an SM-P2P all-gather plan through ``PreparationSession``."""
         from ._owner_preparation import prepared_call
 
-        declared = self.plan(inp, out=out)
+        declared = self.plan(inp, out=out, has_gate=has_gate)
         session.prepare(
             (
                 declared.request(
@@ -411,22 +417,33 @@ class PCIeSmP2PAllGather(_IPCChannel):
         )
         return declared
 
-    def prepare_kernel(self) -> None:
+    def prepare_kernel(self, *, has_gate: bool = False) -> None:
         """Eagerly compile and retain the CuTe DSL kernel across program-cache eviction."""
         if self._closed or self.device.type != "cuda":
             return
-        if self._prepared_launcher is not None:
+        gated = bool(has_gate)
+        launchers = getattr(self, "_prepared_launchers", None)
+        if launchers is None:
+            launchers = {}
+            self._prepared_launchers = launchers
+        if gated in launchers:
             return
         with _device_guard(self.device):
-            self._prepared_launcher = _get_compiled_sm_p2p_all_gather(
+            launcher = _get_compiled_sm_p2p_all_gather(
                 world_size=self.world_size,
                 rank=self.rank,
                 threads=self._threads,
+                has_gate=gated,
                 device_index=_cuda_device_index(self.device),
             )
+            launchers[gated] = launcher
+            if not gated:
+                self._prepared_launcher = launcher
 
     def _free_ipc_exports(self) -> None:
         self._prepared_launcher = None
+        if hasattr(self, "_prepared_launchers"):
+            self._prepared_launchers.clear()
         super()._free_ipc_exports()
 
     def close(self) -> None:
@@ -436,6 +453,8 @@ class PCIeSmP2PAllGather(_IPCChannel):
                 "cannot close PCIeSmP2PAllGather inside an active capture() context"
             )
         self._prepared_launcher = None
+        if hasattr(self, "_prepared_launchers"):
+            self._prepared_launchers.clear()
         super().close()
 
     def close_coordinated(self) -> None:
@@ -474,7 +493,9 @@ class PCIeSmP2PAllGather(_IPCChannel):
         with self.capture(stream=stream):
             yield self
 
-    def _validate_prepared_state(self, state, *, shard_bytes: int) -> None:
+    def _validate_prepared_state(
+        self, state, *, shard_bytes: int, has_gate: bool = False
+    ) -> None:
         state.require_runtime(self)
         if state.query.surface != "SmP2PAllGather.all_gather_to_dst":
             raise ValueError(
@@ -484,6 +505,10 @@ class PCIeSmP2PAllGather(_IPCChannel):
         if int(prepared_call["shard_bytes"]) != int(shard_bytes):
             raise ValueError(
                 "input shard_bytes differs from the prepared SM-P2P all-gather plan"
+            )
+        if bool(prepared_call.get("has_gate", False)) != bool(has_gate):
+            raise ValueError(
+                "gate presence differs from the prepared SM-P2P all-gather plan"
             )
         if (
             int(prepared_call["threads"]) != self._threads
@@ -499,13 +524,15 @@ class PCIeSmP2PAllGather(_IPCChannel):
         inp: torch.Tensor,
         *,
         out: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Invoke an already-materialized ``_OwnerState`` launcher during session priming."""
         self._validate_prepared_state(
             state,
             shard_bytes=int(inp.numel()) * int(inp.element_size()),
+            has_gate=gate is not None,
         )
-        return self.all_gather_to_dst(inp, out=out, launcher=state.launcher())
+        return self.all_gather_to_dst(inp, out=out, gate=gate, launcher=state.launcher())
 
     def should_all_gather(self, inp: torch.Tensor) -> bool:
         """Return True if ``inp`` satisfies SM-P2P all-gather alignment and capacity bounds."""
@@ -529,6 +556,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
         *,
         plan: Plan | None = None,
         out: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
         launcher=None,
     ) -> torch.Tensor:
         """All-gather ``inp`` across all ranks directly into ``out`` using SM-P2P stores.
@@ -562,9 +590,23 @@ class PCIeSmP2PAllGather(_IPCChannel):
             raise ValueError(
                 f"input shard bytes ({shard_bytes}) exceeds channel shard_capacity ({self.shard_capacity})"
             )
+        has_gate = gate is not None
+        gate_ptr = 0
+        if has_gate:
+            if gate.device != self.device:
+                raise ValueError(
+                    f"gate device {gate.device} does not match channel device {self.device}"
+                )
+            if gate.dtype != torch.int32 or gate.numel() != 1 or not gate.is_contiguous():
+                raise ValueError("SM-P2P all_gather_to_dst gate must be a 1-element contiguous int32 tensor")
+            gate_ptr = int(gate.data_ptr())
+            if self.device.type == "cuda" and not hasattr(gate, "fake_mode") and gate_ptr % 4 != 0:
+                raise ValueError("SM-P2P all_gather_to_dst gate must be 4-byte aligned")
         if plan is not None:
             state = require_prepared(plan, "comm.pcie", self.device)
-            self._validate_prepared_state(state, shard_bytes=shard_bytes)
+            self._validate_prepared_state(
+                state, shard_bytes=shard_bytes, has_gate=has_gate
+            )
             launcher = state.launcher()
 
         with _device_guard(self.device):
@@ -635,13 +677,17 @@ class PCIeSmP2PAllGather(_IPCChannel):
                     raise RuntimeError(
                         "SM-P2P all_gather_to_dst launch requires a CUDA device"
                     )
-                if self._prepared_launcher is None:
+                launchers = getattr(self, "_prepared_launchers", None)
+                if launchers is None:
+                    launchers = {}
+                    self._prepared_launchers = launchers
+                if has_gate not in launchers:
                     if in_capture:
                         raise RuntimeError(
-                            "PCIeSmP2PAllGather requires prepare_kernel() before CUDA graph capture"
+                            f"PCIeSmP2PAllGather requires prepare_kernel(has_gate={has_gate}) before CUDA graph capture"
                         )
-                    self.prepare_kernel()
-                launcher = self._prepared_launcher
+                    self.prepare_kernel(has_gate=has_gate)
+                launcher = launchers[has_gate]
 
             launcher(
                 src_ptr,
@@ -651,6 +697,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
                 shard_bytes=shard_bytes,
                 shard_capacity=self._layout.shard_capacity,
                 blocks=self._blocks,
+                gate_ptr=gate_ptr,
             )
         return out
 
