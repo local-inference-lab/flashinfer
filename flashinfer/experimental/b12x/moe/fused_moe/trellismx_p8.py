@@ -65,6 +65,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import sys
 import uuid
 from collections.abc import Mapping
@@ -1532,8 +1533,26 @@ def _verify_contents(
     return tensors, digests + assignment_digest_entry
 
 
-def _check_activation(experts: PreparedExperts) -> None:
+def _check_activation(
+    experts: PreparedExperts, *, allow_general_bvt: bool = False
+) -> None:
     activation = experts.plan.activation
+    if allow_general_bvt:
+        lim = activation.swiglu_limit
+        valid_limit = (
+            lim is not None and math.isfinite(float(lim)) and float(lim) >= 0.0
+        )
+        _require(
+            activation.nonlinearity in ("silu", "relu2")
+            and valid_limit
+            and not activation.swiglu_clamp_after_silu
+            and activation.swiglu_alpha in (None, 1.0)
+            and activation.swiglu_beta in (None, 0.0)
+            and activation.io_dtype == torch.bfloat16,
+            "a bvt_pair_e4m3_v1 P8 runtime serves BF16 silu/relu2 plans with finite "
+            f"swiglu_limit >= 0.0; the bundle declares {activation}",
+        )
+        return
     _require(
         activation.nonlinearity == "silu"
         and activation.swiglu_limit in (0.0, _SWIGLU_LIMIT)
@@ -1541,8 +1560,8 @@ def _check_activation(experts: PreparedExperts) -> None:
         and activation.swiglu_alpha in (None, 1.0)
         and activation.swiglu_beta in (None, 0.0)
         and activation.io_dtype == torch.bfloat16,
-        "a P8 runtime serves BF16 silu-cap10 TrellisMX plans; the bundle declares "
-        f"{activation}",
+        "a P8 runtime serves BF16 silu-cap10 (or unclamped 0.0) TrellisMX plans; "
+        f"the bundle declares {activation}",
     )
 
 
@@ -1597,7 +1616,8 @@ def attach_trellismx_p8_runtime(
         )
     if _capturing():
         raise RuntimeError("attach a P8 runtime outside CUDA graph capture")
-    _check_activation(experts)
+    is_general_bvt = str(getattr(runtime, "codec_contract", "")) == "bvt_pair_e4m3_v1"
+    _check_activation(experts, allow_general_bvt=is_general_bvt)
 
     backend.verify(digests=fresh_digests)
     module_path = backend.relative_path(type(runtime).__module__)
@@ -1613,6 +1633,28 @@ def attach_trellismx_p8_runtime(
         else (f"k{int(record.trellis_bits)}",)
     )
     runtime_alphabet = str(getattr(runtime, "alphabet", "e4m3"))
+    rt_swiglu_limit = float(_attribute(runtime, "swiglu_limit"))
+    rt_activation = str(getattr(runtime, "activation", "silu"))
+    if is_general_bvt:
+        _require(
+            rt_activation in ("silu", "relu2")
+            and rt_activation == experts.plan.activation.nonlinearity,
+            f"the P8 runtime's activation={rt_activation!r} does not match the "
+            f"bundle's {experts.plan.activation.nonlinearity!r}",
+        )
+        _require(
+            math.isfinite(rt_swiglu_limit)
+            and rt_swiglu_limit >= 0.0
+            and rt_swiglu_limit == float(experts.plan.activation.swiglu_limit),
+            f"the P8 runtime's swiglu_limit={rt_swiglu_limit} does not match the "
+            f"bundle's {experts.plan.activation.swiglu_limit}",
+        )
+    else:
+        _require(
+            rt_swiglu_limit in (0.0, _SWIGLU_LIMIT),
+            "the P8 runtime must clamp SwiGLU at 10.0 (silu-cap10) or 0.0 (unclamped); "
+            f"got {_attribute(runtime, 'swiglu_limit')}",
+        )
     contract = TrellisMxP8Contract(
         device=device,
         num_experts=impl.num_experts,
@@ -1621,6 +1663,8 @@ def attach_trellismx_p8_runtime(
         top_k=int(_attribute(runtime, "topk")),
         bits=int(record.trellis_bits),
         rate_set=runtime_rate_set,
+        activation=rt_activation,
+        swiglu_limit=rt_swiglu_limit,
         alphabet=runtime_alphabet,
     )
     _require(
@@ -1643,11 +1687,6 @@ def attach_trellismx_p8_runtime(
             int(actual) == int(expected),
             f"the P8 runtime's {name}={actual} does not match the bundle's {expected}",
         )
-    _require(
-        float(_attribute(runtime, "swiglu_limit")) in (0.0, _SWIGLU_LIMIT),
-        "the P8 runtime must clamp SwiGLU at 10.0 (silu-cap10); got "
-        f"{_attribute(runtime, 'swiglu_limit')}",
-    )
     for name, expected in (
         ("full_coupled", True),
         ("deterministic_output", True),
@@ -2905,7 +2944,7 @@ class _TrellisMxP8State:
             input_scales_static=bool(kwargs.get("input_scales_static", False)),
             fast_math=kwargs.get("fast_math"),
             quant_mode="w4a8_mx",
-            swiglu_limit=_SWIGLU_LIMIT,
+            swiglu_limit=float(contract.swiglu_limit),
             layer_idx=kwargs.get("layer_idx"),
             routed_rows_capacity=self.max_tokens * contract.top_k,
             scales_expanded=bool(kwargs.get("scales_expanded", False)),
@@ -3064,6 +3103,8 @@ def plan_p8_execution(
             grouped_tile_pin=int(spec.grouped_tile_m),
             csf_inline_scales=bool(spec.csf_inline_scales),
             alphabet=contract.alphabet,
+            activation=contract.activation,
+            swiglu_limit=float(contract.swiglu_limit),
         )
 
         def default_for(device) -> P8LaunchConfig:

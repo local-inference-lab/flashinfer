@@ -940,13 +940,15 @@ class Bvt33DecW1N16FusedSiluKernel:
                 self.hidden // 32
             )
             if cutlass.const_expr(self.pre_expand_x):
-                for it in cutlass.range_constexpr(self.hidden // (4 * 128)):
+                n_u4 = self.hidden // 4
+                for it in cutlass.range_constexpr((n_u4 + 127) // 128):
                     i = Int32(it * 128) + tid
-                    u4 = b3_ld_nc_u32(a_base + Int64(i << Int32(2)))
-                    ue = b3_ld_nc_u8(sf_base + Int64(i >> Int32(3)))
-                    h0, h1 = b3_e4m3x4_scale_to_h2x2(u4, ue)
-                    b3_st_shared_u32(s_x + Uint32((i << Int32(3)) + Int32(0)), h0)
-                    b3_st_shared_u32(s_x + Uint32((i << Int32(3)) + Int32(4)), h1)
+                    if i < Int32(n_u4):
+                        u4 = b3_ld_nc_u32(a_base + Int64(i << Int32(2)))
+                        ue = b3_ld_nc_u8(sf_base + Int64(i >> Int32(3)))
+                        h0, h1 = b3_e4m3x4_scale_to_h2x2(u4, ue)
+                        b3_st_shared_u32(s_x + Uint32((i << Int32(3)) + Int32(0)), h0)
+                        b3_st_shared_u32(s_x + Uint32((i << Int32(3)) + Int32(4)), h1)
             else:
                 n_v4 = self.hidden // 16
                 for it in cutlass.range_constexpr((n_v4 + 127) // 128):

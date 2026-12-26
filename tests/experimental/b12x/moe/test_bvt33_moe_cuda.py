@@ -55,6 +55,7 @@ def _make_synthetic_bvt33_runtime(
     rates_list: list[int] | None = None,
     regime1_max_m: int = 1024,
     deterministic_prefill: bool = False,
+    dec_w1_pre_expand_x: bool = False,
 ) -> tuple[Bvt33Pair8kNativeTPMoE, dict[str, str]]:
     """Build a compact mixed-rate BVT v3.3 PAIR8K runtime covering all 5 rates."""
     torch.manual_seed(4321)
@@ -122,6 +123,7 @@ def _make_synthetic_bvt33_runtime(
         swiglu_limit=swiglu_limit,
         sign_xor_mode=sign_xor_mode,
         use_pdl=use_pdl,
+        dec_w1_pre_expand_x=dec_w1_pre_expand_x,
         regime1_max_m=regime1_max_m,
         deterministic_prefill=deterministic_prefill,
     )
@@ -685,6 +687,48 @@ def test_bvt33_general_codebook_contracts_cpu():
     assert c2["activation"] == "relu2" and c2["swiglu_limit"] == 16.0
     assert c1["lut_sha256"] != c2["lut_sha256"]
 
+    # 3. plan_execution + _TrellisMxP8State.bind() propagate non-10.0 swiglu_limit and activation end-to-end.
+    from b12x.moe import fused_moe
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        P8LaunchConfig,
+        _P8Scratch,
+        _TrellisMxP8State,
+        _scratch_specs,
+    )
+
+    for act_name, lim_val in (("silu", 0.0), ("relu2", 16.0)):
+        rt_p, meta_p = _make_synthetic_bvt33_runtime(
+            experts=6,
+            hidden=512,
+            inter=256,
+            topk=2,
+            device=cpu,
+            activation=act_name,
+            swiglu_limit=lim_val,
+        )
+        bundle_p = prepare_trellismx_bvt32_experts(rt_p, meta_p, top_k=2)
+        plan_p = fused_moe.plan_execution(
+            experts=bundle_p,
+            capacity=fused_moe.ExecutionCapacity(max_tokens=4, top_k=2),
+        )
+        assert plan_p.query.activation == act_name
+        assert plan_p.query.swiglu_limit == lim_val
+        specs_p = _scratch_specs(cpu, rt_p.program_spec, 4, None)
+        state_p = _TrellisMxP8State(
+            experts=bundle_p,
+            max_tokens=4,
+            config=P8LaunchConfig(rp2_stride=16),
+            scratch=_P8Scratch(specs_p),
+        )
+        arena_p = torch.zeros(specs_p[0].nbytes, dtype=torch.uint8)
+        binding_p = state_p.bind(
+            a=torch.zeros((4, 512), dtype=torch.bfloat16),
+            topk_ids=torch.zeros((4, 2), dtype=torch.int32),
+            topk_weights=torch.full((4, 2), 0.5, dtype=torch.float32),
+            scratch=(arena_p,),
+        )
+        assert binding_p.swiglu_limit == lim_val
+
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
 def test_bvt33_coalition_spec_r150_per_rate_lut_variable_size_relu2_cuda():
@@ -848,6 +892,43 @@ def test_bvt33_coalition_spec_r150_per_rate_lut_variable_size_relu2_cuda():
     assert (
         torch.nn.functional.cosine_similarity(
             q1.float().flatten(), q2.float().flatten(), dim=0
+        ).item()
+        > 0.998
+    )
+
+    # Case D: hidden % 512 != 0 (hidden=640) with dec_w1_pre_expand_x=True (verifies no tail truncation in DecW1N16)
+    rt_h640, _ = _make_synthetic_bvt33_runtime(
+        experts=6,
+        hidden=640,
+        inter=256,
+        topk=4,
+        device=dev,
+        activation="silu",
+        swiglu_limit=0.0,
+        dec_w1_pre_expand_x=True,
+        use_pdl=True,
+        regime1_max_m=128,
+    )
+    progs_h640 = compile_bvt33_programs(rt_h640.program_spec, 64, 0)
+    rt_h640.install_compiled_programs(progs_h640, 64, None)
+    scratch_h640 = torch.empty(
+        bvt33_capacity_scratch_nbytes(rt_h640.program_spec, 64),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    # R = 6 * 4 = 24 > 16 triggers DecW1N16 (pre_expand_x=True) in Regime 0
+    x640 = torch.randn((6, 640), dtype=torch.bfloat16, device=dev) * 0.5
+    ids640 = torch.randint(0, 6, (6, 4), dtype=torch.int32, device=dev)
+    wts640 = torch.softmax(torch.randn((6, 4), dtype=torch.float32, device=dev), dim=-1)
+    h0 = torch.empty((6, 640), dtype=torch.bfloat16, device=dev)
+    h1 = torch.empty((6, 640), dtype=torch.bfloat16, device=dev)
+    rt_h640(x640, wts640, ids640, h0, scratch=scratch_h640, force_regime=0)
+    rt_h640(x640, wts640, ids640, h1, scratch=scratch_h640, force_regime=1)
+    torch.cuda.synchronize()
+    assert torch.isfinite(h0).all() and torch.isfinite(h1).all()
+    assert (
+        torch.nn.functional.cosine_similarity(
+            h0.float().flatten(), h1.float().flatten(), dim=0
         ).item()
         > 0.998
     )

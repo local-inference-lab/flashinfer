@@ -861,7 +861,12 @@ def _p8k_unpack_4pairs(
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
-    """Unpack 4 x e4m3x2 u16 pairs from (w_lo, w_s3) via variable SMEM LUT + optional LOP3 sign XOR."""
+    """Unpack 4 x e4m3x2 u16 pairs from (w_lo, w_s3) via variable SMEM LUT + optional LOP3 sign XOR.
+
+    Indexes the low ``min(l_bits, log2(lut_entries))`` bits of each trellis state word into
+    ``s_pair``; when ``sign_xor_mode == "pair_msb"`` and ``l_bits > log2(lut_entries)``,
+    folds up to 2 sign bits immediately above ``log2(lut_entries)`` into E4M3x2 sign bits.
+    """
     k_step = P8K_RATE_KSTEP[int(rate)]
     l_bits = P8K_RATE_LBITS[int(rate)]
     lut_bits = int(lut_entries).bit_length() - 1
@@ -969,7 +974,7 @@ def b3_act_gate(
     activation: cutlass.Constexpr[str],
     clamp_scale: cutlass.Constexpr[float],
 ) -> Float32:
-    """Apply gate nonlinearity (silu or relu2) with optional upper clamp before activation."""
+    """Apply gate nonlinearity (silu or gated-relu2) with optional upper clamp before activation."""
     lim = float(clamp_scale)
     if cutlass.const_expr(str(activation) == "silu"):
         if cutlass.const_expr(lim <= 0.0):
@@ -996,7 +1001,11 @@ def b3_act_gated(
     activation: cutlass.Constexpr[str],
     clamp_scale: cutlass.Constexpr[float],
 ) -> Float32:
-    """Fused gated activation: gate_fn(g, clamp_scale) * up_fn(u, clamp_scale)."""
+    """Fused gated activation (2 * inter W1): gate_fn(g, clamp_scale) * up_fn(u, clamp_scale).
+
+    Note: ``activation="relu2"`` evaluates gated ``relu2(g) * up_clamp(u)``; ungated MLP
+    architectures without an up-projection require a separate single-projection W1 path.
+    """
     lim = float(clamp_scale)
     if cutlass.const_expr(str(activation) == "silu" and lim == 10.0):
         return b3_swiglu_cap10(g, u)
