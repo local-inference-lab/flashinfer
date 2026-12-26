@@ -770,8 +770,14 @@ class W4A8MaterializedPhase1Kernel:
     @property
     def _region_words(self) -> int:
         if self.csf_inline:
+            if self.is_gated:
+                return (
+                    self._csf_up_bounds_offset
+                    + self.csf_reader.compact_1bit_bounds_bytes
+                    + 3
+                ) // 4
             return (
-                self._csf_up_bounds_offset
+                self._csf_gate_bounds_offset
                 + self.csf_reader.compact_1bit_bounds_bytes
                 + 3
             ) // 4
@@ -1443,7 +1449,7 @@ class W4A8MaterializedPhase1Kernel:
         sfb_tma_extra_bytes = (
             b_proj_count * self.sfb_bytes
             if self._use_tma_sfb
-            else (64 if self._use_tma_csf_codes else 0)
+            else ((32 * b_proj_count) if self._use_tma_csf_codes else 0)
         )
 
         if cutlass.const_expr(self.w4a8_trellis):
@@ -1539,6 +1545,7 @@ class W4A8MaterializedPhase1Kernel:
                     tid,
                 )
         elif cutlass.const_expr(self.n64_repacked):
+            assert self.is_gated, "n64_repacked requires gated activation"
             total_k32 = input_k128_tiles * Int32(4)
             if cutlass.const_expr(
                 self.use_tma_b and (self.tile_n == 64 or not self.n64_tail)
@@ -1765,8 +1772,8 @@ class W4A8MaterializedPhase1Kernel:
                     or k_half_const == 0
                 ) or k_half == Int32(0):
                     if cutlass.const_expr(self.csf_inline):
-                        # Warp 0 stages gate (section=1) and warp 1 stages up (section=0)
-                        # in a single unified path so stage_compact_1bit is emitted once.
+                        # n64_repacked is gated-only: warp 0 stages gate (section=1)
+                        # and warp 1 stages up (section=0).
                         if tid < Int32(64):
                             is_up = tid >> Int32(5)
                             if cutlass.const_expr(self._use_tma_csf_codes):
@@ -1970,26 +1977,28 @@ class W4A8MaterializedPhase1Kernel:
                         if cutlass.const_expr(k_half_const == 0) or k_half == Int32(0):
                             physical_tile = output_tile >> Int32(1)
                             half_arg = output_tile & Int32(1)
+                            gate_section = Int32(1) if cutlass.const_expr(self.is_gated) else Int32(0)
                             self.csf_reader.stage_compact_1bit_codes_tma(
                                 w13_sfb_rp.iterator,
                                 expert_idx,
                                 gate_sfb_base,
-                                (Int32(1), physical_tile, k128_slice),
+                                (gate_section, physical_tile, k128_slice),
                                 mbar_u32,
                                 half_idx=half_arg,
                                 l2_policy=l2_policy,
                                 codes_base=hoisted_gate_csf_codes_base,
                             )
-                            self.csf_reader.stage_compact_1bit_codes_tma(
-                                w13_sfb_rp.iterator,
-                                expert_idx,
-                                up_sfb_base,
-                                (Int32(0), physical_tile, k128_slice),
-                                mbar_u32,
-                                half_idx=half_arg,
-                                l2_policy=l2_policy,
-                                codes_base=hoisted_up_csf_codes_base,
-                            )
+                            if cutlass.const_expr(self.is_gated):
+                                self.csf_reader.stage_compact_1bit_codes_tma(
+                                    w13_sfb_rp.iterator,
+                                    expert_idx,
+                                    up_sfb_base,
+                                    (Int32(0), physical_tile, k128_slice),
+                                    mbar_u32,
+                                    half_idx=half_arg,
+                                    l2_policy=l2_policy,
+                                    codes_base=hoisted_up_csf_codes_base,
+                                )
             else:
                 self._stage_b_half_k64(
                     w13_rp,
@@ -2040,17 +2049,50 @@ class W4A8MaterializedPhase1Kernel:
             ):
                 if cutlass.const_expr(self.csf_inline):
                     if cutlass.const_expr(k_half_const == 0) or k_half == Int32(0):
-                        if tid < Int32(64):
-                            is_up = tid >> Int32(5)
+                        if cutlass.const_expr(self.is_gated):
+                            if tid < Int32(64):
+                                is_up = tid >> Int32(5)
+                                if cutlass.const_expr(self._use_tma_csf_codes):
+                                    self.csf_reader.stage_compact_1bit_exceptions(
+                                        w13_sfb_rp.iterator,
+                                        gate_sfb_base + is_up * Int32(self.sfb_bytes),
+                                        tid & Int32(31),
+                                        k128_slice,
+                                        bounds_smem=gate_bounds_smem
+                                        + is_up
+                                        * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                                    )
+                                else:
+                                    physical_tile = (
+                                        output_tile >> Int32(1)
+                                        if cutlass.const_expr(self.tile_n == 64)
+                                        else output_tile
+                                    )
+                                    half_arg = (
+                                        output_tile & Int32(1)
+                                        if cutlass.const_expr(self.tile_n == 64)
+                                        else None
+                                    )
+                                    self.csf_reader.stage_compact_1bit(
+                                        w13_sfb_rp.iterator,
+                                        expert_idx,
+                                        gate_sfb_base + is_up * Int32(self.sfb_bytes),
+                                        tid & Int32(31),
+                                        (Int32(1) - is_up, physical_tile, k128_slice),
+                                        bounds_smem=gate_bounds_smem
+                                        + is_up
+                                        * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                                        half_idx=half_arg,
+                                        codes_base=hoisted_csf_codes_base,
+                                    )
+                        elif tid < Int32(32):
                             if cutlass.const_expr(self._use_tma_csf_codes):
                                 self.csf_reader.stage_compact_1bit_exceptions(
                                     w13_sfb_rp.iterator,
-                                    gate_sfb_base + is_up * Int32(self.sfb_bytes),
-                                    tid & Int32(31),
+                                    gate_sfb_base,
+                                    tid,
                                     k128_slice,
-                                    bounds_smem=gate_bounds_smem
-                                    + is_up
-                                    * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                                    bounds_smem=gate_bounds_smem,
                                 )
                             else:
                                 physical_tile = (
@@ -2066,12 +2108,10 @@ class W4A8MaterializedPhase1Kernel:
                                 self.csf_reader.stage_compact_1bit(
                                     w13_sfb_rp.iterator,
                                     expert_idx,
-                                    gate_sfb_base + is_up * Int32(self.sfb_bytes),
-                                    tid & Int32(31),
-                                    (Int32(1) - is_up, physical_tile, k128_slice),
-                                    bounds_smem=gate_bounds_smem
-                                    + is_up
-                                    * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                                    gate_sfb_base,
+                                    tid,
+                                    (Int32(0), physical_tile, k128_slice),
+                                    bounds_smem=gate_bounds_smem,
                                     half_idx=half_arg,
                                     codes_base=hoisted_csf_codes_base,
                                 )
@@ -2309,7 +2349,8 @@ class W4A8MaterializedPhase1Kernel:
         )
         if cutlass.const_expr(self.csf_inline and preloaded_csf_pair_bases is None):
             # All 128 threads cooperatively prefetch gate (warps 0+2) and up
-            # (warps 1+3) column bounds in a single divergence-free call.
+            # (warps 1+3) column bounds for gated activations; ungated uses
+            # section 0 into the single gate_bounds_smem slab only.
             # When fast_m128_src is set this shares its CTA sync_threads().
             section_expert_pf = expert_idx * Int32(self.csf_reader.plane.sections)
             csf_tile_pf = (
@@ -2317,18 +2358,29 @@ class W4A8MaterializedPhase1Kernel:
                 if cutlass.const_expr(self.tile_n == 64)
                 else output_tile
             )
-            is_up_pf = (tid >> Int32(5)) & Int32(1)
-            coop_tid = ((tid >> Int32(6)) << Int32(5)) + (tid & Int32(31))
-            self.csf_reader.prefetch_column_bounds_smem(
-                w13_sfb_rp.iterator,
-                section_expert_pf + (Int32(1) - is_up_pf),
-                csf_tile_pf,
-                gate_bounds_smem
-                + is_up_pf * Int32(self.csf_reader.compact_1bit_bounds_bytes),
-                coop_tid,
-                num_threads=64,
-                sync_warp_after=not self.fast_m128_src,
-            )
+            if cutlass.const_expr(self.is_gated):
+                is_up_pf = (tid >> Int32(5)) & Int32(1)
+                coop_tid = ((tid >> Int32(6)) << Int32(5)) + (tid & Int32(31))
+                self.csf_reader.prefetch_column_bounds_smem(
+                    w13_sfb_rp.iterator,
+                    section_expert_pf + (Int32(1) - is_up_pf),
+                    csf_tile_pf,
+                    gate_bounds_smem
+                    + is_up_pf * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                    coop_tid,
+                    num_threads=64,
+                    sync_warp_after=not self.fast_m128_src,
+                )
+            elif tid < Int32(64):
+                self.csf_reader.prefetch_column_bounds_smem(
+                    w13_sfb_rp.iterator,
+                    section_expert_pf,
+                    csf_tile_pf,
+                    gate_bounds_smem,
+                    tid,
+                    num_threads=64,
+                    sync_warp_after=not self.fast_m128_src,
+                )
         hoisted_a_ptrs = None
         hoisted_a_dst0 = Int32(0)
         hoisted_sfa_ptr = Int64(0)
@@ -2504,19 +2556,31 @@ class W4A8MaterializedPhase1Kernel:
                 else output_tile
             )
             if cutlass.const_expr(self._use_tma_csf_codes):
-                hoisted_up_csf_codes_base = self.csf_reader.compact_1bit_codes_base(
-                    w13_sfb_rp.iterator, section_exp_c, csf_phys_c
-                )
-                hoisted_gate_csf_codes_base = hoisted_up_csf_codes_base + Int64(
-                    self.csf_reader.plane.storage.code_bytes
-                )
+                if cutlass.const_expr(self.is_gated):
+                    hoisted_up_csf_codes_base = self.csf_reader.compact_1bit_codes_base(
+                        w13_sfb_rp.iterator, section_exp_c, csf_phys_c
+                    )
+                    hoisted_gate_csf_codes_base = hoisted_up_csf_codes_base + Int64(
+                        self.csf_reader.plane.storage.code_bytes
+                    )
+                else:
+                    hoisted_gate_csf_codes_base = self.csf_reader.compact_1bit_codes_base(
+                        w13_sfb_rp.iterator, section_exp_c, csf_phys_c
+                    )
             else:
-                is_up_c = (tid >> Int32(5)) & Int32(1)
-                hoisted_csf_codes_base = self.csf_reader.compact_1bit_codes_base(
-                    w13_sfb_rp.iterator,
-                    section_exp_c + (Int32(1) - is_up_c),
-                    csf_phys_c,
-                )
+                if cutlass.const_expr(self.is_gated):
+                    is_up_c = (tid >> Int32(5)) & Int32(1)
+                    hoisted_csf_codes_base = self.csf_reader.compact_1bit_codes_base(
+                        w13_sfb_rp.iterator,
+                        section_exp_c + (Int32(1) - is_up_c),
+                        csf_phys_c,
+                    )
+                else:
+                    hoisted_csf_codes_base = self.csf_reader.compact_1bit_codes_base(
+                        w13_sfb_rp.iterator,
+                        section_exp_c,
+                        csf_phys_c,
+                    )
 
         input_k64_tiles = input_k128_tiles * Int32(2)
         preload_slices = (
@@ -2583,20 +2647,32 @@ class W4A8MaterializedPhase1Kernel:
                 else output_tile
             )
             if cutlass.const_expr(self.tile_n == 64):
-                if cutlass.const_expr(preloaded_csf_pair_bases is not None):
-                    csf_pair_bases = preloaded_csf_pair_bases
+                if cutlass.const_expr(self.is_gated):
+                    if cutlass.const_expr(preloaded_csf_pair_bases is not None):
+                        csf_pair_bases = preloaded_csf_pair_bases
+                    else:
+                        csf_pair_bases = self.csf_reader.load_lane_pair_bases_packed(
+                            w13_sfb_rp.iterator,
+                            section_expert + Int32(1),
+                            section_expert,
+                            csf_output_tile,
+                            ((output_tile & Int32(1)) << Int32(6))
+                            + (warp_n << Int32(4))
+                            + q,
+                            row_stride=8,
+                        )
                 else:
-                    csf_pair_bases = self.csf_reader.load_lane_pair_bases_packed(
+                    csf_gate_bases = self.csf_reader.load_lane_bases_packed(
                         w13_sfb_rp.iterator,
-                        section_expert + Int32(1),
                         section_expert,
                         csf_output_tile,
                         ((output_tile & Int32(1)) << Int32(6))
                         + (warp_n << Int32(4))
                         + q,
                         row_stride=8,
+                        n_fragments=2,
                     )
-            elif cutlass.const_expr(transpose_grouped):
+            elif cutlass.const_expr(transpose_grouped and self.is_gated):
                 csf_r0 = (warp_n * Int32(4) + (lane & Int32(1))) * Int32(8) + q
                 csf_pair_bases = self.csf_reader.load_lane_pair_bases_packed(
                     w13_sfb_rp.iterator,
@@ -2611,22 +2687,32 @@ class W4A8MaterializedPhase1Kernel:
                         csf_nr = Int32(64)
             else:
                 csf_r0 = (warp_n << Int32(5)) + q
-                csf_gate_bases = self.csf_reader.load_lane_bases_packed(
-                    w13_sfb_rp.iterator,
-                    section_expert + Int32(1),
-                    csf_output_tile,
-                    csf_r0,
-                    row_stride=8,
-                    n_fragments=4,
-                )
-                csf_up_bases = self.csf_reader.load_lane_bases_packed(
-                    w13_sfb_rp.iterator,
-                    section_expert,
-                    csf_output_tile,
-                    csf_r0,
-                    row_stride=8,
-                    n_fragments=4,
-                )
+                if cutlass.const_expr(self.is_gated):
+                    csf_gate_bases = self.csf_reader.load_lane_bases_packed(
+                        w13_sfb_rp.iterator,
+                        section_expert + Int32(1),
+                        csf_output_tile,
+                        csf_r0,
+                        row_stride=8,
+                        n_fragments=4,
+                    )
+                    csf_up_bases = self.csf_reader.load_lane_bases_packed(
+                        w13_sfb_rp.iterator,
+                        section_expert,
+                        csf_output_tile,
+                        csf_r0,
+                        row_stride=8,
+                        n_fragments=4,
+                    )
+                else:
+                    csf_gate_bases = self.csf_reader.load_lane_bases_packed(
+                        w13_sfb_rp.iterator,
+                        section_expert,
+                        csf_output_tile,
+                        csf_r0,
+                        row_stride=8,
+                        n_fragments=4,
+                    )
                 if cutlass.const_expr(self.n64_tail):
                     if csf_output_tile == intermediate_tiles - Int32(1):
                         csf_nr = Int32(64)
@@ -2785,70 +2871,51 @@ class W4A8MaterializedPhase1Kernel:
                         if cutlass.const_expr(k_half == 0):
                             if cutlass.const_expr(self.csf_inline):
                                 if cutlass.const_expr(self.tile_n == 64):
-                                    self.csf_reader.decode_compact_1bit_pair_words(
-                                        w13_sfb_rp.iterator,
-                                        gate_sfb_base,
-                                        up_sfb_base,
-                                        gate_bounds_smem,
-                                        k128_iter,
-                                        csf_pair_bases,
-                                        (warp_n << Int32(4)) + q,
-                                        (output_tile & Int32(1)) << Int32(6),
-                                        gate_scale_words,
-                                        up_scale_words,
-                                        branchless=self.csf_inline_branchless,
-                                        compact_patch=self.icache_v2,
-                                        warp_row_lo=(
-                                            (output_tile & Int32(1)) << Int32(6)
+                                    if cutlass.const_expr(self.is_gated):
+                                        self.csf_reader.decode_compact_1bit_pair_words(
+                                            w13_sfb_rp.iterator,
+                                            gate_sfb_base,
+                                            up_sfb_base,
+                                            gate_bounds_smem,
+                                            k128_iter,
+                                            csf_pair_bases,
+                                            (warp_n << Int32(4)) + q,
+                                            (output_tile & Int32(1)) << Int32(6),
+                                            gate_scale_words,
+                                            up_scale_words,
+                                            branchless=self.csf_inline_branchless,
+                                            compact_patch=self.icache_v2,
+                                            warp_row_lo=(
+                                                (output_tile & Int32(1)) << Int32(6)
+                                            )
+                                            + (warp_n << Int32(4)),
+                                            warp_rows=16,
                                         )
-                                        + (warp_n << Int32(4)),
-                                        warp_rows=16,
-                                    )
-                                else:
-                                    up_bounds_cur = gate_bounds_smem + Int32(
-                                        self.csf_reader.compact_1bit_bounds_bytes
-                                    )
-                                    r0_cur = (warp_n << Int32(5)) + q
-                                    self.csf_reader.decode_compact_1bit_words(
-                                        w13_sfb_rp.iterator,
-                                        gate_sfb_base,
-                                        gate_bounds_smem,
-                                        k128_iter,
-                                        csf_gate_bases,
-                                        r0_cur,
-                                        gate_scale_words,
-                                        row_stride=8,
-                                        n_fragments=4,
-                                        nr=csf_nr
-                                        if cutlass.const_expr(self.n64_tail)
-                                        else None,
-                                        aligned_v4_codes=True,
-                                        hoist_bounds=True,
-                                        branchless=self.csf_inline_branchless,
-                                        compact_patch=self.icache_v2,
-                                        warp_row_lo=warp_n << Int32(5),
-                                        warp_rows=32,
-                                    )
-                                    self.csf_reader.decode_compact_1bit_words(
-                                        w13_sfb_rp.iterator,
-                                        up_sfb_base,
-                                        up_bounds_cur,
-                                        k128_iter,
-                                        csf_up_bases,
-                                        r0_cur,
-                                        up_scale_words,
-                                        row_stride=8,
-                                        n_fragments=4,
-                                        nr=csf_nr
-                                        if cutlass.const_expr(self.n64_tail)
-                                        else None,
-                                        aligned_v4_codes=True,
-                                        hoist_bounds=True,
-                                        branchless=self.csf_inline_branchless,
-                                        compact_patch=self.icache_v2,
-                                        warp_row_lo=warp_n << Int32(5),
-                                        warp_rows=32,
-                                    )
+                                    else:
+                                        half_off_cur = (
+                                            output_tile & Int32(1)
+                                        ) << Int32(6)
+                                        r0_cur = half_off_cur + (warp_n << Int32(4)) + q
+                                        self.csf_reader.decode_compact_1bit_words(
+                                            w13_sfb_rp.iterator,
+                                            gate_sfb_base,
+                                            gate_bounds_smem,
+                                            k128_iter,
+                                            csf_gate_bases,
+                                            r0_cur,
+                                            gate_scale_words,
+                                            row_stride=8,
+                                            n_fragments=2,
+                                            half_offset=half_off_cur,
+                                            base_byte_offset=0,
+                                            aligned_v2_codes=True,
+                                            branchless=self.csf_inline_branchless,
+                                            compact_patch=self.icache_v2,
+                                            warp_row_lo=half_off_cur
+                                            + (warp_n << Int32(4)),
+                                            warp_rows=16,
+                                        )
+
                             else:
                                 for nt in cutlass.range_constexpr(n_fragments):
                                     n8 = warp_n * Int32(n_fragments) + Int32(nt)
@@ -3964,26 +4031,53 @@ class W4A8MaterializedPhase1Kernel:
                             if cutlass.const_expr(self.csf_inline):
                                 k128_slice_cur = k64_slice >> Int32(1)
                                 if cutlass.const_expr(self.tile_n == 64):
-                                    self.csf_reader.decode_compact_1bit_pair_words(
-                                        w13_sfb_rp.iterator,
-                                        gate_sfb_base,
-                                        up_sfb_base,
-                                        gate_bounds_smem,
-                                        k128_slice_cur,
-                                        csf_pair_bases,
-                                        (warp_n << Int32(4)) + q,
-                                        (output_tile & Int32(1)) << Int32(6),
-                                        gate_scale_words,
-                                        up_scale_words,
-                                        branchless=self.csf_inline_branchless,
-                                        compact_patch=self.icache_v2,
-                                        warp_row_lo=(
-                                            (output_tile & Int32(1)) << Int32(6)
+                                    if cutlass.const_expr(self.is_gated):
+                                        self.csf_reader.decode_compact_1bit_pair_words(
+                                            w13_sfb_rp.iterator,
+                                            gate_sfb_base,
+                                            up_sfb_base,
+                                            gate_bounds_smem,
+                                            k128_slice_cur,
+                                            csf_pair_bases,
+                                            (warp_n << Int32(4)) + q,
+                                            (output_tile & Int32(1)) << Int32(6),
+                                            gate_scale_words,
+                                            up_scale_words,
+                                            branchless=self.csf_inline_branchless,
+                                            compact_patch=self.icache_v2,
+                                            warp_row_lo=(
+                                                (output_tile & Int32(1)) << Int32(6)
+                                            )
+                                            + (warp_n << Int32(4)),
+                                            warp_rows=16,
                                         )
-                                        + (warp_n << Int32(4)),
-                                        warp_rows=16,
-                                    )
-                                elif cutlass.const_expr(transpose_grouped):
+                                    else:
+                                        half_off_cur = (
+                                            output_tile & Int32(1)
+                                        ) << Int32(6)
+                                        r0_cur = half_off_cur + (warp_n << Int32(4)) + q
+                                        self.csf_reader.decode_compact_1bit_words(
+                                            w13_sfb_rp.iterator,
+                                            gate_sfb_base,
+                                            gate_bounds_smem,
+                                            k128_slice_cur,
+                                            csf_gate_bases,
+                                            r0_cur,
+                                            gate_scale_words,
+                                            row_stride=8,
+                                            n_fragments=2,
+                                            half_offset=half_off_cur,
+                                            base_byte_offset=0,
+                                            aligned_v2_codes=True,
+                                            branchless=self.csf_inline_branchless,
+                                            compact_patch=self.icache_v2,
+                                            warp_row_lo=half_off_cur
+                                            + (warp_n << Int32(4)),
+                                            warp_rows=16,
+                                        )
+                                elif cutlass.const_expr(
+                                    transpose_grouped and self.is_gated
+                                ):
                                     up_bounds_cur = gate_bounds_smem + Int32(
                                         self.csf_reader.compact_1bit_bounds_bytes
                                     )
@@ -4027,9 +4121,6 @@ class W4A8MaterializedPhase1Kernel:
                                         warp_rows=32,
                                     )
                                 else:
-                                    up_bounds_cur = gate_bounds_smem + Int32(
-                                        self.csf_reader.compact_1bit_bounds_bytes
-                                    )
                                     r0_cur = (warp_n << Int32(5)) + q
                                     self.csf_reader.decode_compact_1bit_words(
                                         w13_sfb_rp.iterator,
@@ -4050,25 +4141,29 @@ class W4A8MaterializedPhase1Kernel:
                                         warp_row_lo=warp_n << Int32(5),
                                         warp_rows=32,
                                     )
-                                    self.csf_reader.decode_compact_1bit_words(
-                                        w13_sfb_rp.iterator,
-                                        up_sfb_base,
-                                        up_bounds_cur,
-                                        k128_slice_cur,
-                                        csf_up_bases,
-                                        r0_cur,
-                                        up_scale_words,
-                                        row_stride=8,
-                                        n_fragments=4,
-                                        nr=csf_nr
-                                        if cutlass.const_expr(self.n64_tail)
-                                        else None,
-                                        aligned_v4_codes=True,
-                                        hoist_bounds=self.tile_m != 16,
-                                        branchless=self.csf_inline_branchless,
-                                        warp_row_lo=warp_n << Int32(5),
-                                        warp_rows=32,
-                                    )
+                                    if cutlass.const_expr(self.is_gated):
+                                        up_bounds_cur = gate_bounds_smem + Int32(
+                                            self.csf_reader.compact_1bit_bounds_bytes
+                                        )
+                                        self.csf_reader.decode_compact_1bit_words(
+                                            w13_sfb_rp.iterator,
+                                            up_sfb_base,
+                                            up_bounds_cur,
+                                            k128_slice_cur,
+                                            csf_up_bases,
+                                            r0_cur,
+                                            up_scale_words,
+                                            row_stride=8,
+                                            n_fragments=4,
+                                            nr=csf_nr
+                                            if cutlass.const_expr(self.n64_tail)
+                                            else None,
+                                            aligned_v4_codes=True,
+                                            hoist_bounds=self.tile_m != 16,
+                                            branchless=self.csf_inline_branchless,
+                                            warp_row_lo=warp_n << Int32(5),
+                                            warp_rows=32,
+                                        )
                             else:
                                 # One native K128 word serves both K64 pipeline epochs.
                                 for nt in cutlass.range_constexpr(n_fragments):

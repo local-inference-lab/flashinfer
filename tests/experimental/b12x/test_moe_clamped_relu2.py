@@ -2342,7 +2342,7 @@ def test_cpu_dynamic_packed_input_shapes_ungated_n64():
 
 def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
     """Verify clamped_relu2 Phase-2 inline CSF eligibility, SM121 M>=24 threshold, and ungated sections=1."""
-    from pathlib import Path
+    from dataclasses import replace
     from types import SimpleNamespace
 
     from b12x.moe.fused_moe._impl import _w4a8_asym_csf_phase2_core_eligible
@@ -2424,9 +2424,26 @@ def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
             csf_inline_scales=True,
         )
 
-    assert not _csf_default_config(_make_query(16), base_cfg, sm121).csf_inline_phase2
-    assert _csf_default_config(_make_query(24), base_cfg, sm121).csf_inline_phase2
-    assert _csf_default_config(_make_query(1024), base_cfg, sm121).csf_inline_phase2
+    from b12x.moe.fused_moe._tuning import _csf_inline_eligible, _csf_inline_phase2_eligible
+
+    # Explicit opt-in full Phase-1+Phase-2 inline CSF is eligible for 128-aligned
+    # clamped_relu2, while untuned SM121 defaults stay on Phase-2-only (#703) at M>=24.
+    assert _csf_inline_eligible(_make_query(24), base_cfg)
+    assert _csf_inline_phase2_eligible(_make_query(24), base_cfg)
+    cfg_sm121_16 = _csf_default_config(_make_query(16), base_cfg, sm121)
+    assert not cfg_sm121_16.csf_inline_scales
+    assert not cfg_sm121_16.csf_inline_phase2
+    cfg_sm121_24 = _csf_default_config(_make_query(24), base_cfg, sm121)
+    assert not cfg_sm121_24.csf_inline_scales
+    assert cfg_sm121_24.csf_inline_phase2
+    cfg_sm121_1024 = _csf_default_config(_make_query(1024), base_cfg, sm121)
+    assert not cfg_sm121_1024.csf_inline_scales
+    assert cfg_sm121_1024.csf_inline_phase2
+    cfg_sm121_1024_m128 = _csf_default_config(
+        _make_query(1024), replace(base_cfg, dynamic_tile_m=128), sm121
+    )
+    assert not cfg_sm121_1024_m128.csf_inline_scales
+    assert cfg_sm121_1024_m128.csf_inline_phase2
 
     # SM120 non-compact clamped_relu2 defaults stay on csf_inline_phase2=False
     # so wide-prefill autotune pruning never locks out False.
@@ -2435,40 +2452,57 @@ def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
         assert not sm120_cfg.csf_inline_scales
         assert not sm120_cfg.csf_inline_phase2
 
-    # Confirm ungated MoEDynamicKernelBackend computes sections = 1 rather than hardcoded 2.
-    kernel_src = (
-        Path(__file__).resolve().parents[3]
-        / "flashinfer/experimental/b12x/moe/_shared/kernels/dynamic/kernel.py"
-    ).read_text(encoding="utf-8")
-    assert "sections = 2 if self.is_gated else 1" in kernel_src
-    assert "n = w1_rows // 2 if self.is_gated else w1_rows" in kernel_src
+
+@pytest.mark.parametrize("n", [384, 1024, 1408])
+def test_cpu_clamped_relu2_csf_inline_reader_geometry_256_padded(n: int) -> None:
+    """Verify destination==2 CsfInlineReader pads geometry[0] to 256 rows for odd 128 multiples."""
+    from b12x._lib.quant.csf_inline import CsfInlineReader
+
+    h, e, destination, sections = 1536, 32, 2, 1
+    w1_plane_rows = ((n + 255) // 256) * 256
+    reader = CsfInlineReader(
+        (w1_plane_rows, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, sections)
+    )
+    assert reader.plane.sections == 1
+    assert reader.plane.storage.rows == n
+    assert reader.plane.rows == w1_plane_rows
+    assert reader.expert_bytes == w1_plane_rows * (h // 32)
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "tile_m"),
+    ("num_tokens", "tile_m", "n", "mode"),
     [
-        (24, 16),
-        (1024, 128),
+        (24, 16, 1024, "p2"),
+        (24, 16, 1024, "full"),
+        (24, 16, 384, "full"),
+        (1024, 128, 1024, "p2"),
+        (1024, 128, 1024, "full"),
+        (1024, 128, 384, "full"),
     ],
 )
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1),
-    reason="SM121-only clamped_relu2 Phase-2 inline CSF parity test",
+    reason="SM121-only clamped_relu2 inline CSF parity test",
 )
 def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
     num_tokens: int,
     tile_m: int,
+    n: int,
+    mode: str,
 ):
-    """Compare clamped_relu2 CSF csf_inline_phase2=True vs False + CUDA-graph replay on SM121."""
+    """Compare clamped_relu2 CSF inline modes (Phase-2-only & full Phase-1+2) + CUDA-graph replay on SM121."""
     device = require_b12x()
-    e, k, n, top_k = 32, 1536, 1024, 4
-    torch.manual_seed(703 + num_tokens + tile_m)
+    e, k, top_k = 32, 1536, 4
+    torch.manual_seed(703 + num_tokens + tile_m + n)
     w1_fp4 = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, device=device)
     w1_sf = torch.randint(115, 123, (e, n, k // 32), dtype=torch.uint8, device=device)
     w2_fp4 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8, device=device)
     w2_sf = torch.randint(115, 123, (e, k, n // 32), dtype=torch.uint8, device=device)
     ones = torch.ones(e, dtype=torch.float32, device=device)
-    scale_scratch = (torch.empty_like(w1_sf), torch.empty_like(w2_sf))
+    scale_scratch = (
+        torch.empty((e, ((n + 255) // 256) * 256, ((k // 32) + 3) // 4 * 4), dtype=torch.uint8, device=device),
+        torch.empty((e, ((k + 255) // 256) * 256, ((n // 32) + 3) // 4 * 4), dtype=torch.uint8, device=device),
+    )
 
     weight_plan = fm.plan_weights(
         source=fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32),
@@ -2499,8 +2533,11 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
     vals, topk_ids = torch.topk(logits, top_k, dim=-1)
     topk_weights = torch.softmax(vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
     topk_ids = topk_ids.to(torch.int32)
+    # Pin the last expert on every token to deterministically exercise the
+    # sections == 1 expert E-1 boundary.
+    topk_ids[:, 0] = e - 1
 
-    def _run_mode(phase2: bool):
+    def _run_mode(*, inline_scales: bool, inline_phase2: bool):
         out = torch.empty(num_tokens, k, dtype=torch.bfloat16, device=device)
         cfg = fm.MoeDecodeConfig(
             backend="dynamic",
@@ -2508,8 +2545,8 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
             max_active_clusters=None,
             dynamic_tile_m=tile_m,
             dynamic_route_mode="grouped",
-            csf_inline_scales=False,
-            csf_inline_phase2=phase2,
+            csf_inline_scales=inline_scales,
+            csf_inline_phase2=inline_phase2,
         )
         plan = fm.plan_execution(
             experts=experts,
@@ -2540,7 +2577,7 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
             session.prepare(
                 (
                     plan.request(
-                        name=f"csf-p2-m{num_tokens}-tm{tile_m}-p2{int(phase2)}",
+                        name=f"csf-m{num_tokens}-tm{tile_m}-n{n}-s{int(inline_scales)}-p2{int(inline_phase2)}",
                         prepare_call=primer,
                     ),
                 )
@@ -2560,11 +2597,12 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
                 input_scales_static=True,
             )
             assert binding.implementation == "dynamic"
-            assert binding.execution_plan.decode_config.csf_inline_phase2 is phase2
+            assert binding.execution_plan.decode_config.csf_inline_scales is inline_scales
+            assert binding.execution_plan.decode_config.csf_inline_phase2 is inline_phase2
             fm.run(binding=binding)
             torch.cuda.synchronize()
             eager = out.clone()
-            if not phase2:
+            if not inline_scales and not inline_phase2:
                 return eager
 
             alloc_before = torch.cuda.memory_allocated(device)
@@ -2586,7 +2624,9 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
             x.copy_(torch.randn_like(x))
             new_logits = torch.randn(num_tokens, e, dtype=torch.float32, device=device)
             new_vals, new_ids = torch.topk(new_logits, top_k, dim=-1)
-            topk_ids.copy_(new_ids.to(torch.int32))
+            new_ids = new_ids.to(torch.int32)
+            new_ids[:, 0] = e - 1
+            topk_ids.copy_(new_ids)
             topk_weights.copy_(
                 torch.softmax(new_vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
             )
@@ -2602,8 +2642,11 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
             topk_weights.copy_(w_saved)
             return eager, replayed_first, replayed_second, eager_second
 
-    ref = _run_mode(False)
-    cand, rep1, rep2, eager2 = _run_mode(True)
+    ref = _run_mode(inline_scales=False, inline_phase2=False)
+    cand, rep1, rep2, eager2 = _run_mode(
+        inline_scales=(mode == "full"),
+        inline_phase2=(mode == "p2"),
+    )
 
     assert torch.isfinite(ref).all() and torch.isfinite(cand).all()
     assert ref.abs().max().item() > 0
@@ -2612,7 +2655,8 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
     rel_l2 = (diff.norm() / ref.float().norm().clamp_min(1e-12)).item()
     cmp_ref = compare_to_reference(cand, ref)
     print(
-        f"SM121 M={num_tokens} T={tile_m}: max_abs={max_abs:.6f} rel_l2={rel_l2:.6f} cos={cmp_ref.cos:.6f}"
+        f"SM121 M={num_tokens} T={tile_m} N={n} mode={mode}: "
+        f"max_abs={max_abs:.6f} rel_l2={rel_l2:.6f} cos={cmp_ref.cos:.6f}"
     )
     assert max_abs == 0.0 or (rel_l2 <= 1e-2 and cmp_ref.cos >= 0.9999)
     assert compare_to_reference(rep1, cand).cos >= 0.9999

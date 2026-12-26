@@ -1112,13 +1112,16 @@ def _csf_inline_eligible(query, config):
                 or (config.dynamic_tile_m == 32 and config.packed_m32)
             )
             and query.activation == "situ"
+        ) or (
+            config.backend == "dynamic"
+            and query.activation == CLAMPED_RELU2
         )
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
             and query.source_format == "fp4_e8m0_k32"
             and activation_ok
             and query.hidden_size % 256 == 0
-            and query.intermediate_size % 64 == 0
+            and query.intermediate_size % (128 if query.activation == CLAMPED_RELU2 else 64) == 0
             and (config.backend != "dynamic" or tile_n_ok)
         )
     if query.csf_inline_scales and config.backend == "w4a16":
@@ -2143,6 +2146,7 @@ def _sm121_csf_default_config(
         )
         if (
             ((nvfp4 and config.dynamic_tile_m in {16, 32}) or w4a8_inline_ok)
+            and query.activation != CLAMPED_RELU2
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= 8
             and config.dynamic_tile_m is not None
@@ -2172,7 +2176,10 @@ def _csf_default_config(query, config, device):
         or device.compute_capability not in {(12, 0), (12, 1)}
     ):
         return config
-    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+    from ._impl import (
+        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+        _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS,
+    )
 
     prefill_full_inline_suppressed = (
         device.compute_capability == (12, 0)
@@ -2224,7 +2231,7 @@ def _csf_default_config(query, config, device):
     if device.compute_capability == (12, 1):
         result = _sm121_csf_default_config(query, config)
         p2_min_tokens = (
-            24
+            _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS
             if query.activation == CLAMPED_RELU2
             else _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
         )
@@ -2305,6 +2312,7 @@ def _csf_default_config(query, config, device):
         csf_inline_scales=bool(
             not prefill_full_inline_suppressed
             and not sm120_small_expert_expanded
+            and query.activation != CLAMPED_RELU2
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
