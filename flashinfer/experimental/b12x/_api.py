@@ -44,6 +44,7 @@ _OPS: tuple[str, ...] = (
     "attention.compressed_sparse_mla",
     "attention.mla_compress",
     "attention.dsa_indexer",
+    "attention.isoindex",
     "attention.row_topk",
     "attention.mla_compress",
     "attention.qsa",
