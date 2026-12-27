@@ -2424,7 +2424,10 @@ def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
             csf_inline_scales=True,
         )
 
-    from b12x.moe.fused_moe._tuning import _csf_inline_eligible, _csf_inline_phase2_eligible
+    from b12x.moe.fused_moe._tuning import (
+        _csf_inline_eligible,
+        _csf_inline_phase2_eligible,
+    )
 
     # Explicit opt-in full Phase-1+Phase-2 inline CSF is eligible for 128-aligned
     # clamped_relu2, while untuned SM121 defaults stay on Phase-2-only (#703) at M>=24.
@@ -2500,8 +2503,16 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
     w2_sf = torch.randint(115, 123, (e, k, n // 32), dtype=torch.uint8, device=device)
     ones = torch.ones(e, dtype=torch.float32, device=device)
     scale_scratch = (
-        torch.empty((e, ((n + 255) // 256) * 256, ((k // 32) + 3) // 4 * 4), dtype=torch.uint8, device=device),
-        torch.empty((e, ((k + 255) // 256) * 256, ((n // 32) + 3) // 4 * 4), dtype=torch.uint8, device=device),
+        torch.empty(
+            (e, ((n + 255) // 256) * 256, ((k // 32) + 3) // 4 * 4),
+            dtype=torch.uint8,
+            device=device,
+        ),
+        torch.empty(
+            (e, ((k + 255) // 256) * 256, ((n // 32) + 3) // 4 * 4),
+            dtype=torch.uint8,
+            device=device,
+        ),
     )
 
     weight_plan = fm.plan_weights(
@@ -2597,8 +2608,12 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
                 input_scales_static=True,
             )
             assert binding.implementation == "dynamic"
-            assert binding.execution_plan.decode_config.csf_inline_scales is inline_scales
-            assert binding.execution_plan.decode_config.csf_inline_phase2 is inline_phase2
+            assert (
+                binding.execution_plan.decode_config.csf_inline_scales is inline_scales
+            )
+            assert (
+                binding.execution_plan.decode_config.csf_inline_phase2 is inline_phase2
+            )
             fm.run(binding=binding)
             torch.cuda.synchronize()
             eager = out.clone()

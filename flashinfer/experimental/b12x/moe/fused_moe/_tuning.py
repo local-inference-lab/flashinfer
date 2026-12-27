@@ -1105,23 +1105,26 @@ def _csf_inline_eligible(query, config):
         and config.backend in {"micro", "dynamic"}
         and query.quant_mode == "w4a8_mx"
     ):
-        activation_ok = query.activation == "silu" or (
-            config.backend == "dynamic"
-            and (
-                config.dynamic_tile_m in {64, 128}
-                or (config.dynamic_tile_m == 32 and config.packed_m32)
+        activation_ok = (
+            query.activation == "silu"
+            or (
+                config.backend == "dynamic"
+                and (
+                    config.dynamic_tile_m in {64, 128}
+                    or (config.dynamic_tile_m == 32 and config.packed_m32)
+                )
+                and query.activation == "situ"
             )
-            and query.activation == "situ"
-        ) or (
-            config.backend == "dynamic"
-            and query.activation == CLAMPED_RELU2
+            or (config.backend == "dynamic" and query.activation == CLAMPED_RELU2)
         )
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
             and query.source_format == "fp4_e8m0_k32"
             and activation_ok
             and query.hidden_size % 256 == 0
-            and query.intermediate_size % (128 if query.activation == CLAMPED_RELU2 else 64) == 0
+            and query.intermediate_size
+            % (128 if query.activation == CLAMPED_RELU2 else 64)
+            == 0
             and (config.backend != "dynamic" or tile_n_ok)
         )
     if query.csf_inline_scales and config.backend == "w4a16":

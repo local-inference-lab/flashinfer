@@ -2936,7 +2936,19 @@ class MoEDynamicKernelBackend:
             )
             if cutlass.const_expr(self.csf_inline_scales):
                 self.csf_w13_reader = CsfInlineReader(
-                    (w1_plane_rows, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, sections)
+                    (
+                        w1_plane_rows,
+                        h // 32,
+                        1,
+                        9,
+                        n,
+                        h // 32,
+                        e,
+                        8,
+                        1,
+                        destination,
+                        sections,
+                    )
                 )
             self.csf_down_reader = CsfInlineReader(
                 (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1)

@@ -1977,7 +1977,11 @@ class W4A8MaterializedPhase1Kernel:
                         if cutlass.const_expr(k_half_const == 0) or k_half == Int32(0):
                             physical_tile = output_tile >> Int32(1)
                             half_arg = output_tile & Int32(1)
-                            gate_section = Int32(1) if cutlass.const_expr(self.is_gated) else Int32(0)
+                            gate_section = (
+                                Int32(1)
+                                if cutlass.const_expr(self.is_gated)
+                                else Int32(0)
+                            )
                             self.csf_reader.stage_compact_1bit_codes_tma(
                                 w13_sfb_rp.iterator,
                                 expert_idx,
@@ -2060,7 +2064,9 @@ class W4A8MaterializedPhase1Kernel:
                                         k128_slice,
                                         bounds_smem=gate_bounds_smem
                                         + is_up
-                                        * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                                        * Int32(
+                                            self.csf_reader.compact_1bit_bounds_bytes
+                                        ),
                                     )
                                 else:
                                     physical_tile = (
@@ -2081,7 +2087,9 @@ class W4A8MaterializedPhase1Kernel:
                                         (Int32(1) - is_up, physical_tile, k128_slice),
                                         bounds_smem=gate_bounds_smem
                                         + is_up
-                                        * Int32(self.csf_reader.compact_1bit_bounds_bytes),
+                                        * Int32(
+                                            self.csf_reader.compact_1bit_bounds_bytes
+                                        ),
                                         half_idx=half_arg,
                                         codes_base=hoisted_csf_codes_base,
                                     )
@@ -2564,8 +2572,10 @@ class W4A8MaterializedPhase1Kernel:
                         self.csf_reader.plane.storage.code_bytes
                     )
                 else:
-                    hoisted_gate_csf_codes_base = self.csf_reader.compact_1bit_codes_base(
-                        w13_sfb_rp.iterator, section_exp_c, csf_phys_c
+                    hoisted_gate_csf_codes_base = (
+                        self.csf_reader.compact_1bit_codes_base(
+                            w13_sfb_rp.iterator, section_exp_c, csf_phys_c
+                        )
                     )
             else:
                 if cutlass.const_expr(self.is_gated):
