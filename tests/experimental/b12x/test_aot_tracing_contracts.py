@@ -216,6 +216,164 @@ def test_tracing_helper_handles_concrete_hinted_unbacked_and_functional_tensors(
             v_scales=torch._to_functional_tensor(vs_real),
         )
 
+    # Pointerless (FakeTensorMode, FunctionalTensor-wrapped FakeTensor, and meta)
+    # aliasing checks in fused_rope_nvfp4_kv must enforce identical contracts.
+    def _assert_pointerless_frk_aliasing(
+        qkv_buf: torch.Tensor,
+        qkv_inner_buf: torch.Tensor,
+        kc: torch.Tensor,
+        ks: torch.Tensor,
+        vc: torch.Tensor,
+        vs: torch.Tensor,
+        *,
+        wrap_fn=lambda t: t,
+    ) -> None:
+        q_view = wrap_fn(qkv_buf.narrow(1, 0, 8))
+        k_view = wrap_fn(qkv_buf.narrow(1, 8, 2))
+        v_view = wrap_fn(qkv_buf.narrow(1, 10, 2))
+        q_partial = wrap_fn(qkv_buf.narrow(1, 0, 4))
+        q_shifted = wrap_fn(qkv_buf.narrow(1, 2, 8))
+        kc_w = wrap_fn(kc)
+        ks_w = wrap_fn(ks)
+        vc_w = wrap_fn(vc)
+        vs_w = wrap_fn(vs)
+
+        # Disjoint QKV slices along head dim and inner dim do not overlap.
+        assert not frk_impl._tensors_overlap(q_view, k_view)
+        assert not frk_impl._tensors_overlap(k_view, v_view)
+        assert not frk_impl._tensors_overlap(
+            wrap_fn(qkv_inner_buf.narrow(2, 0, 128)),
+            wrap_fn(qkv_inner_buf.narrow(2, 128, 128)),
+        )
+        assert frk_impl._tensors_overlap(
+            wrap_fn(qkv_inner_buf.narrow(2, 0, 128)),
+            wrap_fn(qkv_inner_buf.narrow(2, 64, 128)),
+        )
+        assert frk_impl._tensors_overlap(q_view, q_view)
+        assert frk_impl._tensors_overlap(q_view, q_partial)
+        assert frk_impl._tensors_overlap(q_view, q_shifted)
+        assert frk_impl._tensors_overlap(kc_w, kc_w)
+        assert not frk_impl._tensors_overlap(kc_w, vc_w)
+        assert not frk_impl._tensors_overlap(wrap_fn(qkv_buf.narrow(0, 0, 0)), q_view)
+
+        # Disjoint separate q_out and exact in-place q_out == query both pass.
+        frk_impl._check_no_illegal_aliasing(
+            query=q_view,
+            key=k_view,
+            value=v_view,
+            q_out=wrap_fn(torch.empty_like(qkv_buf.narrow(1, 0, 8))),
+            k_cache=kc_w,
+            k_scales=ks_w,
+            v_cache=vc_w,
+            v_scales=vs_w,
+        )
+        frk_impl._check_no_illegal_aliasing(
+            query=q_view,
+            key=k_view,
+            value=v_view,
+            q_out=wrap_fn(qkv_buf.narrow(1, 0, 8)),
+            k_cache=kc_w,
+            k_scales=ks_w,
+            v_cache=vc_w,
+            v_scales=vs_w,
+        )
+
+        # Partial and shifted q_out overlaps against query fail closed.
+        for bad_q_out in (q_partial, q_shifted):
+            with pytest.raises(ValueError, match="alias query"):
+                frk_impl._check_no_illegal_aliasing(
+                    query=q_view,
+                    key=k_view,
+                    value=v_view,
+                    q_out=bad_q_out,
+                    k_cache=kc_w,
+                    k_scales=ks_w,
+                    v_cache=vc_w,
+                    v_scales=vs_w,
+                )
+
+        # Output aliasing a distinct input or another output fails closed.
+        with pytest.raises(ValueError, match="Output q_out must not overlap input key"):
+            frk_impl._check_no_illegal_aliasing(
+                query=q_view,
+                key=k_view,
+                value=v_view,
+                q_out=k_view,
+                k_cache=kc_w,
+                k_scales=ks_w,
+                v_cache=vc_w,
+                v_scales=vs_w,
+            )
+        with pytest.raises(
+            ValueError, match="Outputs k_cache and v_cache must not overlap"
+        ):
+            frk_impl._check_no_illegal_aliasing(
+                query=q_view,
+                key=k_view,
+                value=v_view,
+                q_out=q_view,
+                k_cache=kc_w,
+                k_scales=ks_w,
+                v_cache=kc_w,
+                v_scales=vs_w,
+            )
+
+    # Meta tensors
+    _assert_pointerless_frk_aliasing(
+        torch.empty((4, 12, 128), dtype=torch.bfloat16, device="meta"),
+        torch.empty((4, 8, 3 * 128), dtype=torch.bfloat16, device="meta"),
+        torch.empty((2, 16, 2, 64), dtype=torch.uint8, device="meta"),
+        torch.empty((2, 16, 2, 8), dtype=torch.uint8, device="meta"),
+        torch.empty((2, 16, 2, 64), dtype=torch.uint8, device="meta"),
+        torch.empty((2, 16, 2, 8), dtype=torch.uint8, device="meta"),
+    )
+
+    # FakeTensor (CUDA fake) raw and wrapped in FunctionalTensorMode
+    with FakeTensorMode(shape_env=ShapeEnv()) as fake_mode:
+        fk_qkv = torch.empty((4, 12, 128), dtype=torch.bfloat16, device="cuda:0")
+        fk_qkv_inner = torch.empty(
+            (4, 8, 3 * 128), dtype=torch.bfloat16, device="cuda:0"
+        )
+        fk_kc = torch.empty((2, 16, 2, 64), dtype=torch.uint8, device="cuda:0")
+        fk_ks = torch.empty((2, 16, 2, 8), dtype=torch.uint8, device="cuda:0")
+        fk_vc = torch.empty((2, 16, 2, 64), dtype=torch.uint8, device="cuda:0")
+        fk_vs = torch.empty((2, 16, 2, 8), dtype=torch.uint8, device="cuda:0")
+        _assert_pointerless_frk_aliasing(
+            fk_qkv, fk_qkv_inner, fk_kc, fk_ks, fk_vc, fk_vs
+        )
+        with FunctionalTensorMode():
+            _assert_pointerless_frk_aliasing(
+                fk_qkv,
+                fk_qkv_inner,
+                fk_kc,
+                fk_ks,
+                fk_vc,
+                fk_vs,
+                wrap_fn=FunctionalTensor.to_functional,
+            )
+        # Mixed concrete + pointerless never aliases.
+        assert not frk_impl._tensors_overlap(q_real, fk_qkv.narrow(1, 0, 8))
+
+        # Symbolic-shape FakeTensors: distinct storages do not overlap; aliased
+        # storages fail closed without emitting ShapeEnv guards.
+        sym_t = fake_mode.shape_env.create_unbacked_symint()
+        sym_q = torch.empty((sym_t, 8, 128), dtype=torch.bfloat16, device="cuda:0")
+        sym_k = torch.empty((sym_t, 2, 128), dtype=torch.bfloat16, device="cuda:0")
+        sym_v = torch.empty((sym_t, 2, 128), dtype=torch.bfloat16, device="cuda:0")
+        assert not frk_impl._tensors_overlap(sym_q, sym_k)
+        assert frk_impl._tensors_overlap(sym_q, sym_q)
+        with pytest.raises(ValueError, match="alias query"):
+            frk_impl._check_no_illegal_aliasing(
+                query=sym_q,
+                key=sym_k,
+                value=sym_v,
+                q_out=sym_q,
+                k_cache=fk_kc,
+                k_scales=fk_ks,
+                v_cache=fk_vc,
+                v_scales=fk_vs,
+            )
+
     # Concrete non-positive routed_rows with a SymInt companion still raises ValueError.
     from b12x.moe import _fused_moe_combine_norm as cn_impl
 

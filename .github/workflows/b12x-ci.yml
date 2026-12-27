@@ -270,7 +270,10 @@ jobs:
               p.as_posix()
               for p in root.rglob("*.py")
               if (p.name.startswith("test_") or p.name.endswith("_test.py"))
-              and not (set(p.relative_to(root).parts[:-1]) & ignored_dirs)
+              and not (
+                  len(parts := p.relative_to(root).parts) > 1
+                  and parts[0] in ignored_dirs
+              )
               and p.as_posix() not in ignored_files
           )
           selected = [p for i, p in enumerate(candidates) if i % total == shard - 1]

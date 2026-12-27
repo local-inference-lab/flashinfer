@@ -955,18 +955,63 @@ def _check_tensor_layout(
             span += (size - 1) * stride
 
 
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int] | None:
-    t = unwrap_tracing_tensor(t)
-    if t.numel() == 0:
+def _resolve_concrete_int(value: object) -> int | None:
+    if not isinstance(value, torch.SymInt):
+        return int(value)
+    node = getattr(value, "node", None)
+    expr = getattr(node, "expr", None)
+    if isinstance(expr, int) or getattr(expr, "is_Integer", False):
+        return int(expr)
+    return None
+
+
+def _concrete_byte_span(
+    start: int,
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    elem_bytes: int,
+) -> tuple[int, int]:
+    end = start + elem_bytes
+    for dim, stride in zip(shape, strides, strict=True):
+        if dim > 1:
+            end += (dim - 1) * stride * elem_bytes
+    return (start, end)
+
+
+def _relative_tensor_layout(
+    t: torch.Tensor,
+) -> tuple[int, tuple[int, ...], tuple[int, ...], int] | None:
+    offset = _resolve_concrete_int(t.storage_offset())
+    if offset is None:
+        return None
+    raw_shape = tuple(_resolve_concrete_int(dim) for dim in t.shape)
+    raw_strides = tuple(_resolve_concrete_int(stride) for stride in t.stride())
+    if any(dim is None for dim in raw_shape) or any(
+        stride is None for stride in raw_strides
+    ):
+        return None
+    shape = tuple(dim for dim in raw_shape if dim is not None)
+    strides = tuple(stride for stride in raw_strides if stride is not None)
+    elem_bytes = int(t.element_size())
+    return (offset * elem_bytes, shape, strides, elem_bytes)
+
+
+def _tensor_byte_span(
+    t: torch.Tensor, *, unwrapped: bool = False
+) -> tuple[int, int] | None:
+    if not unwrapped:
+        t = unwrap_tracing_tensor(t)
+    if any(_resolve_concrete_int(dim) == 0 for dim in t.shape):
         return None
     start = safe_data_ptr(t, unwrapped=True)
     if start is None:
         return None
-    end = start + t.element_size()
-    for dim, stride in zip(t.shape, t.stride(), strict=True):
-        if dim > 1:
-            end += (dim - 1) * stride * t.element_size()
-    return (start, end)
+    return _concrete_byte_span(
+        start,
+        tuple(int(dim) for dim in t.shape),
+        tuple(int(stride) for stride in t.stride()),
+        int(t.element_size()),
+    )
 
 
 def _spans_overlap(a: tuple[int, int] | None, b: tuple[int, int] | None) -> bool:
@@ -978,34 +1023,65 @@ def _spans_overlap(a: tuple[int, int] | None, b: tuple[int, int] | None) -> bool
 def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     a = unwrap_tracing_tensor(a)
     b = unwrap_tracing_tensor(b)
-    if a.numel() == 0 or b.numel() == 0:
+    if any(_resolve_concrete_int(dim) == 0 for dim in a.shape) or any(
+        _resolve_concrete_int(dim) == 0 for dim in b.shape
+    ):
         return False
     # Compare absolute virtual address spans first; distinct PyTorch Storage wrappers
     # (e.g. torch.from_dlpack of an interior slice) can alias the same physical memory.
-    span_a = _tensor_byte_span(a)
-    span_b = _tensor_byte_span(b)
-    if not _spans_overlap(span_a, span_b):
+    span_a = _tensor_byte_span(a, unwrapped=True)
+    span_b = _tensor_byte_span(b, unwrapped=True)
+    if span_a is not None and span_b is not None:
+        if not _spans_overlap(span_a, span_b):
+            return False
+        ptr_a, ptr_b = span_a[0], span_b[0]
+        shape_a = tuple(int(dim) for dim in a.shape)
+        strides_a = tuple(int(stride) for stride in a.stride())
+        elem_a = int(a.element_size())
+        shape_b = tuple(int(dim) for dim in b.shape)
+        strides_b = tuple(int(stride) for stride in b.stride())
+        elem_b = int(b.element_size())
+    elif span_a is not None or span_b is not None:
         return False
-    assert span_a is not None and span_b is not None
-    ptr_a, ptr_b = span_a[0], span_b[0]
-    # Exact check for disjoint slices of a shared fused-QKV [T, ...] or hybrid KV [pages, ...] buffer.
-    if a.ndim == b.ndim and a.ndim in (3, 4) and a.shape[0] == b.shape[0]:
+    else:
+        if not torch._C._is_alias_of(a, b):
+            return False
+        rel_a = _relative_tensor_layout(a)
+        rel_b = _relative_tensor_layout(b)
+        if rel_a is None or rel_b is None:
+            # Fail closed when aliased pointerless tensors carry symbolic offsets or shapes.
+            return True
+        ptr_a, shape_a, strides_a, elem_a = rel_a
+        ptr_b, shape_b, strides_b, elem_b = rel_b
+        rel_span_a = _concrete_byte_span(ptr_a, shape_a, strides_a, elem_a)
+        rel_span_b = _concrete_byte_span(ptr_b, shape_b, strides_b, elem_b)
+        if not _spans_overlap(rel_span_a, rel_span_b):
+            return False
 
-        def _trailing_contiguous(t: torch.Tensor) -> tuple[bool, int]:
+    # Exact check for disjoint slices of a shared fused-QKV [T, ...] or hybrid KV [pages, ...] buffer.
+    if (
+        len(shape_a) == len(shape_b)
+        and len(shape_a) in (3, 4)
+        and shape_a[0] == shape_b[0]
+    ):
+
+        def _trailing_contiguous(
+            shape: tuple[int, ...], strides: tuple[int, ...], elem: int
+        ) -> tuple[bool, int]:
             expected = 1
             for dim, stride in zip(
-                reversed(t.shape[1:]), reversed(t.stride()[1:]), strict=True
+                reversed(shape[1:]), reversed(strides[1:]), strict=True
             ):
                 if dim > 1 and stride != expected:
                     return False, 0
                 expected *= dim
-            return True, expected * t.element_size()
+            return True, expected * elem
 
-        ok_a, row_bytes_a = _trailing_contiguous(a)
-        ok_b, row_bytes_b = _trailing_contiguous(b)
+        ok_a, row_bytes_a = _trailing_contiguous(shape_a, strides_a, elem_a)
+        ok_b, row_bytes_b = _trailing_contiguous(shape_b, strides_b, elem_b)
         if ok_a and ok_b:
-            row_stride_a = a.stride(0) * a.element_size()
-            row_stride_b = b.stride(0) * b.element_size()
+            row_stride_a = strides_a[0] * elem_a
+            row_stride_b = strides_b[0] * elem_b
             if (
                 row_stride_a == row_stride_b
                 and row_stride_a > 0
@@ -1020,21 +1096,21 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
                     if row_bytes_b <= -diff and -diff + row_bytes_a <= row_stride_a:
                         return False
         if (
-            a.ndim == 3
-            and a.stride(0) == b.stride(0)
-            and a.stride(1) == b.stride(1)
-            and (a.shape[2] <= 1 or a.stride(2) == 1)
-            and (b.shape[2] <= 1 or b.stride(2) == 1)
-            and a.element_size() == b.element_size()
+            len(shape_a) == 3
+            and strides_a[0] == strides_b[0]
+            and strides_a[1] == strides_b[1]
+            and (shape_a[2] <= 1 or strides_a[2] == 1)
+            and (shape_b[2] <= 1 or strides_b[2] == 1)
+            and elem_a == elem_b
         ):
-            elem = a.element_size()
-            s0 = a.stride(0) * elem
-            s1 = a.stride(1) * elem
-            w_a = a.shape[2] * elem
-            w_b = b.shape[2] * elem
+            elem = elem_a
+            s0 = strides_a[0] * elem
+            s1 = strides_a[1] * elem
+            w_a = shape_a[2] * elem
+            w_b = shape_b[2] * elem
             if (
                 s1 > 0
-                and (a.shape[0] <= 1 or s0 >= max(a.shape[1], b.shape[1]) * s1)
+                and (shape_a[0] <= 1 or s0 >= max(shape_a[1], shape_b[1]) * s1)
                 and w_a <= s1
                 and w_b <= s1
             ):
@@ -1338,14 +1414,26 @@ def _check_no_illegal_aliasing(
 ) -> None:
     """Allow exact in-place ``q_out`` == ``query``, forbid partial or cross-buffer aliasing."""
     if _tensors_overlap(query, q_out):
-        q_ptr = safe_data_ptr(query)
-        qo_ptr = safe_data_ptr(q_out)
-        if not (
-            q_ptr is not None
-            and q_ptr == qo_ptr
-            and query.shape == q_out.shape
-            and query.stride() == q_out.stride()
-        ):
+        q_raw = unwrap_tracing_tensor(query)
+        qo_raw = unwrap_tracing_tensor(q_out)
+        q_ptr = safe_data_ptr(q_raw, unwrapped=True)
+        qo_ptr = safe_data_ptr(qo_raw, unwrapped=True)
+        if q_ptr is not None and qo_ptr is not None:
+            same_inplace = (
+                q_ptr == qo_ptr
+                and q_raw.shape == qo_raw.shape
+                and q_raw.stride() == qo_raw.stride()
+                and q_raw.element_size() == qo_raw.element_size()
+            )
+        elif q_ptr is None and qo_ptr is None and torch._C._is_alias_of(q_raw, qo_raw):
+            q_layout = _relative_tensor_layout(q_raw)
+            qo_layout = _relative_tensor_layout(qo_raw)
+            same_inplace = (
+                q_layout is not None and qo_layout is not None and q_layout == qo_layout
+            )
+        else:
+            same_inplace = False
+        if not same_inplace:
             raise ValueError(
                 "q_out may alias query only with identical base pointer, shape, and strides"
             )
