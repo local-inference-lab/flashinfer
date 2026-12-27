@@ -16,8 +16,14 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Float64, Int32, Int64
-from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+from b12x.preparation._tracing import (
+    is_alias_of as _is_alias_of,
+    is_fake_or_meta_tensor as _is_fake_or_meta,
+    safe_data_ptr as _safe_data_ptr,
+    safe_storage_offset as _safe_storage_offset,
+)
 
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
@@ -233,10 +239,6 @@ def _pointer(tensor: torch.Tensor, dtype) -> cute.Pointer:
     )
 
 
-def _is_fake_or_meta(tensor: torch.Tensor) -> bool:
-    return bool(_is_fake_tensor(tensor) or tensor.is_meta)
-
-
 def _tensor_nbytes(tensor: torch.Tensor):
     return tensor.numel() * tensor.element_size()
 
@@ -361,9 +363,10 @@ def _check_eps(eps: object) -> float | torch.SymFloat:
     return eps_f
 
 
-def _check_routed_rows(rows: int | torch.SymInt, top_k: int) -> None:
-    if isinstance(rows, torch.SymInt):
+def _check_routed_rows(rows: int | torch.SymInt, top_k: int | torch.SymInt) -> None:
+    if isinstance(rows, torch.SymInt) or isinstance(top_k, torch.SymInt):
         torch._check(rows > 0)
+        torch._check(top_k > 0)
         torch._check(rows * top_k < 2**31)
         return
     if not 0 < rows * top_k < 2**31:
@@ -416,12 +419,13 @@ def _check_no_overlap(
     *,
     check_ptr: bool,
 ) -> None:
-    out_fake = _is_fake_or_meta(output)
+    out_ptr = _safe_data_ptr(output) if check_ptr else None
     for src in sources:
         if src is None:
             continue
-        if not check_ptr or out_fake or _is_fake_or_meta(src):
-            if not torch._C._is_alias_of(output, src):
+        src_ptr = _safe_data_ptr(src) if check_ptr else None
+        if out_ptr is None or src_ptr is None:
+            if not _is_alias_of(output, src):
                 continue
             out_bytes = _tensor_nbytes(output)
             src_bytes = _tensor_nbytes(src)
@@ -429,9 +433,9 @@ def _check_no_overlap(
                 src_bytes == 0
             ):
                 continue
-            out_start = output.storage_offset() * output.element_size()
+            out_start = _safe_storage_offset(output) * output.element_size()
             out_end = out_start + out_bytes
-            src_start = src.storage_offset() * src.element_size()
+            src_start = _safe_storage_offset(src) * src.element_size()
             src_end = src_start + src_bytes
             if statically_known_true(out_end <= src_start) or statically_known_true(
                 src_end <= out_start
@@ -445,9 +449,9 @@ def _check_no_overlap(
             continue
         if output.nbytes == 0 or src.nbytes == 0:
             continue
-        start = output.data_ptr()
+        start = out_ptr
         end = start + output.nbytes
-        src_start = src.data_ptr()
+        src_start = src_ptr
         src_end = src_start + src.nbytes
         if start < src_end and src_start < end:
             raise ValueError("output must not overlap an input")

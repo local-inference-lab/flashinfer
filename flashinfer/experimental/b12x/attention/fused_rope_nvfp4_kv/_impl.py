@@ -50,6 +50,12 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint32, const_expr
 from cutlass.cute.runtime import from_dlpack, make_fake_tensor
 import torch
+from torch.fx.experimental.symbolic_shapes import (
+    statically_known_false,
+    statically_known_true,
+)
+
+from b12x.preparation._tracing import safe_data_ptr, unwrap_tracing_tensor
 
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
@@ -931,7 +937,8 @@ def _check_tensor_layout(
         raise ValueError(
             f"{name} must have unit inner stride, got stride {tensor.stride()}"
         )
-    if tensor.data_ptr() % align != 0:
+    ptr = safe_data_ptr(tensor)
+    if ptr is not None and ptr % align != 0:
         raise ValueError(f"{name} base pointer must be {align}-byte aligned")
     elem_bytes = tensor.element_size()
     for axis in range(rank - 1):
@@ -949,9 +956,12 @@ def _check_tensor_layout(
 
 
 def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int] | None:
+    t = unwrap_tracing_tensor(t)
     if t.numel() == 0:
         return None
-    start = t.data_ptr()
+    start = safe_data_ptr(t)
+    if start is None:
+        return None
     end = start + t.element_size()
     for dim, stride in zip(t.shape, t.stride(), strict=True):
         if dim > 1:
@@ -1176,25 +1186,71 @@ def _validate_fake_operands(
             raise ValueError(
                 f"page_size must be one of {SUPPORTED_PAGE_SIZES}, got {page_size}"
             )
-    if head_dim % 16 != 0:
+    if statically_known_false(head_dim % 16 == 0):
         raise ValueError(f"head_dim must be a multiple of 16, got {head_dim}")
-    if (
-        tuple(key.shape) != (tokens, num_kv_heads, head_dim)
-        or tuple(value.shape) != (tokens, num_kv_heads, head_dim)
-        or tuple(q_out.shape) != (tokens, num_q_heads, head_dim)
+    if not statically_known_true(head_dim % 16 == 0):
+        torch._check(
+            head_dim % 16 == 0,
+            lambda: f"head_dim must be a multiple of 16, got {head_dim}",
+        )
+    for actual, expected, msg in (
+        (
+            key.shape,
+            (tokens, num_kv_heads, head_dim),
+            "query/key/value/q_out shapes do not match",
+        ),
+        (
+            value.shape,
+            (tokens, num_kv_heads, head_dim),
+            "query/key/value/q_out shapes do not match",
+        ),
+        (
+            q_out.shape,
+            (tokens, num_q_heads, head_dim),
+            "query/key/value/q_out shapes do not match",
+        ),
+        (
+            k_cache.shape,
+            (num_pages, page_size, num_kv_heads, head_dim // 2),
+            "NVFP4 KV cache/scale shapes do not match",
+        ),
+        (
+            v_cache.shape,
+            (num_pages, page_size, num_kv_heads, head_dim // 2),
+            "NVFP4 KV cache/scale shapes do not match",
+        ),
+        (
+            k_scales.shape,
+            (num_pages, page_size, num_kv_heads, head_dim // 16),
+            "NVFP4 KV cache/scale shapes do not match",
+        ),
+        (
+            v_scales.shape,
+            (num_pages, page_size, num_kv_heads, head_dim // 16),
+            "NVFP4 KV cache/scale shapes do not match",
+        ),
+        (
+            slot_mapping.shape,
+            (tokens,),
+            "slot_mapping and positions must match token count",
+        ),
+        (
+            positions.shape,
+            (tokens,),
+            "slot_mapping and positions must match token count",
+        ),
     ):
-        raise ValueError("query/key/value/q_out shapes do not match")
-    if (
-        tuple(k_cache.shape) != (num_pages, page_size, num_kv_heads, head_dim // 2)
-        or tuple(v_cache.shape) != (num_pages, page_size, num_kv_heads, head_dim // 2)
-        or tuple(k_scales.shape) != (num_pages, page_size, num_kv_heads, head_dim // 16)
-        or tuple(v_scales.shape) != (num_pages, page_size, num_kv_heads, head_dim // 16)
-    ):
-        raise ValueError("NVFP4 KV cache/scale shapes do not match")
-    if tuple(slot_mapping.shape) != (tokens,) or tuple(positions.shape) != (tokens,):
-        raise ValueError("slot_mapping and positions must match token count")
-    if inv_freq.shape[0] <= 0 or inv_freq.shape[0] * 2 > head_dim:
+        for a_dim, e_dim in zip(actual, expected, strict=True):
+            eq = a_dim == e_dim
+            if statically_known_false(eq):
+                raise ValueError(msg)
+            if not statically_known_true(eq):
+                torch._check(eq, lambda _msg=msg: _msg)
+    inv_ok = (inv_freq.shape[0] > 0) & (inv_freq.shape[0] * 2 <= head_dim)
+    if statically_known_false(inv_ok):
         raise ValueError(f"invalid inv_freq shape {tuple(inv_freq.shape)}")
+    if not statically_known_true(inv_ok):
+        torch._check(inv_ok, lambda: f"invalid inv_freq shape {tuple(inv_freq.shape)}")
 
     checks: list[tuple[str, torch.Tensor, tuple[torch.dtype, ...]]] = [
         ("query", query, (torch.bfloat16,)),
@@ -1242,15 +1298,18 @@ def _validate_fake_operands(
         if not any(type(dim) is int and dim == 0 for dim in tensor.shape):
             last_stride = tensor.stride(-1)
             last_dim = tensor.shape[-1]
-            if (
-                type(last_stride) is int
-                and last_stride != 1
-                and (type(last_dim) is not int or last_dim > 1)
-            ):
-                if type(last_dim) is int or bool(last_dim > 1):
-                    raise ValueError(
-                        f"{name} must have unit inner stride, got stride {tensor.stride()}"
-                    )
+            stride_ok = (last_dim <= 1) | (last_stride == 1)
+            if statically_known_false(stride_ok):
+                raise ValueError(
+                    f"{name} must have unit inner stride, got stride {tensor.stride()}"
+                )
+            if not statically_known_true(stride_ok):
+                torch._check(
+                    stride_ok,
+                    lambda _name=name, _t=tensor: (
+                        f"{_name} must have unit inner stride, got stride {_t.stride()}"
+                    ),
+                )
 
     _check_autograd_contract({name: tensor for name, tensor, _ in checks})
 

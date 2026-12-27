@@ -592,7 +592,7 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
 
     env = ShapeEnv()
     with FakeTensorMode(shape_env=env):
-        # Backed SymInt handle succeeds via guard_int
+        # Backed SymInt handle succeeds without forcing specialization
         backed_handle = env.create_symintnode(
             env.create_symbol(
                 p.handle, source=torch._dynamo.source.ConstantSource("plan_handle")
@@ -602,10 +602,24 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
         scores, lengths, gather, out_v, out_i = _fake_cuda_tensors(ordinal=0)
         row_topk_api._fake(backed_handle, scores, lengths, gather, out_v, out_i)
 
-        # Unbacked SymInt handle rejected cleanly
+        # Unbacked SymInt handle (e.g. ignition AOT unbacked_sources) traces
+        # cleanly while still enforcing plan-independent operand contracts
         unbacked_handle = env.create_unbacked_symint()
-        with pytest.raises(ValueError, match="concrete plan handle"):
-            row_topk_api._fake(unbacked_handle, scores, lengths, gather, out_v, out_i)
+        row_topk_api._fake(unbacked_handle, scores, lengths, gather, out_v, out_i)
+        with pytest.raises(ValueError, match="device"):
+            row_topk_api._fake(
+                unbacked_handle,
+                *_cpu_tensors(),
+            )
+        with pytest.raises(ValueError, match="supports K=512, 1024, or 2048"):
+            row_topk_api._fake(
+                unbacked_handle,
+                scores,
+                lengths,
+                gather,
+                torch.empty((2, 256), dtype=torch.float32, device="cuda:0"),
+                torch.empty((2, 256), dtype=torch.int32, device="cuda:0"),
+            )
 
         # Backed SymInt wrong shape raises ValueError
         s_bad = env.create_symintnode(

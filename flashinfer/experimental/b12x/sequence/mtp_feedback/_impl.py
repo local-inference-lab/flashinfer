@@ -7,7 +7,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor, is_fake
+from torch.fx.experimental.symbolic_shapes import (
+    statically_known_false,
+    statically_known_true,
+)
 
 from b12x._lib.scratch import (
     ScratchBufferSpec,
@@ -21,6 +24,10 @@ from b12x._lib.scratch_layout import (
     materialize_scratch_view,
 )
 from b12x.preparation import FrozenMapping, Plan
+from b12x.preparation._tracing import (
+    is_fake_or_meta_tensor as _is_symbolic_storage,
+    unwrap_tracing_tensor as _unwrap_tracing_tensor,
+)
 from b12x.preparation.types import require_prepared
 
 from ._cute_prefill_config import (
@@ -258,19 +265,11 @@ def bind(plan: Plan, **kwargs) -> Binding:
     return state.bind(_plan=plan, **kwargs)
 
 
-def _is_symbolic_storage(tensor: torch.Tensor) -> bool:
-    return (
-        tensor.device.type == "meta"
-        or isinstance(tensor, FakeTensor)
-        or is_fake(tensor)
-    )
-
-
 def _require_tensor(
     name: str,
     tensor: torch.Tensor,
     *,
-    shape: tuple[int, ...],
+    shape: tuple[int | torch.SymInt, ...],
     dtype: torch.dtype,
     device: torch.device,
     allow_meta: bool = False,
@@ -279,8 +278,19 @@ def _require_tensor(
         raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
     if tensor.layout != torch.strided:
         raise ValueError(f"{name} must have strided layout, got {tensor.layout}")
-    if tuple(tensor.shape) != shape:
+    if tensor.ndim != len(shape):
         raise ValueError(f"{name} must have shape {shape}, got {tuple(tensor.shape)}")
+    for actual, expected in zip(tensor.shape, shape, strict=True):
+        dim_matches = actual == expected
+        if statically_known_false(dim_matches):
+            raise ValueError(
+                f"{name} must have shape {shape}, got {tuple(tensor.shape)}"
+            )
+        if not statically_known_true(dim_matches):
+            torch._check(
+                dim_matches,
+                lambda: f"{name} must have shape {shape}, got {tuple(tensor.shape)}",
+            )
     if tensor.dtype != dtype:
         raise TypeError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
     if not (allow_meta and tensor.device.type == "meta"):
@@ -291,6 +301,7 @@ def _require_tensor(
 
 
 def _relative_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    tensor = _unwrap_tracing_tensor(tensor)
     start = int(tensor.storage_offset()) * int(tensor.element_size())
     if tensor.numel() == 0:
         return start, start
@@ -303,12 +314,15 @@ def _relative_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
 
 
 def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
+    tensor = _unwrap_tracing_tensor(tensor)
     base = int(tensor.untyped_storage().data_ptr())
     rel_start, rel_end = _relative_byte_span(tensor)
     return base + rel_start, base + rel_end
 
 
 def _overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
+    left = _unwrap_tracing_tensor(left)
+    right = _unwrap_tracing_tensor(right)
     if left.numel() == 0 or right.numel() == 0:
         return False
     left_sym = _is_symbolic_storage(left)

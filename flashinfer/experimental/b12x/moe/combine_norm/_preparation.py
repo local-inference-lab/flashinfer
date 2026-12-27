@@ -69,7 +69,7 @@ def _kernel_key(q: FusedMoeCombineNormQuery) -> tuple[object, ...]:
 
 
 def validate_prepared_operands(
-    q: FusedMoeCombineNormQuery,
+    q: FusedMoeCombineNormQuery | None,
     device: torch.device,
     expert_outputs: torch.Tensor,
     unpermute_indices: torch.Tensor,
@@ -108,25 +108,41 @@ def validate_prepared_operands(
                 ("norm_weight", norm_weight),
             ),
         )
-    if (shared_expert is not None) != q.has_shared_expert:
-        raise ValueError(
-            f"prepared has_shared_expert={q.has_shared_expert}, got {shared_expert is not None}"
-        )
-    if (residual is not None) != q.has_residual:
-        raise ValueError(
-            f"prepared has_residual={q.has_residual}, got {residual is not None}"
-        )
+    if q is not None:
+        if (shared_expert is not None) != q.has_shared_expert:
+            raise ValueError(
+                f"prepared has_shared_expert={q.has_shared_expert}, got {shared_expert is not None}"
+            )
+        if (residual is not None) != q.has_residual:
+            raise ValueError(
+                f"prepared has_residual={q.has_residual}, got {residual is not None}"
+            )
     expected_device = (
         torch.device("meta") if (allow_meta and expert_outputs.is_meta) else device
     )
     meta_mode = expected_device.type == "meta"
     if unpermute_indices.ndim != 2:
+        expected_top_k = q.top_k if q is not None else "top_k"
         raise ValueError(
             f"unpermute_indices must be contiguous CUDA {(torch.int32,)} "
-            f"with shape (rows, {q.top_k}) on {expected_device}"
+            f"with shape (rows, {expected_top_k}) on {expected_device}"
         )
     rows = unpermute_indices.shape[0]
-    shape = (rows, q.top_k)
+    top_k = q.top_k if q is not None else unpermute_indices.shape[1]
+    if q is None:
+        if output.ndim != 2:
+            raise ValueError(
+                f"output must be contiguous CUDA {(torch.bfloat16,)} "
+                f"with shape (rows, hidden_size) on {expected_device}"
+            )
+        hidden_size = output.shape[1]
+        if isinstance(hidden_size, torch.SymInt):
+            torch._check(hidden_size > 0)
+        elif hidden_size <= 0:
+            raise ValueError(f"hidden_size must be positive, got {hidden_size}")
+    else:
+        hidden_size = q.hidden_size
+    shape = (rows, top_k)
     _validate_tensor(
         unpermute_indices,
         "unpermute_indices",
@@ -150,7 +166,7 @@ def validate_prepared_operands(
         "expert_outputs",
         device=expected_device,
         dtype=torch.bfloat16,
-        shape=(rows * q.top_k, q.hidden_size),
+        shape=(rows * top_k, hidden_size),
         allow_meta=meta_mode,
         allow_fake=allow_meta,
     )
@@ -159,11 +175,11 @@ def validate_prepared_operands(
         "output",
         device=expected_device,
         dtype=torch.bfloat16,
-        shape=(rows, q.hidden_size),
+        shape=(rows, hidden_size),
         allow_meta=meta_mode,
         allow_fake=allow_meta,
     )
-    _check_routed_rows(rows, q.top_k)
+    _check_routed_rows(rows, top_k)
     eps_checked = _check_eps(eps)
     for tensor, name in ((shared_expert, "shared_expert"), (residual, "residual")):
         if tensor is not None:
@@ -172,26 +188,41 @@ def validate_prepared_operands(
                 name,
                 device=expected_device,
                 dtype=torch.bfloat16,
-                shape=(rows, q.hidden_size),
+                shape=(rows, hidden_size),
                 allow_meta=meta_mode,
                 allow_fake=allow_meta,
             )
-    expected_w_dtype = _torch_dtype_from_name(q.norm_weight_dtype)
-    if q.norm_dtype is None:
-        if norm_weight is not None:
-            raise ValueError("norm_weight requires norm_dtype='fp32' or 'fp64'")
-    else:
-        if norm_weight is None:
-            raise ValueError("norm_weight is required when RMSNorm is enabled")
-        _validate_tensor(
-            norm_weight,
-            "norm_weight",
-            device=expected_device,
-            dtype=expected_w_dtype,
-            shape=(q.hidden_size,),
-            allow_meta=meta_mode,
-            allow_fake=allow_meta,
+    if q is None:
+        expected_w_dtype = (
+            norm_weight.dtype if norm_weight is not None else torch.bfloat16
         )
+        if norm_weight is not None:
+            _validate_tensor(
+                norm_weight,
+                "norm_weight",
+                device=expected_device,
+                dtype=(torch.bfloat16, torch.float32),
+                shape=(hidden_size,),
+                allow_meta=meta_mode,
+                allow_fake=allow_meta,
+            )
+    else:
+        expected_w_dtype = _torch_dtype_from_name(q.norm_weight_dtype)
+        if q.norm_dtype is None:
+            if norm_weight is not None:
+                raise ValueError("norm_weight requires norm_dtype='fp32' or 'fp64'")
+        else:
+            if norm_weight is None:
+                raise ValueError("norm_weight is required when RMSNorm is enabled")
+            _validate_tensor(
+                norm_weight,
+                "norm_weight",
+                device=expected_device,
+                dtype=expected_w_dtype,
+                shape=(q.hidden_size,),
+                allow_meta=meta_mode,
+                allow_fake=allow_meta,
+            )
     _check_no_overlap(
         output,
         (

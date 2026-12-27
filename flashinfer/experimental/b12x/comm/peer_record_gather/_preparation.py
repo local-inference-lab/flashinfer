@@ -4,7 +4,6 @@ from dataclasses import dataclass
 import math
 
 import torch
-from torch._subclasses.fake_tensor import is_fake
 from torch.fx.experimental.symbolic_shapes import (
     statically_known_false,
     statically_known_true,
@@ -18,6 +17,11 @@ from b12x.preparation import (
     MemoryRequirements,
     Plan,
     make_fixed_contract,
+)
+from b12x.preparation._tracing import (
+    is_fake_or_meta_tensor as _is_fake_or_meta,
+    safe_data_ptr as _safe_data_ptr,
+    unwrap_tracing_tensor as _unwrap_tracing_tensor,
 )
 
 _BYTE_CHUNK = 4096
@@ -78,10 +82,6 @@ def _validate_plan_device(device, component_name: str) -> torch.device:
     return resolved
 
 
-def _is_fake_or_meta(tensor: object) -> bool:
-    return isinstance(tensor, torch.Tensor) and (tensor.is_meta or is_fake(tensor))
-
-
 def _check_autograd_contract(
     *,
     mutable: tuple[tuple[str, object], ...],
@@ -101,6 +101,8 @@ def _check_autograd_contract(
 
 
 def _check_fake_disjoint(left: torch.Tensor, right: torch.Tensor, message: str) -> None:
+    left = _unwrap_tracing_tensor(left)
+    right = _unwrap_tracing_tensor(right)
     l_elem = int(left.element_size())
     r_elem = int(right.element_size())
     l_span = left.numel() * l_elem
@@ -223,9 +225,10 @@ def _need(
     if tensor.device != device or not tensor.is_contiguous():
         raise ValueError(f"{name} must be contiguous on {device}")
 
-    elem_size = int(tensor.element_size())
+    raw = _unwrap_tracing_tensor(tensor)
+    elem_size = int(raw.element_size())
     required_align = max(align_bytes, elem_size)
-    offset = tensor.storage_offset()
+    offset = raw.storage_offset()
     if align_bytes > 1:
         byte_offset = offset * elem_size
         status = _symbolic_divisibility_status(byte_offset, align_bytes)
@@ -240,9 +243,9 @@ def _need(
                     aligned,
                     lambda: f"{name} must be {align_bytes}-byte aligned",
                 )
-    if not tensor.is_meta:
-        span_bytes = tensor.numel() * elem_size
-        nbytes = tensor.untyped_storage().nbytes()
+    if not raw.is_meta:
+        span_bytes = raw.numel() * elem_size
+        nbytes = raw.untyped_storage().nbytes()
         if not statically_known_true(span_bytes == 0):
             in_bounds = offset * elem_size + span_bytes <= nbytes
             if statically_known_false(in_bounds):
@@ -252,11 +255,13 @@ def _need(
                     in_bounds,
                     lambda: f"{name} exceeds its backing storage bounds",
                 )
-    if not fake and not _is_fake_or_meta(tensor):
+    if not fake:
+        ptr = _safe_data_ptr(raw)
         if (
-            required_align > 1
-            and tensor.numel() > 0
-            and tensor.data_ptr() % required_align != 0
+            ptr is not None
+            and required_align > 1
+            and raw.numel() > 0
+            and ptr % required_align != 0
         ):
             raise ValueError(f"{name} must be {required_align}-byte aligned")
 
@@ -286,24 +291,47 @@ def _validate(
         ),
         op_name="peer record gather",
     )
+    if query is None:
+        if not isinstance(peer_bases, torch.Tensor):
+            raise TypeError("peer_bases must be a torch.Tensor")
+        if not isinstance(owners, torch.Tensor):
+            raise TypeError("owners must be a torch.Tensor")
+        if not isinstance(out, torch.Tensor):
+            raise TypeError("out must be a torch.Tensor")
+        if peer_bases.ndim != 1:
+            raise ValueError("peer_bases must be rank-1")
+        if owners.ndim != 2:
+            raise ValueError("owners must be rank-2")
+        if out.ndim != 3:
+            raise ValueError("out must be rank-3")
+        world_size = peer_bases.shape[0]
+        rows, topk = owners.shape
+        record_bytes = out.shape[2]
+        align_bytes = 4 if (type(record_bytes) is int and record_bytes % 4 == 0) else 1
+    else:
+        world_size = query.world_size
+        rows = query.rows
+        topk = query.topk
+        record_bytes = query.record_bytes
+        align_bytes = 4 if query.record_bytes % 4 == 0 else 1
     _need(
         "peer_bases",
         peer_bases,
-        (query.world_size,),
+        (world_size,),
         (torch.int64, torch.uint64),
         device,
         fake=fake,
     )
-    _need("owners", owners, (query.rows, query.topk), (torch.int32,), device, fake=fake)
-    _need("slots", slots, (query.rows, query.topk), (torch.int32,), device, fake=fake)
-    _need("counts", counts, (query.rows,), (torch.int32,), device, fake=fake)
+    _need("owners", owners, (rows, topk), (torch.int32,), device, fake=fake)
+    _need("slots", slots, (rows, topk), (torch.int32,), device, fake=fake)
+    _need("counts", counts, (rows,), (torch.int32,), device, fake=fake)
     _need(
         "out",
         out,
-        (query.rows, query.topk, query.record_bytes),
+        (rows, topk, record_bytes),
         (torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2),
         device,
-        align_bytes=4 if query.record_bytes % 4 == 0 else 1,
+        align_bytes=align_bytes,
         fake=fake,
     )
     _check_alias_contract(
