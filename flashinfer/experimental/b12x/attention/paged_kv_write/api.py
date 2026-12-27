@@ -64,7 +64,10 @@ def run(
     ``page * page_size + offset``. Negative and out-of-capacity destinations
     are skipped; live destinations must be distinct. Padded source rows must
     still have valid storage. Source and destination storage must not overlap,
-    and same-page K/V destination elements must be disjoint.
+    and same-page K/V destination elements must be disjoint. When circular
+    views alias across distinct page indices (e.g., ``k_cache[p + window_pages]``
+    aliasing ``v_cache[p]``), live ``slot_mapping`` pages in a single call must
+    not cross-alias K and V across tokens.
 
     FP8 caches store saturating E4M3 ``x / scale`` with one device float32
     scale per K/V cache. Scales must be finite and positive. Their values and

@@ -277,6 +277,61 @@ def test_strided_overlap_and_internal_layout_contracts_on_cpu():
         read_only=(),
     )
 
+    # Pointerless FakeTensor and meta tensors must still check storage aliasing
+    # (never fail open on k_cache is v_cache or overlapping shared views).
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        fake_backing = torch.empty(
+            (16, 64, 2, 128), dtype=torch.bfloat16, device="cuda:0"
+        )
+        page_elems = 64 * 2 * 128
+        fk_win = fake_backing.as_strided(
+            (4, 64, 2, 128), (page_elems, 2 * 128, 128, 1), storage_offset=0
+        )
+        fv_win = fake_backing.as_strided(
+            (4, 64, 2, 128),
+            (page_elems, 2 * 128, 128, 1),
+            storage_offset=4 * page_elems,
+        )
+        # Page-disjoint window_pages() views on FakeTensor pass.
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", fk_win), ("v_cache", fv_win)),
+            read_only=(),
+        )
+        # Identical or overlapping FakeTensor caches must fail closed.
+        with pytest.raises(ValueError, match="overlap"):
+            prep._require_disjoint_operands(
+                mutable=(("k_cache", fk_win), ("v_cache", fk_win)),
+                read_only=(),
+            )
+        # Aliased FakeTensor with symbolic offset must fail closed.
+        u_off = env.create_unbacked_symint()
+        torch._check(u_off >= 0)
+        torch._check(u_off <= page_elems)
+        fv_sym = fake_backing.as_strided(
+            (4, 64, 2, 128), (page_elems, 2 * 128, 128, 1), storage_offset=u_off
+        )
+        with pytest.raises(ValueError, match="overlap"):
+            prep._require_disjoint_operands(
+                mutable=(("k_cache", fk_win), ("v_cache", fv_sym)),
+                read_only=(),
+            )
+
+    meta_a = torch.empty((2, 16, 2, 32), dtype=torch.bfloat16, device="meta")
+    meta_b = torch.empty((2, 16, 2, 32), dtype=torch.bfloat16, device="meta")
+    prep._require_disjoint_operands(
+        mutable=(("k_cache", meta_a), ("v_cache", meta_b)),
+        read_only=(),
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", meta_a), ("v_cache", meta_a)),
+            read_only=(),
+        )
+
 
 def test_make_plan_and_materialize_validate_device_ordinal_and_scope(monkeypatch):
     with pytest.raises(ValueError, match="CUDA device"):

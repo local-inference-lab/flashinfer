@@ -256,7 +256,7 @@ def _need(
                     lambda: f"{name} exceeds its backing storage bounds",
                 )
     if not fake:
-        ptr = _safe_data_ptr(raw)
+        ptr = _safe_data_ptr(raw, unwrapped=True)
         if (
             ptr is not None
             and required_align > 1

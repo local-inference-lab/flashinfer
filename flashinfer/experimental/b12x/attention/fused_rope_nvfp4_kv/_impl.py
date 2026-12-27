@@ -959,7 +959,7 @@ def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int] | None:
     t = unwrap_tracing_tensor(t)
     if t.numel() == 0:
         return None
-    start = safe_data_ptr(t)
+    start = safe_data_ptr(t, unwrapped=True)
     if start is None:
         return None
     end = start + t.element_size()
@@ -976,12 +976,18 @@ def _spans_overlap(a: tuple[int, int] | None, b: tuple[int, int] | None) -> bool
 
 
 def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    a = unwrap_tracing_tensor(a)
+    b = unwrap_tracing_tensor(b)
     if a.numel() == 0 or b.numel() == 0:
         return False
     # Compare absolute virtual address spans first; distinct PyTorch Storage wrappers
     # (e.g. torch.from_dlpack of an interior slice) can alias the same physical memory.
-    if not _spans_overlap(_tensor_byte_span(a), _tensor_byte_span(b)):
+    span_a = _tensor_byte_span(a)
+    span_b = _tensor_byte_span(b)
+    if not _spans_overlap(span_a, span_b):
         return False
+    assert span_a is not None and span_b is not None
+    ptr_a, ptr_b = span_a[0], span_b[0]
     # Exact check for disjoint slices of a shared fused-QKV [T, ...] or hybrid KV [pages, ...] buffer.
     if a.ndim == b.ndim and a.ndim in (3, 4) and a.shape[0] == b.shape[0]:
 
@@ -1006,7 +1012,7 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
                 and row_bytes_a <= row_stride_a
                 and row_bytes_b <= row_stride_a
             ):
-                diff = b.data_ptr() - a.data_ptr()
+                diff = ptr_b - ptr_a
                 if diff >= 0 and diff < row_stride_a:
                     if row_bytes_a <= diff and diff + row_bytes_b <= row_stride_a:
                         return False
@@ -1032,7 +1038,7 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
                 and w_a <= s1
                 and w_b <= s1
             ):
-                diff = b.data_ptr() - a.data_ptr()
+                diff = ptr_b - ptr_a
                 if 0 <= diff < s1 and w_a <= diff and diff + w_b <= s1:
                     return False
                 if 0 < -diff < s1 and w_b <= -diff and -diff + w_a <= s1:
@@ -1332,8 +1338,11 @@ def _check_no_illegal_aliasing(
 ) -> None:
     """Allow exact in-place ``q_out`` == ``query``, forbid partial or cross-buffer aliasing."""
     if _tensors_overlap(query, q_out):
+        q_ptr = safe_data_ptr(query)
+        qo_ptr = safe_data_ptr(q_out)
         if not (
-            query.data_ptr() == q_out.data_ptr()
+            q_ptr is not None
+            and q_ptr == qo_ptr
             and query.shape == q_out.shape
             and query.stride() == q_out.stride()
         ):

@@ -28,6 +28,11 @@ except ImportError:
 
 _IS_FUNCTIONAL_TENSOR = getattr(torch, "_is_functional_tensor", None)
 _FROM_FUNCTIONAL_TENSOR = getattr(torch, "_from_functional_tensor", None)
+_IS_FUNCTORCH_WRAPPED = getattr(
+    getattr(torch._C, "_functorch", None),
+    "is_functorch_wrapped_tensor",
+    None,
+)
 
 
 def unwrap_tracing_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -46,18 +51,17 @@ def unwrap_tracing_tensor(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _is_raw_fake_tensor(tensor: torch.Tensor) -> bool:
+    if (
+        type(tensor) is torch.Tensor
+        and not getattr(tensor, "_is_fake", False)
+        and (_IS_FUNCTORCH_WRAPPED is None or not _IS_FUNCTORCH_WRAPPED(tensor))
+    ):
+        return False
     return bool(
         getattr(tensor, "_is_fake", False)
         or (bool(_FakeTensor) and isinstance(tensor, _FakeTensor))
         or (_is_fake_fn is not None and _is_fake_fn(tensor))
     )
-
-
-def is_fake_tensor(tensor: object) -> bool:
-    """Return True when ``tensor`` (after unwrapping FunctionalTensor) is a FakeTensor."""
-    if not isinstance(tensor, torch.Tensor):
-        return False
-    return _is_raw_fake_tensor(unwrap_tracing_tensor(tensor))
 
 
 def is_fake_or_meta_tensor(tensor: object) -> bool:
@@ -68,9 +72,9 @@ def is_fake_or_meta_tensor(tensor: object) -> bool:
     return bool(inner.is_meta or _is_raw_fake_tensor(inner))
 
 
-def safe_data_ptr(tensor: torch.Tensor) -> int | None:
+def safe_data_ptr(tensor: torch.Tensor, *, unwrapped: bool = False) -> int | None:
     """Return the concrete data pointer after unwrapping, or ``None`` for fake/meta storage."""
-    inner = unwrap_tracing_tensor(tensor)
+    inner = tensor if unwrapped else unwrap_tracing_tensor(tensor)
     if inner.is_meta or _is_raw_fake_tensor(inner):
         return None
     return int(inner.data_ptr())
@@ -79,11 +83,6 @@ def safe_data_ptr(tensor: torch.Tensor) -> int | None:
 def safe_storage_offset(tensor: torch.Tensor) -> int | torch.SymInt:
     """Return ``storage_offset()`` on the unwrapped underlying tensor."""
     return unwrap_tracing_tensor(tensor).storage_offset()
-
-
-def safe_untyped_storage(tensor: torch.Tensor):
-    """Return ``untyped_storage()`` on the unwrapped underlying tensor."""
-    return unwrap_tracing_tensor(tensor).untyped_storage()
 
 
 def is_alias_of(left: torch.Tensor, right: torch.Tensor) -> bool:
@@ -166,10 +165,8 @@ def resolve_fake_plan_handle(
 __all__ = [
     "is_alias_of",
     "is_fake_or_meta_tensor",
-    "is_fake_tensor",
     "resolve_fake_plan_handle",
     "safe_data_ptr",
     "safe_storage_offset",
-    "safe_untyped_storage",
     "unwrap_tracing_tensor",
 ]

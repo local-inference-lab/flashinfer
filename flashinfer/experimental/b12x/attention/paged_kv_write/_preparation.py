@@ -284,64 +284,123 @@ def _same_page_layouts_overlap(
     )
 
 
+def _relative_byte_layout(tensor: torch.Tensor) -> _ByteLayout | None:
+    offset = _resolve_concrete_int(tensor.storage_offset())
+    if offset is None:
+        return None
+    shape = tuple(_resolve_concrete_int(s) for s in tensor.shape)
+    strides = tuple(_resolve_concrete_int(s) for s in tensor.stride())
+    if any(s is None for s in shape) or any(s is None for s in strides):
+        return None
+    elem_bytes = int(tensor.element_size())
+    return _coalesce_byte_layout(
+        offset * elem_bytes,
+        shape,
+        strides,
+        elem_bytes,
+    )
+
+
+def _operands_overlap(
+    left_tensor: torch.Tensor,
+    left_layout: _ByteLayout | None,
+    right_tensor: torch.Tensor,
+    right_layout: _ByteLayout | None,
+    *,
+    same_page_mutable: bool,
+) -> bool:
+    if left_layout is not None and right_layout is not None:
+        if (
+            same_page_mutable
+            and left_tensor.ndim == 4
+            and right_tensor.ndim == 4
+            and int(left_tensor.shape[0]) == int(right_tensor.shape[0])
+        ):
+            return _same_page_layouts_overlap(
+                left_tensor, right_tensor, left_layout, right_layout
+            )
+        return _layouts_overlap(left_layout, right_layout)
+    if left_layout is not None or right_layout is not None:
+        return False
+    if not torch._C._is_alias_of(left_tensor, right_tensor):
+        return False
+    if any(_resolve_concrete_int(s) == 0 for s in left_tensor.shape) or any(
+        _resolve_concrete_int(s) == 0 for s in right_tensor.shape
+    ):
+        return False
+    left_rel = _relative_byte_layout(left_tensor)
+    right_rel = _relative_byte_layout(right_tensor)
+    if left_rel is None or right_rel is None:
+        # Fail closed when aliased pointerless tensors carry symbolic offsets or shapes.
+        return True
+    if (
+        same_page_mutable
+        and left_tensor.ndim == 4
+        and right_tensor.ndim == 4
+        and _resolve_concrete_int(left_tensor.shape[0])
+        == _resolve_concrete_int(right_tensor.shape[0])
+    ):
+        return _same_page_layouts_overlap(
+            left_tensor, right_tensor, left_rel, right_rel
+        )
+    return _layouts_overlap(left_rel, right_rel)
+
+
 def _require_disjoint_operands(
     *,
     mutable: tuple[tuple[str, torch.Tensor], ...],
     read_only: tuple[tuple[str, torch.Tensor], ...],
 ) -> None:
-    mutable_entries: list[tuple[str, torch.Tensor, _ByteLayout]] = []
+    mutable_entries: list[tuple[str, torch.Tensor, _ByteLayout | None]] = []
     for name, tensor in mutable:
         raw = unwrap_tracing_tensor(tensor)
-        base = safe_data_ptr(raw)
-        if base is None:
-            continue
-        mutable_entries.append(
-            (
-                name,
-                raw,
-                _coalesce_byte_layout(
-                    base,
-                    tuple(int(s) for s in raw.shape),
-                    tuple(int(s) for s in raw.stride()),
-                    int(raw.element_size()),
-                ),
+        base = safe_data_ptr(raw, unwrapped=True)
+        layout = (
+            None
+            if base is None
+            else _coalesce_byte_layout(
+                base,
+                tuple(int(s) for s in raw.shape),
+                tuple(int(s) for s in raw.stride()),
+                int(raw.element_size()),
             )
         )
-    read_only_layouts: list[tuple[str, _ByteLayout]] = []
+        mutable_entries.append((name, raw, layout))
+    read_only_entries: list[tuple[str, torch.Tensor, _ByteLayout | None]] = []
     for name, tensor in read_only:
         raw = unwrap_tracing_tensor(tensor)
-        base = safe_data_ptr(raw)
-        if base is None:
-            continue
-        read_only_layouts.append(
-            (
-                name,
-                _coalesce_byte_layout(
-                    base,
-                    tuple(int(s) for s in raw.shape),
-                    tuple(int(s) for s in raw.stride()),
-                    int(raw.element_size()),
-                ),
+        base = safe_data_ptr(raw, unwrapped=True)
+        layout = (
+            None
+            if base is None
+            else _coalesce_byte_layout(
+                base,
+                tuple(int(s) for s in raw.shape),
+                tuple(int(s) for s in raw.stride()),
+                int(raw.element_size()),
             )
         )
+        read_only_entries.append((name, raw, layout))
     for index, (left_name, left_tensor, left_layout) in enumerate(mutable_entries):
         for right_name, right_tensor, right_layout in mutable_entries[index + 1 :]:
-            if (
-                left_tensor.ndim == 4
-                and right_tensor.ndim == 4
-                and int(left_tensor.shape[0]) == int(right_tensor.shape[0])
+            if _operands_overlap(
+                left_tensor,
+                left_layout,
+                right_tensor,
+                right_layout,
+                same_page_mutable=True,
             ):
-                overlaps = _same_page_layouts_overlap(
-                    left_tensor, right_tensor, left_layout, right_layout
-                )
-            else:
-                overlaps = _layouts_overlap(left_layout, right_layout)
-            if overlaps:
                 raise ValueError(
                     f"mutable buffers {left_name} and {right_name} must not overlap"
                 )
-        for right_name, right_layout in read_only_layouts:
-            if _layouts_overlap(left_layout, right_layout):
+        for right_name, right_tensor, right_layout in read_only_entries:
+            if _operands_overlap(
+                left_tensor,
+                left_layout,
+                right_tensor,
+                right_layout,
+                same_page_mutable=False,
+            ):
                 raise ValueError(
                     f"mutable buffer {left_name} must not overlap read-only "
                     f"tensor {right_name}"

@@ -26,6 +26,7 @@ from b12x._lib.scratch_layout import (
 from b12x.preparation import FrozenMapping, Plan
 from b12x.preparation._tracing import (
     is_fake_or_meta_tensor as _is_symbolic_storage,
+    safe_data_ptr as _safe_data_ptr,
     unwrap_tracing_tensor as _unwrap_tracing_tensor,
 )
 from b12x.preparation.types import require_prepared
@@ -439,14 +440,11 @@ def _bind(
         )
     for name in ("embedding_fc_weight", "hidden_fc_weight", "output"):
         tensor = tensors[name]
-        if (
-            tensor.numel()
-            and not _is_symbolic_storage(tensor)
-            and int(tensor.data_ptr()) % TMA_ALIGNMENT_BYTES != 0
-        ):
+        ptr = _safe_data_ptr(tensor) if tensor.numel() else None
+        if ptr is not None and ptr % TMA_ALIGNMENT_BYTES != 0:
             raise ValueError(
                 f"MTP {name} must start at a {TMA_ALIGNMENT_BYTES}-byte aligned "
-                f"address; got {int(tensor.data_ptr())}"
+                f"address; got {ptr}"
             )
 
     _require_disjoint_buffers(

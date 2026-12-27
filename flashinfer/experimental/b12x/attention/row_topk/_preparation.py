@@ -257,7 +257,7 @@ def _need(name, tensor, shape, dtype, device, *, fake: bool = False):
                 )
 
     if not fake:
-        ptr = _safe_data_ptr(raw)
+        ptr = _safe_data_ptr(raw, unwrapped=True)
         if ptr is not None and ptr % elem_size != 0:
             raise ValueError(f"{name} must be {elem_size}-byte aligned")
 

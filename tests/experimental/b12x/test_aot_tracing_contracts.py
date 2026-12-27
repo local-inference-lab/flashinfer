@@ -152,33 +152,77 @@ def test_tracing_helper_handles_concrete_hinted_unbacked_and_functional_tensors(
             fa = FunctionalTensor.to_functional(a)
             fb = FunctionalTensor.to_functional(b)
             assert _tracing.unwrap_tracing_tensor(fa) is a
-            assert _tracing.is_fake_tensor(fa)
             assert _tracing.is_fake_or_meta_tensor(fa)
             assert _tracing.safe_data_ptr(fa) is None
+            assert _tracing.safe_data_ptr(a, unwrapped=True) is None
             assert _tracing.safe_storage_offset(fa) == 0
             assert _tracing.safe_storage_offset(fb) == 64
             assert _tracing.is_alias_of(fa, fb)
-            assert (
-                _tracing.safe_untyped_storage(fa)._cdata
-                == _tracing.safe_untyped_storage(fb)._cdata
-            )
 
     # FunctionalTensor wrapping concrete real CPU tensor preserves real pointers/offsets.
     real_pool = torch.zeros((128,), dtype=torch.uint8)
     rfa = torch._to_functional_tensor(real_pool[:64])
     rfb = torch._to_functional_tensor(real_pool[64:])
-    assert not _tracing.is_fake_tensor(rfa)
     assert not _tracing.is_fake_or_meta_tensor(rfa)
     assert _tracing.safe_data_ptr(rfa) == real_pool.data_ptr()
     assert _tracing.safe_data_ptr(rfb) == real_pool.data_ptr() + 64
+    assert _tracing.safe_data_ptr(real_pool, unwrapped=True) == real_pool.data_ptr()
     assert _tracing.safe_storage_offset(rfb) == 64
     assert _tracing.is_alias_of(rfa, rfb)
 
     # Meta tensor reports symbolic storage and safe_data_ptr() -> None.
     meta_t = torch.empty((16,), dtype=torch.uint8, device="meta")
-    assert not _tracing.is_fake_tensor(meta_t)
     assert _tracing.is_fake_or_meta_tensor(meta_t)
     assert _tracing.safe_data_ptr(meta_t) is None
+
+    # Concrete FunctionalTensor unwrapping on fused_rope_nvfp4_kv aliasing helpers.
+    from b12x.attention.fused_rope_nvfp4_kv import _impl as frk_impl
+
+    qkv_slab = torch.zeros((4, 12, 128), dtype=torch.bfloat16)
+    q_real = qkv_slab[:, :8, :]
+    k_real = qkv_slab[:, 8:10, :]
+    v_real = qkv_slab[:, 10:12, :]
+    fq_real = torch._to_functional_tensor(q_real)
+    fk_real = torch._to_functional_tensor(k_real)
+    fv_real = torch._to_functional_tensor(v_real)
+    assert not frk_impl._tensors_overlap(fq_real, fk_real)
+    assert not frk_impl._tensors_overlap(fk_real, fv_real)
+    assert frk_impl._tensors_overlap(fq_real, torch._to_functional_tensor(q_real))
+    kc_real = torch.zeros((2, 16, 2, 64), dtype=torch.uint8)
+    ks_real = torch.zeros((2, 16, 2, 8), dtype=torch.uint8)
+    vc_real = torch.zeros((2, 16, 2, 64), dtype=torch.uint8)
+    vs_real = torch.zeros((2, 16, 2, 8), dtype=torch.uint8)
+    # Exact in-place q_out == query with C++ FunctionalTensor wrappers passes.
+    frk_impl._check_no_illegal_aliasing(
+        query=fq_real,
+        key=fk_real,
+        value=fv_real,
+        q_out=torch._to_functional_tensor(q_real),
+        k_cache=torch._to_functional_tensor(kc_real),
+        k_scales=torch._to_functional_tensor(ks_real),
+        v_cache=torch._to_functional_tensor(vc_real),
+        v_scales=torch._to_functional_tensor(vs_real),
+    )
+    # Partial overlap between query and q_out with FunctionalTensor wrappers fails.
+    with pytest.raises(ValueError, match="alias query"):
+        frk_impl._check_no_illegal_aliasing(
+            query=fq_real,
+            key=fk_real,
+            value=fv_real,
+            q_out=torch._to_functional_tensor(qkv_slab[:, :4, :]),
+            k_cache=torch._to_functional_tensor(kc_real),
+            k_scales=torch._to_functional_tensor(ks_real),
+            v_cache=torch._to_functional_tensor(vc_real),
+            v_scales=torch._to_functional_tensor(vs_real),
+        )
+
+    # Concrete non-positive routed_rows with a SymInt companion still raises ValueError.
+    from b12x.moe import _fused_moe_combine_norm as cn_impl
+
+    with pytest.raises(ValueError, match="positive signed int32"):
+        cn_impl._check_routed_rows(0, unbacked_sym)
+    with pytest.raises(ValueError, match="positive signed int32"):
+        cn_impl._check_routed_rows(unbacked_sym, 0)
 
 
 def test_all_six_b12x_op_families_trace_under_aot_unbacked_sources():
@@ -669,39 +713,215 @@ def test_functional_tensor_mode_preserves_aliasing_and_unbacked_handle_contracts
             )
 
 
-def test_repo_wide_b12x_register_fake_never_concretizes_unbacked_plan_handles():
-    """AST guard ensuring every b12x register_fake guards or delegates SymInt plan handles."""
-    b12x_root = (
-        pathlib.Path(__file__).resolve().parents[3]
-        / "flashinfer"
-        / "experimental"
-        / "b12x"
-    )
-    assert b12x_root.is_dir()
+def _is_symint_type_expr(node: ast.expr) -> bool:
+    if isinstance(node, ast.Name) and node.id == "SymInt":
+        return True
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "torch"
+        and node.attr == "SymInt"
+    ):
+        return True
+    if isinstance(node, ast.Tuple):
+        return any(_is_symint_type_expr(elt) for elt in node.elts)
+    return False
 
-    violations: list[str] = []
+
+def _match_isinstance_symint(test: ast.expr) -> tuple[str | None, bool]:
+    negated = False
+    expr = test
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        negated = True
+        expr = expr.operand
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "isinstance"
+        and len(expr.args) == 2
+        and isinstance(expr.args[0], ast.Name)
+        and _is_symint_type_expr(expr.args[1])
+    ):
+        return expr.args[0].id, negated
+    return None, False
+
+
+def _block_always_exits(stmts: list[ast.stmt]) -> bool:
+    return any(isinstance(s, (ast.Return, ast.Raise)) for s in stmts)
+
+
+def _is_plan_from_handle_call(call: ast.Call) -> bool:
+    if isinstance(call.func, ast.Name) and call.func.id == "plan_from_handle":
+        return True
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "plan_from_handle":
+        return True
+    return False
+
+
+def _expr_has_unguarded_plan_from_handle(
+    expr: ast.AST, guarded_vars: frozenset[str]
+) -> bool:
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Call) and _is_plan_from_handle_call(node):
+            arg0 = node.args[0] if node.args else None
+            if arg0 is None:
+                for kw in node.keywords:
+                    if kw.arg in ("handle", "plan_handle"):
+                        arg0 = kw.value
+                        break
+            if not (isinstance(arg0, ast.Name) and arg0.id in guarded_vars):
+                return True
+    return False
+
+
+def _stmts_have_unguarded_plan_from_handle(
+    stmts: list[ast.stmt], guarded_vars: frozenset[str]
+) -> bool:
+    current_guarded = guarded_vars
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            if _expr_has_unguarded_plan_from_handle(stmt.test, current_guarded):
+                return True
+            var_name, negated = _match_isinstance_symint(stmt.test)
+            if var_name is not None and not negated:
+                if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+                    return True
+                if _stmts_have_unguarded_plan_from_handle(
+                    stmt.orelse, current_guarded | {var_name}
+                ):
+                    return True
+                if _block_always_exits(stmt.body):
+                    current_guarded = current_guarded | {var_name}
+            elif var_name is not None and negated:
+                if _stmts_have_unguarded_plan_from_handle(
+                    stmt.body, current_guarded | {var_name}
+                ):
+                    return True
+                if _stmts_have_unguarded_plan_from_handle(stmt.orelse, current_guarded):
+                    return True
+                if _block_always_exits(stmt.orelse):
+                    current_guarded = current_guarded | {var_name}
+            else:
+                if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+                    return True
+                if _stmts_have_unguarded_plan_from_handle(stmt.orelse, current_guarded):
+                    return True
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            for field in ("iter", "test"):
+                sub = getattr(stmt, field, None)
+                if sub is not None and _expr_has_unguarded_plan_from_handle(
+                    sub, current_guarded
+                ):
+                    return True
+            if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+                return True
+            if _stmts_have_unguarded_plan_from_handle(stmt.orelse, current_guarded):
+                return True
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if _expr_has_unguarded_plan_from_handle(
+                    item.context_expr, current_guarded
+                ):
+                    return True
+            if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+                return True
+        elif isinstance(stmt, ast.Try):
+            if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+                return True
+            for handler in stmt.handlers:
+                if _stmts_have_unguarded_plan_from_handle(
+                    handler.body, current_guarded
+                ):
+                    return True
+            if _stmts_have_unguarded_plan_from_handle(stmt.orelse, current_guarded):
+                return True
+            if _stmts_have_unguarded_plan_from_handle(stmt.finalbody, current_guarded):
+                return True
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            # Nested definitions are checked if called or separately.
+            continue
+        else:
+            if _expr_has_unguarded_plan_from_handle(stmt, current_guarded):
+                return True
+    return False
+
+
+def _resolve_import_module(
+    cur_mod: str, is_pkg: bool, level: int, module: str | None
+) -> str | None:
+    if level == 0:
+        if module is None:
+            return None
+        if module == "b12x":
+            return ""
+        if module.startswith("b12x."):
+            return module[len("b12x.") :]
+        return None
+    parts = cur_mod.split(".") if cur_mod else []
+    pkg_parts = parts if is_pkg else parts[:-1]
+    drop = level - 1
+    if drop > len(pkg_parts):
+        return None
+    base = pkg_parts[: len(pkg_parts) - drop]
+    if module:
+        base.extend(module.split("."))
+    return ".".join(base)
+
+
+def _collect_imports(
+    stmts: list[ast.stmt], cur_mod: str, is_pkg: bool, all_mods: set[str]
+) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    sym_map: dict[str, tuple[str, str]] = {}
+    mod_map: dict[str, str] = {}
+    for node in stmts:
+        if isinstance(node, ast.ImportFrom):
+            target = _resolve_import_module(cur_mod, is_pkg, node.level, node.module)
+            if target is None:
+                continue
+            for alias in node.names:
+                local = alias.asname or alias.name
+                submod = f"{target}.{alias.name}" if target else alias.name
+                if submod in all_mods:
+                    mod_map[local] = submod
+                elif target in all_mods:
+                    sym_map[local] = (target, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("b12x."):
+                    target = alias.name[len("b12x.") :]
+                    if target in all_mods:
+                        local = alias.asname or alias.name
+                        mod_map[local] = target
+    return sym_map, mod_map
+
+
+def _scan_register_fake_plan_handle_violations(
+    b12x_root: pathlib.Path, *, allowlist: frozenset[str] = frozenset()
+) -> list[str]:
+    modules: dict[str, tuple[str, bool, ast.Module, dict[str, ast.FunctionDef]]] = {}
     for path in sorted(b12x_root.rglob("*.py")):
         rel = path.relative_to(b12x_root).as_posix()
-        if rel in _UNMIGRATED_FAKE_HANDLE_ALLOWLIST:
-            continue
         source = path.read_text(encoding="utf-8")
-        if "register_fake" not in source:
-            continue
         tree = ast.parse(source, filename=str(path))
+        is_pkg = path.name == "__init__.py"
+        if is_pkg:
+            mod_name = ".".join(path.relative_to(b12x_root).parent.parts)
+        else:
+            mod_name = ".".join(path.relative_to(b12x_root).with_suffix("").parts)
         top_funcs = {
             node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
         }
+        modules[mod_name] = (rel, is_pkg, tree, top_funcs)
 
-        def _uses_unguarded_plan_from_handle(fn_node: ast.FunctionDef) -> bool:
-            src_seg = ast.get_source_segment(source, fn_node) or ""
-            if "plan_from_handle(" not in src_seg:
-                return False
-            if "resolve_fake_plan_handle(" in src_seg:
-                return False
-            if "torch.SymInt" in src_seg or "SymInt" in src_seg:
-                return False
-            return True
+    all_mods = set(modules)
+    mod_imports: dict[str, tuple[dict[str, tuple[str, str]], dict[str, str]]] = {}
+    for mod_name, (_, is_pkg, tree, _) in modules.items():
+        mod_imports[mod_name] = _collect_imports(tree.body, mod_name, is_pkg, all_mods)
 
+    violations: list[str] = []
+    for mod_name, (rel, is_pkg, _, top_funcs) in sorted(modules.items()):
+        if rel in allowlist:
+            continue
         for fn_node in top_funcs.values():
             is_fake = any(
                 (isinstance(d, ast.Attribute) and d.attr == "register_fake")
@@ -714,20 +934,143 @@ def test_repo_wide_b12x_register_fake_never_concretizes_unbacked_plan_handles():
             )
             if not is_fake:
                 continue
-            if _uses_unguarded_plan_from_handle(fn_node):
-                violations.append(
-                    f"{rel}:{fn_node.lineno} {fn_node.name} calls plan_from_handle without SymInt guard"
-                )
-            for sub in ast.walk(fn_node):
-                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
-                    callee = top_funcs.get(sub.func.id)
-                    if callee is not None and _uses_unguarded_plan_from_handle(callee):
-                        violations.append(
-                            f"{rel}:{callee.lineno} {callee.name} (called from {fn_node.name}) "
-                            "calls plan_from_handle without SymInt guard"
-                        )
 
+            queue: list[tuple[str, str]] = [(mod_name, fn_node.name)]
+            visited: set[tuple[str, str]] = set()
+            while queue:
+                cur_m, cur_fn_name = queue.pop(0)
+                if (cur_m, cur_fn_name) in visited:
+                    continue
+                visited.add((cur_m, cur_fn_name))
+                if (cur_m, cur_fn_name) == (
+                    "preparation._tracing",
+                    "resolve_fake_plan_handle",
+                ):
+                    continue
+                mod_entry = modules.get(cur_m)
+                if mod_entry is None:
+                    continue
+                cur_rel, cur_is_pkg, _, cur_funcs = mod_entry
+                cur_fn = cur_funcs.get(cur_fn_name)
+                if cur_fn is None:
+                    continue
+                if _stmts_have_unguarded_plan_from_handle(cur_fn.body, frozenset()):
+                    origin = (
+                        ""
+                        if (cur_m, cur_fn_name) == (mod_name, fn_node.name)
+                        else f" (reachable from {rel}:{fn_node.name})"
+                    )
+                    violations.append(
+                        f"{cur_rel}:{cur_fn.lineno} {cur_fn.name}{origin} "
+                        "calls plan_from_handle without a SymInt AST guard"
+                    )
+                sym_map, mod_map = mod_imports[cur_m]
+                local_sym, local_mod = _collect_imports(
+                    [
+                        s
+                        for s in ast.walk(cur_fn)
+                        if isinstance(s, (ast.Import, ast.ImportFrom))
+                    ],
+                    cur_m,
+                    cur_is_pkg,
+                    all_mods,
+                )
+                merged_sym = {**sym_map, **local_sym}
+                merged_mod = {**mod_map, **local_mod}
+                for sub in ast.walk(cur_fn):
+                    if not isinstance(sub, ast.Call):
+                        continue
+                    if isinstance(sub.func, ast.Name):
+                        callee_name = sub.func.id
+                        if callee_name in cur_funcs:
+                            queue.append((cur_m, callee_name))
+                        elif callee_name in merged_sym:
+                            queue.append(merged_sym[callee_name])
+                    elif isinstance(sub.func, ast.Attribute) and isinstance(
+                        sub.func.value, ast.Name
+                    ):
+                        target_mod = merged_mod.get(sub.func.value.id)
+                        if target_mod is not None:
+                            queue.append((target_mod, sub.func.attr))
+    return violations
+
+
+def test_ast_guard_catches_pre_pr_row_topk_and_cross_module_violations(tmp_path):
+    """Self-test ensuring the AST guard catches SymInt bypasses and cross-module helpers."""
+    # 1. Pre-PR row_topk pattern: isinstance(handle, torch.SymInt) + guard_int + plan_from_handle.
+    (tmp_path / "pre_pr_row_topk.py").write_text(
+        "import torch\n"
+        "@op.register_fake\n"
+        "def _fake(handle):\n"
+        "    if isinstance(handle, torch.SymInt):\n"
+        "        handle_int = guard_int(handle)\n"
+        "        return plan_from_handle(handle_int)\n"
+        "    return plan_from_handle(handle)\n",
+        encoding="utf-8",
+    )
+    # 2. Comment / type annotation mentioning SymInt with unguarded plan_from_handle.
+    (tmp_path / "comment_bypass.py").write_text(
+        "@op.register_fake\n"
+        "def _fake(handle: 'int | SymInt'):\n"
+        "    # SymInt handled later\n"
+        "    return plan_from_handle(handle)\n",
+        encoding="utf-8",
+    )
+    # 3. Cross-module helper calling types.plan_from_handle without SymInt guard.
+    pkg = tmp_path / "subpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "_helper.py").write_text(
+        "def _resolve(handle):\n    return types.plan_from_handle(handle)\n",
+        encoding="utf-8",
+    )
+    (pkg / "_entry.py").write_text(
+        "from ._helper import _resolve\n"
+        "@op.register_fake\n"
+        "def _fake(handle):\n"
+        "    return _resolve(handle)\n",
+        encoding="utf-8",
+    )
+    # 4. Valid SymInt early-return and negated-branch guards should pass cleanly.
+    (tmp_path / "valid_guards.py").write_text(
+        "import torch\n"
+        "def _early_return(plan_handle):\n"
+        "    if isinstance(plan_handle, torch.SymInt):\n"
+        "        return None\n"
+        "    return plan_from_handle(plan_handle)\n"
+        "@op.register_fake\n"
+        "def _fake_a(plan_handle):\n"
+        "    return _early_return(plan_handle)\n"
+        "@op.register_fake\n"
+        "def _fake_b(plan_handle):\n"
+        "    if not isinstance(plan_handle, torch.SymInt):\n"
+        "        return plan_from_handle(plan_handle)\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+
+    violations = _scan_register_fake_plan_handle_violations(tmp_path)
+    joined = "\n".join(violations)
+    assert "pre_pr_row_topk.py" in joined
+    assert "comment_bypass.py" in joined
+    assert "subpkg/_helper.py" in joined
+    assert "valid_guards.py" not in joined
+
+
+def test_repo_wide_b12x_register_fake_never_concretizes_unbacked_plan_handles():
+    """AST guard ensuring every b12x register_fake guards or delegates SymInt plan handles."""
+    b12x_root = (
+        pathlib.Path(__file__).resolve().parents[3]
+        / "flashinfer"
+        / "experimental"
+        / "b12x"
+    )
+    assert b12x_root.is_dir()
+
+    violations = _scan_register_fake_plan_handle_violations(
+        b12x_root, allowlist=_UNMIGRATED_FAKE_HANDLE_ALLOWLIST
+    )
     assert not violations, (
         "Found b12x register_fake handlers that concretize plan handles without "
-        "resolve_fake_plan_handle / torch.SymInt gating:\n" + "\n".join(violations)
+        "resolve_fake_plan_handle / torch.SymInt AST gating:\n" + "\n".join(violations)
     )

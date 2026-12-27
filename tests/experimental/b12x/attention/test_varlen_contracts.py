@@ -1845,8 +1845,10 @@ def test_varlen_aliasing_alignment_pool_and_cross_variant_guards_on_cuda():
         scratch_bytes = ((int(v_spec.shape[0]) + 255) // 256) * 256
         out_bytes = out.numel() * out.element_size()
         pool = torch.empty(scratch_bytes + out_bytes, device=device, dtype=torch.uint8)
-        pool_scratch = pool[:scratch_bytes]
-        pool_out = pool[scratch_bytes:].view(torch.bfloat16).view_as(out)
+        pool_scratch = pool.narrow(0, 0, scratch_bytes)
+        pool_out = (
+            pool.narrow(0, scratch_bytes, out_bytes).view(torch.bfloat16).view_as(out)
+        )
         pool_out.fill_(float("nan"))
         varlen.run_out(q, k, v, cu, out=pool_out, scratch=pool_scratch, plan=v_plan)
         torch.cuda.synchronize(device)

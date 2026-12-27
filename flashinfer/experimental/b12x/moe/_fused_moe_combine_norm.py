@@ -364,6 +364,10 @@ def _check_eps(eps: object) -> float | torch.SymFloat:
 
 
 def _check_routed_rows(rows: int | torch.SymInt, top_k: int | torch.SymInt) -> None:
+    if not isinstance(rows, torch.SymInt) and not 0 < rows < 2**31:
+        raise ValueError("the routed row count must fit a positive signed int32")
+    if not isinstance(top_k, torch.SymInt) and not 0 < top_k < 2**31:
+        raise ValueError("the routed row count must fit a positive signed int32")
     if isinstance(rows, torch.SymInt) or isinstance(top_k, torch.SymInt):
         torch._check(rows > 0)
         torch._check(top_k > 0)
