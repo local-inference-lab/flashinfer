@@ -26,18 +26,15 @@ from b12x.comm.peer_record_gather import api as pg_api
 from b12x.moe import combine_norm
 from b12x.moe.combine_norm import _ops as cn_ops
 from b12x.preparation import _tracing
-from b12x.sequence import mtp_feedback
+from b12x.sequence import mtp_feedback, short_conv
 from b12x.sequence.mtp_feedback import _kernels as mtp_kernels
+from b12x.sequence.short_conv import _tuning as sc_tuning
 
 # Matches flare ignition/preparation/aot.py unbacked_sources lifting Plan.handle.
 _IGNITION_UNBACKED_SOURCES = (
     r".*\.(?:[A-Za-z0-9_]*handle|launch_order|"
     r"(?:[A-Za-z0-9_]*handles|plans|quantizers)\[\d+\])$"
 )
-
-# Relative paths under flashinfer/experimental/b12x allowed to defer SymInt handle
-# migration to an independent in-flight PR (attention.varlen -> PR #794).
-_UNMIGRATED_FAKE_HANDLE_ALLOWLIST = frozenset({"attention/varlen/api.py"})
 
 
 class _PlanHolder:
@@ -607,6 +604,43 @@ def test_all_six_b12x_op_families_trace_under_aot_unbacked_sources():
         torch.empty((2, 512), dtype=torch.int32, device="meta"),
     )
 
+    # 7. short_conv
+    p_sc = short_conv.plan(
+        short_conv.Caps(
+            device="cuda:0",
+            mode="prefill",
+            channels=32,
+            kernel_size=4,
+            dilation=1,
+            max_tokens=4,
+            max_seqs=2,
+            max_state_slots=4,
+            max_speculative_tokens=0,
+        )
+    )
+    sc_inputs = {
+        "x": torch.empty((4, 32), dtype=torch.bfloat16, device="meta"),
+        "conv_weight": torch.empty((32, 4), dtype=torch.bfloat16, device="meta"),
+        "query_start_loc": torch.empty((3,), dtype=torch.int32, device="meta"),
+        "state_slot_ids": torch.empty((2,), dtype=torch.int64, device="meta"),
+        "state_is_fresh": torch.empty((2,), dtype=torch.bool, device="meta"),
+        "num_accepted_tokens": torch.empty((2,), dtype=torch.int32, device="meta"),
+        "request_is_prefill": torch.empty((2,), dtype=torch.bool, device="meta"),
+        "num_seqs": torch.empty((1,), dtype=torch.int32, device="meta"),
+        "num_tokens": torch.empty((1,), dtype=torch.int32, device="meta"),
+        "conv_state": torch.empty((4, 32, 3), dtype=torch.bfloat16, device="meta"),
+        "out": torch.empty((4, 32), dtype=torch.bfloat16, device="meta"),
+        "gathered_state": torch.empty((2, 32, 3), dtype=torch.bfloat16, device="meta"),
+        "request_ids": torch.empty((4,), dtype=torch.int32, device="meta"),
+        "conv_bias": None,
+    }
+    _compile_with_unbacked_sources(
+        "b12x.short_conv.default",
+        lambda h, *xs: torch.ops.b12x.short_conv(*xs, None, h.handle),
+        _PlanHolder(p_sc),
+        *(sc_inputs[name] for name in sc_tuning.OPERANDS[:-1]),
+    )
+
 
 def test_functional_tensor_mode_preserves_aliasing_and_unbacked_handle_contracts():
     shape_env = ShapeEnv()
@@ -886,7 +920,9 @@ def _is_symint_type_expr(node: ast.expr) -> bool:
     return False
 
 
-def _match_isinstance_symint(test: ast.expr) -> tuple[str | None, bool]:
+def _match_isinstance_symint(
+    test: ast.expr, symint_flags: dict[str, tuple[str, bool]] | None = None
+) -> tuple[str | None, bool]:
     negated = False
     expr = test
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
@@ -901,7 +937,45 @@ def _match_isinstance_symint(test: ast.expr) -> tuple[str | None, bool]:
         and _is_symint_type_expr(expr.args[1])
     ):
         return expr.args[0].id, negated
+    if symint_flags and isinstance(expr, ast.Name) and expr.id in symint_flags:
+        target_var, flag_negated = symint_flags[expr.id]
+        return target_var, negated ^ flag_negated
     return None, False
+
+
+def _assigned_name_targets(stmt: ast.stmt) -> set[str]:
+    targets: list[ast.expr] = []
+    if isinstance(stmt, ast.Assign):
+        targets.extend(stmt.targets)
+    elif isinstance(stmt, ast.AnnAssign):
+        targets.append(stmt.target)
+    elif isinstance(stmt, ast.AugAssign):
+        targets.append(stmt.target)
+    names: set[str] = set()
+    for target in targets:
+        for node in ast.walk(target):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+    return names
+
+
+def _assigned_names_in_stmts(stmts: list[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                names.update(_assigned_name_targets(node))
+    return names
+
+
+def _drop_invalidated_flags(
+    flags: dict[str, tuple[str, bool]], assigned: set[str]
+) -> dict[str, tuple[str, bool]]:
+    if not assigned:
+        return flags
+    return {
+        k: v for k, v in flags.items() if k not in assigned and v[0] not in assigned
+    }
 
 
 def _block_always_exits(stmts: list[ast.stmt]) -> bool:
@@ -933,37 +1007,51 @@ def _expr_has_unguarded_plan_from_handle(
 
 
 def _stmts_have_unguarded_plan_from_handle(
-    stmts: list[ast.stmt], guarded_vars: frozenset[str]
+    stmts: list[ast.stmt],
+    guarded_vars: frozenset[str],
+    symint_flags: dict[str, tuple[str, bool]] | None = None,
 ) -> bool:
     current_guarded = guarded_vars
+    current_flags = dict(symint_flags) if symint_flags else {}
     for stmt in stmts:
         if isinstance(stmt, ast.If):
             if _expr_has_unguarded_plan_from_handle(stmt.test, current_guarded):
                 return True
-            var_name, negated = _match_isinstance_symint(stmt.test)
+            var_name, negated = _match_isinstance_symint(stmt.test, current_flags)
             if var_name is not None and not negated:
-                if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+                if _stmts_have_unguarded_plan_from_handle(
+                    stmt.body, current_guarded, current_flags
+                ):
                     return True
                 if _stmts_have_unguarded_plan_from_handle(
-                    stmt.orelse, current_guarded | {var_name}
+                    stmt.orelse, current_guarded | {var_name}, current_flags
                 ):
                     return True
                 if _block_always_exits(stmt.body):
                     current_guarded = current_guarded | {var_name}
             elif var_name is not None and negated:
                 if _stmts_have_unguarded_plan_from_handle(
-                    stmt.body, current_guarded | {var_name}
+                    stmt.body, current_guarded | {var_name}, current_flags
                 ):
                     return True
-                if _stmts_have_unguarded_plan_from_handle(stmt.orelse, current_guarded):
+                if _stmts_have_unguarded_plan_from_handle(
+                    stmt.orelse, current_guarded, current_flags
+                ):
                     return True
                 if _block_always_exits(stmt.orelse):
                     current_guarded = current_guarded | {var_name}
             else:
-                if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+                if _stmts_have_unguarded_plan_from_handle(
+                    stmt.body, current_guarded, current_flags
+                ):
                     return True
-                if _stmts_have_unguarded_plan_from_handle(stmt.orelse, current_guarded):
+                if _stmts_have_unguarded_plan_from_handle(
+                    stmt.orelse, current_guarded, current_flags
+                ):
                     return True
+            # Drop cached flag bindings overwritten anywhere inside either branch.
+            branch_assigned = _assigned_names_in_stmts([*stmt.body, *stmt.orelse])
+            current_flags = _drop_invalidated_flags(current_flags, branch_assigned)
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
             for field in ("iter", "test"):
                 sub = getattr(stmt, field, None)
@@ -971,36 +1059,85 @@ def _stmts_have_unguarded_plan_from_handle(
                     sub, current_guarded
                 ):
                     return True
-            if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+            if _stmts_have_unguarded_plan_from_handle(
+                stmt.body, current_guarded, current_flags
+            ):
                 return True
-            if _stmts_have_unguarded_plan_from_handle(stmt.orelse, current_guarded):
+            if _stmts_have_unguarded_plan_from_handle(
+                stmt.orelse, current_guarded, current_flags
+            ):
                 return True
+            loop_assigned = _assigned_names_in_stmts([*stmt.body, *stmt.orelse])
+            current_flags = _drop_invalidated_flags(current_flags, loop_assigned)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
                 if _expr_has_unguarded_plan_from_handle(
                     item.context_expr, current_guarded
                 ):
                     return True
-            if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+            if _stmts_have_unguarded_plan_from_handle(
+                stmt.body, current_guarded, current_flags
+            ):
                 return True
+            current_flags = _drop_invalidated_flags(
+                current_flags, _assigned_names_in_stmts(stmt.body)
+            )
         elif isinstance(stmt, ast.Try):
-            if _stmts_have_unguarded_plan_from_handle(stmt.body, current_guarded):
+            if _stmts_have_unguarded_plan_from_handle(
+                stmt.body, current_guarded, current_flags
+            ):
                 return True
             for handler in stmt.handlers:
                 if _stmts_have_unguarded_plan_from_handle(
-                    handler.body, current_guarded
+                    handler.body, current_guarded, current_flags
                 ):
                     return True
-            if _stmts_have_unguarded_plan_from_handle(stmt.orelse, current_guarded):
+            if _stmts_have_unguarded_plan_from_handle(
+                stmt.orelse, current_guarded, current_flags
+            ):
                 return True
-            if _stmts_have_unguarded_plan_from_handle(stmt.finalbody, current_guarded):
+            if _stmts_have_unguarded_plan_from_handle(
+                stmt.finalbody, current_guarded, current_flags
+            ):
                 return True
+            try_assigned = _assigned_names_in_stmts(
+                [
+                    *stmt.body,
+                    *(s for h in stmt.handlers for s in h.body),
+                    *stmt.orelse,
+                    *stmt.finalbody,
+                ]
+            )
+            current_flags = _drop_invalidated_flags(current_flags, try_assigned)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             # Nested definitions are checked if called or separately.
             continue
         else:
             if _expr_has_unguarded_plan_from_handle(stmt, current_guarded):
                 return True
+            assigned = _assigned_name_targets(stmt)
+            if assigned:
+                current_flags = {
+                    k: v
+                    for k, v in current_flags.items()
+                    if k not in assigned and v[0] not in assigned
+                }
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                ):
+                    flag_var, flag_negated = _match_isinstance_symint(stmt.value)
+                    if flag_var is not None:
+                        current_flags[stmt.targets[0].id] = (flag_var, flag_negated)
+                elif (
+                    isinstance(stmt, ast.AnnAssign)
+                    and isinstance(stmt.target, ast.Name)
+                    and stmt.value is not None
+                ):
+                    flag_var, flag_negated = _match_isinstance_symint(stmt.value)
+                    if flag_var is not None:
+                        current_flags[stmt.target.id] = (flag_var, flag_negated)
     return False
 
 
@@ -1189,7 +1326,7 @@ def test_ast_guard_catches_pre_pr_row_topk_and_cross_module_violations(tmp_path)
         "    return _resolve(handle)\n",
         encoding="utf-8",
     )
-    # 4. Valid SymInt early-return and negated-branch guards should pass cleanly.
+    # 4. Valid SymInt early-return, negated-branch, and boolean-flag guards should pass cleanly.
     (tmp_path / "valid_guards.py").write_text(
         "import torch\n"
         "def _early_return(plan_handle):\n"
@@ -1203,6 +1340,24 @@ def test_ast_guard_catches_pre_pr_row_topk_and_cross_module_violations(tmp_path)
         "def _fake_b(plan_handle):\n"
         "    if not isinstance(plan_handle, torch.SymInt):\n"
         "        return plan_from_handle(plan_handle)\n"
+        "    return None\n"
+        "@op.register_fake\n"
+        "def _fake_c(plan_handle):\n"
+        "    is_sym = isinstance(plan_handle, torch.SymInt)\n"
+        "    if not is_sym:\n"
+        "        return plan_from_handle(plan_handle)\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+    # 5. Reassigning a cached SymInt flag invalidates the guard.
+    (tmp_path / "overwritten_flag.py").write_text(
+        "import torch\n"
+        "@op.register_fake\n"
+        "def _fake(plan_handle):\n"
+        "    is_sym = isinstance(plan_handle, torch.SymInt)\n"
+        "    is_sym = False\n"
+        "    if not is_sym:\n"
+        "        return plan_from_handle(plan_handle)\n"
         "    return None\n",
         encoding="utf-8",
     )
@@ -1212,6 +1367,7 @@ def test_ast_guard_catches_pre_pr_row_topk_and_cross_module_violations(tmp_path)
     assert "pre_pr_row_topk.py" in joined
     assert "comment_bypass.py" in joined
     assert "subpkg/_helper.py" in joined
+    assert "overwritten_flag.py" in joined
     assert "valid_guards.py" not in joined
 
 
@@ -1225,9 +1381,7 @@ def test_repo_wide_b12x_register_fake_never_concretizes_unbacked_plan_handles():
     )
     assert b12x_root.is_dir()
 
-    violations = _scan_register_fake_plan_handle_violations(
-        b12x_root, allowlist=_UNMIGRATED_FAKE_HANDLE_ALLOWLIST
-    )
+    violations = _scan_register_fake_plan_handle_violations(b12x_root)
     assert not violations, (
         "Found b12x register_fake handlers that concretize plan handles without "
         "resolve_fake_plan_handle / torch.SymInt AST gating:\n" + "\n".join(violations)

@@ -22,6 +22,7 @@ from b12x._lib.scratch_layout import (
     materialize_scratch_view,
 )
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation._tracing import safe_data_ptr
 
 from ._tuning import (
     OPERANDS,
@@ -41,7 +42,7 @@ _I32 = frozenset(
 def _alignment(tensor):
     if tensor is None:
         return 16
-    pointer = tensor.data_ptr()
+    pointer = safe_data_ptr(tensor)
     return min(16, pointer & -pointer) if pointer else 16
 
 
@@ -406,6 +407,98 @@ def validate_static_tensors(query, device, tensors, *, allow_meta: bool = False)
         if allow_meta and isinstance(x, torch.Tensor) and x.device.type == "meta"
         else torch.device(device)
     )
+    if q is None:
+        if (
+            not isinstance(x, torch.Tensor)
+            or x.ndim != 2
+            or x.dtype != torch.bfloat16
+            or x.device != expected_device
+        ):
+            raise ValueError(
+                "short convolution input must match declared BF16 shape and device"
+            )
+        max_tokens, channels = x.shape
+        if x.stride(1) != 1 or x.stride(0) < channels:
+            raise ValueError("short convolution input strides differ from preparation")
+        state_slot_ids = tensor_map["state_slot_ids"]
+        if not isinstance(state_slot_ids, torch.Tensor) or state_slot_ids.ndim != 1:
+            raise ValueError("short convolution state_slot_ids must be a 1D tensor")
+        max_seqs = state_slot_ids.shape[0]
+        conv_weight = tensor_map["conv_weight"]
+        if not isinstance(conv_weight, torch.Tensor) or conv_weight.ndim != 2:
+            raise ValueError("short convolution conv_weight must be a 2D tensor")
+        if conv_weight.dtype not in (torch.bfloat16, torch.float32):
+            raise TypeError(
+                f"conv_weight must have dtype bfloat16 or float32, got {conv_weight.dtype}"
+            )
+        _require_tensor(
+            "conv_weight",
+            conv_weight,
+            shape=(channels, conv_weight.shape[1]),
+            dtype=conv_weight.dtype,
+            device=expected_device,
+        )
+        conv_bias = tensor_map["conv_bias"]
+        if conv_bias is not None:
+            if not isinstance(conv_bias, torch.Tensor):
+                raise ValueError(
+                    f"short convolution conv_bias must be a tensor, got {type(conv_bias).__name__}"
+                )
+            if conv_bias.dtype not in (torch.bfloat16, torch.float32):
+                raise TypeError(
+                    f"conv_bias must have dtype bfloat16 or float32, got {conv_bias.dtype}"
+                )
+            _require_tensor(
+                "conv_bias",
+                conv_bias,
+                shape=(channels,),
+                dtype=conv_bias.dtype,
+                device=expected_device,
+            )
+        gathered_state = tensor_map["gathered_state"]
+        if not isinstance(gathered_state, torch.Tensor) or gathered_state.ndim != 3:
+            raise ValueError("short convolution gathered_state must be a 3D tensor")
+        _require_tensor(
+            "gathered_state",
+            gathered_state,
+            shape=(max_seqs, channels, gathered_state.shape[2]),
+            dtype=torch.bfloat16,
+            device=expected_device,
+        )
+        conv_state = tensor_map["conv_state"]
+        if not isinstance(conv_state, torch.Tensor) or conv_state.ndim != 3:
+            raise ValueError("short convolution conv_state must be a 3D tensor")
+        _require_conv_state_tensor(
+            conv_state,
+            shape=(conv_state.shape[0], channels, conv_state.shape[2]),
+            dtype=torch.bfloat16,
+            device=expected_device,
+        )
+        sym_specs = (
+            ("query_start_loc", (max_seqs + 1,), torch.int32),
+            ("state_slot_ids", (max_seqs,), torch.int64),
+            ("state_is_fresh", (max_seqs,), torch.bool),
+            ("num_accepted_tokens", (max_seqs,), torch.int32),
+            ("request_is_prefill", (max_seqs,), torch.bool),
+            ("num_seqs", (1,), torch.int32),
+            ("num_tokens", (1,), torch.int32),
+            ("out", (max_tokens, channels), torch.bfloat16),
+            ("request_ids", (max_tokens,), torch.int32),
+        )
+        for name, shape, dtype in sym_specs:
+            tensor = tensor_map[name]
+            if not isinstance(tensor, torch.Tensor):
+                raise ValueError(
+                    f"short convolution {name} must be a tensor, got {type(tensor).__name__}"
+                )
+            _require_tensor(
+                name,
+                tensor,
+                shape=shape,
+                dtype=dtype,
+                device=expected_device,
+            )
+        return
     shapes = {
         "x": (q.max_tokens, q.channels),
         "out": (q.max_tokens, q.channels),
