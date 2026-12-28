@@ -105,7 +105,7 @@ def _query(
 
 def test_tuning_contract_versions_and_config_roundtrip() -> None:
     assert TUNING.config_schema_version == 40
-    assert TUNING.candidate_contract_version == 94
+    assert TUNING.candidate_contract_version == 95
 
     base = MoeDecodeConfig(
         "dynamic", "triton", None, dynamic_tile_m=128, dynamic_route_mode="grouped"
@@ -610,6 +610,23 @@ def test_micro_fc1_coalesced_search_space_preconditions_and_compile_spec_keys(
     assert captured[0][0] is False
     assert captured[1][0] is True
     assert captured[0][1] != captured[1][1]
+
+    # The direct-call cache should distinguish only flags that affect the launch.
+    flags_off = dict(common, use_pdl=False, fc1_split_k=False)
+    assert _compiled_direct_w4a8_compact(**flags_off, coalesced=False) is k_false
+    assert _compiled_direct_w4a8_compact(**flags_off, coalesced=True) is not k_true
+    wide = dict(
+        common, max_tokens=256, num_topk=6, k=5120, n=320, sm_count=170, coalesced=True
+    )
+    monkeypatch.setattr(cm, "get_sm_version", lambda _: 120)
+    default_wide = _compiled_direct_w4a8_compact(**wide)
+    for pdl in (False, True):
+        for split in (False, True):
+            flags = dict(wide, use_pdl=pdl, fc1_split_k=split)
+            assert _compiled_direct_w4a8_compact(**flags) is default_wide
+    monkeypatch.setattr(cm, "get_sm_version", lambda _: 121)
+    with pytest.raises(ValueError, match="requires SM120"):
+        _compiled_direct_w4a8_compact(**wide)
     cm._compiled_direct_w4a8_compact.cache_clear()
 
 
@@ -1295,7 +1312,12 @@ def test_wide_top6_coalescing_policy():
             num_experts=384,
         )
         validate_moe_decode_config(q, config, RTX5090)
+        validate_moe_decode_config(q, config, None)
+    pinned = TUNING.configure(q, device=None, override=config, search=False)
+    assert pinned.pinned == config
     for invalid, cfg, dev in (
+        (replace(q, num_tokens=257, routed_rows=1542), config, None),
+        (q, replace(config, micro_fc1_tile_n=128), None),
         (replace(q, num_tokens=257, routed_rows=1542), config, RTX5090),
         (replace(q, top_k=5, routed_rows=1280), config, RTX5090),
         (replace(q, num_experts=385), config, RTX5090),

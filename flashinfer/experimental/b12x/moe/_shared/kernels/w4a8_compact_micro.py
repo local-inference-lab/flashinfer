@@ -694,7 +694,7 @@ def _compiled_direct_w4a8_compact_cached(
             bool(fuse_input_quantization),
             fc1_pipeline_stages,
             bool(launch.coalesced),
-            use_pdl,
+            bool(launch.use_pdl),
             bool(launch.fc1_split_k),
             sm_count,
             resolved_pack,
@@ -804,9 +804,13 @@ def _compiled_direct_w4a8_compact(
         if coalesced is None
         else bool(coalesced)
     )
-    if resolved_coalesced and _wide_top6_shape(max_tokens, num_topk, k, n):
-        if get_sm_version(device_index) != 120:
-            raise ValueError("wide top-6 coalescing requires SM120")
+    wide = _wide_top6_shape(max_tokens, num_topk, k, n)
+    if resolved_coalesced and wide and get_sm_version(device_index) != 120:
+        raise ValueError("wide top-6 coalescing requires SM120")
+    # Canonicalize after auto coalescing, which can depend on split-K at M=1.
+    if not resolved_coalesced or wide:
+        resolved_pdl = False
+        fc1_split_k = False
     return _compiled_direct_w4a8_compact_cached(
         device_index,
         max_tokens,

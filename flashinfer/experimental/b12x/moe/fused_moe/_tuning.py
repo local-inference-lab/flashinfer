@@ -1332,13 +1332,18 @@ def _compact_n64_external_route_plan_requires_m16(query: MoeDecodeQuery) -> bool
     )
 
 
-def _wide_top6_coalescing(query, device):
+def _wide_top6_coalescing(query, device, *, allow_unknown_device=False):
     from b12x.moe._shared.kernels.w4a8_compact_micro import _wide_top6_shape
 
+    # A pinned config can be validated before selecting a device. Candidate
+    # enumeration still requires a known SM120, as does compilation.
+    if device is None:
+        if not allow_unknown_device:
+            return False
+    elif device.compute_capability != (12, 0):
+        return False
     return (
-        device is not None
-        and device.compute_capability == (12, 0)
-        and query.num_experts <= 384
+        query.num_experts <= 384
         and query.routed_rows == query.num_tokens * query.top_k
         and _wide_top6_shape(
             query.num_tokens, query.top_k, query.hidden_size, query.intermediate_size
@@ -1708,7 +1713,7 @@ def validate_moe_decode_config(
                 or query.routed_rows > _COMPACT_MICRO_COALESCED_MAX_PAIRS
             )
             and not (
-                _wide_top6_coalescing(query, _device)
+                _wide_top6_coalescing(query, _device, allow_unknown_device=True)
                 and config.micro_fc1_tile_n == 64
                 and config.micro_fc1_pipeline_stages == 2
             )
@@ -3987,7 +3992,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=94,
+    candidate_contract_version=95,
     knobs=(
         Knob(
             name="backend",

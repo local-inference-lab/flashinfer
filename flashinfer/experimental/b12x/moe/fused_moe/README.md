@@ -255,7 +255,7 @@ capacity 4 through 8 when `micro_fc1_coalesced=False`). `False` uses a separate
 input-quantization launch. Both support inline or expanded scales when the
 corresponding scale layout is available.
 
-On SM120, experimental compact micro also supports 171¨C256 planned tokens
+On SM120, experimental compact micro also supports 171-256 planned tokens
 with top-6, K=5120, N=320 and up to 384 experts. Use
 `MoeDecodeConfig("micro", "internal", None, micro_fc1_coalesced=True, micro_fc1_tile_n=64, micro_fc1_pipeline_stages=2)`
 or audit tuning. This path disables split-K and PDL. The default race and
