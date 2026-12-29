@@ -138,6 +138,7 @@ __all__ = [
     "attach_trellismx_p8_runtime",
     "detach_trellismx_p8_runtime",
     "prepare_trellismx_p8_external_experts",
+    "prepare_trellismx_bvt32_experts",
     "release_trellismx_execution_state",
     "trellismx_p8_attachment",
     "verify_trellismx_p8_attachment",
@@ -599,7 +600,11 @@ class _P8Entry:
         return (
             CompileJob.create(
                 factory,
-                launch_spec(metadata, config),
+                (
+                    metadata
+                    if getattr(metadata, "is_v9_e2m1", False)
+                    else launch_spec(metadata, config)
+                ),
                 int(tokens),
                 CompileJob.DEVICE_ORDINAL,
             ),
@@ -634,13 +639,18 @@ class _P8Entry:
 
         plan = owner.plan
         contract = self.contract
+        expected_codebook = (
+            record.trellis_codebook
+            if getattr(self.program_spec(), "is_v9_e2m1", False)
+            else contract.codebook
+        )
         for name, actual, required in (
             ("source_format", owner.source_format, "trellismx"),
             ("io_dtype", plan.io_dtype, "bfloat16"),
             ("activation", plan.activation, contract.activation),
             ("quant_modes", plan.quant_modes, frozenset({"w4a8_mx"})),
             ("trellis_bits", plan.trellis_bits, contract.bits),
-            ("trellis_codebook", plan.trellis_codebook, contract.codebook),
+            ("trellis_codebook", plan.trellis_codebook, expected_codebook),
             ("num_experts", plan.num_experts, contract.num_experts),
             ("hidden_size", plan.hidden_size, contract.hidden_size),
             ("intermediate_size", plan.intermediate_size, contract.intermediate_size),
@@ -1893,6 +1903,160 @@ def prepare_trellismx_p8_external_experts(
     )
 
 
+def prepare_trellismx_bvt32_experts(
+    runtime: object,
+    metadata: Mapping[str, object],
+    *,
+    top_k: int,
+    global_intermediate_size: int | None = None,
+    backend: TrellisMxP8Backend | None = None,
+) -> PreparedExperts:
+    """Build and attach a PreparedExperts bundle directly from a Pure-CuTeDSL Bvt32NativeTPMoE runtime."""
+    import uuid
+    from ._impl import PreparedWeightLayout, _TRELLISMX_PRE_QUANTIZED_A
+    from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
+    from b12x.moe._shared.p8.bvt32.runtime import BVT32_PROGRAM_FACTORY
+
+    if not bool(getattr(runtime, "is_bvt32", False)):
+        raise ValueError(
+            "prepare_trellismx_bvt32_experts requires a Bvt32NativeTPMoE runtime"
+        )
+    if backend is None:
+        from .trellismx_p8_runtime import in_tree_p8_backend
+
+        backend = in_tree_p8_backend()
+
+    experts = int(_attribute(runtime, "experts"))
+    hidden = int(_attribute(runtime, "hidden"))
+    local = int(_attribute(runtime, "intermediate"))
+    runtime_topk = int(_attribute(runtime, "topk"))
+    if int(top_k) != runtime_topk:
+        raise ValueError(
+            f"top_k={int(top_k)} does not match BVT32 runtime topk={runtime_topk}"
+        )
+
+    meta_compat = {
+        "schema": "trellismx-p8-coupled-per-expert-rank.v2",
+        "law": "procedural-npk",
+        "alphabet": "e2m1",
+        "compander_scale": "1.4",
+        "pregain_e2m1": "1.4",
+        "pair_mix_multiplier": "1664525",
+        "pair_mix_increment": "1013904223",
+        "experts_k2": str(experts),
+        "experts_p25": "0",
+        "experts_k3": "0",
+        "experts_k4": "0",
+        "scale": "ue8m0-k32",
+        "rate_set": "k2,p25,k3,k4",
+        "tp_size": str(metadata.get("tp_size", getattr(runtime, "world_size", 2))),
+        "rank": str(metadata.get("rank", getattr(runtime, "tp_rank", 0))),
+        "layer": str(metadata.get("layer", getattr(runtime, "layer", 0))),
+        "num_experts": str(experts),
+        "hidden_size": str(hidden),
+        "local_intermediate_size": str(local),
+    }
+    meta = TrellisMxMetadata.from_sidecar(
+        meta_compat,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=top_k,
+        global_intermediate_size=global_intermediate_size,
+    )
+    outer_plan = plan_trellismx(meta)
+    impl_plan = outer_plan._impl
+    dev = torch.device(runtime.device)
+    unit = torch.ones((experts,), dtype=torch.float32, device=dev)
+    gate_suh = runtime.gate_up_suh
+    down_svh = runtime.down_svh
+    plan_bits = int(impl_plan.trellis_bits)
+    boundary = TrellisMxBoundaryOps(
+        hidden_size=hidden,
+        intermediate_size=local,
+        bits=plan_bits,
+        gate_up_suh=gate_suh,
+        down_svh=down_svh,
+    )
+    contract = TrellisMxP8Contract(
+        device=dev,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=runtime_topk,
+        bits=plan_bits,
+        rate_set=tuple(runtime.rate_set),
+        io_dtype=torch.bfloat16,
+        activation="silu",
+        swiglu_limit=float(getattr(runtime, "swiglu_limit", 10.0)),
+        swiglu_clamp_after_silu=False,
+        codebook="bvt32-e2m1",
+        alphabet="e2m1",
+        scale_format="fp16-row",
+    )
+    attachment = TrellisMxP8Attachment(
+        runtime=runtime,
+        backend=backend,
+        contract=contract,
+        options=TrellisMxP8Options(()),
+        _tensors=(),
+        _fields=(),
+        _handles=(),
+        _settings=(),
+        resident_nbytes=int(runtime.resident_nbytes),
+        token=uuid.uuid4().hex,
+        programs=(BVT32_PROGRAM_FACTORY, runtime.program_spec),
+    )
+    w13_view = runtime.w1_codes.view(torch.int16)
+    w2_view = runtime.w2_codes.view(torch.int16)
+    value = _PreparedW4A8TrellisWeights(
+        w13=w13_view,
+        w2=w2_view,
+        w13_scale=runtime.w1_row_scales,
+        w2_scale=runtime.w2_row_scales,
+        w13_sfb=runtime.w1_row_scales,
+        w2_sfb=runtime.w2_row_scales,
+        intermediate_rotations=gate_suh,
+        gate_suh=gate_suh,
+        up_suh=gate_suh,
+        down_svh=down_svh,
+        w13_global_scale=unit,
+        w2_global_scale=unit,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        params_dtype=torch.bfloat16,
+        trellis_bits=plan_bits,
+        trellis_codebook=impl_plan.trellis_codebook,
+        trellis_alphabet="e2m1",
+        per_expert_rates=True,
+        per_expert_assignment_digest=None,
+        trellis_pre_quantized_a=_TRELLISMX_PRE_QUANTIZED_A,
+        boundary=boundary,
+        w13_layout=impl_plan.w13_layout,
+        smallm_exact_scales=None,
+        p8=attachment,
+    )
+    representation = _PreparedWeightRepresentation(
+        quant_mode="w4a8_mx",
+        layout=PreparedWeightLayout.TRELLIS_NATIVE,
+        value=value,
+    )
+    impl = B12XFP4ExpertWeights(
+        plan=impl_plan,
+        a1_gscale=unit,
+        w1_fp4=value.w13,
+        w1_blockscale=value.w13_sfb,
+        w1_alphas=value.w13_global_scale,
+        a2_gscale=unit,
+        w2_fp4=value.w2,
+        w2_blockscale=value.w2_sfb,
+        w2_alphas=value.w2_global_scale,
+        representation=representation,
+    )
+    return PreparedExperts(plan=outer_plan, _impl=impl)
+
+
 def _program_declaration(
     runtime: object, backend: TrellisMxP8Backend
 ) -> tuple[str, object]:
@@ -2542,10 +2706,16 @@ def _scratch_specs(
 ) -> tuple:
     """The caller-owned arena one capacity's calls need, from the runtime's layout."""
 
+    if getattr(spec, "is_bvt32", False):
+        from b12x.moe._shared.p8.bvt32.runtime import bvt32_capacity_scratch_nbytes
+
+        nbytes = bvt32_capacity_scratch_nbytes(spec, int(tokens))
+    else:
+        nbytes = p8_capacity_scratch_nbytes(launch_spec(spec, config), int(tokens))
     return (
         scratch_buffer_spec(
             "trellismx_p8",
-            nbytes=p8_capacity_scratch_nbytes(launch_spec(spec, config), int(tokens)),
+            nbytes=nbytes,
             device=device,
             alignment=P8_ARENA_ALIGNMENT,
         ),
@@ -2725,6 +2895,8 @@ class _TrellisMxP8CapacityState:
 def _direct_tokens(spec: P8ProgramSpec) -> int:
     """The largest row count the runtime keeps on its RP2 direct arm."""
 
+    if getattr(spec, "is_v9_e2m1", False):
+        return int(getattr(spec, "direct_tokens", 128))
     if not spec.small_m_scheduler:
         return 0
     if spec.p8_input_rowpack:
@@ -2853,9 +3025,14 @@ def plan_p8_execution(
             attachment = entry.require_live()
             factory = attachment.programs[0]
             ordinal = device.ordinal
+            spec_arg = (
+                spec
+                if getattr(spec, "is_v9_e2m1", False)
+                else launch_spec(spec, config)
+            )
             programs = CompileJob.create(
                 factory,
-                launch_spec(spec, config),
+                spec_arg,
                 int(tokens),
                 CompileJob.DEVICE_ORDINAL if ordinal is None else int(ordinal),
             ).invoke()
@@ -2872,6 +3049,15 @@ def plan_p8_execution(
                 skip_zero_scatter=bool(capacity.skip_zero_scatter),
             )
 
+        eff_override = (
+            P8LaunchConfig(
+                rp2_stride=default_rp2_stride(
+                    min(int(tokens), int(direct_tokens)) * int(contract.top_k)
+                )
+            )
+            if (override is None and getattr(spec, "is_v9_e2m1", False))
+            else override
+        )
         return Plan(
             contract=P8_TUNING,
             query=query,
@@ -2879,7 +3065,7 @@ def plan_p8_execution(
             _compile_jobs=jobs,
             _memory_requirements=memory,
             _materialize=materialize,
-            override=override,
+            override=eff_override,
             _device=experts.device,
         )
 
