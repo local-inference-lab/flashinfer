@@ -36,9 +36,11 @@ from b12x._lib.intrinsics.memory import ld_global_v4_f32
 from b12x._lib.intrinsics.conversion import f16x2_to_f32x2
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_f16x2
 from b12x._lib.intrinsics.memory import ld_global_nc_v2_u32
+from b12x._lib.intrinsics.memory import ld_global_u32
 from b12x._lib.intrinsics.memory import ld_global_v2_u32
 from b12x._lib.intrinsics.memory import ld_global_v4_u32
 from b12x._lib.intrinsics.memory import st_global_cs_v2_u32
+from b12x._lib.intrinsics.memory import st_global_u32
 from b12x._lib.intrinsics.memory import st_global_v2_u32
 from b12x._lib.intrinsics.atomics import ld_shared_f32
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
@@ -2963,9 +2965,9 @@ class W4A16FusedMoeKernel:
         grid_x: Int32,
         active_m: cutlass.Int32,
     ):
-        idx = cta * Int32(self.cta_threads) + tid
-        stride = grid_x * Int32(self.cta_threads)
-        total = active_m * Int32(self.top_k * self.hidden_size)
+        idx = Int64(cta) * Int64(self.cta_threads) + Int64(tid)
+        stride = Int64(grid_x) * Int64(self.cta_threads)
+        total = Int64(active_m) * Int64(self.top_k * self.hidden_size)
         zero = self._cast_elem(cutlass.Float32(0.0))
         while idx < total:
             fc2_bf16_flat[idx] = zero
@@ -3228,31 +3230,36 @@ class W4A16FusedMoeKernel:
         if cutlass.const_expr(self.activation_vector_elements == 2):
             fc1_pairs = cute.recast_tensor(fc1_bf16_flat, Uint32)
             activated_pairs = cute.recast_tensor(activated_bf16_flat, Uint32)
-            pairs_per_row = Int32(self.intermediate_size // 2)
-            pidx = cta * Int32(self.cta_threads) + tid
-            stride = grid_x * Int32(self.cta_threads)
-            total = active_m * Int32(self.top_k) * pairs_per_row
+            pairs_per_row = Int64(self.intermediate_size // 2)
+            pidx = Int64(cta) * Int64(self.cta_threads) + Int64(tid)
+            stride = Int64(grid_x) * Int64(self.cta_threads)
+            total = Int64(active_m) * Int64(self.top_k) * pairs_per_row
             while pidx < total:
                 row = pidx // pairs_per_row
                 col = pidx - row * pairs_per_row
-                gate_off = row * Int32(self.fc1_cols // 2) + col
-                gate = fc1_pairs[gate_off]
-                up = fc1_pairs[gate_off + pairs_per_row]
-                activated_pairs[pidx] = self._gated_activation_bf16x2(gate, up)
+                gate_off = row * Int64(self.fc1_cols // 2) + col
+                gate = ld_global_u32(get_ptr_as_int64(fc1_pairs, gate_off))
+                up = ld_global_u32(
+                    get_ptr_as_int64(fc1_pairs, gate_off + pairs_per_row)
+                )
+                st_global_u32(
+                    get_ptr_as_int64(activated_pairs, pidx),
+                    self._gated_activation_bf16x2(gate, up),
+                )
                 pidx += stride
             return
-        vec_per_row = Int32(self.intermediate_size // 8)
-        vidx = cta * Int32(self.cta_threads) + tid
-        stride = grid_x * Int32(self.cta_threads)
-        total = active_m * Int32(self.top_k) * vec_per_row
+        vec_per_row = Int64(self.intermediate_size // 8)
+        vidx = Int64(cta) * Int64(self.cta_threads) + Int64(tid)
+        stride = Int64(grid_x) * Int64(self.cta_threads)
+        total = Int64(active_m) * Int64(self.top_k) * vec_per_row
         while vidx < total:
             row = vidx // vec_per_row
-            col = (vidx - row * vec_per_row) * Int32(8)
-            gate_off = row * Int32(self.fc1_cols) + col
+            col = (vidx - row * vec_per_row) * Int64(8)
+            gate_off = row * Int64(self.fc1_cols) + col
             g0, g1, g2, g3 = ld_global_v4_u32(get_ptr_as_int64(fc1_bf16_flat, gate_off))
             u0, u1, u2, u3 = ld_global_v4_u32(
                 get_ptr_as_int64(
-                    fc1_bf16_flat, gate_off + Int32(self.intermediate_size)
+                    fc1_bf16_flat, gate_off + Int64(self.intermediate_size)
                 )
             )
             o0 = self._gated_activation_bf16x2(g0, u0)
@@ -3261,7 +3268,7 @@ class W4A16FusedMoeKernel:
             o3 = self._gated_activation_bf16x2(g3, u3)
             st_global_v4_u32(
                 get_ptr_as_int64(
-                    activated_bf16_flat, row * Int32(self.intermediate_size) + col
+                    activated_bf16_flat, row * Int64(self.intermediate_size) + col
                 ),
                 o0,
                 o1,
@@ -3292,21 +3299,21 @@ class W4A16FusedMoeKernel:
             #   ia2 = had128(ia * suh_down)           -> activated[r, block]
             lane = tid & Int32(31)
             warp_in_cta = tid >> Int32(5)
-            warps_per_cta = Int32(self.cta_threads // 32)
-            nblk = Int32(self.intermediate_size // 128)
-            gwarp = cta * warps_per_cta + warp_in_cta
-            gw_stride = grid_x * warps_per_cta
-            total_units = active_m * Int32(self.top_k) * nblk
-            e = lane * Int32(4)
+            warps_per_cta = Int64(self.cta_threads // 32)
+            nblk = Int64(self.intermediate_size // 128)
+            gwarp = Int64(cta) * warps_per_cta + Int64(warp_in_cta)
+            gw_stride = Int64(grid_x) * warps_per_cta
+            total_units = Int64(active_m) * Int64(self.top_k) * nblk
+            e = Int64(lane * Int32(4))
             unit = gwarp
             while unit < total_units:
                 row = unit // nblk
                 blk = unit - row * nblk
-                col0 = Int64(blk * Int32(128) + e)
+                col0 = blk * Int64(128) + e
                 isz64 = Int64(self.intermediate_size)
-                g_base = Int64(row) * Int64(self.fc1_cols) + col0
+                g_base = row * Int64(self.fc1_cols) + col0
                 u_base = g_base + isz64
-                s_base = Int64(row) * Int64(3 * self.intermediate_size) + col0
+                s_base = row * Int64(3 * self.intermediate_size) + col0
                 # load 4 gate + 4 up and scale quads
                 g0, g1, g2, g3 = self._load_elem_quad_f32(fc1_bf16_flat, g_base)
                 u0, u1, u2, u3 = self._load_elem_quad_f32(fc1_bf16_flat, u_base)
@@ -3357,7 +3364,7 @@ class W4A16FusedMoeKernel:
                 a3 = s3 * iu2_3 * sd3
                 # blockwise-128 Hadamard on the activation (post-silu, input side)
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
-                out_base = Int64(row) * isz64 + col0
+                out_base = row * isz64 + col0
                 self._store_elem_quad(activated_bf16_flat, out_base, o0, o1, o2, o3)
                 unit += gw_stride
             return
@@ -3371,16 +3378,16 @@ class W4A16FusedMoeKernel:
                 fc1_bf16_flat, activated_bf16_flat, tid, cta, grid_x, active_m
             )
             return
-        idx = cta * Int32(self.cta_threads) + tid
-        stride = grid_x * Int32(self.cta_threads)
-        total = active_m * Int32(self.top_k * self.intermediate_size)
+        idx = Int64(cta) * Int64(self.cta_threads) + Int64(tid)
+        stride = Int64(grid_x) * Int64(self.cta_threads)
+        total = Int64(active_m) * Int64(self.top_k) * Int64(self.intermediate_size)
         while idx < total:
             if cutlass.const_expr(self.activation_is_gated):
-                row = idx // Int32(self.intermediate_size)
-                col = idx - row * Int32(self.intermediate_size)
-                base = row * Int32(self.fc1_cols)
+                row = idx // Int64(self.intermediate_size)
+                col = idx - row * Int64(self.intermediate_size)
+                base = row * Int64(self.fc1_cols)
                 gate = fc1_bf16_flat[base + col].to(cutlass.Float32)
-                up = fc1_bf16_flat[base + Int32(self.intermediate_size) + col].to(
+                up = fc1_bf16_flat[base + Int64(self.intermediate_size) + col].to(
                     cutlass.Float32
                 )
                 gate, up = self._clamp_swiglu_inputs(gate, up)

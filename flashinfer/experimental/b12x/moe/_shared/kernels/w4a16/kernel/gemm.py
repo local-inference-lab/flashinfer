@@ -2243,15 +2243,15 @@ class W4A16GemmKernel:
         s_gl_stride = Int32(self.scale_n_groups)
         if cutlass.const_expr(self.scale_k32):
             if cutlass.const_expr(self.scale_format_e8m0_k32 and self.has_logical_tail):
-                scales_expert_stride = Int32(self.scale_k_groups * self.scale_n_groups)
+                scales_expert_stride = Int64(self.scale_k_groups * self.scale_n_groups)
             else:
-                scales_expert_stride = Int32((self.size_n * self.size_k) // (32 * 16))
+                scales_expert_stride = Int64((self.size_n * self.size_k) // (32 * 16))
         else:
-            scales_expert_stride = Int32((self.size_n * self.size_k) // (16 * 16))
-        b_expert_off = (
-            Int32((self.size_n * self.size_k) // (_PACK_FACTOR * 4)) * expert_idx
+            scales_expert_stride = Int64((self.size_n * self.size_k) // (16 * 16))
+        b_expert_off = Int64((self.size_n * self.size_k) // (_PACK_FACTOR * 4)) * Int64(
+            expert_idx
         )
-        scales_expert_off = scales_expert_stride * expert_idx
+        scales_expert_off = scales_expert_stride * Int64(expert_idx)
 
         a_gl_rd_row = tid // Int32(self.a_gl_rd_delta_o)
         a_gl_rd_col0 = tid - a_gl_rd_row * Int32(self.a_gl_rd_delta_o)
@@ -2261,12 +2261,12 @@ class W4A16GemmKernel:
         a_rows_per_iter = Int32(self.cta_threads // self.a_gl_rd_delta_o)
 
         if cutlass.const_expr(self.cta_threads <= self.b_sh_stride):
-            b_gl_rd_base = tid
+            b_gl_rd_base = Int64(tid)
         else:
-            b_gl_rd_base = b_gl_stride * (tid // Int32(self.b_sh_stride)) + (
-                tid % Int32(self.b_sh_stride)
-            )
-        b_gl_rd_base += b_expert_off + Int32(self.b_sh_stride) * output_n_tile
+            b_gl_rd_base = Int64(b_gl_stride) * Int64(
+                tid // Int32(self.b_sh_stride)
+            ) + Int64(tid % Int32(self.b_sh_stride))
+        b_gl_rd_base += b_expert_off + Int64(self.b_sh_stride) * Int64(output_n_tile)
         b_sh_rd = tid
         b_sh_rd += (b_sh_rd // Int32(self.b_sh_stride)) * Int32(
             self.b_sh_stride * (self.b_sh_wr_iters - 1)
@@ -2697,8 +2697,8 @@ class W4A16GemmKernel:
         a_gl_stride: Int32,
         b_gl_stride: Int32,
         s_gl_stride: Int32,
-        scales_expert_off: Int32,
-        b_gl_rd_base: Int32,
+        scales_expert_off: Int64,
+        b_gl_rd_base: Int64,
         a_gl_rd_row: Int32,
         a_gl_rd_col0: Int32,
         a_sh_wr: Int32,
@@ -6070,7 +6070,7 @@ class W4A16GemmKernel:
             a_src = get_ptr_as_int64(a_bf16_flat, a_int4 * Int64(8))
             if cutlass.const_expr(self.dual_a):
                 if output_n_tile >= Int32(self.n_tiles // 2):
-                    a_src = get_ptr_as_int64(a_alt_bf16_flat, a_int4 * Int32(8))
+                    a_src = get_ptr_as_int64(a_alt_bf16_flat, a_int4 * Int64(8))
             if cutlass.const_expr(self.has_k_tile_tail):
                 a_k_int4 = tile_idx * Int32(self.a_gl_rd_delta_o) + a_gl_rd_col0
                 if row < Int32(self.a_sh_stage // self.a_sh_stride):
@@ -6135,8 +6135,8 @@ class W4A16GemmKernel:
         a_gl_stride: Int32,
         b_gl_stride: Int32,
         s_gl_stride: Int32,
-        scales_expert_off: Int32,
-        b_gl_rd_base: Int32,
+        scales_expert_off: Int64,
+        b_gl_rd_base: Int64,
         a_gl_rd_row: Int32,
         a_gl_rd_col0: Int32,
         a_sh_wr: Int32,
@@ -6510,8 +6510,8 @@ class W4A16GemmKernel:
         ):
             b_src_int4 = (
                 b_gl_rd_base
-                + tile_idx * Int32(self.cta_k_blocks) * b_gl_stride
-                + Int32(i * (self.cta_threads // self.b_sh_stride)) * b_gl_stride
+                + Int64(tile_idx) * Int64(self.cta_k_blocks) * Int64(b_gl_stride)
+                + Int64(i * (self.cta_threads // self.b_sh_stride)) * Int64(b_gl_stride)
             )
             b_dst = self._int4_addr(
                 smem_base,
@@ -6523,7 +6523,7 @@ class W4A16GemmKernel:
             if cutlass.const_expr(self.weight_layout == "packed"):
                 cp_async4_shared_global(
                     b_dst,
-                    get_ptr_as_int64(b_i32_flat, b_src_int4 * Int32(4)),
+                    get_ptr_as_int64(b_i32_flat, b_src_int4 * Int64(4)),
                 )
             else:
                 b_dst = (
@@ -6573,7 +6573,11 @@ class W4A16GemmKernel:
                 s_n_group = Int32(self.s_sh_stride) * output_n_tile + (
                     tid % Int32(self.s_sh_stride)
                 )
-                s_src_int4 = scales_expert_off + s_gl_stride * s_k_group + s_n_group
+                s_src_int4 = (
+                    scales_expert_off
+                    + Int64(s_gl_stride) * Int64(s_k_group)
+                    + Int64(s_n_group)
+                )
                 s_dst = self._int4_addr(
                     smem_base,
                     Int32(self.sh_s_off) + pipe * Int32(self.s_sh_stage) + tid,
@@ -6584,7 +6588,7 @@ class W4A16GemmKernel:
                     ):
                         cp_async4_shared_global(
                             s_dst,
-                            get_ptr_as_int64(scales_i32_flat, s_src_int4 * Int32(4)),
+                            get_ptr_as_int64(scales_i32_flat, s_src_int4 * Int64(4)),
                         )
                     else:
                         st_shared_v4_u32(
@@ -6593,7 +6597,7 @@ class W4A16GemmKernel:
                 else:
                     cp_async4_shared_global(
                         s_dst,
-                        get_ptr_as_int64(scales_i32_flat, s_src_int4 * Int32(4)),
+                        get_ptr_as_int64(scales_i32_flat, s_src_int4 * Int64(4)),
                     )
         if cutlass.const_expr(not self.preload_all_tiles and commit):
             cute.arch.cp_async_commit_group()
@@ -6720,8 +6724,8 @@ class W4A16GemmKernel:
         a_gl_stride: Int32,
         b_gl_stride: Int32,
         s_gl_stride: Int32,
-        scales_expert_off: Int32,
-        b_gl_rd_base: Int32,
+        scales_expert_off: Int64,
+        b_gl_rd_base: Int64,
         a_gl_rd_row: Int32,
         a_gl_rd_col0: Int32,
         a_sh_wr: Int32,
@@ -6774,8 +6778,8 @@ class W4A16GemmKernel:
         a_gl_stride: Int32,
         b_gl_stride: Int32,
         s_gl_stride: Int32,
-        scales_expert_off: Int32,
-        b_gl_rd_base: Int32,
+        scales_expert_off: Int64,
+        b_gl_rd_base: Int64,
         a_gl_rd_row: Int32,
         a_gl_rd_col0: Int32,
         a_sh_wr: Int32,
@@ -6930,8 +6934,8 @@ class W4A16GemmKernel:
         a_gl_stride: Int32,
         b_gl_stride: Int32,
         s_gl_stride: Int32,
-        scales_expert_off: Int32,
-        b_gl_rd_base: Int32,
+        scales_expert_off: Int64,
+        b_gl_rd_base: Int64,
         a_gl_rd_row: Int32,
         a_gl_rd_col0: Int32,
         a_sh_wr: Int32,
