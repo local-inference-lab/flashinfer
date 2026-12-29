@@ -100,20 +100,37 @@ sixteen intervals per power-of-two size range, with a minimum interval width of
 16 bytes. Within a preparation batch, the largest compatible payload in each
 interval represents that interval. The smallest representative and the largest
 representative in each power-of-four size band race the complete eligible
-catalog. Other representatives race
-the union of the best eight configurations from each bracketing full search.
-Every remaining shape adopts its interval representative's complete winning
-configuration, including the transport and launch geometry. On a cache miss,
-it binds that configuration and validates every benchmark input producer on
-all ranks before saving the selection, with no timed race.
+catalog. Other representatives race eligible choices from the best eight
+configurations of each bracketing full search.
+
+Staged plain reductions may derive different block counts for different
+payloads. Calibration groups can vary this parameter when all other parameter
+combinations match. Each staged transport must fit its payload-derived
+grid at the original thread count without clipping the block count. If one
+transport exceeds that limit or uses the trimmed wide grid, keep matching
+exact catalogs. Identical catalogs keep the exact parent shortlist.
+When catalogs differ, refinement measures all locally eligible block counts
+for each shortlisted combination of transport, thread count and other fixed
+parameters. A count available to both neighbors can still win on the
+intermediate payload. Refinement also includes local assignments absent from
+both bracketing catalogs. A smaller payload with additional assignments
+refines against its interval representative. If no complete parent choice is
+eligible, the payload races its full catalog.
+
+A remaining payload with no additional assignments reuses its representative's
+complete winner when eligible and runs a full search otherwise. On a reuse
+cache miss, it binds the winner and validates every benchmark input producer
+on all ranks without timing it.
 The complete catalog remains available for program discovery and rank agreement.
+The varying parameter is part of rank agreement and the selection cache key.
 
 Calibration shortlists are saved with their representative selections. Exact
 selections include the calibration's program-aware cache identity and retained
 choices, so a changed calibration cannot reuse an incompatible selection. Fine
 interval records include their bracketing or interval representative's decisions.
-Request labels do not affect cache identity. Calibration groups retain the ordered ranks,
-GPU identities, eligible configurations, layouts, aliasing, and owner geometry.
+Request labels do not affect cache identity. Rank agreement and selection
+keys retain the exact eligible configurations. Calibration groups preserve
+ordered ranks, GPU identities, layouts, aliasing, and owner geometry.
 Audit effort measures the unrestricted catalog. Explicit pins and disabled
 tuning bypass calibration. Caller-supplied benchmark contexts and dependent
 requests do not share built-in calibration. Fused arithmetic and DCP operations

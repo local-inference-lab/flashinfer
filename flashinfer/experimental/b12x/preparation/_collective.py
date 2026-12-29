@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 class _CollectiveCalibration:
     role: Literal["full", "refined", "reused"]
     parents: tuple[_Obligation, ...] = ()
+    # None keeps the exact parent shortlist. A differing catalog can have
+    # zero new choices but still need a different launch size.
+    local_choices: frozenset[FrozenMapping] | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +131,42 @@ def tuning_bucket(obligation):
     )
 
 
+def _fixed_parameters(assignment, knob):
+    return FrozenMapping(
+        {name: value for name, value in assignment.items() if name != knob}
+    )
+
+
+def _calibration_identity(bucket):
+    # Keep the exact catalog in the cache key and rank agreement. Only scheduling
+    # can group catalogs that differ along the declared launch dimension.
+    knob = bucket.varying_knob
+    if knob is None:
+        return bucket.identity
+    if knob not in bucket.identity["parameters"]:
+        raise ValueError("collective bucket varying_knob is not a declared parameter")
+    projected = {
+        _fixed_parameters(choice, knob) for choice in bucket.identity["eligible"]
+    }
+    return dict(
+        bucket.identity,
+        varying_knob=knob,
+        eligible=tuple(sorted(projected, key=digest)),
+    )
+
+
+def _calibrate_from(bucket, *parents):
+    local = None
+    if bucket.varying_knob is not None:
+        eligible = bucket.identity["eligible"]
+        catalogs = tuple(parent.identity["eligible"] for _, parent in parents)
+        if any(catalog != eligible for catalog in catalogs):
+            local = frozenset(eligible).difference(*catalogs)
+    # Reuse requires that the representative could measure every local choice.
+    role = "reused" if len(parents) == 1 and not local else "refined"
+    return _CollectiveCalibration(role, tuple(item for item, _ in parents), local)
+
+
 def calibration_order(obligations):
     """Order full calibrations, refined intervals, and exact-query validation."""
     grids = {}
@@ -141,13 +180,13 @@ def calibration_order(obligations):
             FrozenMapping(
                 dict(
                     ranks=obligation.request.collective.ranks,
-                    identity=bucket.identity,
+                    identity=_calibration_identity(bucket),
                 )
             )
         )
         grids.setdefault(key, []).append((index, obligation, bucket))
 
-    ordered = {"full": [], "refined": [], "reused": []}
+    ordered = {"full": [], "refined": [], "followers": []}
     grid_indices = set()
     for family, members in sorted(grids.items()):
         intervals = {}
@@ -178,7 +217,7 @@ def calibration_order(obligations):
                     (item for item in full if item[2].size_bytes > bucket.size_bytes),
                     key=lambda item: item[2].size_bytes,
                 )
-                calibration = _CollectiveCalibration("refined", (lower[1], upper[1]))
+                calibration = _calibrate_from(bucket, lower[1:], upper[1:])
             representative.collective_calibration = calibration
             ordered[calibration.role].append(
                 (family, bucket.size_bytes, representative)
@@ -186,15 +225,16 @@ def calibration_order(obligations):
             for index, obligation, member_bucket in intervals[bucket.grid.upper_bytes]:
                 grid_indices.add(index)
                 if obligation is not representative:
-                    obligation.collective_calibration = _CollectiveCalibration(
-                        "reused", (representative,)
+                    obligation.collective_calibration = _calibrate_from(
+                        member_bucket, (representative, bucket)
                     )
-                    ordered["reused"].append(
+                    # A follower with extra choices refines after its representative.
+                    ordered["followers"].append(
                         (family, member_bucket.size_bytes, obligation)
                     )
     result = [
         item
-        for role in ("full", "refined", "reused")
+        for role in ("full", "refined", "followers")
         for _, _, item in sorted(
             ordered[role],
             key=lambda entry: (entry[0], entry[1], entry[2].request.collective.key),
@@ -271,6 +311,8 @@ def select(job, obligation, selections):
             limit=bucket.limit,
             grid=dict(upper_bytes=bucket.grid.upper_bytes, band=bucket.grid.band),
         )
+        if bucket.varying_knob is not None:
+            bucket_payload["varying_knob"] = bucket.varying_knob
     grid_payload = (
         None
         if grid is None
@@ -329,6 +371,22 @@ def select(job, obligation, selections):
             }
         elif grid.role == "reused":
             grid_choices = (FrozenMapping(grid_parents[0][1][0]),)
+        if grid_choices and set(grid_choices).isdisjoint(bucket.identity["eligible"]):
+            # Keep exchanging the proposed parents for rank agreement even if
+            # no shortlisted choice is legal and the cache key is a full race.
+            grid = _CollectiveCalibration("full")
+            grid_choices = None
+        elif grid.role == "refined" and grid.local_choices is not None:
+            # Parent timings rank the fixed settings. The best launch size can
+            # change even when the same block counts were legal on each parent.
+            knob = bucket.varying_knob
+            inherited = {_fixed_parameters(choice, knob) for choice in grid_choices}
+            grid_choices = {
+                choice
+                for choice in bucket.identity["eligible"]
+                if _fixed_parameters(choice, knob) in inherited
+            }
+            grid_choices.update(grid.local_choices)
     cache_identity = {
         "measurement": (
             "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled"
@@ -342,7 +400,11 @@ def select(job, obligation, selections):
         cache_identity["collective_bucket"] = (2, bucket_payload)
         # Version 2 bucket keys reserve this field.
         cache_identity["bucket_calibration"] = None
-        cache_identity["collective_grid"] = (1, grid.role, grid_parents)
+        cache_identity["collective_grid"] = (
+            1,
+            grid.role,
+            () if grid.role == "full" else grid_parents,
+        )
     obligation.key = digest(cache_identity)
     cache = job.session._selection_cache()
     peers = yield from exchange(
