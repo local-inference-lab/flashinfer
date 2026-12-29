@@ -173,7 +173,18 @@ def test_roce_runtime_capabilities():
     assert default_pipe_threshold(4) == 256 << 10
     assert default_pipe_threshold(4, ring=True) == 768 << 10
     assert default_pipe_threshold(4, ring_open=True) == 256 << 10
-    assert default_pipe_threshold(8) == 1 << 20
+    assert default_pipe_threshold(8) == 256 << 10
+    assert default_pipe_threshold(8, ring=True) == 256 << 10
+    assert default_pipe_threshold(8, ring_open=True) == 256 << 10
+    assert default_pipe_threshold(16) == 256 << 10
+
+    rt8 = _make_runtime(pipe_bytes=16 << 20, pipe_threshold=default_pipe_threshold(8))
+    rt8.world_size = 8
+    rt8.max_size = 2 << 20
+    assert rt8._uses_pipe(180_224) is False
+    assert rt8._uses_pipe((256 << 10) - 16) is False
+    assert rt8._uses_pipe(256 << 10) is True
+    assert rt8._uses_pipe(720_896) is True
 
 
 def test_roce_all_reduce_fused_addend_aligned_and_twoshot(fake_cuda_ctx):
