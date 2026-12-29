@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import torch
 
-from b12x.preparation.types import Plan, plan_from_handle, require_prepared
+from b12x.preparation._tracing import resolve_fake_plan_handle
+from b12x.preparation.types import plan_from_handle, require_prepared
 
 
 @torch.library.custom_op(
@@ -73,16 +74,14 @@ def _fused_rope_nvfp4_kv_write_fake(
 ) -> None:
     from ._impl import _validate_fake_operands
 
-    plan = plan_from_handle(plan_handle)
-    if (
-        not isinstance(plan, Plan)
-        or plan.component_id != "attention.fused_rope_nvfp4_kv"
-    ):
-        raise ValueError(
+    plan = resolve_fake_plan_handle(
+        plan_handle,
+        component_id="attention.fused_rope_nvfp4_kv",
+        component_mismatch_message=(
             "fused_rope_nvfp4_kv_write requires an attention.fused_rope_nvfp4_kv Plan"
-        )
-    if plan._prepared is not None and plan._prepared.closed:
-        raise RuntimeError("fused_rope_nvfp4_kv plan has been closed")
+        ),
+        closed_message="fused_rope_nvfp4_kv plan has been closed",
+    )
 
     _validate_fake_operands(
         query=query,

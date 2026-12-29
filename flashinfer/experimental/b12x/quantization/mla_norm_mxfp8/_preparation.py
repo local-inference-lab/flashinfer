@@ -954,7 +954,7 @@ def run_swa_quant(
         query_low = torch.empty((rows, q_features), dtype=torch.bfloat16, device=device)
         output_spans.append((*_tensor_byte_span(query_low), "out_query"))
     else:
-        query_low = projected_c[:1, :1]
+        query_low = projected_c.narrow(0, 0, 1).narrow(1, 0, 1)
 
     if out_kv is not None:
         _check_aligned_contiguous(
@@ -1088,7 +1088,7 @@ def run_swa_quant(
             input_spans.append((*_tensor_byte_span(angles_c), "angles_c"))
     else:
         effective_split_angles = False if split_angles is None else bool(split_angles)
-        angles_arg = projected_c[:1, :1]
+        angles_arg = projected_c.narrow(0, 0, 1).narrow(1, 0, 1)
 
     if kv_rope_dim > 0:
         assert cos is not None and sin is not None

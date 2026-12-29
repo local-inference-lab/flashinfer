@@ -92,7 +92,7 @@ from b12x._lib.intrinsics.conversion import round_satfinite_bf16_f32
 from b12x._lib.intrinsics.atomics import scatter_add_bf16x2
 from b12x._lib.intrinsics.atomics import scatter_add_v4_bf16x2
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
-from b12x._lib.utils.device import require_min_compute_sms
+from b12x._lib.utils.device import require_min_compute_sms, validate_reserve_sms
 from b12x._lib.utils.scale_layout import sm120_make_smem_layout_sfa
 from b12x._lib.utils.scale_layout import sm120_make_smem_layout_sfb
 from b12x._lib.intrinsics.memory import st_global_f32
@@ -267,6 +267,7 @@ def require_dynamic_min_compute_sms(
     *,
     max_active_clusters: int,
     reserve_sms: int | None = None,
+    reserved_sms: int | None = None,
     device=None,
     stream=None,
     owner: str = "MoEDynamicKernelBackend",
@@ -274,7 +275,25 @@ def require_dynamic_min_compute_sms(
     ctas_per_sm: int | None = None,
     external_materialized_fc1: bool | None = None,
 ) -> int:
-    """Enforce active SM co-residency and record ``min_compute_sms`` for dynamic MoE."""
+    """Enforce active SM co-residency and record ``min_compute_sms`` for dynamic MoE.
+
+    ``reserve_sms`` mirrors the kernel launch argument: positive values reduce
+    the launched cooperative frontend grid inside the kernel, ``0`` (or
+    ``None``) preserves the ``-8`` fallback on ``external_materialized_fc1``
+    arms, and negative values (``-1``) indicate host-side reservation was
+    already applied to ``max_active_clusters``.
+
+    ``reserved_sms`` supplies the non-negative SM count reserved for concurrent
+    streams when ``reserve_sms`` is negative (already applied on the host).
+    When omitted, positive ``reserve_sms`` values are forwarded directly to
+    :func:`require_min_compute_sms`.
+    """
+    if reserved_sms is not None:
+        guard_reserve_sms = validate_reserve_sms(reserved_sms, name="reserved_sms")
+    elif reserve_sms is not None and int(reserve_sms) > 0:
+        guard_reserve_sms = int(reserve_sms)
+    else:
+        guard_reserve_sms = 0
     meta = (
         compiled.__dict__.get(_DYNAMIC_COOP_META_ATTR)
         if hasattr(compiled, "__dict__")
@@ -317,6 +336,7 @@ def require_dynamic_min_compute_sms(
         device=device,
         stream=stream,
         owner=owner,
+        reserve_sms=guard_reserve_sms,
     )
     return required_sms
 
@@ -2931,9 +2951,24 @@ class MoEDynamicKernelBackend:
             n = w1_rows // 2 if self.is_gated else w1_rows
             sections = 2 if self.is_gated else 1
             destination = 3 if self.w4a8_n64_repacked else 2
+            w1_plane_rows = (
+                ((w1_rows + 255) // 256) * 256 if destination == 2 else w1_rows
+            )
             if cutlass.const_expr(self.csf_inline_scales):
                 self.csf_w13_reader = CsfInlineReader(
-                    (w1_rows, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, sections)
+                    (
+                        w1_plane_rows,
+                        h // 32,
+                        1,
+                        9,
+                        n,
+                        h // 32,
+                        e,
+                        8,
+                        1,
+                        destination,
+                        sections,
+                    )
                 )
             self.csf_down_reader = CsfInlineReader(
                 (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1)

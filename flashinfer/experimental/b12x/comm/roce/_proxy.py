@@ -17,6 +17,7 @@ import subprocess
 import threading
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 _SOURCE = Path(__file__).with_name("_roce_proxy.c")
 _LOCK = threading.Lock()
@@ -29,6 +30,27 @@ ABI_VERSION = 15
 # Reliable queue pairs per rail (``ROCE_MAX_LANES``): consecutive chunks of one peer and rail use
 # separate lanes.
 MAX_LANES = 4
+
+
+def _validate_traffic_class(traffic_class: int) -> int:
+    """Validate an explicit IP DSCP/ECN byte for RoCE queue pairs."""
+    if isinstance(traffic_class, bool) or not isinstance(traffic_class, int):
+        raise ValueError("traffic_class must be an integer from 0 to 255")
+    if not 0 <= traffic_class <= 255:
+        raise ValueError("traffic_class must be an integer from 0 to 255")
+    return traffic_class
+
+
+@runtime_checkable
+class ProxyBackend(Protocol):
+    """Pluggable RDMA proxy adapter contract consumed by ``RoceOneshotAllReduce``."""
+
+    ABI_VERSION: int
+    MAX_LANES: int
+    Layout: type[Any]
+    Proxy: type[Any]
+
+    def load(self) -> Any: ...
 
 
 def _traffic_class() -> int:
@@ -290,13 +312,15 @@ class Proxy:
         ring: bool = False,
         ring_open: bool = False,
         lanes: int = 1,
+        traffic_class: int | None = None,
     ) -> None:
         """Create the proxy context: open the HCAs, register the pinned region, create the queue pairs.
 
         ``gid_index`` is either a uniform GID index applied to every HCA or a per-HCA sequence
         aligned with ``hca_names``. ``lanes`` (1..``MAX_LANES``) reliable queue pairs connect each
         rail; every rank must use the same count, which ``connect`` checks against every peer's
-        blob.
+        blob. ``traffic_class``, when provided, sets the IP DSCP/ECN byte explicitly instead of
+        reading environment variables.
         """
         if not 1 <= int(lanes) <= MAX_LANES:
             raise ValueError(f"lanes must be 1..{MAX_LANES}, got {lanes}")
@@ -314,7 +338,11 @@ class Proxy:
             raise TypeError(
                 "gid_index must be an int or a sequence of ints aligned with hca_names"
             )
-        self.traffic_class = _traffic_class()
+        self.traffic_class = (
+            _traffic_class()
+            if traffic_class is None
+            else _validate_traffic_class(traffic_class)
+        )
         self._lib = load()
         names = (ctypes.c_char_p * len(hca_names))(*[n.encode() for n in hca_names])
         gids = (ctypes.c_int * len(gid_indices))(*gid_indices)
@@ -460,4 +488,12 @@ class Proxy:
             self.close()
 
 
-__all__ = ["ABI_VERSION", "Layout", "Proxy", "load"]
+__all__ = [
+    "ABI_VERSION",
+    "BLOB_STRUCT_ERR",
+    "MAX_LANES",
+    "Layout",
+    "Proxy",
+    "ProxyBackend",
+    "load",
+]

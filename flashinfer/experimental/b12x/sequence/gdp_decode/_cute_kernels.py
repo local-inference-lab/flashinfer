@@ -27,6 +27,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.intrinsics.atomics import ld_shared_v4_f32, st_shared_v4_f32
 from b12x._lib.intrinsics.memory import (
     ld_global_v2_u32,
@@ -39,7 +40,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-from ._tuning import KEY_HEAD_DIM, VALUE_HEAD_DIM
+from ._tuning import KEY_HEAD_DIM, VALUE_HEAD_DIM, _tile_geometry_valid
 
 _KEY_LANES = 8
 _KEYS_PER_THREAD = KEY_HEAD_DIM // _KEY_LANES
@@ -166,6 +167,76 @@ def _st_global_cs_v4_f32(
     )
 
 
+@cute.jit
+def _load_state_row_v4(
+    state_ptr: cute.Pointer,
+    state_base_bytes: Int64,
+    state_base_elem: Int64,
+    key_lane: Int32,
+    state_aligned: Boolean,
+    state_reg,
+    reg_base: cutlass.Constexpr,
+):
+    if state_aligned:
+        row_bytes = state_base_bytes + state_base_elem * Int64(4)
+        for chunk in cutlass.range_constexpr(4):
+            col0 = key_lane * Int32(4) + Int32(chunk * 32)
+            v0, v1, v2, v3 = _ld_global_cs_v4_f32(row_bytes + col0.to(Int64) * Int64(4))
+            state_reg[reg_base + chunk * 4 + 0] = v0
+            state_reg[reg_base + chunk * 4 + 1] = v1
+            state_reg[reg_base + chunk * 4 + 2] = v2
+            state_reg[reg_base + chunk * 4 + 3] = v3
+    else:
+        for chunk in cutlass.range_constexpr(4):
+            col0 = key_lane * Int32(4) + Int32(chunk * 32)
+            for e in cutlass.range_constexpr(4):
+                state_reg[reg_base + chunk * 4 + e] = Float32(
+                    state_ptr[state_base_elem + (col0 + Int32(e)).to(Int64)]
+                )
+
+
+@cute.jit
+def _store_state_row_v4(
+    state_ptr: cute.Pointer,
+    state_base_bytes: Int64,
+    state_base_elem: Int64,
+    key_lane: Int32,
+    state_aligned: Boolean,
+    state_reg,
+    reg_base: cutlass.Constexpr,
+):
+    if state_aligned:
+        row_bytes = state_base_bytes + state_base_elem * Int64(4)
+        for chunk in cutlass.range_constexpr(4):
+            col0 = key_lane * Int32(4) + Int32(chunk * 32)
+            _st_global_cs_v4_f32(
+                row_bytes + col0.to(Int64) * Int64(4),
+                state_reg[reg_base + chunk * 4 + 0],
+                state_reg[reg_base + chunk * 4 + 1],
+                state_reg[reg_base + chunk * 4 + 2],
+                state_reg[reg_base + chunk * 4 + 3],
+            )
+    else:
+        for chunk in cutlass.range_constexpr(4):
+            col0 = key_lane * Int32(4) + Int32(chunk * 32)
+            for e in cutlass.range_constexpr(4):
+                state_ptr[state_base_elem + (col0 + Int32(e)).to(Int64)] = state_reg[
+                    reg_base + chunk * 4 + e
+                ]
+
+
+def _init_tile_geometry(
+    block_v: int, rows_per_thread: int, kind: str
+) -> tuple[int, int, int, int]:
+    bv, rpt = int(block_v), int(rows_per_thread)
+    if not _tile_geometry_valid(bv, rpt):
+        raise ValueError(
+            f"invalid GDP {kind} geometry: block_v={bv}, rows_per_thread={rpt}"
+        )
+    active_rows = bv // rpt
+    return active_rows, VALUE_HEAD_DIM // bv, active_rows * _KEY_LANES, bv
+
+
 class _GdpDecodeKernel:
     """Packed GDP decode and speculative-verify recurrence kernel."""
 
@@ -176,6 +247,8 @@ class _GdpDecodeKernel:
         num_householder: int,
         max_width: int,
         block_v: int,
+        rows_per_thread: int = 1,
+        use_pdl: bool = False,
         qk_l2norm: bool,
         fused_gate: bool,
         recover_speculative_state: bool,
@@ -184,10 +257,12 @@ class _GdpDecodeKernel:
         self.heads = int(heads)
         self.num_householder = int(num_householder)
         self.max_width = int(max_width)
-        self.block_v = int(block_v)
-        self.tiles_v = VALUE_HEAD_DIM // self.block_v
-        self.threads = self.block_v * _KEY_LANES
+        self.rows_per_thread = int(rows_per_thread)
+        self.active_rows, self.tiles_v, self.threads, self.block_v = (
+            _init_tile_geometry(block_v, rows_per_thread, "decode")
+        )
         self.warps = self.threads // 32
+        self.use_pdl = bool(use_pdl)
         self.qk_l2norm = bool(qk_l2norm)
         self.fused_gate = bool(fused_gate)
         self.recover_speculative_state = bool(recover_speculative_state)
@@ -200,64 +275,6 @@ class _GdpDecodeKernel:
         if cutlass.const_expr(self.has_null):
             result = result | (slot == Int64(self.null_state_index))
         return result
-
-    @cute.jit
-    def _load_state_row(
-        self,
-        state_ptr: cute.Pointer,
-        state_base_bytes: Int64,
-        state_base_elem: Int64,
-        key_lane: Int32,
-        state_aligned: Boolean,
-        state_reg,
-    ):
-        if state_aligned:
-            row_bytes = state_base_bytes + state_base_elem * Int64(4)
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                v0, v1, v2, v3 = _ld_global_cs_v4_f32(
-                    row_bytes + col0.to(Int64) * Int64(4)
-                )
-                state_reg[chunk * 4 + 0] = v0
-                state_reg[chunk * 4 + 1] = v1
-                state_reg[chunk * 4 + 2] = v2
-                state_reg[chunk * 4 + 3] = v3
-        else:
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                for e in cutlass.range_constexpr(4):
-                    state_reg[chunk * 4 + e] = Float32(
-                        state_ptr[state_base_elem + (col0 + Int32(e)).to(Int64)]
-                    )
-
-    @cute.jit
-    def _store_state_row(
-        self,
-        state_ptr: cute.Pointer,
-        state_base_bytes: Int64,
-        state_base_elem: Int64,
-        key_lane: Int32,
-        state_aligned: Boolean,
-        state_reg,
-    ):
-        if state_aligned:
-            row_bytes = state_base_bytes + state_base_elem * Int64(4)
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                _st_global_cs_v4_f32(
-                    row_bytes + col0.to(Int64) * Int64(4),
-                    state_reg[chunk * 4 + 0],
-                    state_reg[chunk * 4 + 1],
-                    state_reg[chunk * 4 + 2],
-                    state_reg[chunk * 4 + 3],
-                )
-        else:
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                for e in cutlass.range_constexpr(4):
-                    state_ptr[state_base_elem + (col0 + Int32(e)).to(Int64)] = (
-                        state_reg[chunk * 4 + e]
-                    )
 
     @cute.jit
     def __call__(
@@ -334,6 +351,7 @@ class _GdpDecodeKernel:
         ).launch(
             grid=(seq_capacity * Int32(self.heads) * Int32(self.tiles_v), 1, 1),
             block=(self.threads, 1, 1),
+            use_pdl=self.use_pdl,
             stream=stream,
         )
 
@@ -386,7 +404,11 @@ class _GdpDecodeKernel:
         lane = tid % Int32(32)
         key_lane = tid % Int32(_KEY_LANES)
         row_leader = lane - key_lane
-        row = tile * Int32(self.block_v) + tid // Int32(_KEY_LANES)
+        local_row = tid // Int32(_KEY_LANES)
+        row0 = tile * Int32(self.block_v) + local_row
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         live_seqs = cutlass.max(
             Int32(0), cutlass.min(Int32(num_seqs[Int32(0)]), seq_capacity)
@@ -400,15 +422,17 @@ class _GdpDecodeKernel:
             src_slot = Int64(state_indices[request.to(Int64) * src_idx_stride])
             if self._is_null(src_slot):
                 if key_lane == Int32(0):
-                    for pos in cutlass.range_constexpr(self.max_width):
-                        if Int32(pos) < count:
-                            tok = (start + Int32(pos)).to(Int64)
-                            out_off = (
-                                tok * out_tok_stride
-                                + head.to(Int64) * Int64(VALUE_HEAD_DIM)
-                                + row.to(Int64)
-                            )
-                            output[out_off] = BFloat16(0.0)
+                    for r in cutlass.range_constexpr(self.rows_per_thread):
+                        row_r = row0 + Int32(r * self.active_rows)
+                        for pos in cutlass.range_constexpr(self.max_width):
+                            if Int32(pos) < count:
+                                tok = (start + Int32(pos)).to(Int64)
+                                out_off = (
+                                    tok * out_tok_stride
+                                    + head.to(Int64) * Int64(VALUE_HEAD_DIM)
+                                    + row_r.to(Int64)
+                                )
+                                output[out_off] = BFloat16(0.0)
             else:
                 state_base_bytes = Int64(recurrent_state.toint())
                 state_aligned = ((state_base_bytes & Int64(15)) == Int64(0)) & (
@@ -427,21 +451,22 @@ class _GdpDecodeKernel:
                     (k_cache_row_stride & Int64(3)) == Int64(0)
                 )
 
-                head_row_off = head.to(Int64) * Int64(
-                    VALUE_HEAD_DIM * KEY_HEAD_DIM
-                ) + row.to(Int64) * Int64(KEY_HEAD_DIM)
+                head_state_off = head.to(Int64) * Int64(VALUE_HEAD_DIM * KEY_HEAD_DIM)
                 state_reg = cute.make_rmem_tensor((_KEYS_PER_THREAD,), Float32)
-                self._load_state_row(
+                _load_state_row_v4(
                     recurrent_state,
                     state_base_bytes,
-                    src_slot * state_slot_stride + head_row_off,
+                    src_slot * state_slot_stride
+                    + head_state_off
+                    + row0.to(Int64) * Int64(KEY_HEAD_DIM),
                     key_lane,
                     state_aligned,
                     state_reg,
+                    0,
                 )
 
-                # Preload V scalars for every token and Householder step into
-                # registers of each row leader before the single CTA barrier.
+                # Preload V scalars for row0 across every token and Householder
+                # step into registers of each row leader before the single CTA barrier.
                 v_vals = cute.make_rmem_tensor(
                     (self.max_width * self.num_householder,), Float32
                 )
@@ -456,7 +481,7 @@ class _GdpDecodeKernel:
                                     Int64
                                 )
                                 * Int64(VALUE_HEAD_DIM)
-                                + row.to(Int64)
+                                + row0.to(Int64)
                             )
                             v_vals[pos * self.num_householder + h] = Float32(v[v_off])
 
@@ -659,84 +684,134 @@ class _GdpDecodeKernel:
 
                 cute.arch.sync_threads()
 
-                # Recurrence over the window: strictly register + SMEM arithmetic.
+                # Recurrence over the window: strictly register + SMEM arithmetic,
+                # iterating rows_per_thread value rows per thread while reusing
+                # SMEM Q/K/decay/beta and the single state_reg register tile.
                 k_reg = cute.make_rmem_tensor((_KEYS_PER_THREAD,), Float32)
-                for pos in cutlass.range_constexpr(self.max_width):
-                    if Int32(pos) < count:
-                        alpha = Float32(s_alpha[Int32(pos)])
-                        for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
-                            state_reg[j] = state_reg[j] * alpha
-                        for h in cutlass.range_constexpr(self.num_householder):
-                            kh_idx = pos * self.num_householder + h
-                            beta_h = Float32(s_beta[Int32(kh_idx)])
-                            v_h = Float32(
-                                cute.arch.shuffle_sync(v_vals[kh_idx], row_leader)
-                            )
-                            dot = Float32(0.0)
-                            k_row_addr = s_k_addr + Int32(kh_idx * KEY_HEAD_DIM * 4)
-                            for chunk in cutlass.range_constexpr(4):
-                                col_off = (
-                                    key_lane * Int32(4) + Int32(chunk * 32)
-                                ) * Int32(4)
-                                k0, k1, k2, k3 = ld_shared_v4_f32(k_row_addr + col_off)
-                                k_reg[chunk * 4 + 0] = k0
-                                k_reg[chunk * 4 + 1] = k1
-                                k_reg[chunk * 4 + 2] = k2
-                                k_reg[chunk * 4 + 3] = k3
-                                dot += state_reg[chunk * 4 + 0] * k0
-                                dot += state_reg[chunk * 4 + 1] * k1
-                                dot += state_reg[chunk * 4 + 2] * k2
-                                dot += state_reg[chunk * 4 + 3] * k3
-                            dot = warp_reduce(dot, _add, _KEY_LANES)
-                            delta = (v_h - dot) * beta_h
-                            for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
-                                state_reg[j] = state_reg[j] + delta * k_reg[j]
-                            if cutlass.const_expr(self.recover_speculative_state):
-                                if key_lane == Int32(0):
-                                    d_off = request.to(Int64) * delta_row_stride + (
-                                        (
-                                            (head * Int32(self.max_width) + Int32(pos))
-                                            * Int32(self.num_householder)
-                                            + Int32(h)
-                                        )
-                                        * Int32(VALUE_HEAD_DIM)
-                                        + row
-                                    ).to(Int64)
-                                    delta_cache[d_off] = delta
-                        decoded = Float32(0.0)
-                        q_row_addr = s_q_addr + Int32(pos * KEY_HEAD_DIM * 4)
-                        for chunk in cutlass.range_constexpr(4):
-                            col_off = (key_lane * Int32(4) + Int32(chunk * 32)) * Int32(
-                                4
-                            )
-                            q0, q1, q2, q3 = ld_shared_v4_f32(q_row_addr + col_off)
-                            decoded += state_reg[chunk * 4 + 0] * q0
-                            decoded += state_reg[chunk * 4 + 1] * q1
-                            decoded += state_reg[chunk * 4 + 2] * q2
-                            decoded += state_reg[chunk * 4 + 3] * q3
-                        decoded = warp_reduce(decoded, _add, _KEY_LANES)
-                        if key_lane == Int32(0):
-                            tok = (start + Int32(pos)).to(Int64)
-                            out_off = (
-                                tok * out_tok_stride
-                                + head.to(Int64) * Int64(VALUE_HEAD_DIM)
-                                + row.to(Int64)
-                            )
-                            output[out_off] = BFloat16(decoded)
-
+                dst_slot = Int64(-1)
                 if cutlass.const_expr(not self.recover_speculative_state):
                     dst_slot = Int64(
                         final_state_indices[request.to(Int64) * dst_idx_stride]
                     )
-                    if not self._is_null(dst_slot):
-                        self._store_state_row(
+                for r in cutlass.range_constexpr(self.rows_per_thread):
+                    row_r = row0 + Int32(r * self.active_rows)
+                    head_row_off = head_state_off + row_r.to(Int64) * Int64(
+                        KEY_HEAD_DIM
+                    )
+                    if cutlass.const_expr(r > 0):
+                        _load_state_row_v4(
                             recurrent_state,
                             state_base_bytes,
-                            dst_slot * state_slot_stride + head_row_off,
+                            src_slot * state_slot_stride + head_row_off,
                             key_lane,
                             state_aligned,
                             state_reg,
+                            0,
                         )
+                        for pos in cutlass.range_constexpr(self.max_width):
+                            for h in cutlass.range_constexpr(self.num_householder):
+                                v_vals[pos * self.num_householder + h] = Float32(0.0)
+                                if (key_lane == Int32(0)) & (Int32(pos) < count):
+                                    tok = (start + Int32(pos)).to(Int64)
+                                    v_off = (
+                                        tok * v_tok_stride
+                                        + (
+                                            head * Int32(self.num_householder)
+                                            + Int32(h)
+                                        ).to(Int64)
+                                        * Int64(VALUE_HEAD_DIM)
+                                        + row_r.to(Int64)
+                                    )
+                                    v_vals[pos * self.num_householder + h] = Float32(
+                                        v[v_off]
+                                    )
+                    for pos in cutlass.range_constexpr(self.max_width):
+                        if Int32(pos) < count:
+                            alpha = Float32(s_alpha[Int32(pos)])
+                            for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
+                                state_reg[j] = state_reg[j] * alpha
+                            for h in cutlass.range_constexpr(self.num_householder):
+                                kh_idx = pos * self.num_householder + h
+                                beta_h = Float32(s_beta[Int32(kh_idx)])
+                                v_h = Float32(
+                                    cute.arch.shuffle_sync(v_vals[kh_idx], row_leader)
+                                )
+                                dot = Float32(0.0)
+                                k_row_addr = s_k_addr + Int32(kh_idx * KEY_HEAD_DIM * 4)
+                                for chunk in cutlass.range_constexpr(4):
+                                    col_off = (
+                                        key_lane * Int32(4) + Int32(chunk * 32)
+                                    ) * Int32(4)
+                                    k0, k1, k2, k3 = ld_shared_v4_f32(
+                                        k_row_addr + col_off
+                                    )
+                                    k_reg[chunk * 4 + 0] = k0
+                                    k_reg[chunk * 4 + 1] = k1
+                                    k_reg[chunk * 4 + 2] = k2
+                                    k_reg[chunk * 4 + 3] = k3
+                                    dot += state_reg[chunk * 4 + 0] * k0
+                                    dot += state_reg[chunk * 4 + 1] * k1
+                                    dot += state_reg[chunk * 4 + 2] * k2
+                                    dot += state_reg[chunk * 4 + 3] * k3
+                                dot = warp_reduce(dot, _add, _KEY_LANES)
+                                delta = (v_h - dot) * beta_h
+                                for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
+                                    state_reg[j] = state_reg[j] + delta * k_reg[j]
+                                if cutlass.const_expr(self.recover_speculative_state):
+                                    if key_lane == Int32(0):
+                                        d_off = request.to(Int64) * delta_row_stride + (
+                                            (
+                                                (
+                                                    head * Int32(self.max_width)
+                                                    + Int32(pos)
+                                                )
+                                                * Int32(self.num_householder)
+                                                + Int32(h)
+                                            )
+                                            * Int32(VALUE_HEAD_DIM)
+                                            + row_r
+                                        ).to(Int64)
+                                        delta_cache[d_off] = delta
+                            decoded = Float32(0.0)
+                            q_row_addr = s_q_addr + Int32(pos * KEY_HEAD_DIM * 4)
+                            for chunk in cutlass.range_constexpr(4):
+                                col_off = (
+                                    key_lane * Int32(4) + Int32(chunk * 32)
+                                ) * Int32(4)
+                                q0, q1, q2, q3 = ld_shared_v4_f32(q_row_addr + col_off)
+                                decoded += state_reg[chunk * 4 + 0] * q0
+                                decoded += state_reg[chunk * 4 + 1] * q1
+                                decoded += state_reg[chunk * 4 + 2] * q2
+                                decoded += state_reg[chunk * 4 + 3] * q3
+                            decoded = warp_reduce(decoded, _add, _KEY_LANES)
+                            if key_lane == Int32(0):
+                                tok = (start + Int32(pos)).to(Int64)
+                                out_off = (
+                                    tok * out_tok_stride
+                                    + head.to(Int64) * Int64(VALUE_HEAD_DIM)
+                                    + row_r.to(Int64)
+                                )
+                                output[out_off] = BFloat16(decoded)
+
+                    if cutlass.const_expr(not self.recover_speculative_state):
+                        if cutlass.const_expr(
+                            self.use_pdl and r == self.rows_per_thread - 1
+                        ):
+                            cute.arch.sync_threads()
+                            cute.arch.griddepcontrol_launch_dependents()
+                        if not self._is_null(dst_slot):
+                            _store_state_row_v4(
+                                recurrent_state,
+                                state_base_bytes,
+                                dst_slot * state_slot_stride + head_row_off,
+                                key_lane,
+                                state_aligned,
+                                state_reg,
+                                0,
+                            )
+                if cutlass.const_expr(self.use_pdl and self.recover_speculative_state):
+                    cute.arch.sync_threads()
+                    cute.arch.griddepcontrol_launch_dependents()
 
 
 class _GdpCommitKernel:
@@ -749,14 +824,18 @@ class _GdpCommitKernel:
         num_householder: int,
         max_width: int,
         block_v: int,
+        rows_per_thread: int = 1,
+        use_pdl: bool = False,
         null_state_index: int | None,
     ) -> None:
         self.heads = int(heads)
         self.num_householder = int(num_householder)
         self.max_width = int(max_width)
-        self.block_v = int(block_v)
-        self.tiles_v = VALUE_HEAD_DIM // self.block_v
-        self.threads = self.block_v * _KEY_LANES
+        self.rows_per_thread = int(rows_per_thread)
+        self.active_rows, self.tiles_v, self.threads, self.block_v = (
+            _init_tile_geometry(block_v, rows_per_thread, "commit")
+        )
+        self.use_pdl = bool(use_pdl)
         self.has_null = null_state_index is not None
         self.null_state_index = 0 if null_state_index is None else int(null_state_index)
 
@@ -766,64 +845,6 @@ class _GdpCommitKernel:
         if cutlass.const_expr(self.has_null):
             result = result | (slot == Int64(self.null_state_index))
         return result
-
-    @cute.jit
-    def _load_state_row(
-        self,
-        state_ptr: cute.Pointer,
-        state_base_bytes: Int64,
-        state_base_elem: Int64,
-        key_lane: Int32,
-        state_aligned: Boolean,
-        state_reg,
-    ):
-        if state_aligned:
-            row_bytes = state_base_bytes + state_base_elem * Int64(4)
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                v0, v1, v2, v3 = _ld_global_cs_v4_f32(
-                    row_bytes + col0.to(Int64) * Int64(4)
-                )
-                state_reg[chunk * 4 + 0] = v0
-                state_reg[chunk * 4 + 1] = v1
-                state_reg[chunk * 4 + 2] = v2
-                state_reg[chunk * 4 + 3] = v3
-        else:
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                for e in cutlass.range_constexpr(4):
-                    state_reg[chunk * 4 + e] = Float32(
-                        state_ptr[state_base_elem + (col0 + Int32(e)).to(Int64)]
-                    )
-
-    @cute.jit
-    def _store_state_row(
-        self,
-        state_ptr: cute.Pointer,
-        state_base_bytes: Int64,
-        state_base_elem: Int64,
-        key_lane: Int32,
-        state_aligned: Boolean,
-        state_reg,
-    ):
-        if state_aligned:
-            row_bytes = state_base_bytes + state_base_elem * Int64(4)
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                _st_global_cs_v4_f32(
-                    row_bytes + col0.to(Int64) * Int64(4),
-                    state_reg[chunk * 4 + 0],
-                    state_reg[chunk * 4 + 1],
-                    state_reg[chunk * 4 + 2],
-                    state_reg[chunk * 4 + 3],
-                )
-        else:
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                for e in cutlass.range_constexpr(4):
-                    state_ptr[state_base_elem + (col0 + Int32(e)).to(Int64)] = (
-                        state_reg[chunk * 4 + e]
-                    )
 
     @cute.jit
     def __call__(
@@ -872,6 +893,7 @@ class _GdpCommitKernel:
         ).launch(
             grid=(batch * Int32(self.heads) * Int32(self.tiles_v), 1, 1),
             block=(self.threads, 1, 1),
+            use_pdl=self.use_pdl,
             stream=stream,
         )
 
@@ -908,7 +930,10 @@ class _GdpCommitKernel:
         lane = tid % Int32(32)
         key_lane = tid % Int32(_KEY_LANES)
         row_leader = lane - key_lane
-        row = tile * Int32(self.block_v) + tid // Int32(_KEY_LANES)
+        row0 = tile * Int32(self.block_v) + tid // Int32(_KEY_LANES)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         live_seqs = cutlass.max(Int32(0), cutlass.min(Int32(num_seqs[Int32(0)]), batch))
         if request < live_seqs:
@@ -922,18 +947,26 @@ class _GdpCommitKernel:
                     state_aligned = ((state_base_bytes & Int64(15)) == Int64(0)) & (
                         (state_slot_stride & Int64(3)) == Int64(0)
                     )
-                    head_row_off = head.to(Int64) * Int64(
+                    head_state_off = head.to(Int64) * Int64(
                         VALUE_HEAD_DIM * KEY_HEAD_DIM
-                    ) + row.to(Int64) * Int64(KEY_HEAD_DIM)
-                    state_reg = cute.make_rmem_tensor((_KEYS_PER_THREAD,), Float32)
-                    self._load_state_row(
-                        recurrent_state,
-                        state_base_bytes,
-                        src_slot * state_slot_stride + head_row_off,
-                        key_lane,
-                        state_aligned,
-                        state_reg,
                     )
+                    state_reg = cute.make_rmem_tensor(
+                        (self.rows_per_thread * _KEYS_PER_THREAD,), Float32
+                    )
+                    for r in cutlass.range_constexpr(self.rows_per_thread):
+                        row_r = row0 + Int32(r * self.active_rows)
+                        head_row_off = head_state_off + row_r.to(Int64) * Int64(
+                            KEY_HEAD_DIM
+                        )
+                        _load_state_row_v4(
+                            recurrent_state,
+                            state_base_bytes,
+                            src_slot * state_slot_stride + head_row_off,
+                            key_lane,
+                            state_aligned,
+                            state_reg,
+                            r * _KEYS_PER_THREAD,
+                        )
                     if steps > Int32(0):
                         allocator = cutlass.memory.SmemAllocator()
                         s_k = allocator.allocate_tensor(
@@ -972,24 +1005,11 @@ class _GdpCommitKernel:
                                 )
                                 elem += Int32(self.threads)
                             cute.arch.sync_threads()
-                            for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
+                            for j in cutlass.range_constexpr(
+                                self.rows_per_thread * _KEYS_PER_THREAD
+                            ):
                                 state_reg[j] = state_reg[j] * alpha
                             for h in cutlass.range_constexpr(self.num_householder):
-                                delta = Float32(0.0)
-                                if key_lane == Int32(0):
-                                    d_off = request.to(Int64) * delta_row_stride + (
-                                        (
-                                            (head * Int32(self.max_width) + pos)
-                                            * Int32(self.num_householder)
-                                            + Int32(h)
-                                        )
-                                        * Int32(VALUE_HEAD_DIM)
-                                        + row
-                                    ).to(Int64)
-                                    delta = Float32(delta_cache[d_off])
-                                delta = Float32(
-                                    cute.arch.shuffle_sync(delta, row_leader)
-                                )
                                 k_row_addr = s_k_addr + Int32(h * KEY_HEAD_DIM * 4)
                                 for chunk in cutlass.range_constexpr(4):
                                     col_off = (
@@ -1002,30 +1022,65 @@ class _GdpCommitKernel:
                                     k_reg[chunk * 4 + 1] = k1
                                     k_reg[chunk * 4 + 2] = k2
                                     k_reg[chunk * 4 + 3] = k3
-                                for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
-                                    state_reg[j] = state_reg[j] + delta * k_reg[j]
+                                for r in cutlass.range_constexpr(self.rows_per_thread):
+                                    row_r = row0 + Int32(r * self.active_rows)
+                                    delta = Float32(0.0)
+                                    if key_lane == Int32(0):
+                                        d_off = request.to(Int64) * delta_row_stride + (
+                                            (
+                                                (head * Int32(self.max_width) + pos)
+                                                * Int32(self.num_householder)
+                                                + Int32(h)
+                                            )
+                                            * Int32(VALUE_HEAD_DIM)
+                                            + row_r
+                                        ).to(Int64)
+                                        delta = Float32(delta_cache[d_off])
+                                    delta = Float32(
+                                        cute.arch.shuffle_sync(delta, row_leader)
+                                    )
+                                    reg_base = r * _KEYS_PER_THREAD
+                                    for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
+                                        state_reg[reg_base + j] = (
+                                            state_reg[reg_base + j] + delta * k_reg[j]
+                                        )
                             if (
                                 (has_boundary != Int32(0))
                                 & (not self._is_null(bnd_slot))
                                 & (pos + Int32(1) == bnd_len)
                             ):
-                                self._store_state_row(
-                                    recurrent_state,
-                                    state_base_bytes,
-                                    bnd_slot * state_slot_stride + head_row_off,
-                                    key_lane,
-                                    state_aligned,
-                                    state_reg,
-                                )
+                                for r in cutlass.range_constexpr(self.rows_per_thread):
+                                    row_r = row0 + Int32(r * self.active_rows)
+                                    head_row_off = head_state_off + row_r.to(
+                                        Int64
+                                    ) * Int64(KEY_HEAD_DIM)
+                                    _store_state_row_v4(
+                                        recurrent_state,
+                                        state_base_bytes,
+                                        bnd_slot * state_slot_stride + head_row_off,
+                                        key_lane,
+                                        state_aligned,
+                                        state_reg,
+                                        r * _KEYS_PER_THREAD,
+                                    )
                             cute.arch.sync_threads()
-                    self._store_state_row(
-                        recurrent_state,
-                        state_base_bytes,
-                        dst_slot * state_slot_stride + head_row_off,
-                        key_lane,
-                        state_aligned,
-                        state_reg,
-                    )
+                    if cutlass.const_expr(self.use_pdl):
+                        cute.arch.sync_threads()
+                        cute.arch.griddepcontrol_launch_dependents()
+                    for r in cutlass.range_constexpr(self.rows_per_thread):
+                        row_r = row0 + Int32(r * self.active_rows)
+                        head_row_off = head_state_off + row_r.to(Int64) * Int64(
+                            KEY_HEAD_DIM
+                        )
+                        _store_state_row_v4(
+                            recurrent_state,
+                            state_base_bytes,
+                            dst_slot * state_slot_stride + head_row_off,
+                            key_lane,
+                            state_aligned,
+                            state_reg,
+                            r * _KEYS_PER_THREAD,
+                        )
 
 
 class _GdpMultiLayerCommitKernel:
@@ -1038,14 +1093,18 @@ class _GdpMultiLayerCommitKernel:
         num_householder: int,
         max_width: int,
         block_v: int,
+        rows_per_thread: int = 1,
+        use_pdl: bool = False,
         null_state_index: int | None,
     ) -> None:
         self.heads = int(heads)
         self.num_householder = int(num_householder)
         self.max_width = int(max_width)
-        self.block_v = int(block_v)
-        self.tiles_v = VALUE_HEAD_DIM // self.block_v
-        self.threads = self.block_v * _KEY_LANES
+        self.rows_per_thread = int(rows_per_thread)
+        self.active_rows, self.tiles_v, self.threads, self.block_v = (
+            _init_tile_geometry(block_v, rows_per_thread, "multi-layer commit")
+        )
+        self.use_pdl = bool(use_pdl)
         self.has_null = null_state_index is not None
         self.null_state_index = 0 if null_state_index is None else int(null_state_index)
 
@@ -1055,64 +1114,6 @@ class _GdpMultiLayerCommitKernel:
         if cutlass.const_expr(self.has_null):
             result = result | (slot == Int64(self.null_state_index))
         return result
-
-    @cute.jit
-    def _load_state_row(
-        self,
-        state_ptr: cute.Pointer,
-        state_base_bytes: Int64,
-        state_base_elem: Int64,
-        key_lane: Int32,
-        state_aligned: Boolean,
-        state_reg,
-    ):
-        if state_aligned:
-            row_bytes = state_base_bytes + state_base_elem * Int64(4)
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                v0, v1, v2, v3 = _ld_global_cs_v4_f32(
-                    row_bytes + col0.to(Int64) * Int64(4)
-                )
-                state_reg[chunk * 4 + 0] = v0
-                state_reg[chunk * 4 + 1] = v1
-                state_reg[chunk * 4 + 2] = v2
-                state_reg[chunk * 4 + 3] = v3
-        else:
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                for e in cutlass.range_constexpr(4):
-                    state_reg[chunk * 4 + e] = Float32(
-                        state_ptr[state_base_elem + (col0 + Int32(e)).to(Int64)]
-                    )
-
-    @cute.jit
-    def _store_state_row(
-        self,
-        state_ptr: cute.Pointer,
-        state_base_bytes: Int64,
-        state_base_elem: Int64,
-        key_lane: Int32,
-        state_aligned: Boolean,
-        state_reg,
-    ):
-        if state_aligned:
-            row_bytes = state_base_bytes + state_base_elem * Int64(4)
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                _st_global_cs_v4_f32(
-                    row_bytes + col0.to(Int64) * Int64(4),
-                    state_reg[chunk * 4 + 0],
-                    state_reg[chunk * 4 + 1],
-                    state_reg[chunk * 4 + 2],
-                    state_reg[chunk * 4 + 3],
-                )
-        else:
-            for chunk in cutlass.range_constexpr(4):
-                col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                for e in cutlass.range_constexpr(4):
-                    state_ptr[state_base_elem + (col0 + Int32(e)).to(Int64)] = (
-                        state_reg[chunk * 4 + e]
-                    )
 
     @cute.jit
     def __call__(
@@ -1169,6 +1170,7 @@ class _GdpMultiLayerCommitKernel:
         ).launch(
             grid=(batch * layers * Int32(self.heads) * Int32(self.tiles_v), 1, 1),
             block=(self.threads, 1, 1),
+            use_pdl=self.use_pdl,
             stream=stream,
         )
 
@@ -1212,7 +1214,10 @@ class _GdpMultiLayerCommitKernel:
         lane = tid % Int32(32)
         key_lane = tid % Int32(_KEY_LANES)
         row_leader = lane - key_lane
-        row = tile * Int32(self.block_v) + tid // Int32(_KEY_LANES)
+        row0 = tile * Int32(self.block_v) + tid // Int32(_KEY_LANES)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         live_seqs = cutlass.max(Int32(0), cutlass.min(Int32(num_seqs[Int32(0)]), batch))
         if request < live_seqs:
@@ -1233,18 +1238,26 @@ class _GdpMultiLayerCommitKernel:
                     state_aligned = ((state_base_bytes & Int64(15)) == Int64(0)) & (
                         (state_slot_stride & Int64(3)) == Int64(0)
                     )
-                    head_row_off = head.to(Int64) * Int64(
+                    head_state_off = head.to(Int64) * Int64(
                         VALUE_HEAD_DIM * KEY_HEAD_DIM
-                    ) + row.to(Int64) * Int64(KEY_HEAD_DIM)
-                    state_reg = cute.make_rmem_tensor((_KEYS_PER_THREAD,), Float32)
-                    self._load_state_row(
-                        state_ptr,
-                        state_base_bytes,
-                        src_slot * state_slot_stride + head_row_off,
-                        key_lane,
-                        state_aligned,
-                        state_reg,
                     )
+                    state_reg = cute.make_rmem_tensor(
+                        (self.rows_per_thread * _KEYS_PER_THREAD,), Float32
+                    )
+                    for r in cutlass.range_constexpr(self.rows_per_thread):
+                        row_r = row0 + Int32(r * self.active_rows)
+                        head_row_off = head_state_off + row_r.to(Int64) * Int64(
+                            KEY_HEAD_DIM
+                        )
+                        _load_state_row_v4(
+                            state_ptr,
+                            state_base_bytes,
+                            src_slot * state_slot_stride + head_row_off,
+                            key_lane,
+                            state_aligned,
+                            state_reg,
+                            r * _KEYS_PER_THREAD,
+                        )
                     if steps > Int32(0):
                         allocator = cutlass.memory.SmemAllocator()
                         s_k = allocator.allocate_tensor(
@@ -1295,24 +1308,11 @@ class _GdpMultiLayerCommitKernel:
                                 )
                                 elem += Int32(self.threads)
                             cute.arch.sync_threads()
-                            for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
+                            for j in cutlass.range_constexpr(
+                                self.rows_per_thread * _KEYS_PER_THREAD
+                            ):
                                 state_reg[j] = state_reg[j] * alpha
                             for h in cutlass.range_constexpr(self.num_householder):
-                                delta = Float32(0.0)
-                                if key_lane == Int32(0):
-                                    d_off = layer_d_base + (
-                                        (
-                                            (head * Int32(self.max_width) + pos)
-                                            * Int32(self.num_householder)
-                                            + Int32(h)
-                                        )
-                                        * Int32(VALUE_HEAD_DIM)
-                                        + row
-                                    ).to(Int64)
-                                    delta = Float32(delta_cache[d_off])
-                                delta = Float32(
-                                    cute.arch.shuffle_sync(delta, row_leader)
-                                )
                                 k_row_addr = s_k_addr + Int32(h * KEY_HEAD_DIM * 4)
                                 for chunk in cutlass.range_constexpr(4):
                                     col_off = (
@@ -1325,30 +1325,65 @@ class _GdpMultiLayerCommitKernel:
                                     k_reg[chunk * 4 + 1] = k1
                                     k_reg[chunk * 4 + 2] = k2
                                     k_reg[chunk * 4 + 3] = k3
-                                for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
-                                    state_reg[j] = state_reg[j] + delta * k_reg[j]
+                                for r in cutlass.range_constexpr(self.rows_per_thread):
+                                    row_r = row0 + Int32(r * self.active_rows)
+                                    delta = Float32(0.0)
+                                    if key_lane == Int32(0):
+                                        d_off = layer_d_base + (
+                                            (
+                                                (head * Int32(self.max_width) + pos)
+                                                * Int32(self.num_householder)
+                                                + Int32(h)
+                                            )
+                                            * Int32(VALUE_HEAD_DIM)
+                                            + row_r
+                                        ).to(Int64)
+                                        delta = Float32(delta_cache[d_off])
+                                    delta = Float32(
+                                        cute.arch.shuffle_sync(delta, row_leader)
+                                    )
+                                    reg_base = r * _KEYS_PER_THREAD
+                                    for j in cutlass.range_constexpr(_KEYS_PER_THREAD):
+                                        state_reg[reg_base + j] = (
+                                            state_reg[reg_base + j] + delta * k_reg[j]
+                                        )
                             if (
                                 (has_boundary != Int32(0))
                                 & (not self._is_null(bnd_slot))
                                 & (pos + Int32(1) == bnd_len)
                             ):
-                                self._store_state_row(
-                                    state_ptr,
-                                    state_base_bytes,
-                                    bnd_slot * state_slot_stride + head_row_off,
-                                    key_lane,
-                                    state_aligned,
-                                    state_reg,
-                                )
+                                for r in cutlass.range_constexpr(self.rows_per_thread):
+                                    row_r = row0 + Int32(r * self.active_rows)
+                                    head_row_off = head_state_off + row_r.to(
+                                        Int64
+                                    ) * Int64(KEY_HEAD_DIM)
+                                    _store_state_row_v4(
+                                        state_ptr,
+                                        state_base_bytes,
+                                        bnd_slot * state_slot_stride + head_row_off,
+                                        key_lane,
+                                        state_aligned,
+                                        state_reg,
+                                        r * _KEYS_PER_THREAD,
+                                    )
                             cute.arch.sync_threads()
-                    self._store_state_row(
-                        state_ptr,
-                        state_base_bytes,
-                        dst_slot * state_slot_stride + head_row_off,
-                        key_lane,
-                        state_aligned,
-                        state_reg,
-                    )
+                    if cutlass.const_expr(self.use_pdl):
+                        cute.arch.sync_threads()
+                        cute.arch.griddepcontrol_launch_dependents()
+                    for r in cutlass.range_constexpr(self.rows_per_thread):
+                        row_r = row0 + Int32(r * self.active_rows)
+                        head_row_off = head_state_off + row_r.to(Int64) * Int64(
+                            KEY_HEAD_DIM
+                        )
+                        _store_state_row_v4(
+                            state_ptr,
+                            state_base_bytes,
+                            dst_slot * state_slot_stride + head_row_off,
+                            key_lane,
+                            state_aligned,
+                            state_reg,
+                            r * _KEYS_PER_THREAD,
+                        )
 
 
 def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
@@ -1358,12 +1393,16 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
     a_log_type = _numeric_type(getattr(torch, query.a_log_dtype))
     dt_bias_type = _numeric_type(getattr(torch, query.dt_bias_dtype))
     idx_type = _numeric_type(getattr(torch, query.state_indices_dtype))
+    sm_version = get_sm_version(ordinal)
+    eff_use_pdl = bool(config.use_pdl) and sm_version >= 90
 
     decode_key = (
         query.heads,
         query.num_householder,
         query.max_width,
         config.block_v,
+        config.rows_per_thread,
+        eff_use_pdl,
         query.qk_l2norm,
         query.fused_gate,
         query.recover_speculative_state,
@@ -1382,6 +1421,8 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
             num_householder=query.num_householder,
             max_width=query.max_width,
             block_v=config.block_v,
+            rows_per_thread=config.rows_per_thread,
+            use_pdl=eff_use_pdl,
             qk_l2norm=query.qk_l2norm,
             fused_gate=query.fused_gate,
             recover_speculative_state=query.recover_speculative_state,
@@ -1416,7 +1457,7 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
             Float32(0.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdp_decode.recurrent", 2, decode_key
+                "sequence.gdp_decode.recurrent", 3, decode_key
             ),
         )
 
@@ -1508,6 +1549,8 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
             query.num_householder,
             query.max_width,
             config.block_v,
+            config.rows_per_thread,
+            eff_use_pdl,
             query.null_state_index,
             query.state_indices_dtype,
         )
@@ -1519,6 +1562,8 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
                 num_householder=query.num_householder,
                 max_width=query.max_width,
                 block_v=config.block_v,
+                rows_per_thread=config.rows_per_thread,
+                use_pdl=eff_use_pdl,
                 null_state_index=query.null_state_index,
             )
             raise_if_kernel_resolution_frozen(
@@ -1541,7 +1586,7 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdp_decode.commit", 2, commit_key
+                    "sequence.gdp_decode.commit", 3, commit_key
                 ),
             )
 
@@ -1596,6 +1641,8 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
                 num_householder=query.num_householder,
                 max_width=query.max_width,
                 block_v=config.block_v,
+                rows_per_thread=config.rows_per_thread,
+                use_pdl=eff_use_pdl,
                 null_state_index=query.null_state_index,
             )
             raise_if_kernel_resolution_frozen(
@@ -1620,7 +1667,7 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdp_decode.multi_layer_commit", 2, commit_key
+                    "sequence.gdp_decode.multi_layer_commit", 3, commit_key
                 ),
             )
 

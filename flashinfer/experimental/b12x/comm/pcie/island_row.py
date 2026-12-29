@@ -14,17 +14,34 @@ import triton.language as tl
 
 from b12x._lib.utils.device import require_min_compute_sms
 from ._island_rs_cute import MAX_BLOCKS, _AG_ARRIVED, _RS_ARRIVED, _XS_ARRIVED
+from ._island_slab_layout import (
+    COPY_FLAG_BYTES as _COPY_FLAG_BYTES,
+    ISLAND_SLAB_ALIGNMENT as _ISLAND_SLAB_ALIGNMENT,
+)
 
 PHYSICAL_COUNTERS = tl.constexpr(MAX_BLOCKS)
 LOCAL_READY = tl.constexpr(_RS_ARRIVED)
 CROSS_READY = tl.constexpr(_XS_ARRIVED)
 FINAL_READY = tl.constexpr(_AG_ARRIVED)
+COPY_FLAG_BYTES = tl.constexpr(_COPY_FLAG_BYTES)
+ISLAND_SLAB_ALIGN = tl.constexpr(_ISLAND_SLAB_ALIGNMENT)
+
+
+@triton.jit
+def _copy_cross_offset(final, capacity, parity):
+    copy_base = (
+        (final + capacity.to(tl.int64) * 32 + ISLAND_SLAB_ALIGN - 1)
+        // ISLAND_SLAB_ALIGN
+    ) * ISLAND_SLAB_ALIGN
+    return (
+        copy_base + COPY_FLAG_BYTES + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+    )
 
 
 @triton.jit
 def _signal_peers(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
-    # A scalar Triton instruction is issued by the whole CTA. Exactly three
-    # hardware lanes must perform the system fence and peer handshake.
+    # All warps drain BAR1 writes before leaders release flags, and all warps
+    # acquire system scope after peers arrive.
     tl.inline_asm_elementwise(
         asm="""{
           .reg .pred sel,pending;
@@ -32,6 +49,8 @@ def _signal_peers(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
           .reg .s32 diff;
           .reg .u64 to,from,region;
           mov.u32 $0,0; cvt.u64.u32 region,$9;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ge.u32 sel,t,4;
           @sel bra DONE;
@@ -47,13 +66,14 @@ def _signal_peers(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
           mad.lo.u32 o,$6,4,t;
           mad.wide.u32 from,o,128,$5;
           add.u64 from,from,region;
-          fence.sc.sys;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7;
           setp.lt.s32 pending,diff,0;
           @pending nanosleep.u32 24;
           @pending bra AGAIN;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,l,l,l,r,r,r,r",
         args=[p0, p1, p2, p3, own, row, gen, peer_id, region],
@@ -73,6 +93,8 @@ def _signal_one_peer(peer_ptr, own, row, gen, self_id, peer_id, region: tl.const
           .reg .s32 diff;
           .reg .u64 to,from,region;
           mov.u32 $0,0; cvt.u64.u32 region,$7;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
@@ -82,13 +104,14 @@ def _signal_one_peer(peer_ptr, own, row, gen, self_id, peer_id, region: tl.const
           mad.lo.u32 o,$3,4,$6;
           mad.wide.u32 from,o,128,$2;
           add.u64 from,from,region;
-          fence.sc.sys;
-          st.relaxed.sys.global.u32 [to],$4;
+          st.release.sys.global.u32 [to],$4;
           AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
           @pending nanosleep.u32 24;
           @pending bra AGAIN;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,r,r,r,r,r",
         args=[peer_ptr, own, row, gen, self_id, peer_id, region],
@@ -133,12 +156,13 @@ def _grid_pair_sync(
           .reg .s32 diff;
           .reg .u64 arr,rel,to,from;
           mov.u32 $0,0;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
           add.u64 arr,$2,$7;
           add.u64 rel,arr,4;
-          fence.sc.sys;
           atom.acq_rel.gpu.global.add.u32 old,[arr],1;
           setp.eq.u32 is_last,old,$3;
           @!is_last bra WAIT_REL;
@@ -157,6 +181,8 @@ def _grid_pair_sync(
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,r,r,l,l,l",
         args=[
@@ -195,12 +221,13 @@ def _grid_peers_sync(
           .reg .s32 diff;
           .reg .u64 arr,rel,to,from;
           mov.u32 $0,0;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
           add.u64 arr,$5,$9;
           add.u64 rel,arr,4;
-          fence.sc.sys;
           atom.acq_rel.gpu.global.add.u32 old,[arr],1;
           setp.eq.u32 is_last,old,$6;
           @!is_last bra WAIT_REL;
@@ -244,6 +271,8 @@ def _grid_peers_sync(
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,l,l,l,r,r,r,l,l,l,l,l,l",
         args=[
@@ -270,7 +299,7 @@ def _grid_peers_sync(
 
 @triton.jit
 def _signal_peers_nosleep(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
-    """Per-CTA 3-peer barrier with tight acquire spin (lowest latency for small rows)."""
+    """Per-CTA 3-peer barrier with all-warp BAR1 drain and tight acquire spin."""
     tl.inline_asm_elementwise(
         asm="""{
           .reg .pred sel,pending;
@@ -278,6 +307,8 @@ def _signal_peers_nosleep(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.con
           .reg .s32 diff;
           .reg .u64 to,from,region;
           mov.u32 $0,0; cvt.u64.u32 region,$9;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ge.u32 sel,t,4;
           @sel bra DONE;
@@ -293,12 +324,13 @@ def _signal_peers_nosleep(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.con
           mad.lo.u32 o,$6,4,t;
           mad.wide.u32 from,o,128,$5;
           add.u64 from,from,region;
-          fence.sc.sys;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7;
           setp.lt.s32 pending,diff,0;
           @pending bra AGAIN;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,l,l,l,r,r,r,r",
         args=[p0, p1, p2, p3, own, row, gen, peer_id, region],
@@ -327,19 +359,20 @@ def _grid_pair_sync_fast(
           .reg .s32 diff;
           .reg .u64 arr,rel,to,from;
           mov.u32 $0,0;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
           add.u64 arr,$2,$7;
           add.u64 rel,arr,4;
-          fence.sc.sys;
           atom.acq_rel.gpu.global.add.u32 old,[arr],1;
           setp.eq.u32 is_last,old,$3;
           @!is_last bra WAIT_REL;
           st.relaxed.gpu.global.u32 [arr],0;
           add.u64 to,$1,$5;
           add.u64 from,$2,$6;
-          st.relaxed.sys.global.u32 [to],$4;
+          st.release.sys.global.u32 [to],$4;
           AGAIN_PEER: ld.acquire.sys.global.u32 seen,[from];
           sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
@@ -351,6 +384,8 @@ def _grid_pair_sync_fast(
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,r,r,l,l,l",
         args=[
@@ -389,12 +424,13 @@ def _grid_peers_sync_fast(
           .reg .s32 diff;
           .reg .u64 arr,rel,to,from;
           mov.u32 $0,0;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
           add.u64 arr,$5,$9;
           add.u64 rel,arr,4;
-          fence.sc.sys;
           atom.acq_rel.gpu.global.add.u32 old,[arr],1;
           setp.eq.u32 is_last,old,$6;
           @!is_last bra WAIT_REL;
@@ -402,19 +438,19 @@ def _grid_peers_sync_fast(
           setp.eq.u32 skip,$8,0;
           @skip bra P1;
           add.u64 to,$1,$10;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           P1: setp.eq.u32 skip,$8,1;
           @skip bra P2;
           add.u64 to,$2,$10;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           P2: setp.eq.u32 skip,$8,2;
           @skip bra P3;
           add.u64 to,$3,$10;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           P3: setp.eq.u32 skip,$8,3;
           @skip bra W0;
           add.u64 to,$4,$10;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           W0: setp.eq.u32 skip,$8,0;
           @skip bra W1;
           add.u64 from,$5,$11;
@@ -438,6 +474,8 @@ def _grid_peers_sync_fast(
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,l,l,l,r,r,r,l,l,l,l,l,l",
         args=[
@@ -562,10 +600,10 @@ def _make_sum_four_rot(island, load_mod="nc"):
     return "\n".join(lines)
 
 
-SUM4_ROT_NC_0 = tl.constexpr(_make_sum_four_rot(0, "nc"))
-SUM4_ROT_NC_1 = tl.constexpr(_make_sum_four_rot(1, "nc"))
-SUM4_ROT_NC_2 = tl.constexpr(_make_sum_four_rot(2, "nc"))
-SUM4_ROT_NC_3 = tl.constexpr(_make_sum_four_rot(3, "nc"))
+SUM4_ROT_NC_0 = tl.constexpr(_make_sum_four_rot(0, "cv"))
+SUM4_ROT_NC_1 = tl.constexpr(_make_sum_four_rot(1, "cv"))
+SUM4_ROT_NC_2 = tl.constexpr(_make_sum_four_rot(2, "cv"))
+SUM4_ROT_NC_3 = tl.constexpr(_make_sum_four_rot(3, "cv"))
 
 
 @triton.jit
@@ -652,7 +690,12 @@ def _copy_packets_add(source, addend, destination, packets: tl.constexpr):
         DONE:
     }""",
         constraints="=r,l,l,l,r",
-        args=[source.to(tl.uint64), addend.to(tl.uint64), destination.to(tl.uint64), packets],
+        args=[
+            source.to(tl.uint64),
+            addend.to(tl.uint64),
+            destination.to(tl.uint64),
+            packets,
+        ],
         dtype=tl.uint32,
         is_pure=False,
         pack=1,
@@ -822,7 +865,7 @@ def reduce_rows(
             add_ptr = Addend.to(tl.uint64)
         if PROTOCOL >= 1:
             # Wave 11 Switch-4 protocols (all bitwise-exact FP32->BF16 4-lane + 4-island):
-            # PROTOCOL 4: Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.nc) + direct SUM4 (<= 72 KiB)
+            # PROTOCOL 4: Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.cv) + direct SUM4 (<= 72 KiB)
             # PROTOCOL 1: Grid 4-barrier P1 (2-step strict 1-to-1) + single-fence fast sync + direct SUM4 (<= 230 KiB)
             # PROTOCOL 2: Grid 4-barrier Cross-island Scatter-PULL + Gather-PULL
             # PROTOCOL 3: Grid 6-barrier P3 (4-step scattered 1-to-1) + single-fence fast sync + SUM4 + COPY4 + COPY3 (> 230 KiB)
@@ -851,7 +894,9 @@ def reduce_rows(
                     )
             tl.debug_barrier()
             if USE_GRID:
-                _grid_peers_sync_fast(L0, L1, L2, L3, own, ROWS, epoch + 1, LANE, LOCAL_READY, LANE)
+                _grid_peers_sync_fast(
+                    L0, L1, L2, L3, own, ROWS, epoch + 1, LANE, LOCAL_READY, LANE
+                )
             else:
                 _signal_peers_nosleep(L0, L1, L2, L3, own, row, gen, LANE, LOCAL_READY)
             tl.debug_barrier()
@@ -911,8 +956,10 @@ def reduce_rows(
             tl.debug_barrier()
             col_me = (4 * row + LANE) * qbytes
             if PROTOCOL == 4:
-                # Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.nc) + direct SUM4 (own, lp1, lp2, lp3)
-                _signal_peers_nosleep(X0, X1, X2, X3, own, row, gen * 2, ISLAND, CROSS_READY)
+                # Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.cv) + direct SUM4 (own, lp1, lp2, lp3)
+                _signal_peers_nosleep(
+                    X0, X1, X2, X3, own, row, gen * 2, ISLAND, CROSS_READY
+                )
                 tl.debug_barrier()
                 _sum_four_rot_nc(
                     X0 + po + row * qbytes,
@@ -935,8 +982,7 @@ def reduce_rows(
                 x2_id: tl.constexpr = ISLAND ^ 2
                 xp1 = _ptr(X0, X1, X2, X3, x1_id)
                 xp2 = _ptr(X0, X1, X2, X3, x2_id)
-                copy_base = ((final + capacity.to(tl.int64) * 32 + 255) // 256) * 256
-                xo = copy_base + 256 + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+                xo = _copy_cross_offset(final, capacity, parity)
                 s_me_in_x1: tl.constexpr = ISLAND if ISLAND < x1_id else ISLAND - 1
                 s_x1_in_me: tl.constexpr = x1_id if x1_id < ISLAND else x1_id - 1
                 s_me_in_x2: tl.constexpr = ISLAND if ISLAND < x2_id else ISLAND - 1
@@ -947,7 +993,9 @@ def reduce_rows(
                     packets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp1, own, ROWS, epoch + 2, ISLAND, x1_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp1, own, ROWS, epoch + 2, ISLAND, x1_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 _copy_packets(
                     own + po + row * qbytes,
@@ -960,12 +1008,30 @@ def reduce_rows(
                     packets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp2, own, ROWS, epoch + 3, ISLAND, x2_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp2, own, ROWS, epoch + 3, ISLAND, x2_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
-                x0 = own + po + row * qbytes if ISLAND == 0 else own + xo + (0 * ROWS + row) * qbytes
-                x1 = own + po + row * qbytes if ISLAND == 1 else own + xo + ((1 if 1 < ISLAND else 0) * ROWS + row) * qbytes
-                x2 = own + po + row * qbytes if ISLAND == 2 else own + xo + ((2 if 2 < ISLAND else 1) * ROWS + row) * qbytes
-                x3 = own + po + row * qbytes if ISLAND == 3 else own + xo + (2 * ROWS + row) * qbytes
+                x0 = (
+                    own + po + row * qbytes
+                    if ISLAND == 0
+                    else own + xo + (0 * ROWS + row) * qbytes
+                )
+                x1 = (
+                    own + po + row * qbytes
+                    if ISLAND == 1
+                    else own + xo + ((1 if 1 < ISLAND else 0) * ROWS + row) * qbytes
+                )
+                x2 = (
+                    own + po + row * qbytes
+                    if ISLAND == 2
+                    else own + xo + ((2 if 2 < ISLAND else 1) * ROWS + row) * qbytes
+                )
+                x3 = (
+                    own + po + row * qbytes
+                    if ISLAND == 3
+                    else own + xo + (2 * ROWS + row) * qbytes
+                )
                 tl.inline_asm_elementwise(
                     asm=SUM_FOUR,
                     constraints="=r,l,l,l,l,l,l,l,l,r",
@@ -985,13 +1051,17 @@ def reduce_rows(
                     pack=1,
                 )
                 tl.debug_barrier()
-                _grid_peers_sync_fast(L0, L1, L2, L3, own, ROWS, epoch + 4, LANE, FINAL_READY, LANE)
+                _grid_peers_sync_fast(
+                    L0, L1, L2, L3, own, ROWS, epoch + 4, LANE, FINAL_READY, LANE
+                )
                 tl.debug_barrier()
             elif PROTOCOL == 2:
                 # Hybrid: Cross-island Scatter-PULL + Gather-PULL (4 barriers total)
                 sbytes: tl.constexpr = qbytes // 4
                 spackets: tl.constexpr = packets // 4
-                _grid_peers_sync_fast(X0, X1, X2, X3, own, ROWS, epoch + 2, ISLAND, CROSS_READY, LANE)
+                _grid_peers_sync_fast(
+                    X0, X1, X2, X3, own, ROWS, epoch + 2, ISLAND, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 slice_off = row * qbytes + ISLAND * sbytes
                 tl.inline_asm_elementwise(
@@ -1010,7 +1080,9 @@ def reduce_rows(
                     pack=1,
                 )
                 tl.debug_barrier()
-                _grid_peers_sync_fast(X0, X1, X2, X3, own, ROWS, epoch + 3, ISLAND, CROSS_READY, LANE)
+                _grid_peers_sync_fast(
+                    X0, X1, X2, X3, own, ROWS, epoch + 3, ISLAND, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 for j in tl.static_range(4):
                     if j != ISLAND:
@@ -1029,7 +1101,9 @@ def reduce_rows(
                     packets,
                 )
                 tl.debug_barrier()
-                _grid_peers_sync_fast(L0, L1, L2, L3, own, ROWS, epoch + 4, LANE, FINAL_READY, LANE)
+                _grid_peers_sync_fast(
+                    L0, L1, L2, L3, own, ROWS, epoch + 4, LANE, FINAL_READY, LANE
+                )
                 tl.debug_barrier()
             else:
                 # PROTOCOL == 3: 4-step scattered strict 1-to-1 + fast sync + SUM4 + COPY4 + COPY3 (6 barriers)
@@ -1051,7 +1125,9 @@ def reduce_rows(
                     spackets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp1, own, ROWS, epoch + 2, ISLAND, x1_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp1, own, ROWS, epoch + 2, ISLAND, x1_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 _copy_packets(
                     own + po + row * qbytes + x2_id * sbytes,
@@ -1064,7 +1140,9 @@ def reduce_rows(
                     spackets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp2, own, ROWS, epoch + 3, ISLAND, x2_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp2, own, ROWS, epoch + 3, ISLAND, x2_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 xbase = own + so + (ROWS * LANE + row) * qbytes
                 own_slice = own + po + row * qbytes + ISLAND * sbytes
@@ -1094,7 +1172,9 @@ def reduce_rows(
                 tl.debug_barrier()
                 _copy_packets(own + fo + dst_off, xp2 + fo + dst_off, spackets)
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp2, own, ROWS, epoch + 4, ISLAND, x2_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp2, own, ROWS, epoch + 4, ISLAND, x2_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 _copy_packets(own + fo + dst_off, xp1 + fo + dst_off, spackets)
                 _copy_packets_four(
@@ -1106,7 +1186,9 @@ def reduce_rows(
                     spackets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp1, own, ROWS, epoch + 5, ISLAND, x1_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp1, own, ROWS, epoch + 5, ISLAND, x1_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 _copy_packets_three(
                     own + fo + col_me + x1_id * sbytes,
@@ -1123,7 +1205,9 @@ def reduce_rows(
                     spackets,
                 )
                 tl.debug_barrier()
-                _grid_peers_sync_fast(L0, L1, L2, L3, own, ROWS, epoch + 6, LANE, FINAL_READY, LANE)
+                _grid_peers_sync_fast(
+                    L0, L1, L2, L3, own, ROWS, epoch + 6, LANE, FINAL_READY, LANE
+                )
                 tl.debug_barrier()
             if WRITE_OUTPUT:
                 for q in tl.static_range(4):
@@ -1249,8 +1333,7 @@ def reduce_rows(
             x2_id: tl.constexpr = ISLAND ^ 2
             xp1 = _ptr(X0, X1, X2, X3, x1_id)
             xp2 = _ptr(X0, X1, X2, X3, x2_id)
-            copy_base = ((final + capacity.to(tl.int64) * 32 + 255) // 256) * 256
-            xo = copy_base + 256 + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+            xo = _copy_cross_offset(final, capacity, parity)
             s_me_in_x1: tl.constexpr = ISLAND if ISLAND < x1_id else ISLAND - 1
             s_x1_in_me: tl.constexpr = x1_id if x1_id < ISLAND else x1_id - 1
             s_me_in_x2: tl.constexpr = ISLAND if ISLAND < x2_id else ISLAND - 1
@@ -1453,8 +1536,7 @@ def reduce_rows(
                 _signal_peers(L0, L1, L2, L3, own, row, gen, LANE, FINAL_READY)
                 tl.debug_barrier()
             else:
-                copy_base = ((final + capacity.to(tl.int64) * 32 + 255) // 256) * 256
-                xo = copy_base + 256 + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+                xo = _copy_cross_offset(final, capacity, parity)
                 for step in tl.static_range(1, 4):
                     dst_island = (ISLAND + step) % 4
                     dst_slot = ISLAND if ISLAND < dst_island else ISLAND - 1
@@ -1549,7 +1631,10 @@ class RowReduction:
         from .pcie_island_rs import _validate_output_overlap
 
         owner = self.owner
-        if not owner.should_allreduce(source) or source.shape != (self.rows, self.width):
+        if not owner.should_allreduce(source) or source.shape != (
+            self.rows,
+            self.width,
+        ):
             raise ValueError(
                 f"PCIe reduction source must be {self.rows} contiguous BF16 rows on its owner"
             )
@@ -1611,10 +1696,22 @@ class TP8RoRowReduction:
             if not state.device_slot_selection:
                 state.slot_bias = state.eager_slot & 1
                 state.device_slot_selection = True
-            return True, int(state.slot_bias) & 1, 0, int(state.eager_tables[0]), int(state.signal_table_address)
+            return (
+                True,
+                int(state.slot_bias) & 1,
+                0,
+                int(state.eager_tables[0]),
+                int(state.signal_table_address),
+            )
         slot = int(state.eager_slot) & 1
         state.eager_slot ^= 1
-        return False, 0, slot, int(state.eager_tables[0]), int(state.signal_table_address)
+        return (
+            False,
+            0,
+            slot,
+            int(state.eager_tables[0]),
+            int(state.signal_table_address),
+        )
 
 
 def prepared_rows(plan, *, rows, width, threads):

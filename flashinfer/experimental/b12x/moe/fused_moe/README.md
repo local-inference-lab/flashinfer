@@ -149,11 +149,13 @@ through `32 * num_experts` routed rows from `num_tokens >= 33` (NVFP4) or
 `hidden_size >= 6144` (`num_tokens >= 8`); `dynamic` NVFP4 and non-compact
 BF16 `w4a8_mx` for `num_tokens >= 8`, `dynamic_tile_m in {16, 32}`, and
 `routed_rows <= dynamic_tile_m * num_experts`; and `dynamic` `w4a8_mx` M128
-(`silu`/`situ`, BF16 and prequantized MXFP8) for `num_tokens >= 8` and
-`routed_rows <= 128 * num_experts`. When `w4a8_mx` routing density exceeds one
-expert tile (`routed_rows > dynamic_tile_m * num_experts`) at
-`num_tokens >= 3072`, eligible SM121 plans enable `csf_inline_phase2=True`
-instead of full inline scales. On SM121 `dynamic` NVFP4 grouped
+(`silu`/`situ`, BF16 and prequantized MXFP8) for
+`num_tokens >= 8` and `routed_rows <= 128 * num_experts`. For 128-aligned
+`clamped_relu2`, full Phase-1+Phase-2 inline CSF (`csf_inline_scales=True`) is
+eligible on SM121 via explicit config override or tuning, while untuned SM121
+defaults engage Phase-2-only `csf_inline_phase2=True` at `num_tokens >= 24`
+(and gated activations engage `csf_inline_phase2=True` at `num_tokens >= 3072`
+when `routed_rows > dynamic_tile_m * num_experts`). On SM121 `dynamic` NVFP4 grouped
 token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
 control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
 for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted
@@ -170,9 +172,9 @@ when the active expanded scale output footprint (`min(routes, num_experts)`
 experts) is at most 24 MiB.
 For eligible `w4a8_mx` (`fp4_e8m0_k32`) plans on SM121 (see
 `_sm121_w4a8_mx_default_config` in `_tuning.py` for the full guard predicate;
-CSF-weighted `silu`/`situ` plans join the M128 prefill promotion at
-`num_tokens >= 1024`, while `< 1024` tokens and `clamped_relu2` CSF plans
-retain their prior defaults), untuned defaults select grouped `dynamic`
+CSF-weighted `silu`/`situ` and 128-aligned `clamped_relu2` plans join the M128
+prefill promotion at `num_tokens >= 1024`, while `< 1024` tokens retain their
+prior defaults), untuned defaults select grouped `dynamic`
 `dynamic_tile_m=128` for gated (`silu`, `situ`) non-compact BF16 decode
 (`1 <= num_tokens <= 4`, `intermediate_size >= 256`, `hidden_size >= 1024`),
 gated non-compact prefill (`num_tokens >= 128`, `routed_rows >= 12 * num_experts`,

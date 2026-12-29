@@ -309,7 +309,7 @@ def test_paged_decode_msa_caps_audit_max_splits_and_exposes_stage_rows_32() -> N
 
 
 def test_relative_decode_knob_bindings_and_versions() -> None:
-    assert rd_tuning.TUNING.candidate_contract_version == 3
+    assert rd_tuning.TUNING.candidate_contract_version == 4
     assert rd_tuning.TUNING.query_schema_version == 1
     assert rd_tuning.TUNING.config_schema_version == 1
     assert [(k.name, k.binding) for k in rd_tuning.TUNING.knobs] == [
@@ -317,7 +317,7 @@ def test_relative_decode_knob_bindings_and_versions() -> None:
         ("num_stages", ParameterBinding.COMPILE),
         ("split_kv", ParameterBinding.COMPILE),
         ("max_splits", ParameterBinding.RUNTIME),
-        ("min_tiles_per_split", ParameterBinding.COMPILE),
+        ("min_tiles_per_split", ParameterBinding.RUNTIME),
     ]
     max_splits_knob = next(k for k in rd_tuning.TUNING.knobs if k.name == "max_splits")
     assert max_splits_knob.when == FrozenMapping({"split_kv": True})

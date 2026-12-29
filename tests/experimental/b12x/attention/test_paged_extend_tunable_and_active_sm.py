@@ -162,8 +162,8 @@ def test_tuning_contract_exposes_compile_bound_extend_knobs_and_bumped_versions(
     None
 ):
     assert _tuning.TUNING.query_schema_version == 24
-    assert _tuning.TUNING.config_schema_version == 23
-    assert _tuning.TUNING.candidate_contract_version == 10
+    assert _tuning.TUNING.config_schema_version == 24
+    assert _tuning.TUNING.candidate_contract_version == 11
     knobs_by_name = {knob.name: knob for knob in _tuning.TUNING.knobs}
     assert "extend_bf16_wide_tile" in knobs_by_name
     assert "extend_fp8_pv_repack" in knobs_by_name

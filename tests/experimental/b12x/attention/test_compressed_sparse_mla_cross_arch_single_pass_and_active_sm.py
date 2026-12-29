@@ -361,7 +361,7 @@ def test_h24_decode_uses_get_active_sm_count(
         raise _StopAfterSplitPlan()
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", _fail_device_props)
-    monkeypatch.setattr(h24_mod, "get_active_sm_count", lambda _dev: 40)
+    monkeypatch.setattr(h24_mod, "get_active_sm_count", lambda _dev, stream=None: 40)
     monkeypatch.setattr(mla_kernel, "plan_unified_decode_splits", _capture_plan_splits)
 
     with FakeTensorMode():

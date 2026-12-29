@@ -16,8 +16,14 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Float64, Int32, Int64
-from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+from b12x.preparation._tracing import (
+    is_alias_of as _is_alias_of,
+    is_fake_or_meta_tensor as _is_fake_or_meta,
+    safe_data_ptr as _safe_data_ptr,
+    safe_storage_offset as _safe_storage_offset,
+)
 
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
@@ -37,6 +43,7 @@ from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
 _WARPS = _THREADS // 32
+VALID_NUM_WARPS = (4, 8, 16, 32)
 _LOCK = RLock()
 _CACHE: dict[tuple[object, ...], object] = {}
 _WARMED: dict[tuple[object, ...], object] = {}
@@ -65,6 +72,7 @@ class _FusedMoeExit:
         norm_dtype: str | None,
         use_pdl: bool,
         fast_math: bool,
+        num_warps: int = _WARPS,
     ) -> None:
         self.hidden_size = hidden_size
         self.top_k = top_k
@@ -73,7 +81,9 @@ class _FusedMoeExit:
         self.norm_dtype = norm_dtype
         self.use_pdl = use_pdl
         self.fast_math = fast_math
-        self.items = (hidden_size + _THREADS - 1) // _THREADS
+        self.num_warps = num_warps
+        self.threads = num_warps * 32
+        self.items = (hidden_size + self.threads - 1) // self.threads
 
     @cute.jit
     def __call__(
@@ -101,7 +111,7 @@ class _FusedMoeExit:
             eps,
         ).launch(
             grid=(rows, 1, 1),
-            block=(_THREADS, 1, 1),
+            block=(self.threads, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -117,7 +127,7 @@ class _FusedMoeExit:
             partials[warp] = value
         cute.arch.sync_threads()
         total = partials[0]
-        for part in cutlass.range_constexpr(1, _WARPS):
+        for part in cutlass.range_constexpr(1, self.num_warps):
             total = total + partials[part]
         return total
 
@@ -153,7 +163,7 @@ class _FusedMoeExit:
         if cutlass.const_expr(self.norm_dtype is not None):
             values = cute.make_rmem_tensor((self.items,), Float32)
         for item in cutlass.range_constexpr(self.items):
-            column = tid + Int32(item * _THREADS)
+            column = tid + Int32(item * self.threads)
             value = Float32(0.0)
             if column < Int32(self.hidden_size):
                 col64 = column.to(Int64)
@@ -184,7 +194,7 @@ class _FusedMoeExit:
                     square_sum += value64 * value64
                 partials = allocator.allocate_tensor(
                     element_type=Float64,
-                    layout=cute.make_layout((_WARPS,)),
+                    layout=cute.make_layout((self.num_warps,)),
                     byte_alignment=16,
                 )
                 total = self._block_sum(square_sum, partials)
@@ -193,7 +203,7 @@ class _FusedMoeExit:
                     fastmath=False,
                 )
                 for item in cutlass.range_constexpr(self.items):
-                    column = tid + Int32(item * _THREADS)
+                    column = tid + Int32(item * self.threads)
                     if column < Int32(self.hidden_size):
                         gain = Float64(norm_weight[column.to(Int64)])
                         normalized = Float64(values[item]) * inverse * gain
@@ -204,7 +214,7 @@ class _FusedMoeExit:
                     square_sum += values[item] * values[item]
                 partials = allocator.allocate_tensor(
                     element_type=Float32,
-                    layout=cute.make_layout((_WARPS,)),
+                    layout=cute.make_layout((self.num_warps,)),
                     byte_alignment=16,
                 )
                 total = self._block_sum(square_sum, partials)
@@ -213,7 +223,7 @@ class _FusedMoeExit:
                     fastmath=self.fast_math,
                 )
                 for item in cutlass.range_constexpr(self.items):
-                    column = tid + Int32(item * _THREADS)
+                    column = tid + Int32(item * self.threads)
                     if column < Int32(self.hidden_size):
                         gain = Float32(norm_weight[column.to(Int64)])
                         normalized = values[item] * inverse * gain
@@ -231,10 +241,6 @@ def _pointer(tensor: torch.Tensor, dtype) -> cute.Pointer:
         cute.AddressSpace.gmem,
         assumed_align=tensor.element_size(),
     )
-
-
-def _is_fake_or_meta(tensor: torch.Tensor) -> bool:
-    return bool(_is_fake_tensor(tensor) or tensor.is_meta)
 
 
 def _tensor_nbytes(tensor: torch.Tensor):
@@ -361,9 +367,14 @@ def _check_eps(eps: object) -> float | torch.SymFloat:
     return eps_f
 
 
-def _check_routed_rows(rows: int | torch.SymInt, top_k: int) -> None:
-    if isinstance(rows, torch.SymInt):
+def _check_routed_rows(rows: int | torch.SymInt, top_k: int | torch.SymInt) -> None:
+    if not isinstance(rows, torch.SymInt) and not 0 < rows < 2**31:
+        raise ValueError("the routed row count must fit a positive signed int32")
+    if not isinstance(top_k, torch.SymInt) and not 0 < top_k < 2**31:
+        raise ValueError("the routed row count must fit a positive signed int32")
+    if isinstance(rows, torch.SymInt) or isinstance(top_k, torch.SymInt):
         torch._check(rows > 0)
+        torch._check(top_k > 0)
         torch._check(rows * top_k < 2**31)
         return
     if not 0 < rows * top_k < 2**31:
@@ -416,12 +427,13 @@ def _check_no_overlap(
     *,
     check_ptr: bool,
 ) -> None:
-    out_fake = _is_fake_or_meta(output)
+    out_ptr = _safe_data_ptr(output) if check_ptr else None
     for src in sources:
         if src is None:
             continue
-        if not check_ptr or out_fake or _is_fake_or_meta(src):
-            if not torch._C._is_alias_of(output, src):
+        src_ptr = _safe_data_ptr(src) if check_ptr else None
+        if out_ptr is None or src_ptr is None:
+            if not _is_alias_of(output, src):
                 continue
             out_bytes = _tensor_nbytes(output)
             src_bytes = _tensor_nbytes(src)
@@ -429,9 +441,9 @@ def _check_no_overlap(
                 src_bytes == 0
             ):
                 continue
-            out_start = output.storage_offset() * output.element_size()
+            out_start = _safe_storage_offset(output) * output.element_size()
             out_end = out_start + out_bytes
-            src_start = src.storage_offset() * src.element_size()
+            src_start = _safe_storage_offset(src) * src.element_size()
             src_end = src_start + src_bytes
             if statically_known_true(out_end <= src_start) or statically_known_true(
                 src_end <= out_start
@@ -445,9 +457,9 @@ def _check_no_overlap(
             continue
         if output.nbytes == 0 or src.nbytes == 0:
             continue
-        start = output.data_ptr()
+        start = out_ptr
         end = start + output.nbytes
-        src_start = src.data_ptr()
+        src_start = src_ptr
         src_end = src_start + src.nbytes
         if start < src_end and src_start < end:
             raise ValueError("output must not overlap an input")
@@ -464,6 +476,7 @@ class FusedMoeCombineResidualNormKernel:
         norm_dtype: str | None = "fp32",
         use_pdl: bool = True,
         fast_math: bool = False,
+        num_warps: int = _WARPS,
     ) -> None:
         if (
             isinstance(hidden_size, bool)
@@ -479,11 +492,18 @@ class FusedMoeCombineResidualNormKernel:
             raise ValueError("top_k must be an int in 2..16")
         if norm_dtype not in (None, "fp32", "fp64"):
             raise ValueError("norm_dtype must be None, 'fp32', or 'fp64'")
+        if (
+            isinstance(num_warps, bool)
+            or not isinstance(num_warps, int)
+            or num_warps not in VALID_NUM_WARPS
+        ):
+            raise ValueError(f"num_warps must be one of {VALID_NUM_WARPS}")
         self.hidden_size = hidden_size
         self.top_k = top_k
         self.norm_dtype = norm_dtype
         self.use_pdl = bool(use_pdl)
         self.fast_math = bool(fast_math)
+        self.num_warps = num_warps
 
     def _compile(self, device: torch.device, norm_weight_dtype: torch.dtype, key):
         ordinal = device.index
@@ -503,6 +523,7 @@ class FusedMoeCombineResidualNormKernel:
             self.norm_dtype,
             self.use_pdl,
             self.fast_math,
+            num_warps=self.num_warps,
         )
         raise_if_kernel_resolution_frozen(
             "cute.compile", target=entry, cache_key=cache_key
@@ -529,7 +550,7 @@ class FusedMoeCombineResidualNormKernel:
                     Float64(1.0e-6),
                     compile_stream,
                     compile_spec=KernelCompileSpec.from_key(
-                        "moe.fused_combine_residual_norm", 1, key
+                        "moe.fused_combine_residual_norm", 2, key
                     ),
                 )
         else:
@@ -551,7 +572,7 @@ class FusedMoeCombineResidualNormKernel:
                 Float64(1.0e-6),
                 cuda.CUstream(0),
                 compile_spec=KernelCompileSpec.from_key(
-                    "moe.fused_combine_residual_norm", 1, key
+                    "moe.fused_combine_residual_norm", 2, key
                 ),
             )
         with _LOCK:
@@ -686,6 +707,7 @@ class FusedMoeCombineResidualNormKernel:
             str(norm_weight_dtype),
             self.use_pdl,
             self.fast_math,
+            self.num_warps,
         )
         ordinal = 0 if device.index is None else int(device.index)
         cache_key = (ordinal, key)
@@ -758,6 +780,7 @@ def fused_moe_combine_residual_norm(
     eps: float = 1.0e-6,
     use_pdl: bool = True,
     fast_math: bool = False,
+    num_warps: int = _WARPS,
 ) -> torch.Tensor:
     """Apply the fused MoE exit to one static top-k and hidden geometry.
 
@@ -786,6 +809,7 @@ def fused_moe_combine_residual_norm(
         norm_dtype=norm_dtype,
         use_pdl=use_pdl,
         fast_math=fast_math,
+        num_warps=num_warps,
     ).run(
         expert_outputs,
         unpermute_indices,

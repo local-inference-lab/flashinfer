@@ -2853,6 +2853,39 @@ def make_compile_bindings(
     return {variant_key(binding): binding}
 
 
+def _is_laguna_decode_analytic_plan(plan: PagedPlan) -> bool:
+    batch_capacity = int(plan.page_table_shape[0])
+    return (
+        plan.mode == "decode"
+        and bool(plan.enable_cuda_graph)
+        and plan.kv_dtype == torch.float8_e4m3fn
+        and plan.dtype == torch.bfloat16
+        and plan.num_q_heads == 24
+        and plan.num_kv_heads == 4
+        and plan.head_dim_qk == 128
+        and plan.head_dim_vo == 128
+        and plan.page_size == 128
+        and plan.window_left < 0
+        and 1 <= batch_capacity <= 8
+    )
+
+
+def _regular_decode_graph_compile_invariant_plan(plan: PagedPlan) -> bool:
+    from ._controls import paged_control
+
+    return (
+        plan.mode == "decode"
+        and bool(plan.enable_cuda_graph)
+        and not bool(plan.msa_block_sparse)
+        and int(plan.gqa_group_size) <= int(plan.cta_tile_q)
+        and not _is_laguna_decode_analytic_plan(plan)
+        and not (
+            plan.kv_dtype == torch.float8_e4m3fn
+            and paged_control("B12X_TURBO_ATTN") == "1"
+        )
+    )
+
+
 def variant_key(binding: B12XPagedAttentionBinding) -> Hashable:
     """Return the static native codegen route for real or fake bindings."""
 
@@ -2901,6 +2934,11 @@ def variant_key(binding: B12XPagedAttentionBinding) -> Hashable:
         tuple(binding.v_cache.stride()),
         tuple(binding.output.stride()),
     )
+    config_key = (
+        None
+        if config is None or _regular_decode_graph_compile_invariant_plan(plan)
+        else config
+    )
     return (
         "paged-native-route-v1",
         plan.mode,
@@ -2919,7 +2957,7 @@ def variant_key(binding: B12XPagedAttentionBinding) -> Hashable:
         int(plan.window_left),
         bool(plan.msa_block_sparse),
         bool(plan.msa_union_tile),
-        config,
+        config_key,
         optional,
         layout,
     )

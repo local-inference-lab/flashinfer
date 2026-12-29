@@ -82,12 +82,29 @@ def test_legal_warps_and_natural_heuristic_membership(effort, warps):
         TUNING.validate_config(candidate_query, config, DEVICE)
 
 
+@pytest.mark.parametrize("effort", ["off", "default", "audit"])
+def test_split_only_warps_pinned_to_default(effort):
+    for candidate_query in (
+        replace(query(), max_q_rows=64, autotune_effort=effort),
+        replace(query(), max_q_rows=65, attention_splits=16, autotune_effort=effort),
+    ):
+        configs = {config for _, config in TUNING.choices(candidate_query, DEVICE)}
+        assert {config.sparse_gqa_direct_kv_warps for config in configs} == {2}
+        assert TUNING.default_config(candidate_query, DEVICE) in configs
+        for config in configs:
+            TUNING.validate_config(candidate_query, config, DEVICE)
+
+
 @pytest.mark.parametrize(
     "effort,warps",
     [("off", {2}), ("default", {1, 2, 4}), ("audit", {1, 2, 4})],
 )
-def test_split_only_warps_remain_unrestricted(effort, warps):
-    candidate_query = replace(query(), max_q_rows=64, autotune_effort=effort)
+def test_direct_reachable_wide_gqa_warps_remain_unrestricted(effort, warps):
+    # Wide GQA (q_heads // kv_heads > 16) with max_q_rows > split_row_limit can
+    # execute the direct kernel without forcing 4 warps, so all warps stay tunable.
+    candidate_query = replace(
+        query(), q_heads=24, kv_heads=1, max_q_rows=129, autotune_effort=effort
+    )
     configs = {config for _, config in TUNING.choices(candidate_query, DEVICE)}
     assert {config.sparse_gqa_direct_kv_warps for config in configs} == warps
     assert TUNING.default_config(candidate_query, DEVICE) in configs
@@ -189,12 +206,12 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
             (
                 replace(base_q, autotune_effort=effort, max_q_rows=4),
                 {0},
-                1 if effort == "off" else 3,
+                1,
             ),
             (
                 replace(base_q, autotune_effort=effort, attention_splits=16),
                 {0},
-                1 if effort == "off" else 3,
+                1,
             ),
         ):
             for dev in (gb10, rtx_5090):
@@ -216,7 +233,7 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
         sparse_gqa_split_cta_cap=96,
     )
     assert TUNING.default_config(small_q, rtx_5090) == other_cfg
-    assert TUNING.candidate_contract_version == 10
+    assert TUNING.candidate_contract_version == 11
 
     # Distinct cap deduplication prevents duplicate-schedule compiles on 48-SM SM121.
     for kv_heads, max_q_rows, expected_caps in (

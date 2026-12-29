@@ -297,12 +297,12 @@ def test_a2a_epoch_change_bumps_both_compile_specs() -> None:
         (
             kernels._get_compiled_lse_reduce_scatter,
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            45,
+            47,
         ),
         (
             kernels._get_compiled_all_gather_heads,
             "comm.pcie.dcp_a2a.all_gather_heads",
-            21,
+            23,
         ),
     )
     for launcher, identity, version in identities:
@@ -416,14 +416,14 @@ def test_lse_uses_one_runtime_selected_lse_load_per_lane() -> None:
     )
     assert "if lane == Int32(source_index):" in lse_phase
     assert "if lane < Int32(self._world_size):" in lse_phase
-    assert lse_phase.count("lane_lse = ld_generic_f32(") == 1
+    assert lse_phase.count("lane_lse = _ld_cg_f32(") == 1
     assert "source_row * Int64(4)" in lse_phase
     assert "cute.arch.load(local_lse + source_row" not in lse_phase
     assert "cute.arch.load(source_lse + source_row" not in lse_phase
 
-    generic_load = inspect.getsource(kernels.ld_generic_f32)
-    assert '"ld.f32 $0, [$1];"' in generic_load
-    assert '"=f,l"' in generic_load
+    cg_load = inspect.getsource(kernels._ld_cg_f32)
+    assert '"ld.global.cg.f32 $0, [$1];"' in cg_load
+    assert '"=f,l,~{memory}"' in cg_load
 
 
 def test_lse_payload_pack_loop_matches_native_generic_load_order() -> None:
@@ -437,21 +437,20 @@ def test_lse_payload_pack_loop_matches_native_generic_load_order() -> None:
     assert "unroll=1," in payload
     assert "source_addresses = cute.make_rmem_tensor(" in payload
     assert "payload_row_addresses = cute.make_rmem_tensor(" in payload
-    assert "words = _ld_generic_v4_u32(" in payload
+    assert "words = ld_relaxed_sys_global_v4_u32(" in payload
     assert "source_addresses[source_index]" in payload
     assert payload.index("normalized_weight =") < payload.index(
-        "words = _ld_generic_v4_u32("
+        "words = ld_relaxed_sys_global_v4_u32("
     )
     assert "if normalized_weight != Float32(0.0):" in payload
-    assert payload.index("words = _ld_generic_v4_u32(") < payload.index(
+    assert payload.index("words = ld_relaxed_sys_global_v4_u32(") < payload.index(
         "lo, hi = self._unpack_pair(words[pair])"
     )
     assert "at_least_once=True" not in payload
-    generic_load = inspect.getsource(kernels._ld_generic_v4_u32)
-    assert generic_load.count("ld.v4.b32") == 1
-    assert '"=r,=r,=r,=r,l"' in generic_load
-    assert "ld.global" not in generic_load
-    assert "bar.warp.sync" not in generic_load
+    sys_load = inspect.getsource(kernels.ld_relaxed_sys_global_v4_u32)
+    assert sys_load.count("ld.relaxed.sys.global.v4.u32") == 1
+    assert '"=r,=r,=r,=r,l,~{memory}"' in sys_load
+    assert "bar.warp.sync" not in sys_load
     assert payload.count("self._pack_pair(") == 4
 
 

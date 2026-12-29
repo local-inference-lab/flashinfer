@@ -37,6 +37,7 @@ from ._dcp_cute_common import (
 )
 from ._cute_intrinsics import (
     float_order_key,
+    flush_and_store_release_sys_u32,
     graph_epoch_arrive_serialized,
     redux_max_u32,
     ld_generic_f32,
@@ -49,9 +50,21 @@ from ._cute_intrinsics import (
     unpack_bf16x2,
     unpack_f16x2,
 )
+from ._island_slab_layout import island_env_flag
 
 
 _GATHER_PULL_MIN_BYTES = 4096
+
+
+def _gather_twohop_enabled(world_size: int) -> bool:
+    """Return True when opt-in 2-hop 4-GPU-island AllGatherHeads is enabled.
+
+    Requires a 4-GPU-per-switch island topology (`world_size in (8, 16)`) and
+    explicit opt-in via `B12X_PCIE_A2A_TWOHOP_GATHER=1` (default False).
+    """
+    if int(world_size) not in (8, 16):
+        return False
+    return island_env_flag("B12X_PCIE_A2A_TWOHOP_GATHER", default=False)
 
 
 def _gather_pull_enabled(world_size: int) -> bool:
@@ -144,6 +157,54 @@ def _subset_pair_barrier(
             observed = _load_acquire_sys_u32(self_signal + mine_index)
             while observed != value:
                 observed = _load_acquire_sys_u32(self_signal + mine_index)
+    cute.arch.sync_threads()
+    _fence_acquire_sys()
+
+
+@cute.jit
+def _subset_pair_barrier_ro(
+    signals,
+    self_signal: cute.Pointer,
+    rank: int,
+    peers: tuple[int, ...],
+    max_blocks: int,
+) -> None:
+    """Parallel-lane RO=1-safe per-block barrier over a fixed rank subset.
+
+    Drains posted BAR1 writes to each peer with a non-posted MRd against word 1
+    of that peer's dedicated 128B flag slot before publishing the arrival word.
+    """
+    _fence_acq_rel_sys()
+    cute.arch.sync_threads()
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    remote_peers = tuple(p for p in peers if p != rank)
+    if Int32(tidx) < Int32(len(remote_peers)):
+        peer_id = Int32(0)
+        peer_sig_addr = Int64(0)
+        for i in cutlass.range_constexpr(len(remote_peers)):
+            if Int32(tidx) == Int32(i):
+                peer_id = Int32(remote_peers[i])
+                peer_sig_addr = Int64(signals[remote_peers[i]].toint())
+        peer_sig = cute.make_ptr(
+            Uint32, peer_sig_addr, cute.AddressSpace.gmem, assumed_align=4
+        )
+        self_index = Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer_id)
+        self_ptr = self_signal + self_index
+        value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
+        cute.arch.store(self_ptr, value)
+        slot = Int64(value % Uint32(2))
+        common_index = Int64(max_blocks * _MAX_RANKS) + (
+            (slot * Int64(max_blocks) + Int64(bidx)) * Int64(_MAX_RANKS * _FLAG_STRIDE)
+        )
+        peer_index = common_index + Int64(rank * _FLAG_STRIDE)
+        mine_index = common_index + Int64(peer_id) * Int64(_FLAG_STRIDE)
+        flag_addr = Int64((peer_sig + peer_index).toint())
+        flush_addr = Int64((peer_sig + peer_index + Int64(1)).toint())
+        flush_and_store_release_sys_u32(flush_addr, flag_addr, value)
+        observed = _load_acquire_sys_u32(self_signal + mine_index)
+        while observed != value:
+            observed = _load_acquire_sys_u32(self_signal + mine_index)
     cute.arch.sync_threads()
     _fence_acquire_sys()
 
@@ -693,8 +754,8 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                     baddr = _add_u64_opaque(
                         self_stg.toint(), inc_r * Int64(packs_per_head) * Int64(16)
                     )
-                    w0 = ld_global_cg_v4_u32(baddr + Int64(lane) * Int64(16))
-                    w1 = ld_global_cg_v4_u32(
+                    w0 = ld_relaxed_sys_global_v4_u32(baddr + Int64(lane) * Int64(16))
+                    w1 = ld_relaxed_sys_global_v4_u32(
                         baddr + Int64(lane + Int32(32)) * Int64(16)
                     )
                 for pair in cutlass.range_constexpr(4):
@@ -934,8 +995,8 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 base6_addr = _add_u64_opaque(
                     self_stg.toint(), slot6_row * Int64(packs_per_head) * Int64(16)
                 )
-                w0 = ld_global_cg_v4_u32(base6_addr + Int64(lane) * Int64(16))
-                w1 = ld_global_cg_v4_u32(
+                w0 = ld_relaxed_sys_global_v4_u32(base6_addr + Int64(lane) * Int64(16))
+                w1 = ld_relaxed_sys_global_v4_u32(
                     base6_addr + Int64(lane + Int32(32)) * Int64(16)
                 )
                 for pair in cutlass.range_constexpr(4):
@@ -1439,7 +1500,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
 
             lane_lse = Float32(float("-inf"))
             if lane < Int32(self._world_size):
-                lane_lse = ld_generic_f32(lane_lse_base + source_row * Int64(4))
+                lane_lse = _ld_cg_f32(lane_lse_base + source_row * Int64(4))
                 if not cute.math.isfinite(lane_lse):
                     lane_lse = Float32(float("-inf"))
 
@@ -1525,7 +1586,9 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 for source_index in cutlass.range_constexpr(self._world_size):
                     normalized_weight = weights[source_index] * inv_weight_sum
                     if normalized_weight != Float32(0.0):
-                        words = _ld_generic_v4_u32(source_addresses[source_index])
+                        words = ld_relaxed_sys_global_v4_u32(
+                            source_addresses[source_index]
+                        )
                         for pair in cutlass.range_constexpr(4):
                             lo, hi = self._unpack_pair(words[pair])
                             accum[pair * 2] = _fma_rn_f32(
@@ -1552,6 +1615,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
     # Set by _get_compiled_all_gather_heads; subclasses keep the push plane.
     _gather_pull = False
     _pull_min_packs = 0
+    _gather_twohop = False
 
     def __init__(
         self,
@@ -1897,6 +1961,37 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                     warp_stride,
                     tidx,
                 )
+        elif cutlass.const_expr(self._gather_twohop and self._world_size in (8, 16)):
+            # Opt-in switch-aware 2-hop AllGather for 2x4 (TP8/DCP8) and 4x4 (TP16)
+            # switch fabrics on payloads >= 64 KiB/rank.
+            if batch * local_packs >= Int32(4096):
+                self._gather_push_twohop(
+                    local_input,
+                    output,
+                    staging,
+                    signals,
+                    batch,
+                    local_packs,
+                    tiles_per_rank,
+                    lane,
+                    warp_first,
+                    warp_stride,
+                    tidx,
+                )
+            else:
+                self._gather_push_generic(
+                    local_input,
+                    output,
+                    staging,
+                    signals,
+                    batch,
+                    local_packs,
+                    tiles_per_rank,
+                    lane,
+                    warp_first,
+                    warp_stride,
+                    tidx,
+                )
         else:
             self._gather_push_generic(
                 local_input,
@@ -2172,6 +2267,166 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                         (own_stage + staged_pack * Int64(4)).toint()
                     )
                     st_global_v4_u32((output + output_pack * Int64(4)).toint(), *values)
+            tile += warp_stride
+
+    @cute.jit
+    def _gather_push_twohop(
+        self,
+        local_input,
+        output,
+        staging,
+        signals,
+        batch,
+        local_packs,
+        tiles_per_rank,
+        lane,
+        warp_first,
+        warp_stride,
+        tidx,
+    ):
+        local_tiles = batch * tiles_per_rank
+        own_stage = self._staging_words(staging[self._rank])
+        peers = Int64(self._world_size - 1)
+        islands = self._world_size // 4
+        xpeers = tuple(self._rank ^ (c * 4) for c in range(1, islands))
+        lpeers = tuple(self._rank ^ d for d in (1, 2, 3))
+        hop1_peers = xpeers + lpeers
+
+        # Hop 1: push own shard to cross-switch twin(s) + intra-switch peers and write own output.
+        tile = warp_first
+        while tile < local_tiles:
+            batch_index = tile // tiles_per_rank
+            pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
+            if pack < local_packs:
+                source_pack = Int64(batch_index) * Int64(local_packs) + Int64(pack)
+                values = ld_global_v4_u32(
+                    (local_input + source_pack * Int64(4)).toint()
+                )
+                if cutlass.const_expr(self._rank_major_out):
+                    own_output_pack = (
+                        Int64(self._rank) * Int64(batch) + Int64(batch_index)
+                    ) * Int64(local_packs) + Int64(pack)
+                else:
+                    own_output_pack = (
+                        Int64(batch_index) * Int64(self._world_size) + Int64(self._rank)
+                    ) * Int64(local_packs) + Int64(pack)
+                st_global_v4_u32((output + own_output_pack * Int64(4)).toint(), *values)
+                for p_idx in cutlass.range_constexpr(len(hop1_peers)):
+                    peer = hop1_peers[p_idx]
+                    slot = self._rank if self._rank < peer else self._rank - 1
+                    staged_pack = (Int64(batch_index) * peers + Int64(slot)) * Int64(
+                        local_packs
+                    ) + Int64(pack)
+                    st_relaxed_sys_global_v4_u32(
+                        (
+                            self._staging_words(staging[peer]) + staged_pack * Int64(4)
+                        ).toint(),
+                        *values,
+                    )
+            tile += warp_stride
+
+        _subset_pair_barrier_ro(
+            signals,
+            self_signal=signals[self._rank],
+            rank=self._rank,
+            peers=hop1_peers,
+            max_blocks=_MAX_BLOCKS,
+        )
+
+        # Hop 2: forward received cross-switch twin slice(s) to intra-switch peers only
+        # (zero cross-root traffic) and write twin + local-peer slices to output.
+        tile = warp_first
+        while tile < local_tiles:
+            batch_index = tile // tiles_per_rank
+            pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
+            if pack < local_packs:
+                for xi in cutlass.range_constexpr(len(xpeers)):
+                    twin = xpeers[xi]
+                    in_slot = twin if twin < self._rank else twin - 1
+                    in_pack = (Int64(batch_index) * peers + Int64(in_slot)) * Int64(
+                        local_packs
+                    ) + Int64(pack)
+                    values = ld_relaxed_sys_global_v4_u32(
+                        (own_stage + in_pack * Int64(4)).toint()
+                    )
+                    if cutlass.const_expr(self._rank_major_out):
+                        out_pack = (
+                            Int64(twin) * Int64(batch) + Int64(batch_index)
+                        ) * Int64(local_packs) + Int64(pack)
+                    else:
+                        out_pack = (
+                            Int64(batch_index) * Int64(self._world_size) + Int64(twin)
+                        ) * Int64(local_packs) + Int64(pack)
+                    st_global_v4_u32((output + out_pack * Int64(4)).toint(), *values)
+                    for li in cutlass.range_constexpr(3):
+                        lp = lpeers[li]
+                        dst_slot = twin if twin < lp else twin - 1
+                        dst_pack = (
+                            Int64(batch_index) * peers + Int64(dst_slot)
+                        ) * Int64(local_packs) + Int64(pack)
+                        st_relaxed_sys_global_v4_u32(
+                            (
+                                self._staging_words(staging[lp]) + dst_pack * Int64(4)
+                            ).toint(),
+                            *values,
+                        )
+                for li in cutlass.range_constexpr(3):
+                    lp = lpeers[li]
+                    in_slot = lp if lp < self._rank else lp - 1
+                    in_pack = (Int64(batch_index) * peers + Int64(in_slot)) * Int64(
+                        local_packs
+                    ) + Int64(pack)
+                    values = ld_relaxed_sys_global_v4_u32(
+                        (own_stage + in_pack * Int64(4)).toint()
+                    )
+                    if cutlass.const_expr(self._rank_major_out):
+                        out_pack = (
+                            Int64(lp) * Int64(batch) + Int64(batch_index)
+                        ) * Int64(local_packs) + Int64(pack)
+                    else:
+                        out_pack = (
+                            Int64(batch_index) * Int64(self._world_size) + Int64(lp)
+                        ) * Int64(local_packs) + Int64(pack)
+                    st_global_v4_u32((output + out_pack * Int64(4)).toint(), *values)
+            tile += warp_stride
+
+        _subset_pair_barrier_ro(
+            signals,
+            self_signal=signals[self._rank],
+            rank=self._rank,
+            peers=lpeers,
+            max_blocks=_MAX_BLOCKS,
+        )
+
+        # Final local unpack of the remaining cross-island slices forwarded by local peers.
+        tile = warp_first
+        while tile < local_tiles:
+            batch_index = tile // tiles_per_rank
+            pack = (tile - batch_index * tiles_per_rank) * Int32(32) + lane
+            if pack < local_packs:
+                for li in cutlass.range_constexpr(3):
+                    lp = lpeers[li]
+                    for xi in cutlass.range_constexpr(len(xpeers)):
+                        src = lp ^ ((xi + 1) * 4)
+                        in_slot = src if src < self._rank else src - 1
+                        in_pack = (Int64(batch_index) * peers + Int64(in_slot)) * Int64(
+                            local_packs
+                        ) + Int64(pack)
+                        values = ld_relaxed_sys_global_v4_u32(
+                            (own_stage + in_pack * Int64(4)).toint()
+                        )
+                        if cutlass.const_expr(self._rank_major_out):
+                            out_pack = (
+                                Int64(src) * Int64(batch) + Int64(batch_index)
+                            ) * Int64(local_packs) + Int64(pack)
+                        else:
+                            out_pack = (
+                                Int64(batch_index) * Int64(self._world_size)
+                                + Int64(src)
+                            ) * Int64(local_packs) + Int64(pack)
+                        st_global_v4_u32(
+                            (output + out_pack * Int64(4)).toint(), *values
+                        )
             tile += warp_stride
 
 
@@ -3112,7 +3367,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            45,
+            47,
             cache_key,
             labels=(
                 "world_size",
@@ -3190,6 +3445,7 @@ def _gather_launcher_key(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
+    gather_twohop: bool | None = None,
 ) -> tuple[object, ...]:
     """Return the cache key for an all-gather-heads launcher."""
     resolved_pull = (
@@ -3200,6 +3456,11 @@ def _gather_launcher_key(
         if pull_min_bytes is None
         else max(0, int(pull_min_bytes))
     )
+    resolved_twohop = (
+        _gather_twohop_enabled(world_size)
+        if gather_twohop is None
+        else bool(gather_twohop)
+    )
     return (
         int(world_size),
         int(rank),
@@ -3209,6 +3470,7 @@ def _gather_launcher_key(
         bool(resolved_pull),
         int(resolved_min if resolved_pull else 0),
         bool(rank_major_out),
+        bool(resolved_twohop),
     )
 
 
@@ -3221,6 +3483,7 @@ def is_all_gather_heads_prepared(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
+    gather_twohop: bool | None = None,
 ) -> bool:
     return (
         _gather_launcher_key(
@@ -3232,6 +3495,7 @@ def is_all_gather_heads_prepared(
             rank_major_out=rank_major_out,
             gather_pull=gather_pull,
             pull_min_bytes=pull_min_bytes,
+            gather_twohop=gather_twohop,
         )
         in _PREPARED_GATHER_LAUNCHERS
     )
@@ -3246,7 +3510,8 @@ def _gather_pull_context_key(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
-) -> tuple[bool, int]:
+    gather_twohop: bool | None = None,
+) -> tuple[bool, int, bool]:
     resolved_pull = (
         _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
     )
@@ -3255,7 +3520,16 @@ def _gather_pull_context_key(
         if pull_min_bytes is None
         else max(0, int(pull_min_bytes))
     )
-    return (bool(resolved_pull), int(resolved_min if resolved_pull else 0))
+    resolved_twohop = (
+        _gather_twohop_enabled(world_size)
+        if gather_twohop is None
+        else bool(gather_twohop)
+    )
+    return (
+        bool(resolved_pull),
+        int(resolved_min if resolved_pull else 0),
+        bool(resolved_twohop),
+    )
 
 
 @program_cache(context_key=_gather_pull_context_key)
@@ -3268,6 +3542,7 @@ def _get_compiled_all_gather_heads(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
+    gather_twohop: bool | None = None,
 ) -> Callable:
     """Compile and retain one all-gather-heads launcher specialization."""
     has_gate = bool(has_gate)
@@ -3289,17 +3564,33 @@ def _get_compiled_all_gather_heads(
         else max(0, int(pull_min_bytes))
     )
     resolved_min_bytes = resolved_min if resolved_pull else 0
+    resolved_twohop = (
+        _gather_twohop_enabled(world_size)
+        if gather_twohop is None
+        else bool(gather_twohop)
+    )
+    if resolved_twohop and int(world_size) not in (8, 16):
+        raise ValueError(
+            "2-hop all_gather_heads requires world_size in (8, 16) with 4-GPU switch islands, "
+            f"got {world_size}"
+        )
+    if resolved_twohop and resolved_pull:
+        raise ValueError(
+            "2-hop all_gather_heads cannot be combined with gather_pull=True"
+        )
     launch._gather_pull = resolved_pull
     launch._pull_min_packs = (resolved_min_bytes + 15) // 16
-    key = (
-        int(world_size),
-        int(rank),
-        int(threads),
-        bool(device_slot_selection),
-        has_gate,
-        bool(resolved_pull),
-        int(resolved_min_bytes),
-        rank_major_out,
+    launch._gather_twohop = resolved_twohop
+    key = _gather_launcher_key(
+        world_size,
+        rank,
+        threads,
+        device_slot_selection,
+        has_gate=has_gate,
+        rank_major_out=rank_major_out,
+        gather_pull=resolved_pull,
+        pull_min_bytes=resolved_min_bytes,
+        gather_twohop=resolved_twohop,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     p_u32 = _u32_ptr(16, align=4)
@@ -3319,7 +3610,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            21,
+            23,
             key,
             labels=(
                 "world_size",
@@ -3330,6 +3621,7 @@ def _get_compiled_all_gather_heads(
                 "gather_pull",
                 "pull_min_bytes",
                 "rank_major_out",
+                "gather_twohop",
             ),
         ),
     )
@@ -3439,7 +3731,7 @@ def _get_compiled_all_gather_pair(
     load_batch: int = 1,
 ) -> Callable:
     """Compile and retain one paired all-gather launcher specialization."""
-    launch = _AllGatherPairLaunch(
+    key = _pair_launcher_key(
         world_size,
         rank,
         threads,
@@ -3448,7 +3740,22 @@ def _get_compiled_all_gather_pair(
         row_blocks,
         load_batch,
     )
-    key = _pair_launcher_key(
+    if (
+        int(world_size) == 16
+        and bool(kimi_topk)
+        and int(threads) == 512
+        and int(row_blocks) == 1
+        and int(load_batch) == 1
+    ):
+        from ._kimi_route_cute import compile_single_row_route
+
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=compile_single_row_route, cache_key=key
+        )
+        run = compile_single_row_route(int(rank), bool(device_slot_selection))
+        _PREPARED_PAIR_LAUNCHERS.add(key)
+        return run
+    launch = _AllGatherPairLaunch(
         world_size,
         rank,
         threads,

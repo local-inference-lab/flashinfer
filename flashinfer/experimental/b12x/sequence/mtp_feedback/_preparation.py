@@ -6,11 +6,16 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import torch
+from torch.fx.experimental.symbolic_shapes import (
+    statically_known_false,
+    statically_known_true,
+)
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation._tracing import safe_data_ptr
 from ._cute_prefill_config import TMA_ALIGNMENT_BYTES
 from ._impl import (
     Caps,
@@ -26,7 +31,7 @@ from ._tuning import MtpFeedbackConfig, MtpFeedbackQuery, TUNING
 
 
 def _alignment(tensor):
-    pointer = tensor.data_ptr()
+    pointer = safe_data_ptr(tensor)
     return min(16, pointer & -pointer) if pointer else 16
 
 
@@ -128,7 +133,7 @@ def compile_feedback(query_payload, config_payload, ordinal):
 
 
 def validate_static_tensors(
-    query: MtpFeedbackQuery,
+    query: MtpFeedbackQuery | None,
     device: torch.device,
     token_embedding: torch.Tensor,
     multi_state: torch.Tensor,
@@ -160,16 +165,55 @@ def validate_static_tensors(
             f"{tuple(token_embedding.shape)}"
         )
     tokens = token_embedding.shape[0]
-    if tokens < 0 or tokens > query.max_tokens:
-        raise ValueError(f"tokens={tokens} must be in [0, {query.max_tokens}]")
+    if query is not None:
+        in_range = (tokens >= 0) & (tokens <= query.max_tokens)
+        if statically_known_false(in_range):
+            raise ValueError(f"tokens={tokens} must be in [0, {query.max_tokens}]")
+        if not statically_known_true(in_range):
+            torch._check(
+                in_range,
+                lambda: f"tokens={tokens} must be in [0, {query.max_tokens}]",
+            )
+        hidden_size = query.hidden_size
+        streams = query.streams
+        required_scratch = max(
+            _scratch_nbytes(
+                max_tokens=query.max_tokens,
+                streams=query.streams,
+                hidden_size=query.hidden_size,
+                dtype=expected_dtype,
+            )[-1],
+            1,
+        )
+    else:
+        if statically_known_false(tokens >= 0):
+            raise ValueError(f"tokens={tokens} must be nonnegative")
+        if not statically_known_true(tokens >= 0):
+            torch._check(tokens >= 0, lambda: f"tokens={tokens} must be nonnegative")
+        if not isinstance(multi_state, torch.Tensor):
+            raise TypeError(
+                f"multi_state must be a torch.Tensor, got {type(multi_state).__name__}"
+            )
+        if multi_state.layout != torch.strided:
+            raise ValueError(
+                f"multi_state must have strided layout, got {multi_state.layout}"
+            )
+        if multi_state.ndim != 3:
+            raise ValueError(
+                "multi_state must have shape [tokens, streams, hidden], got "
+                f"{tuple(multi_state.shape)}"
+            )
+        hidden_size = token_embedding.shape[1]
+        streams = multi_state.shape[1]
+        required_scratch = 1
     expected_shapes = {
-        "token_embedding": (tokens, query.hidden_size),
-        "multi_state": (tokens, query.streams, query.hidden_size),
-        "token_norm_weight": (query.hidden_size,),
-        "state_norm_weight": (query.streams * query.hidden_size,),
-        "embedding_fc_weight": (query.hidden_size, query.hidden_size),
-        "hidden_fc_weight": (query.hidden_size, query.hidden_size),
-        "output": (tokens, query.streams, query.hidden_size),
+        "token_embedding": (tokens, hidden_size),
+        "multi_state": (tokens, streams, hidden_size),
+        "token_norm_weight": (hidden_size,),
+        "state_norm_weight": (streams * hidden_size,),
+        "embedding_fc_weight": (hidden_size, hidden_size),
+        "hidden_fc_weight": (hidden_size, hidden_size),
+        "output": (tokens, streams, hidden_size),
     }
     bf16_tensors = {
         "token_embedding": token_embedding,
@@ -189,15 +233,6 @@ def validate_static_tensors(
             device=device,
             allow_meta=allow_meta,
         )
-    required_scratch = max(
-        _scratch_nbytes(
-            max_tokens=query.max_tokens,
-            streams=query.streams,
-            hidden_size=query.hidden_size,
-            dtype=expected_dtype,
-        )[-1],
-        1,
-    )
     if not isinstance(scratch, torch.Tensor):
         raise TypeError(f"scratch must be a torch.Tensor, got {type(scratch).__name__}")
     if scratch.layout != torch.strided:
@@ -211,10 +246,19 @@ def validate_static_tensors(
             raise ValueError(
                 f"mtp_feedback scratch device {scratch.device} does not match {device}"
             )
-    if scratch.numel() < required_scratch:
+    scratch_ok = scratch.numel() >= required_scratch
+    if statically_known_false(scratch_ok):
         raise ValueError(
             f"mtp_feedback scratch has {scratch.numel()} bytes, requires "
             f"{required_scratch}"
+        )
+    if not statically_known_true(scratch_ok):
+        torch._check(
+            scratch_ok,
+            lambda: (
+                f"mtp_feedback scratch has {scratch.numel()} bytes, requires "
+                f"{required_scratch}"
+            ),
         )
     if not scratch.is_contiguous():
         raise ValueError("mtp_feedback scratch must be contiguous")
@@ -335,14 +379,11 @@ class _MtpState:
             ("hidden_fc_weight", hidden_fc_weight),
             ("output", output),
         ):
-            if (
-                tensor.numel()
-                and not _is_symbolic_storage(tensor)
-                and int(tensor.data_ptr()) % TMA_ALIGNMENT_BYTES != 0
-            ):
+            ptr = safe_data_ptr(tensor)
+            if tensor.numel() and ptr is not None and ptr % TMA_ALIGNMENT_BYTES != 0:
                 raise ValueError(
                     f"MTP {name} must start at a {TMA_ALIGNMENT_BYTES}-byte aligned "
-                    f"address; got {int(tensor.data_ptr())}"
+                    f"address; got {ptr}"
                 )
         _require_disjoint_buffers(
             mutable=(("scratch", scratch), ("output", output)),

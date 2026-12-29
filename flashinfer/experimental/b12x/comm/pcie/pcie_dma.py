@@ -4353,6 +4353,10 @@ class PCIeDmaAllReduce:
         # peer allocation.  Every importer must unmap before its owner frees
         # the exported slab.
         torch.cuda.synchronize(self.device)
+        for replays in self._eager_replays.values():
+            for _, _, graph in replays:
+                with suppress(Exception):
+                    graph.reset()
         self._eager_replays.clear()
         self._scratch_u8_views = ()
         self._local_accum = None

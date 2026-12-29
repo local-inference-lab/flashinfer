@@ -111,16 +111,38 @@ def _validate_stage(
         ),
         op_name="interleaved record staging",
     )
-    _need("peers", peers, (q.world_size,), (torch.int64,), device, fake=fake)
-    _need("table", table, (q.table_columns,), (torch.int32,), device, fake=fake)
+    if q is None:
+        for name, tensor, rank in (
+            ("peers", peers, 1),
+            ("table", table, 1),
+            ("tokens", tokens, 2),
+            ("out", out, 2),
+        ):
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(f"{name} must be a torch.Tensor")
+            if tensor.ndim != rank:
+                raise ValueError(f"{name} must be rank-{rank}")
+        world_size = peers.shape[0]
+        table_columns = table.shape[0]
+        rows, topk = tokens.shape
+        capacity, record_bytes = out.shape
+    else:
+        world_size = q.world_size
+        table_columns = q.table_columns
+        rows = q.rows
+        topk = q.topk
+        capacity = q.capacity
+        record_bytes = q.record_bytes
+    _need("peers", peers, (world_size,), (torch.int64,), device, fake=fake)
+    _need("table", table, (table_columns,), (torch.int32,), device, fake=fake)
     _need("end", end, (1,), (torch.int64,), device, fake=fake)
     for name, tensor in (("tokens", tokens), ("slots", slots)):
-        _need(name, tensor, (q.rows, q.topk), (torch.int32,), device, fake=fake)
-    _need("counts", counts, (q.rows,), (torch.int32,), device, fake=fake)
+        _need(name, tensor, (rows, topk), (torch.int32,), device, fake=fake)
+    _need("counts", counts, (rows,), (torch.int32,), device, fake=fake)
     _need(
         "out",
         out,
-        (q.capacity, q.record_bytes),
+        (capacity, record_bytes),
         (torch.uint8, torch.float8_e4m3fn),
         device,
         align_bytes=4,

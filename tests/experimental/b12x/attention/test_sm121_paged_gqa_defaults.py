@@ -129,6 +129,7 @@ def _assert_contract_and_direct(
         "apply_chunk_efficiency_policy": True,
         "extend_bf16_wide_tile": None,
         "extend_fp8_pv_repack": None,
+        "extend_fp8_kv_repack_d128": None,
     }
     space.validate(direct_assignment)
     assert _tuning.TUNING.lower(query, device, direct_assignment) == cfg
@@ -431,6 +432,7 @@ def test_sm121_parameter_space_validate_and_off_singleton_matrix(
                                     "apply_chunk_efficiency_policy": True,
                                     "extend_bf16_wide_tile": None,
                                     "extend_fp8_pv_repack": None,
+                                    "extend_fp8_kv_repack_d128": None,
                                 }
                             )
                             off_q = replace(q, autotune_effort="off")

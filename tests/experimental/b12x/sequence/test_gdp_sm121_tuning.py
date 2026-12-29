@@ -265,7 +265,7 @@ def test_cpu_sm121_decode_promotes_wide_high_householder_to_block_v32(
     max_width: int,
     recover_speculative_state: bool,
 ) -> None:
-    assert DECODE_TUNING.candidate_contract_version == 1
+    assert DECODE_TUNING.candidate_contract_version == 2
     query = _decode_query(
         heads=heads,
         num_householder=num_householder,
@@ -274,12 +274,24 @@ def test_cpu_sm121_decode_promotes_wide_high_householder_to_block_v32(
         recover_speculative_state=recover_speculative_state,
     )
     cfg = DECODE_TUNING.default_config(query, _SM121)
-    assert cfg == GdpDecodeConfig(backend="cutedsl", block_v=32)
+    assert cfg == GdpDecodeConfig(
+        backend="cutedsl", block_v=32, rows_per_thread=1, use_pdl=True
+    )
     DECODE_TUNING.validate_config(query, cfg, _SM121)
-    assert DECODE_TUNING.parameters(query, _SM121)["block_v"] == BLOCK_V_CHOICES
+    knob_values = {
+        knob.name: knob.values for knob in DECODE_TUNING.parameters(query, _SM121).knobs
+    }
+    assert knob_values["block_v"] == BLOCK_V_CHOICES
     choices = {config for _, config in DECODE_TUNING.choices(query, _SM121)}
     assert cfg in choices
-    assert GdpDecodeConfig(backend="cutedsl", block_v=16) in choices
+    assert (
+        GdpDecodeConfig(backend="cutedsl", block_v=16, rows_per_thread=1, use_pdl=True)
+        in choices
+    )
+    assert (
+        GdpDecodeConfig(backend="cutedsl", block_v=64, rows_per_thread=2, use_pdl=True)
+        in choices
+    )
 
 
 @pytest.mark.parametrize("heads", (6, 12, 24))
@@ -319,7 +331,7 @@ def test_cpu_sm121_decode_retains_block_v16_outside_promoted_bounds(
         recover_speculative_state=recover_speculative_state,
     )
     assert DECODE_TUNING.default_config(query, _SM121) == GdpDecodeConfig(
-        backend="cutedsl", block_v=16
+        backend="cutedsl", block_v=16, rows_per_thread=1, use_pdl=True
     )
 
 
@@ -339,7 +351,7 @@ def test_cpu_decode_non_sm121_and_override_invariance(
         recover_speculative_state=recover_speculative_state,
     )
     assert DECODE_TUNING.default_config(query, device) == GdpDecodeConfig(
-        backend="cutedsl", block_v=16
+        backend="cutedsl", block_v=16, rows_per_thread=1, use_pdl=True
     )
 
     # High-SM single-request non-recovery w=1 retains block_v=8.
@@ -351,10 +363,10 @@ def test_cpu_decode_non_sm121_and_override_invariance(
         recover_speculative_state=False,
     )
     assert DECODE_TUNING.default_config(q_single, _SM120) == GdpDecodeConfig(
-        backend="cutedsl", block_v=8
+        backend="cutedsl", block_v=8, rows_per_thread=1, use_pdl=True
     )
     assert DECODE_TUNING.default_config(q_single, _SM121) == GdpDecodeConfig(
-        backend="cutedsl", block_v=16
+        backend="cutedsl", block_v=16, rows_per_thread=1, use_pdl=True
     )
 
     # Explicit overrides remain preserved on SM121 promoted queries.

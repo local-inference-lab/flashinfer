@@ -553,13 +553,15 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
                 g_owners,
                 g_slots,
                 g_counts,
-                raw_fake[1 : 1 + g_out.numel()].view_as(g_out),
+                raw_fake.narrow(0, 1, g_out.numel()).view_as(g_out),
             )
         shared_fake = torch.empty(g_out.numel() + 64, dtype=torch.uint8, device=dev0)
         alias_owners = (
-            shared_fake[: g_owners.numel() * 4].view(torch.int32).view_as(g_owners)
+            shared_fake.narrow(0, 0, g_owners.numel() * 4)
+            .view(torch.int32)
+            .view_as(g_owners)
         )
-        alias_out = shared_fake[: g_out.numel()].view_as(g_out)
+        alias_out = shared_fake.narrow(0, 0, g_out.numel()).view_as(g_out)
         with pytest.raises(ValueError, match="must not overlap"):
             peer_record_gather.gather(
                 p_g, g_bases, alias_owners, g_slots, g_counts, alias_out
@@ -677,7 +679,7 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
                 s_tokens,
                 s_slots,
                 s_counts,
-                raw_s[2 : 2 + s_out.numel()].view_as(s_out),
+                raw_s.narrow(0, 2, s_out.numel()).view_as(s_out),
                 first=True,
             )
         with pytest.raises(RuntimeError, match="must not require grad"):
@@ -897,7 +899,7 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
             peer_record_gather.gather(
                 p_g3,
                 g3_bases,
-                nc_buf[:sym_nc, : q_g3.topk],
+                nc_buf.narrow(0, 0, sym_nc).narrow(1, 0, q_g3.topk),
                 g3_slots,
                 g3_counts,
                 g3_out,
@@ -915,7 +917,7 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
         g_slots = torch.empty((q_g.rows, q_g.topk), dtype=torch.int32, device=dev0)
         g_counts = torch.empty((q_g.rows,), dtype=torch.int32, device=dev0)
         ov_pool = torch.empty(4096, dtype=torch.uint8, device=dev0)
-        ov_owners = ov_pool[:32].view(torch.int32).view(q_g.rows, q_g.topk)
+        ov_owners = ov_pool.narrow(0, 0, 32).view(torch.int32).view(q_g.rows, q_g.topk)
         ov_out = ov_pool.as_strided(
             (q_g.rows, q_g.topk, q_g.record_bytes),
             (q_g.topk * q_g.record_bytes, q_g.record_bytes, 1),
@@ -942,7 +944,9 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
         g_slots = torch.empty((q_g.rows, q_g.topk), dtype=torch.int32, device=dev0)
         g_counts = torch.empty((q_g.rows,), dtype=torch.int32, device=dev0)
         rev_pool = torch.empty(4096, dtype=torch.uint8, device=dev0)
-        rev_owners = rev_pool[544:576].view(torch.int32).view(q_g.rows, q_g.topk)
+        rev_owners = (
+            rev_pool.narrow(0, 544, 32).view(torch.int32).view(q_g.rows, q_g.topk)
+        )
         rev_out = rev_pool.as_strided(
             (q_g.rows, q_g.topk, q_g.record_bytes),
             (q_g.topk * q_g.record_bytes, q_g.record_bytes, 1),
@@ -974,7 +978,7 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
         s_slots = torch.empty((q_s.rows, q_s.topk), dtype=torch.int32, device=dev0)
         s_counts = torch.empty((q_s.rows,), dtype=torch.int32, device=dev0)
         s_pool = torch.empty(4096, dtype=torch.uint8, device=dev0)
-        s_tok = s_pool[:32].view(torch.int32).view(q_s.rows, q_s.topk)
+        s_tok = s_pool.narrow(0, 0, 32).view(torch.int32).view(q_s.rows, q_s.topk)
         s_ov_out = s_pool.as_strided(
             (q_s.capacity, q_s.record_bytes),
             (q_s.record_bytes, 1),

@@ -442,7 +442,7 @@ def _online_softmax_biased_interior(
                 o_frag[mma_d, r5] = o5
 
         p_sum = Float32(0.0)
-        if valid_row:
+        if valid_row and m_new != -Float32.inf:
             for sub in cutlass.range_constexpr(n_sub):
                 p0 = _exp2_approx_ftz_f32(s_frag[sub, r0] - m_new)
                 p1 = _exp2_approx_ftz_f32(s_frag[sub, r1] - m_new)
@@ -457,7 +457,7 @@ def _online_softmax_biased_interior(
                 p_frag[sub, row_slot + 2] = Uint32(0)
         p_sum += cute.arch.shuffle_sync_bfly(p_sum, offset=2)
         p_sum += cute.arch.shuffle_sync_bfly(p_sum, offset=1)
-        if valid_row:
+        if valid_row and m_new != -Float32.inf:
             d_frag[row_slot] += p_sum
             m_frag[row_slot] = Float32(m_new)
 
@@ -734,17 +734,24 @@ class RelativePrefillKernel:
         bn_sub: int = 32,
         num_stages: int = 3,
         split_kv: bool = False,
-        min_stages_per_split: int = 8,
         reverse_q_tiles: bool = True,
         q_in_smem: bool = False,
     ):
         if head_dim != 128:
             raise ValueError("RelativePrefillKernel requires head_dim == 128")
-        if num_q_heads % num_kv_heads != 0:
-            raise ValueError("num_q_heads must be a multiple of num_kv_heads")
+        if num_kv_heads <= 0 or num_q_heads <= 0 or num_q_heads % num_kv_heads != 0:
+            raise ValueError("num_q_heads must be a positive multiple of num_kv_heads")
+        if rel_extent <= 0:
+            raise ValueError("rel_extent must be positive")
+        if num_stages < 1:
+            raise ValueError("num_stages must be >= 1")
         if q_tile_tokens < 16 or q_tile_tokens % 16 != 0:
             raise ValueError("q_tile_tokens must be a positive multiple of 16")
-        if stage_rows not in (32, 64, 128) or page_size % stage_rows != 0:
+        if (
+            page_size <= 0
+            or stage_rows not in (32, 64, 128)
+            or page_size % stage_rows != 0
+        ):
             raise ValueError(
                 f"unsupported stage_rows={stage_rows} for page_size={page_size}"
             )
@@ -776,7 +783,6 @@ class RelativePrefillKernel:
         self.n_sub = int(bn_sub // 16)
         self.num_stages = int(num_stages)
         self.split_kv = bool(split_kv)
-        self.min_stages_per_split = int(min_stages_per_split)
         self.reverse_q_tiles = bool(reverse_q_tiles)
         self.q_in_smem = bool(q_in_smem)
         self.ncw = int(ncw)
@@ -821,6 +827,7 @@ class RelativePrefillKernel:
         mOPart: cute.Tensor,  # [T, Hq, S, 128] f32
         mLsePart: cute.Tensor,  # [T, Hq, S] f32
         sm_scale: Float32,
+        min_stages_per_split: Int32,
         stream: cuda.CUstream,
     ):
         mQ = _assume_tensor_aligned(mQ)
@@ -907,6 +914,7 @@ class RelativePrefillKernel:
             sm_scale,
             num_q_tiles,
             num_splits,
+            min_stages_per_split,
         ).launch(
             grid=launch_grid,
             block=[32, self.num_warps, 1],
@@ -934,6 +942,7 @@ class RelativePrefillKernel:
         sm_scale: Float32,
         num_q_tiles: Int32,
         num_splits: Int32,
+        min_stages_per_split: Int32,
     ):
         STAGE = self.stage_rows
         BN_SUB = self.bn_sub
@@ -1082,7 +1091,11 @@ class RelativePrefillKernel:
         if const_expr(self.is_window):
             # Staged window layout: history at [window - min(start, window), window),
             # new rows at [window, window + qo_len), length = min(start, window) + qo_len.
-            valid_lo = Int32(self.window_size) + qo_len - length
+            valid_lo = cutlass.select_(
+                start < Int32(self.window_size),
+                Int32(self.window_size) - start,
+                Int32(0),
+            )
             seq_hi = Int32(self.window_size) + qo_len
             base_offset = Int32(self.window_size)
             min_key = base_offset + q_tile_lo - Int32(self.window_left)
@@ -1107,8 +1120,8 @@ class RelativePrefillKernel:
         if const_expr(self.split_kv):
             tiles_per_split = (total_tiles_all + num_splits - Int32(1)) // num_splits
             tiles_per_split = cutlass.select_(
-                tiles_per_split < Int32(self.min_stages_per_split),
-                Int32(self.min_stages_per_split),
+                tiles_per_split < min_stages_per_split,
+                min_stages_per_split,
                 tiles_per_split,
             )
             active_splits = (
@@ -1850,13 +1863,11 @@ class RelativePrefillMergeKernel:
         num_q_heads: int = 24,
         q_tile_tokens: int = 64,
         stage_rows: int = 64,
-        min_stages_per_split: int = 8,
         warps_per_cta: int = 8,
     ):
         self.num_q_heads = int(num_q_heads)
         self.q_tile_tokens = int(q_tile_tokens)
         self.stage_rows = int(stage_rows)
-        self.min_stages_per_split = int(min_stages_per_split)
         self.warps_per_cta = int(warps_per_cta)
 
     @cute.jit
@@ -1869,6 +1880,7 @@ class RelativePrefillMergeKernel:
         mGate: cute.Tensor,  # [T, Hq, 128] bf16
         mSink: cute.Tensor,  # [1|T, Hq] bf16
         mGated: cute.Tensor,  # [T, Hq, 128] bf16
+        min_stages_per_split: Int32,
         stream: cuda.CUstream,
     ):
         total_cap = mGated.shape[0]
@@ -1876,7 +1888,14 @@ class RelativePrefillMergeKernel:
             self.warps_per_cta
         )
         self.kernel(
-            mOPart, mLsePart, mLengths, mCuSeqlensQ, mGate, mSink, mGated
+            mOPart,
+            mLsePart,
+            mLengths,
+            mCuSeqlensQ,
+            mGate,
+            mSink,
+            mGated,
+            min_stages_per_split,
         ).launch(
             grid=(grid_x, self.num_q_heads, 1),
             block=[32, self.warps_per_cta, 1],
@@ -1893,6 +1912,7 @@ class RelativePrefillMergeKernel:
         mGate: cute.Tensor,
         mSink: cute.Tensor,
         mGated: cute.Tensor,
+        min_stages_per_split: Int32,
     ):
         lane, warp_y, _ = cute.arch.thread_idx()
         bx, head, _ = cute.arch.block_idx()
@@ -1945,8 +1965,8 @@ class RelativePrefillMergeKernel:
         num_splits = mLsePart.shape[2]
         tiles_per_split = (tile_end + num_splits - Int32(1)) // num_splits
         tiles_per_split = cutlass.select_(
-            tiles_per_split < Int32(self.min_stages_per_split),
-            Int32(self.min_stages_per_split),
+            tiles_per_split < min_stages_per_split,
+            min_stages_per_split,
             tiles_per_split,
         )
         active = (tile_end + tiles_per_split - Int32(1)) // tiles_per_split

@@ -17,6 +17,7 @@ except ImportError:  # Keep the pure-PyTorch fallback usable outside vLLM images
     tl = None
 
 from b12x._lib.compile_plan import launch_triton
+from b12x._lib.utils.device import cuda_device_context
 
 from .merge import clear_sparse_mla_merge_kernel_cache
 from .reference import sparse_mla_reference
@@ -102,7 +103,10 @@ def clear_mla_caches() -> None:
 
 
 def _is_cuda_graph_capture_active(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if device.type != "cuda" or not torch.cuda.is_initialized():
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def _validate_tensor_storage_bounds(tensor: torch.Tensor, *, name: str) -> None:
@@ -1001,12 +1005,13 @@ def _final_lse_from_split_workspace(
             scale == "natural",
         )
         grid = (q_rows, num_heads)
-        if _prepared is not None:
-            _prepared[(q_rows, num_heads, 1)](*args)
-        else:
-            launched = launch_triton(_split_decode_final_lse_kernel, grid, *args)
-            if resolved_programs is not None:
-                resolved_programs.append(launched)
+        with cuda_device_context(chunk_lse.device):
+            if _prepared is not None:
+                _prepared[(q_rows, num_heads, 1)](*args)
+            else:
+                launched = launch_triton(_split_decode_final_lse_kernel, grid, *args)
+                if resolved_programs is not None:
+                    resolved_programs.append(launched)
         return final_lse
     chunk_lse.mul_(_LN2)
     torch.logsumexp(chunk_lse, dim=-1, out=final_lse)

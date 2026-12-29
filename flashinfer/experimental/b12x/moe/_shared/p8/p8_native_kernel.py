@@ -1678,10 +1678,16 @@ class P8NativeTPMoE:
         flat_ids = topk_ids.reshape(-1)
         flat_weights = topk_weights.reshape(-1)
         launch_stream = current_cuda_stream()
+        # effective_cooperative_sms already subtracted reserve_sms from launch_mac;
+        # pass -1 into the kernel when reserve_sms > 0 so external_materialized_fc1
+        # does not apply its -8 fallback on top, while forwarding the true reserve_sms
+        # floor into require_min_compute_sms.
+        kernel_reserve_sms = -1 if reserve_sms > 0 else 0
         require_dynamic_min_compute_sms(
             arm.compiled,
             max_active_clusters=launch_mac,
-            reserve_sms=0,
+            reserve_sms=kernel_reserve_sms,
+            reserved_sms=reserve_sms,
             device=self.device,
             stream=launch_stream,
             owner="P8DynamicKernelBackend",
@@ -1741,7 +1747,7 @@ class P8NativeTPMoE:
             layout.region("task_ready").shape[0],
             layout.region("tile_write_count").shape[0],
             launch_mac,
-            0,
+            kernel_reserve_sms,
             mode_flags,
             0,
             0,
@@ -2093,10 +2099,16 @@ class P8NativeTPMoE:
                     f"{self.device}; got {_tbl.dtype} on {_tbl.device}"
                 )
         launch_stream = current_cuda_stream()
+        # effective_cooperative_sms already subtracted reserve_sms from launch_mac;
+        # pass -1 into the kernel when reserve_sms > 0 so external_materialized_fc1
+        # does not apply its -8 fallback on top, while forwarding the true reserve_sms
+        # floor into require_min_compute_sms.
+        kernel_reserve_sms = -1 if reserve_sms > 0 else 0
         require_dynamic_min_compute_sms(
             arm.compiled,
             max_active_clusters=launch_mac,
-            reserve_sms=0,
+            reserve_sms=kernel_reserve_sms,
+            reserved_sms=reserve_sms,
             device=self.device,
             stream=launch_stream,
             owner="P8DynamicKernelBackend",
@@ -2161,7 +2173,7 @@ class P8NativeTPMoE:
             layout.region("task_ready").shape[0],
             layout.region("tile_write_count").shape[0],
             launch_mac,
-            0,
+            kernel_reserve_sms,
             int(bool(skip_zero_scatter)),
             0,
             0,

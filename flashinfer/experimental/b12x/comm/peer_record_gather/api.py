@@ -16,6 +16,7 @@ import torch
 
 from b12x._lib.gating import has_triton
 from b12x.preparation import Plan, plan_from_handle, require_prepared
+from b12x.preparation._tracing import resolve_fake_plan_handle
 from ._preparation import (
     PeerRecordGatherQuery,
     _check_autograd_contract,
@@ -54,22 +55,23 @@ def _resolve_fake_plan(
     out_device: torch.device,
     expected_query_type: type,
 ):
-    resolved_plan = plan_from_handle(int(handle))
-    if resolved_plan.component_id != component_id:
-        raise ValueError(
-            f"plan belongs to {resolved_plan.component_id}, not {component_id}"
-        )
-    if not isinstance(resolved_plan.query, expected_query_type):
-        raise TypeError(f"{component_id} plan requires {expected_query_type.__name__}")
+    resolved_plan = resolve_fake_plan_handle(
+        handle,
+        component_id=component_id,
+        expected_query_type=expected_query_type,
+    )
+    actual = torch.device(out_device)
+    if resolved_plan is None:
+        if actual.type not in ("cuda", "meta"):
+            raise ValueError("plan and tensor device differ")
+        return None, actual
     prepared = resolved_plan._prepared
+    if actual.type == "meta":
+        return resolved_plan.query, actual
     if prepared is not None:
-        if prepared.closed:
-            raise RuntimeError(f"{component_id} plan resources have been released")
-        actual = torch.device(out_device)
         if actual.type != "cuda" or actual.index != prepared.device.ordinal:
             raise ValueError("plan and tensor device differ")
         return resolved_plan.query, torch.device("cuda", prepared.device.ordinal)
-    actual = torch.device(out_device)
     if actual.type != "cuda":
         raise ValueError("plan and tensor device differ")
     plan_device = getattr(resolved_plan, "_device", None)

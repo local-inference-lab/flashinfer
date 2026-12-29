@@ -313,8 +313,8 @@ def test_dense_gemm_streamk_auto_swiglu_direct_and_compact_predicates() -> None:
 
     # Compact efficiency predicates on dense, blockscaled, and wo_projection preserve
     # default membership and off <= default <= audit while pruning dominated configs.
-    assert DENSE_TUNING.candidate_contract_version == 55
-    assert BS_TUNING.candidate_contract_version == 89
+    assert DENSE_TUNING.candidate_contract_version == 58
+    assert BS_TUNING.candidate_contract_version == 91
     dq = DenseGemmQuery(
         recipe="mxfp8",
         entry_point="gemm.mm",
@@ -783,26 +783,25 @@ def test_blockscaled_sm120_decode_tuning_and_sm121_invariance() -> None:
             c.mode == "a16" and c.a16_backend == "tc_gemv" for c in choices_sm120
         )
 
-        # On SM121, 1024 <= N < 16384 with K >= 1280 prunes TMA A16 at default
-        # effort in favor of cold-L2 tc_gemv, while K < 1280, N >= 16384 (for
-        # M > 8), and audit effort still admit TMA A16 K256 candidates.
+        # On SM121, Q-RoPE-eligible short-K wide MXFP8 decode shapes (M <= 16,
+        # 1024 <= K <= 1536, N >= 3072, identity input) also prune TMA A16 at
+        # default effort so tc_gemv wins autotune and fuses Q-RoPE, while audit
+        # effort still admits TMA A16 K256 candidates.
         choices_sm121 = {c for _, c in BS_TUNING.choices(q_short, SM121)}
         assert BS_TUNING.default_config(q_short, SM121) in choices_sm121
-        if n >= 16384 or k < 1280:
-            assert any(
-                c.mode == "a16" and c.a16_backend == "auto" for c in choices_sm121
+        assert all(
+            not (c.mode == "a16" and c.a16_backend == "auto") for c in choices_sm121
+        )
+        assert any(
+            c.mode == "a16" and c.a16_backend == "tc_gemv" for c in choices_sm121
+        )
+        audit_sm121 = {
+            c
+            for _, c in BS_TUNING.choices(
+                replace(q_short, autotune_effort="audit"), SM121
             )
-        else:
-            assert all(
-                not (c.mode == "a16" and c.a16_backend == "auto") for c in choices_sm121
-            )
-            audit_sm121 = {
-                c
-                for _, c in BS_TUNING.choices(
-                    replace(q_short, autotune_effort="audit"), SM121
-                )
-            }
-            assert any(c.mode == "a16" and c.a16_backend == "auto" for c in audit_sm121)
+        }
+        assert any(c.mode == "a16" and c.a16_backend == "auto" for c in audit_sm121)
 
     # Narrow non-Q-RoPE short-K shape (N=2048 < 3072) retains TMA A16 on SM120 as well.
     q_narrow = BlockscaledQuery(

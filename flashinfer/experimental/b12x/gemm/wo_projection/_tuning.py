@@ -733,7 +733,7 @@ def _validate(query, config, device):
                         streamk_required_bytes,
                     )
 
-                    sm_count = _device_sm_count(device) or 188
+                    sm_count = _device_sm_count(device)
                     if (
                         streamk_required_bytes(
                             query.max_tokens, n_dim, l_dim, k_dim, sm_count
@@ -784,28 +784,77 @@ def _prefill_128x256_config(a_variant: str, b_variant: str) -> WoProjectionConfi
     )
 
 
+def _sm121_wo_streamk_default(
+    m: int,
+    n: int,
+    l: int,
+    k: int,
+    sm_count: int,
+) -> bool:
+    """Select 2-wave Stream-K (v15_241_sk) for SM121 Prefill128x256 half-wave tails.
+
+    Pure data-parallel Prefill128x256 leaves at least half of the active SMs idle
+    on the final wave whenever ``0 < ctas % sm_count <= sm_count // 2``. Requiring
+    ``k >= 3072`` (>= 48 BK64 tiles) amortizes transient FP32 partial-reduction
+    overhead so shorter-K stages such as TP4 WO-B (``K = 2048``) stay on
+    ``v15_241_dp``.
+    """
+    if sm_count <= 0 or k < 3072 or (k % 128) != 0:
+        return False
+    ctas = ((m + 127) // 128) * ((n + 255) // 256) * l
+    full_waves, rem = divmod(ctas, sm_count)
+    if full_waves < 1 or rem == 0 or rem > sm_count // 2:
+        return False
+    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+
+    return streamk_required_bytes(m, n, l, k, sm_count) > 0
+
+
 def _sm121_dense_default_config(query, device, dense_geo):
-    """Select SM121 (GB10, 48 SMs, 24 MiB L2) prefill WO defaults."""
+    """Select SM121 prefill WO defaults from active-SM wave occupancy."""
     m = query.max_tokens
     sm_count = _device_sm_count(device)
     a_256_ctas = query.groups * ((m + 127) // 128) * ((query.rank + 255) // 256)
     b_256_ctas = ((m + 127) // 128) * ((query.hidden + 255) // 256)
+    a_waves_ok = sm_count > 0 and (
+        a_256_ctas >= 4 * sm_count
+        or (
+            a_256_ctas >= 2 * sm_count
+            and a_256_ctas % sm_count == 0
+            and b_256_ctas % sm_count == 0
+        )
+    )
     if (
         not query.dynamic_tokens
-        and m >= 3072
+        and sm_count > 0
+        and m >= 1536
         and query.group_width >= 4096
         and query.rank >= 1024
         and query.rank % 32 == 0
-        and query.groups * query.rank >= 4096
+        and query.groups * query.rank >= 2048
         and query.hidden >= 3712
-        and a_256_ctas >= 2 * sm_count
-        and b_256_ctas >= 2 * sm_count
+        and a_waves_ok
+        and b_256_ctas >= 4 * sm_count
         and (128, 256) in dense_geo["a_tiles"]
         and (128, 256) in dense_geo["b_tiles"]
         and 64 in dense_geo["a_tile_ks"]
         and 64 in dense_geo["b_tile_ks"]
     ):
-        return _prefill_128x256_config("v15_241_dp", "v15_241_dp")
+        a_var = (
+            "v15_241_sk"
+            if _sm121_wo_streamk_default(
+                m, query.rank, query.groups, query.group_width, sm_count
+            )
+            else "v15_241_dp"
+        )
+        b_var = (
+            "v15_241_sk"
+            if _sm121_wo_streamk_default(
+                m, query.hidden, 1, query.groups * query.rank, sm_count
+            )
+            else "v15_241_dp"
+        )
+        return _prefill_128x256_config(a_var, b_var)
     a_128_ctas = query.groups * ((m + 127) // 128) * ((query.rank + 127) // 128)
     b_128_ctas = ((m + 127) // 128) * ((query.hidden + 127) // 128)
     if (
@@ -1022,7 +1071,7 @@ def _parameters(query, device):
 
     race_wo_variants = dense_geo is not None
     raw_sm_count = _device_sm_count(device)
-    sm_c = raw_sm_count or 188
+    sm_c = raw_sm_count
     a_has_sk = (
         race_wo_variants
         and (128, 256) in dense_geo["a_tiles"]
@@ -1387,7 +1436,11 @@ def _parameters(query, device):
     }
     eff_preds: list = [prefer_a16, compact_a16_dsmem, compact_dense_search]
     high_sm = _is_high_sm_sm120_device(device)
-    if high_sm and dense_geo is not None and query.max_tokens >= 512:
+    if (
+        (high_sm or _is_sm121(device))
+        and dense_geo is not None
+        and query.max_tokens >= 512
+    ):
         compact_a_tiles = tuple(
             t for t in dense_geo["a_tiles"] if t in ((128, 128), (128, 256))
         )
@@ -1605,7 +1658,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=20,
+    candidate_contract_version=21,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
     candidate_score_us=_wo_candidate_score_us,

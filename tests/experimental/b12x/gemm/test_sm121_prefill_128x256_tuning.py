@@ -93,7 +93,88 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 55
+    assert DENSE_TUNING.candidate_contract_version == 58
+
+
+def test_sm121_compact_mxfp8_search_prunes_default_and_preserves_defaults_and_audit() -> (
+    None
+):
+    from b12x.gemm._tuning import DenseGemmQuery
+
+    for max_rows in (64, 128, 256, 512, 1024, 2048, 4096):
+        for n, k in ((4096, 4096), (12288, 4096), (4096, 12288)):
+            q_def = DenseGemmQuery(
+                recipe="mxfp8",
+                entry_point="gemm.mm",
+                weight_storage="native",
+                output_dtype="bfloat16",
+                batch=1,
+                max_rows=max_rows,
+                in_features=k,
+                out_features=n,
+                expected_m=max_rows,
+                output_mode="provided",
+                alpha_mode="unit",
+                autotune_effort="default",
+            )
+            q_aud = replace(q_def, autotune_effort="audit")
+            default_cfg = DENSE_TUNING.default_config(q_def, GB10)
+            def_choices = [c for _, c in DENSE_TUNING.choices(q_def, GB10)]
+            aud_choices = [c for _, c in DENSE_TUNING.choices(q_aud, GB10)]
+            assert default_cfg in def_choices
+            assert len(def_choices) < len(aud_choices)
+            if max_rows >= 512:
+                assert all(not c.swap_ab for c in def_choices)
+                assert all(c.tile_m >= 64 and c.tile_n >= 64 for c in def_choices)
+                assert all(
+                    (c.tile_m, c.tile_n, c.tile_k)
+                    not in ((128, 128, 128), (128, 64, 64), (64, 64, 128))
+                    for c in def_choices
+                )
+            else:
+                assert all(c.tile_n not in (16, 32) for c in def_choices)
+                assert all(c.split_k_slices not in (4, 8) for c in def_choices)
+
+    # Unmeasured SM121 decode (max_rows < 64) and narrow-N (out_features < 4096)
+    # stay uncompacted so small tiles and split_k_slices in (4, 8) stay reachable.
+    for max_rows, n in ((16, 4096), (32, 2112), (63, 2112)):
+        q_keep = DenseGemmQuery(
+            recipe="mxfp8",
+            entry_point="gemm.mm",
+            weight_storage="native",
+            output_dtype="bfloat16",
+            batch=1,
+            max_rows=max_rows,
+            in_features=4096,
+            out_features=n,
+            expected_m=max_rows,
+            output_mode="provided",
+            alpha_mode="unit",
+            workspace_form="provided",
+            workspace_nbytes=8 * max_rows * n * 4,
+            autotune_effort="default",
+        )
+        keep_def = [c for _, c in DENSE_TUNING.choices(q_keep, GB10)]
+        assert DENSE_TUNING.default_config(q_keep, GB10) in keep_def
+        assert any(c.split_k_slices in (4, 8) for c in keep_def)
+
+    q_narrow_prefill = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=512,
+        in_features=4096,
+        out_features=3072,
+        expected_m=512,
+        output_mode="provided",
+        alpha_mode="unit",
+        autotune_effort="default",
+    )
+    narrow_def = [c for _, c in DENSE_TUNING.choices(q_narrow_prefill, GB10)]
+    assert DENSE_TUNING.default_config(q_narrow_prefill, GB10) in narrow_def
+    assert any((c.tile_m, c.tile_n, c.tile_k) == (64, 64, 128) for c in narrow_def)
 
 
 @pytest.mark.parametrize(
@@ -175,19 +256,8 @@ def test_sm121_default_selects_prefill_128x256_in_qualified_region(
     assert cfg.preserve_raster is want_raster
     tiles_256 = ((m + 127) // 128) * ((n + 255) // 256)
     rem = tiles_256 % 48
-    want_sk = (
-        entry_point == "gemm.mm"
-        and m >= 1536
-        and n >= 1280
-        and k >= 3072
-        and tiles_256 > 48
-        and 0 < rem <= 24
-    )
-    expected_pv = (
-        "v15_241_sk"
-        if want_sk
-        else ("v15_241_dp" if entry_point == "gemm.mm" else None)
-    )
+    want_sk = m >= 1536 and n >= 1280 and k >= 3072 and tiles_256 > 48 and 0 < rem <= 24
+    expected_pv = "v15_241_sk" if want_sk else "v15_241_dp"
     assert cfg.prefill_variant == expected_pv
     DENSE_TUNING.validate_config(q, cfg, GB10)
     DENSE_TUNING.parameter_space(q, GB10).validate(DENSE_TUNING.config_payload(cfg))
@@ -519,7 +589,7 @@ def test_sm121_blockscaled_default_pins_v15_241_dp_and_preserves_streamk_choice(
 
         inner = quantized_query(bq, expected_m=quantized_expected_m(bq))
         dense_default = DENSE_TUNING.config_payload(
-            DENSE_TUNING.default_config(inner, GB10)
+            replace(DENSE_TUNING.default_config(inner, GB10), prefill_variant=None)
         )
         assert _equivalence(bq, GB10, bcfg)["prefill_variant"] == "v15_241_dp"
 
@@ -1006,33 +1076,57 @@ def test_sm121_midbatch_shortk_and_streamk_defaults(
         assert cfg_bs.prefill_variant is None
         DENSE_TUNING.validate_config(q_bs, cfg_bs, GB10)
     else:
-        # Without provided workspace or via gemm.blockscaled.mm, Stream-K is never forced.
-        q_owned = _query(
+        # Both gemm.mm and pre-encoded gemm.blockscaled.mm select v15_241_sk with provided
+        # workspace and never force Stream-K without adequate caller workspace.
+        q_bs = _query(
             m,
             n,
             k,
             expected_m=m,
-            entry_point="gemm.mm",
-            workspace_form="owned",
-            workspace_nbytes=None,
+            entry_point="gemm.blockscaled.mm",
+            autotune_effort="default",
         )
-        assert (
-            DENSE_TUNING.default_config(q_owned, GB10).prefill_variant != "v15_241_sk"
+        cfg_bs = DENSE_TUNING.default_config(q_bs, GB10)
+        assert (cfg_bs.tile_m, cfg_bs.tile_n, cfg_bs.tile_k) == want_tile
+        assert cfg_bs.prefill_variant == "v15_241_sk"
+        assert cfg_bs.preserve_raster is want_raster
+        DENSE_TUNING.validate_config(q_bs, cfg_bs, GB10)
+        bs_choices = {c for _, c in DENSE_TUNING.choices(q_bs, GB10)}
+        assert cfg_bs in bs_choices
+        assert all(
+            c.prefill_variant is not None
+            for c in bs_choices
+            if (c.tile_m, c.tile_n, c.tile_k) == (128, 256, 64)
+            and not c.swap_ab
+            and c.split_k_slices == 1
         )
-        q_zero_ws = _query(
-            m,
-            n,
-            k,
-            expected_m=m,
-            entry_point="gemm.mm",
-            workspace_form="provided",
-            workspace_nbytes=0,
-        )
-        assert (
-            DENSE_TUNING.default_config(q_zero_ws, GB10).prefill_variant != "v15_241_sk"
-        )
-        q_bs = _query(m, n, k, expected_m=m, entry_point="gemm.blockscaled.mm")
-        assert DENSE_TUNING.default_config(q_bs, GB10).prefill_variant is None
+        for ep in ("gemm.mm", "gemm.blockscaled.mm"):
+            q_owned = _query(
+                m,
+                n,
+                k,
+                expected_m=m,
+                entry_point=ep,
+                workspace_form="owned",
+                workspace_nbytes=None,
+            )
+            assert (
+                DENSE_TUNING.default_config(q_owned, GB10).prefill_variant
+                != "v15_241_sk"
+            )
+            q_zero_ws = _query(
+                m,
+                n,
+                k,
+                expected_m=m,
+                entry_point=ep,
+                workspace_form="provided",
+                workspace_nbytes=0,
+            )
+            assert (
+                DENSE_TUNING.default_config(q_zero_ws, GB10).prefill_variant
+                != "v15_241_sk"
+            )
 
     for other_dev in (
         SM120_LOW,
@@ -1231,3 +1325,202 @@ def test_sm121_streamk_excludes_mismatched_max_rows_and_expected_m() -> None:
         cfg = DENSE_TUNING.default_config(q, GB10)
         assert cfg.prefill_variant != "v15_241_sk"
         DENSE_TUNING.validate_config(q, cfg, GB10)
+
+
+def test_sm121_blockscaled_mm_avoids_auto_streamk_scratch_and_prunes_none_variant() -> (
+    None
+):
+    from b12x._lib.dense_gemm.preparation import resolve_prefill_128x256_flags
+    from b12x.gemm._preparation import _configured_lowering, _split_k_elements
+
+    detected_gb10 = SimpleNamespace(identity=GB10)
+
+    # On rem > 24 or K < 3072 pre-encoded gemm.blockscaled.mm shapes where streamk_should_auto_enable
+    # would otherwise fire, SM121 default_config pins v15_241_dp (0 B Stream-K scratch) instead of None.
+    for m, n, k in (
+        (2048, 8192, 2560),
+        (2048, 4128, 2560),
+        (2048, 5120, 6144),
+        (8192, 8256, 2560),
+    ):
+        q = _query(
+            m,
+            n,
+            k,
+            expected_m=m,
+            entry_point="gemm.blockscaled.mm",
+            workspace_form="provided",
+            workspace_nbytes=None,
+            autotune_effort="default",
+        )
+        cfg = DENSE_TUNING.default_config(q, GB10)
+        assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (128, 256, 64)
+        assert cfg.prefill_variant == "v15_241_dp"
+        lowering = _configured_lowering(q, cfg, detected_gb10)
+        assert resolve_prefill_128x256_flags(lowering) == (False, True)
+        assert _split_k_elements(lowering, allow_streamk_scratch=True) == 0
+
+        default_pvs = {
+            c.prefill_variant
+            for _, c in DENSE_TUNING.choices(q, GB10)
+            if (c.tile_m, c.tile_n, c.tile_k) == (128, 256, 64)
+            and not c.swap_ab
+            and c.split_k_slices == 1
+        }
+        assert None not in default_pvs
+        assert {"v15_241_dp", "v15_421_dp"} <= default_pvs
+
+        audit_pvs = {
+            c.prefill_variant
+            for _, c in DENSE_TUNING.choices(replace(q, autotune_effort="audit"), GB10)
+            if (c.tile_m, c.tile_n, c.tile_k) == (128, 256, 64)
+            and not c.swap_ab
+            and c.split_k_slices == 1
+        }
+        assert None in audit_pvs
+
+    # On K >= 3072 half-wave tail (1 <= rem <= 24), gemm.blockscaled.mm selects v15_241_sk just like gemm.mm.
+    q_sk = _query(
+        4096,
+        5120,
+        6144,
+        expected_m=4096,
+        entry_point="gemm.blockscaled.mm",
+        workspace_form="provided",
+        workspace_nbytes=None,
+        autotune_effort="default",
+    )
+    cfg_sk = DENSE_TUNING.default_config(q_sk, GB10)
+    assert cfg_sk.prefill_variant == "v15_241_sk"
+    lowering_sk = _configured_lowering(q_sk, cfg_sk, detected_gb10)
+    assert resolve_prefill_128x256_flags(lowering_sk) == (True, True)
+    assert _split_k_elements(lowering_sk, allow_streamk_scratch=True) > 0
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k"),
+    [
+        # SM121 half-wave tail (rem=16, streamk_should_auto_enable=False)
+        (4096, 5120, 6144),
+        # Large-K shape where streamk_should_auto_enable=True
+        (4096, 4096, 16384),
+    ],
+)
+def test_blockscaled_equivalence_matches_dense_prefill_variant_lowering(
+    m: int, n: int, k: int
+) -> None:
+    from b12x._lib.dense_gemm.preparation import resolve_prefill_128x256_flags
+    from b12x.gemm.blockscaled._preparation import _dense_lowering
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        _equivalence,
+        quantized_expected_m,
+        quantized_query,
+    )
+
+    detected_gb10 = SimpleNamespace(identity=GB10)
+    bq = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=m,
+        in_features=k,
+        padded_in_features=k,
+        out_features=n,
+        expected_m=m,
+        workspace_form="provided",
+        workspace_nbytes=128 * 1024 * 1024,
+        autotune_effort="default",
+    )
+    inner = quantized_query(bq, expected_m=quantized_expected_m(bq))
+    dcfg = DENSE_TUNING.default_config(inner, GB10)
+    d_none = DENSE_TUNING.config_payload(replace(dcfg, prefill_variant=None))
+    d_dp = DENSE_TUNING.config_payload(replace(dcfg, prefill_variant="v15_241_dp"))
+    d_421 = DENSE_TUNING.config_payload(replace(dcfg, prefill_variant="v15_421_dp"))
+    d_sk = DENSE_TUNING.config_payload(replace(dcfg, prefill_variant="v15_241_sk"))
+
+    flag_to_variant = {
+        (False, False): "v15_421_dp",
+        (False, True): "v15_241_dp",
+        (True, True): "v15_241_sk",
+    }
+
+    default_cfg = BS_TUNING.default_config(bq, GB10)
+    eq_default = _equivalence(bq, GB10, default_cfg)
+    eq_outer_dp = _equivalence(
+        bq,
+        GB10,
+        BlockscaledConfig(
+            mode="quantized", dense_config=d_none, prefill_variant="v15_241_dp"
+        ),
+    )
+    eq_inner_dp = _equivalence(
+        bq,
+        GB10,
+        BlockscaledConfig(mode="quantized", dense_config=d_dp, prefill_variant=None),
+    )
+    eq_outer_421 = _equivalence(
+        bq,
+        GB10,
+        BlockscaledConfig(
+            mode="quantized", dense_config=d_none, prefill_variant="v15_421_dp"
+        ),
+    )
+    eq_inner_421 = _equivalence(
+        bq,
+        GB10,
+        BlockscaledConfig(mode="quantized", dense_config=d_421, prefill_variant=None),
+    )
+    eq_outer_sk = _equivalence(
+        bq,
+        GB10,
+        BlockscaledConfig(
+            mode="quantized", dense_config=d_none, prefill_variant="v15_241_sk"
+        ),
+    )
+    eq_inner_sk = _equivalence(
+        bq,
+        GB10,
+        BlockscaledConfig(mode="quantized", dense_config=d_sk, prefill_variant=None),
+    )
+
+    # Every encoding that lowers to the same variant must collapse to one equivalence key,
+    # and distinct lowered variants must stay distinct.
+    assert eq_default == eq_outer_dp == eq_inner_dp
+    assert eq_outer_421 == eq_inner_421
+    assert eq_outer_sk == eq_inner_sk
+    assert (
+        len(
+            {
+                eq_inner_dp["prefill_variant"],
+                eq_inner_421["prefill_variant"],
+                eq_inner_sk["prefill_variant"],
+            }
+        )
+        == 3
+    )
+
+    # Verify _equivalence agrees with actual _dense_lowering for every combination.
+    for cfg in (
+        default_cfg,
+        BlockscaledConfig(mode="quantized", dense_config=d_none, prefill_variant=None),
+        BlockscaledConfig(mode="quantized", dense_config=d_dp, prefill_variant=None),
+        BlockscaledConfig(mode="quantized", dense_config=d_421, prefill_variant=None),
+        BlockscaledConfig(mode="quantized", dense_config=d_sk, prefill_variant=None),
+        BlockscaledConfig(
+            mode="quantized", dense_config=d_none, prefill_variant="v15_241_dp"
+        ),
+        BlockscaledConfig(
+            mode="quantized", dense_config=d_none, prefill_variant="v15_421_dp"
+        ),
+        BlockscaledConfig(
+            mode="quantized", dense_config=d_none, prefill_variant="v15_241_sk"
+        ),
+        BlockscaledConfig(
+            mode="quantized", dense_config=d_dp, prefill_variant="v15_241_sk"
+        ),
+    ):
+        lowered_pv = flag_to_variant[
+            resolve_prefill_128x256_flags(_dense_lowering(bq, cfg, detected_gb10))
+        ]
+        eq = _equivalence(bq, GB10, cfg)
+        assert eq["prefill_variant"] == lowered_pv
+        assert eq["dense_config"]["prefill_variant"] is None

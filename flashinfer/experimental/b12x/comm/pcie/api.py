@@ -53,7 +53,11 @@ from .pcie_twoshot_bf16 import PCIeTwoShotBF16
 from .pcie_wire_mxfp8 import (
     PCIeWireMxfp8RSAG as WireMxfp8RSAG,
     scale_mma_num_bytes,
+    wire_bytes_per_row,
 )
+from ._wire_mxfp8_ops import run_wire_mxfp8_rsag
+
+SUPPORTS_WIRE_MXFP8_RSAG = True
 from .pcie_twoshot import (
     PCIeTwoShotSP as TwoShotReduceScatter,
 )
@@ -137,7 +141,10 @@ __all__ = [
     "supports_segmented_all_gather",
     "PCIeTwoShotBF16",
     "WireMxfp8RSAG",
+    "SUPPORTS_WIRE_MXFP8_RSAG",
+    "run_wire_mxfp8_rsag",
     "scale_mma_num_bytes",
+    "wire_bytes_per_row",
     "TwoShotReduceScatter",
     "DcpAllToAll",
     "DcpAllToAllPool",

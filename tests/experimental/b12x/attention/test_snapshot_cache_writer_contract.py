@@ -205,7 +205,7 @@ def test_cache_writer_pdl_gating_and_compile_spec_keys(monkeypatch):
     monkeypatch.setattr(writer, "_snapshot_cache_writer_args", lambda *args: ())
     monkeypatch.setattr(writer, "_compressed_cache_writer_args", lambda *args: ())
     monkeypatch.setattr(writer, "_to_kernel_tensor", lambda *args, **kwargs: None)
-    monkeypatch.setattr(writer, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(writer, "current_cuda_stream", lambda *_a, **_kw: None)
 
     # Default constructors do not hardcode use_pdl=True.
     assert writer.ConcatAndCacheGlmNextMlaKernel(64).use_pdl is False
@@ -634,7 +634,7 @@ def test_h24_prefill_stride_guard_and_merge_output_dim_and_prepared_fastpath(
     monkeypatch.setattr(merge, "_select_reg_direct_mode", _spy_select)
     monkeypatch.setattr(merge, "sm120_consumer_pdl_enabled", lambda *a, **k: False)
     monkeypatch.setattr(merge, "_to_kernel_tensor", lambda t, *a, **k: t)
-    monkeypatch.setattr(merge, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(merge, "current_cuda_stream", lambda *_a, **_kw: None)
     monkeypatch.setattr(merge, "b12x_launch", lambda *a, **k: "launched")
     monkeypatch.setattr(
         merge, "_build_sparse_mla_split_merge_kernel", lambda *a, **k: object()

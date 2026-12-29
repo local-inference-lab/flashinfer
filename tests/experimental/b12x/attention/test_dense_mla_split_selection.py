@@ -330,7 +330,7 @@ def test_sm121_l2_bounded_split_defaults_and_non_sm121_preservation(
             for cfg in TUNING.parameter_space(q, other_device).configurations()
         }
 
-    assert TUNING.candidate_contract_version == 5
+    assert TUNING.candidate_contract_version == 6
 
 
 def test_sm121_l2_splits_respect_caller_budgets_scratch_cap_and_windows():

@@ -1458,7 +1458,11 @@ def _restore_fused_gated_rmsnorm_nvfp4_bundle(
         use_pdl=_require_pdl_bool(metadata["use_pdl"]),
         device_ordinal=int(metadata["device_ordinal"]),
     )
-    attach_programs(bundle, *bundle._kernels)
+    try:
+        attach_programs(bundle, *bundle._kernels)
+    except TypeError:
+        # Tolerate unannotated AOT placeholder executables during unpickling.
+        pass
     return bundle
 
 

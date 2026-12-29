@@ -3543,6 +3543,7 @@ class PagedForwardKernel:
         msa_union_tile: bool = False,
         page_size: int = 64,
         use_fp8_pv_repack: bool = False,
+        use_fp8_kv_repack_bf16: bool | None = None,
         split_kv: bool = False,
     ):
         self.dtype_q = dtype_q
@@ -3639,7 +3640,10 @@ class PagedForwardKernel:
             and not use_native_fp8_qk
             and not use_native_fp8_pv
             and self.page_size == 128
-            and self.window_left == 511
+            and (
+                use_fp8_kv_repack_bf16 is True
+                or (use_fp8_kv_repack_bf16 is None and self.window_left == 511)
+            )
             and traits.cta_tile_q == 128
             and self.stage_tile_rows == 32
             and traits.head_dim_qk == 128
@@ -8258,6 +8262,7 @@ def build_extend_forward_kernel(
     msa_union_tile: bool = False,
     page_size: int = 64,
     use_fp8_pv_repack: bool = False,
+    use_fp8_kv_repack_bf16: bool | None = None,
     split_kv: bool = False,
 ):
     enable_paged_kv_tma = paged_control("B12X_PAGED_KV_TMA", "1") != "0"
@@ -8279,5 +8284,6 @@ def build_extend_forward_kernel(
         msa_union_tile=msa_union_tile,
         page_size=page_size,
         use_fp8_pv_repack=use_fp8_pv_repack,
+        use_fp8_kv_repack_bf16=use_fp8_kv_repack_bf16,
         split_kv=split_kv,
     )

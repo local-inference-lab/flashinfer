@@ -240,7 +240,7 @@ def test_compile_and_ptx(mode, dtype, world, arch, tmp_path):
         "atom.relaxed.gpu.global.add.u32",
     ):
         assert instruction in ptx, (mode, instruction)
-    if mode == "ring2":
+    if mode in ("ring2", "oneshot"):
         assert "ld.acquire.gpu.global.u64" in ptx
     else:
         assert "ld.relaxed.sys.global.u64" in ptx
@@ -447,6 +447,7 @@ def _synthetic(mode, dtype, world, nbytes, grid, epoch, gpu):
         slot_bytes=slot_bytes,
         epoch_ptr=counter,
         poison_ptr=counter + 8,
+        ready_ptr=counter + 16,
         step1_ready_ptr=counter + 16,
         step2_ready_ptr=counter + 24,
         stage_counter_ptr=counter + 32,

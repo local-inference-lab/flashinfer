@@ -2947,7 +2947,6 @@ def _run_paged_tiled_logits_kernel_common(
             else max(1, int(stream_ctas))
         )
         kernel = _build_dsa_paged_stream_supertile_kernel(
-            stream_ctas,
             q_fp8.shape[1],
             int(tile_block_q),
             int(tile_block_k),
@@ -2962,11 +2961,11 @@ def _run_paged_tiled_logits_kernel_common(
             Int32(source_page_offset),
             Int32(width_tokens),
             _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
+            Int32(stream_ctas),
             current_cuda_stream(),
         )
         cache_key = (
             "stream_supertile",
-            stream_ctas,
             int(tile_block_q),
             int(tile_block_k),
             int(k_quant_bytes.stride(0)),
@@ -3021,7 +3020,7 @@ def _run_paged_tiled_logits_kernel_common(
         )
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.paged_tiled_logits",
-        3,
+        4,
         cache_key,
     )
     if launcher is not None:
@@ -3064,63 +3063,12 @@ _STREAM_KV_STAGES = 8
 _STREAM_WARPS_PER_PAGE = 4
 _STREAM_PAGES_PER_ITER = _STREAM_WARPS_PER_CTA // _STREAM_WARPS_PER_PAGE
 _STREAM_TOKENS_PER_WARP = _PAGE_SIZE // _STREAM_WARPS_PER_PAGE
-_INDEXER_STREAM_SCORER_ENV = "B12X_INDEXER_STREAM_SCORER"
+from b12x.attention.dsa_indexer._tuning import (
+    _resolve_stream_scorer_ctas_for_sms,
+    _stream_scorer_env_enabled,
+)
 
-
-def _env_indexer_stream_scorer_enabled() -> bool:
-    raw = os.environ.get(_INDEXER_STREAM_SCORER_ENV)
-    if raw is None:
-        return True
-    return raw.strip().lower() in {"1", "true", "on", "yes"}
-
-
-_SM121_STREAM_SCORER_MAX_SMS = 48
-_SM121_STREAM_SCORER_MAX_SPLIT_CTAS = 4
-_SM121_STREAM_SCORER_MIN_WAVE_GAIN_PCT = 78
-
-
-def _resolve_stream_scorer_ctas_for_sms(
-    *,
-    num_sms: int,
-    q_rows: int,
-    compute_capability: tuple[int, int] | None = None,
-) -> int:
-    """Resolve per-row CTA count for the 512-thread streamed paged scorer.
-
-    Non-SM121 devices keep ``ceil(num_sms / q_rows)`` (minimum 1). On SM121
-    (at most 48 SMs, 1 resident 512-thread CTA per SM due to ~70-76 KiB SMEM
-    against the 99 KiB opt-in limit), ``ceil`` pushes
-    non-divisor row counts into a partial second wave, and power-of-two row
-    counts such as 32 and 64 leave one-third of SMs idle in the tail wave.
-    Starting from the single-wave floor ``max(1, num_sms // q_rows)`` avoids
-    spilling into a partial wave, and splitting each row across 2..4 CTAs when
-    that reduces wave-normalized scorer work ``ceil(q_rows * sc / num_sms) / sc``
-    by at least 22% fills whole SM waves (for example, 3 CTAs/row at 32 and 64
-    rows yields 96 and 192 CTAs, or 2 and 4 full waves on 48 SMs).
-    """
-    sms = max(1, int(num_sms))
-    rows = max(1, int(q_rows))
-    default_ctas = max(1, (sms + rows - 1) // rows)
-    if compute_capability != (12, 1) or sms > _SM121_STREAM_SCORER_MAX_SMS:
-        return default_ctas
-    base_ctas = max(1, sms // rows)
-    base_waves = (rows * base_ctas + sms - 1) // sms
-    best_ctas = base_ctas
-    best_waves = base_waves
-    for ctas in range(1, _SM121_STREAM_SCORER_MAX_SPLIT_CTAS + 1):
-        waves = (rows * ctas + sms - 1) // sms
-        if waves * best_ctas < best_waves * ctas or (
-            waves * best_ctas == best_waves * ctas and ctas < best_ctas
-        ):
-            best_ctas = ctas
-            best_waves = waves
-    if (
-        best_ctas > base_ctas
-        and best_waves * base_ctas * 100
-        > base_waves * best_ctas * _SM121_STREAM_SCORER_MIN_WAVE_GAIN_PCT
-    ):
-        return base_ctas
-    return best_ctas
+_env_indexer_stream_scorer_enabled = _stream_scorer_env_enabled
 
 
 def _resolve_stream_scorer_ctas(*, device_index: int, q_rows: int) -> int:
@@ -3387,7 +3335,6 @@ class DSAPagedStreamLogitsKernel:
 
     def __init__(
         self,
-        persistent_ctas: int,
         num_heads_static: int,
         *,
         tile_block_q: int = _PAGED_TILED_BLOCK_Q,
@@ -3396,7 +3343,6 @@ class DSAPagedStreamLogitsKernel:
         k_quant_page_stride: int,
         k_scales_row_stride: int,
     ):
-        self.persistent_ctas = int(persistent_ctas)
         self.num_heads_static = int(num_heads_static)
         self.tile_block_q = int(tile_block_q)
         self.tile_block_k = int(tile_block_k)
@@ -3443,6 +3389,7 @@ class DSAPagedStreamLogitsKernel:
         source_page_offset: Int32,
         output_width_tokens: Int32,
         logits_out: cute.Tensor,
+        stream_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -3456,8 +3403,9 @@ class DSAPagedStreamLogitsKernel:
             source_page_offset,
             output_width_tokens,
             logits_out,
+            stream_ctas,
         ).launch(
-            grid=(q_bytes.shape[0], self.persistent_ctas, 1),
+            grid=(q_bytes.shape[0], stream_ctas, 1),
             block=[_STREAM_THREADS_PER_CTA, 1, 1],
             stream=stream,
         )
@@ -3475,6 +3423,7 @@ class DSAPagedStreamLogitsKernel:
         source_page_offset: Int32,
         output_width_tokens: Int32,
         logits_out: cute.Tensor,
+        ctas_stride: Int32,
     ):
         tx, _, _ = cute.arch.thread_idx()
         q_idx, cta_idx, _ = cute.arch.block_idx()
@@ -3558,7 +3507,6 @@ class DSAPagedStreamLogitsKernel:
             g = lane // Int32(4)
             t = lane % Int32(4)
 
-            ctas_stride = Int32(self.persistent_ctas)
             # This CTA's page count and iteration count (uniform across CTA).
             n_pages_cta = (
                 total_work - Int32(cta_idx) + ctas_stride - Int32(1)
@@ -3781,7 +3729,6 @@ class DSAPagedStreamLogitsKernel:
 
 @lru_cache(maxsize=None)
 def _build_dsa_paged_stream_supertile_kernel(
-    persistent_ctas: int,
     num_heads_static: int,
     tile_block_q: int,
     tile_block_k: int,
@@ -3790,7 +3737,6 @@ def _build_dsa_paged_stream_supertile_kernel(
     score_mode: int = IndexerScoreMode.DSA_RELU_SUM,
 ) -> DSAPagedStreamLogitsKernel:
     return DSAPagedStreamLogitsKernel(
-        persistent_ctas,
         num_heads_static,
         tile_block_q=tile_block_q,
         tile_block_k=tile_block_k,

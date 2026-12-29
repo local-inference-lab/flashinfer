@@ -248,15 +248,16 @@ def configuration_values(query, device, *, sms: int | None = None):
         base_ctas,
     }
     tuning_width = query_tuning_width(query)
-    hier_ctas = _sm121_streaming_hierarchical_ctas(
-        query,
-        device,
-        width=tuning_width,
-        sms=sms,
-        base_ctas=default_ctas(rows, tuning_width, sms),
-    )
-    if hier_ctas is not None:
-        values.add(hier_ctas)
+    tuning_ctas = default_ctas(rows, tuning_width, sms)
+    if getattr(query, "candidate_topk_blocks", 0):
+        hier_ctas = _sm121_streaming_hierarchical_ctas(
+            query,
+            device,
+            width=tuning_width,
+            sms=sms,
+            base_ctas=tuning_ctas,
+        )
+        values.add(tuning_ctas if hier_ctas is None else hier_ctas)
     return tuple(sorted(values))
 
 
@@ -293,20 +294,37 @@ def _is_single_row_page_table(query) -> bool:
     )
 
 
+MAX_MQ_HIER_BLOCKS = 131072
+MAX_MQ_HIER_BLOCK_ELEMENTS = 67108864  # <= 128 MiB uint16 block-max buffer
+
+
+def mq_hierarchical_within_capacity(query) -> bool:
+    """Return whether a hierarchical query fits the direct multi-query scratch budget."""
+    width = int(query.max_page_table_width) * int(query.page_size)
+    max_blocks = max(1, (width + 7) // 8)
+    return (
+        max_blocks <= MAX_MQ_HIER_BLOCKS
+        and int(query.max_q_rows) * max_blocks <= MAX_MQ_HIER_BLOCK_ELEMENTS
+    )
+
+
 def _sm121_streaming_hierarchical_ctas(
     query, device, *, width: int, sms: int, base_ctas: int
 ) -> int | None:
-    """Cap CTAs/row for SM121 streaming HierarchicalFusedMXFP4 to bound merge cost.
+    """Cap CTAs/row for SM121 streaming HierarchicalFusedMXFP4 fallback (>1M / >128 MiB).
 
-    On SM121 (<=64 SMs), ``rows == 1`` and single-row page-table ``rows < 16``
-    queries stay on the streaming ``HierarchicalFusedMXFP4`` path rather than
-    direct multi-query Layer-20. Over-splitting into 16..48 CTAs per row adds
-    serial 2048-block hierarchical merge overhead that dominates scan savings.
+    Within direct multi-query capacity (<= 1M context and <= 128 MiB uint16
+    scratch), SM121 routes small-Q hierarchical queries to the direct
+    ``MultiQueryHierarchicalMXFP4`` path rather than streaming
+    ``HierarchicalFusedMXFP4``. Queries exceeding that capacity fall back to
+    streaming ``HierarchicalFusedMXFP4``, where capping CTAs/row bounds serial
+    2048-block merge overhead on <= 64 SMs.
     """
     if (
         not is_sm121_device(device)
         or not (0 < sms <= 64)
         or not getattr(query, "candidate_topk_blocks", 0)
+        or mq_hierarchical_within_capacity(query)
         or width < 8192
     ):
         return None
@@ -560,7 +578,7 @@ def multiquery_q_tile(
                 return 4
             return min(6, rows)
         return 2 if rows <= 2 else (4 if rows <= 4 else 6)
-    if hierarchical and rows == 1 and compute_capability == (12, 0):
+    if hierarchical and rows == 1 and compute_capability in ((12, 0), (12, 1)):
         return 1
     if num_requests == 1 and rows <= 8:
         if rows <= 2:
@@ -607,6 +625,7 @@ def multiquery_ctas(
     *,
     hierarchical: bool = False,
     num_groups: int | None = None,
+    compute_capability: tuple[int, int] | None = None,
 ) -> int:
     """Choose K-split CTA count per query group for 1024-thread multi-query scoring."""
     groups = (
@@ -622,6 +641,10 @@ def multiquery_ctas(
                 cap = min(wave, sms if width >= 98304 else 128)
             elif sms >= 64:
                 cap = min(wave, 96 if width >= 98304 else 64)
+            elif compute_capability == (12, 1) and q_tile == 1:
+                cap = min(wave, 32)
+            elif compute_capability == (12, 1) and q_tile >= 4:
+                cap = min(wave, 48 if width >= 32768 else 32)
             else:
                 cap = min(wave, 48 if width >= 131072 else 32)
             return max(1, min(tiles512, cap))

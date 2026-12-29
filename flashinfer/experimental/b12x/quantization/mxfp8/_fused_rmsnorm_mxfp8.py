@@ -1264,6 +1264,11 @@ class PreparedFusedRmsNormMxfp8:
         )
 
 
+def clear_fused_rmsnorm_mxfp8_cache() -> None:
+    """Clear the process-local compiled kernel cache for FusedRmsNormMxfp8Kernel."""
+    _compile_fused_rmsnorm_mxfp8_cached.cache_clear()
+
+
 def compile_fused_rmsnorm_mxfp8(
     ordinal: int,
     k: int,
@@ -1279,7 +1284,9 @@ def compile_fused_rmsnorm_mxfp8(
 ) -> PreparedFusedRmsNormMxfp8:
     """Compile or fetch a validated SM120 ``FusedRmsNormMxfp8Kernel`` handle."""
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_FUSED_RMSNORM_MXFP8_PDL")
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_FUSED_RMSNORM_MXFP8_PDL", default=True
+        )
         if use_pdl is None
         else bool(use_pdl)
     )
@@ -1607,6 +1614,7 @@ __all__ = [
     "FusedRmsNormMxfp8Outputs",
     "PreparedFusedRmsNormMxfp8",
     "allocate_fused_rmsnorm_mxfp8_outputs",
+    "clear_fused_rmsnorm_mxfp8_cache",
     "compile_fused_rmsnorm_mxfp8",
     "fused_rmsnorm_mxfp8",
     "is_supported",

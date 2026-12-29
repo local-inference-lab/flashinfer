@@ -1,33 +1,53 @@
 """CuTe DSL Dynamic-``end_sp`` SM-P2P Active-KV / Index Page Reconstructor.
 
-Replaces the fixed-``max_superpages`` ``pack -> all_gather_to_dst -> uninterleave``
-pipeline with a single persistent CuTe DSL kernel that reads device scalars
-``start_sp`` and ``end_sp`` (100% CUDA-graph safe, zero ``cudaMemcpyAsync`` /
-zero ``Node::Copy(Memory::Peer)`` / zero transient staging allocations) and loops
-strictly over the active superpages ``[start_sp, end_sp)`` in chunks of
-``chunk_sp = shard_capacity // local_page_bytes``:
+Persistent CuTe DSL kernel that reads device scalars ``start_sp`` and ``end_sp``
+(CUDA-graph safe, zero ``cudaMemcpyAsync``, zero ``Node::Copy(Memory::Peer)``,
+and zero transient staging allocations) and loops strictly over the active
+superpages ``[start_sp, end_sp)``:
 
 1. Reads rank-local physical pages ``cache[page_table[0, sp]]`` directly from
    ``Memory::Device`` (``KV_PAGES`` / ``INDEX_PAGES`` are never peer-mapped).
 2. Issues coalesced 128-bit posted PCIe stores (``st.global.v4.u32``) into each
-   remote peer's ``Memory::Peer`` staging slot and directly uninterleaves the
-   local rank's own ``group_bytes`` slices into caller ``dst``.
+   remote peer's active ``Memory::Peer`` staging slot and directly uninterleaves
+   the local rank's own ``group_bytes`` slices into caller ``dst``.
 3. Synchronizes per-CTA across all ``world_size`` DCP peers via
    ``block_pair_barrier`` (system-scope ``fence.acq_rel.sys`` +
    ``st.release.sys`` / ``ld.acquire.sys`` + ``fence.acquire.sys``).
 4. Reads received remote peers' chunks from local L2-coherent staging
    (``ld.global.cg.v4.u32``) and uninterleaves them directly into caller ``dst``
-   matching ``_dcp_uninterleave_pages_kernel`` (AoS, ``planar_index=False``) or
-   ``_dcp_uninterleave_index_pages_kernel`` (MXFP4 planar SoA per page
-   ``[P * 64 B data | P * 4 B scales]``, ``planar_index=True``) bit-for-bit.
+   matching AoS KV pages (``planar_index=False``) or MXFP4 planar SoA index
+   pages (``[P * 64 B data | P * 4 B scales]``, ``planar_index=True``)
+   bit-for-bit.
 
-Because every call on a channel launches the same fixed, rank-invariant CTA
-count ``grid_x`` and CTA ``bidx`` owns the exact same disjoint residue class of
-16-byte vectors ``v == bidx * threads + tidx (mod grid_x * threads)`` in both
-Phase 1 (push) and Phase 2 (uninterleave), calling an entry ``block_pair_barrier``
-and mid ``block_pair_barrier`` on every chunk iteration makes arbitrary
-multi-chunk loops (up to 1M context) and back-to-back CUDA graph replays 100%
-race-free using a single symmetric ``Memory::Peer`` staging slab.
+Staging protocol and barrier invariants:
+- **Empty range (``active_sp <= 0``):** exits without executing any barrier.
+- **Single-chunk full-slot staging (``0 < active_sp <= full_chunk_sp``, where
+  ``full_chunk_sp = shard_capacity // local_page_bytes``):** transfers the
+  entire active range in one full-slot chunk (``effective_chunk_sp = active_sp``,
+  ``sub_slot_stride = 0``) using one entry ``block_pair_barrier`` and one mid
+  ``block_pair_barrier`` (``2`` barriers total).
+- **Double-buffered ping-pong staging (``active_sp > full_chunk_sp``,
+  ``shard_capacity >= 2 * local_page_bytes``, and
+  ``chunk_sp * local_page_bytes <= half_slot_bytes``):** splits each remote
+  sender's ``shard_capacity`` slot into two 16-byte-aligned half-slots of
+  ``sub_slot_stride = (shard_capacity // 2) & ~15`` bytes. Executes one
+  pre-loop entry ``block_pair_barrier`` (ensuring every peer completed all
+  chunks on any prior kernel invocation), then alternates
+  ``sub_slot = 0, 1, 0, ...`` with only a mid ``block_pair_barrier`` per chunk
+  (``1 + N`` barriers for ``N`` chunks). Iteration ``k >= 2`` writes sub-slot
+  ``k & 1`` only after every peer completes iteration ``k - 1``'s mid barrier,
+  which happens after every peer finishes reading sub-slot ``k & 1`` in
+  iteration ``k - 2``.
+- **Single-slot multi-chunk fallback (``active_sp > full_chunk_sp`` with
+  ``sub_slot_stride == 0``):** when a staging slot fits fewer than two local
+  pages (or ``chunk_sp`` exceeds one half-slot), executes an entry
+  ``block_pair_barrier`` and a mid ``block_pair_barrier`` on every chunk
+  iteration (``2 * N`` barriers for ``N`` chunks).
+- **Per-call CTA grid (``grid_x``):** all ranks must pass identical ``grid_x``
+  on each call so CTA ``bidx`` owns the same disjoint residue class of 16-byte
+  vectors ``v == bidx * threads + tidx (mod grid_x * threads)`` in push and
+  uninterleave stages. Serializing calls on a channel guarantees all CTAs of a
+  prior call retire before any CTA of the next call reaches its entry barrier.
 """
 
 from __future__ import annotations
@@ -408,219 +428,204 @@ class _DCPKVReconstructLaunch:
         dst_base = Int64(dst.toint())
         my_stage_base = Int64(stagings[self._rank].toint())
 
-        base = Int64(0)
-        while base < active_sp:
-            rem_sp = active_sp - base
-            cur_sp = chunk_sp if rem_sp > chunk_sp else rem_sp
-            sp_base = s0 + base
-            chunk_vec16 = cur_sp * local_page_vec16
+        # Select single-chunk full-slot transfer whenever the entire active
+        # window fits inside shard_capacity (2 barriers total). For larger
+        # windows, split each remote sender's shard_capacity into two
+        # 16-byte-aligned half-slots for double-buffered ping-pong staging
+        # (1 + N barriers) when at least two local pages fit and chunk_sp fits
+        # within one half-slot; otherwise fall back to single-slot chunking
+        # (2 * N barriers).
+        full_chunk_sp = shard_capacity // local_page_bytes
+        half_slot_bytes = (shard_capacity >> Int64(5)) << Int64(4)
+        effective_chunk_sp = chunk_sp
+        sub_slot_stride = Int64(0)
+        if active_sp > Int64(0):
+            if active_sp <= full_chunk_sp:
+                effective_chunk_sp = active_sp
+                sub_slot_stride = Int64(0)
+            elif shard_capacity >= local_page_bytes * Int64(2):
+                if chunk_sp * local_page_bytes <= half_slot_bytes:
+                    sub_slot_stride = half_slot_bytes
 
-            # Entry barrier: ensure every peer's matching CTA finished reading
-            # its staging slot from the prior chunk (or prior kernel call)
-            # before we overwrite peer staging.
-            block_pair_barrier(
-                signals,
-                self_signal=signals[self._rank],
-                rank=self._rank,
-                world_size=self._world_size,
-                max_blocks=_MAX_BLOCKS,
-            )
+        # Fast exit when active_sp <= 0: skip all barriers without an early
+        # return statement (CuTe DSL kernel body must have a single exit).
+        if active_sp > Int64(0):
+            if sub_slot_stride > Int64(0):
+                # Pre-loop entry barrier: guarantees every peer completed all
+                # chunks on both sub-slots 0 and 1 of any prior kernel call
+                # before this call writes sub-slot 0 or sub-slot 1.
+                block_pair_barrier(
+                    signals,
+                    self_signal=signals[self._rank],
+                    rank=self._rank,
+                    world_size=self._world_size,
+                    max_blocks=_MAX_BLOCKS,
+                )
 
-            # Phase 1: read rank-local physical pages via page_table[0, sp],
-            # push packed 16-byte vectors via posted PCIe stores into every
-            # remote peer's staging slot, and directly uninterleave our own
-            # rank's slices into dst.
-            vec_idx = vec_start
-            while vec_idx < chunk_vec16:
-                sp_off = vec_idx // local_page_vec16
-                in_page_vec16 = vec_idx - sp_off * local_page_vec16
-                sp = sp_base + sp_off
+            sub_slot = Int32(0)
+            base = Int64(0)
+            while base < active_sp:
+                rem_sp = active_sp - base
+                cur_sp = effective_chunk_sp if rem_sp > effective_chunk_sp else rem_sp
+                sp_base = s0 + base
+                chunk_vec16 = cur_sp * local_page_vec16
+                slot_byte_off = Int64(sub_slot) * sub_slot_stride
 
-                phys = Int32(ld_global_nc_u32(page_table_base + (sp << Int64(2))))
-                v0 = Uint32(0)
-                v1 = Uint32(0)
-                v2 = Uint32(0)
-                v3 = Uint32(0)
-                if phys >= Int32(0):
-                    phys_i64 = Int64(phys)
-                    if phys_i64 < num_pages:
-                        src_addr = (
-                            cache_base
-                            + phys_i64 * local_page_bytes
-                            + (in_page_vec16 << Int64(4))
-                        )
-                        v0, v1, v2, v3 = ld_global_nc_v4_u32_pure(src_addr)
-
-                stage_byte_off = vec_idx << Int64(4)
-                if cutlass.const_expr(self._world_size <= 4):
-                    for step in cutlass.range_constexpr(1, self._world_size):
-                        peer = (self._rank + step) % self._world_size
-                        remote_slot = (
-                            self._rank if self._rank < peer else (self._rank - 1)
-                        )
-                        remote_base = (
-                            Int64(stagings[peer].toint())
-                            + Int64(remote_slot) * shard_capacity
-                        )
-                        st_global_v4_u32(remote_base + stage_byte_off, v0, v1, v2, v3)
-                else:
-                    step_rt = Int32(1)
-                    while step_rt < Int32(self._world_size):
-                        peer_rt = (Int32(self._rank) + step_rt) % Int32(
-                            self._world_size
-                        )
-                        peer_stage_ptr = Int64(stagings[0].toint())
-                        for p in cutlass.range_constexpr(1, self._world_size):
-                            if peer_rt == Int32(p):
-                                peer_stage_ptr = Int64(stagings[p].toint())
-                        remote_slot = (
-                            Int32(self._rank)
-                            if Int32(self._rank) < peer_rt
-                            else Int32(self._rank - 1)
-                        )
-                        remote_base = (
-                            peer_stage_ptr + Int64(remote_slot) * shard_capacity
-                        )
-                        st_global_v4_u32(remote_base + stage_byte_off, v0, v1, v2, v3)
-                        step_rt += Int32(1)
-
-                if cutlass.const_expr(self._planar_mode == 2):
-                    _store_fp8_planar_vec16(
-                        dst_base,
-                        sp * Int64(self._world_size),
-                        in_page_vec16,
-                        Int64(self._rank),
-                        Int64(self._world_size),
-                        v0,
-                        v1,
-                        v2,
-                        v3,
+                if sub_slot_stride == Int64(0):
+                    # Single-slot entry barrier: ensure every peer's matching CTA
+                    # finished reading its staging slot from the prior chunk (or
+                    # prior kernel call) before we overwrite peer staging.
+                    block_pair_barrier(
+                        signals,
+                        self_signal=signals[self._rank],
+                        rank=self._rank,
+                        world_size=self._world_size,
+                        max_blocks=_MAX_BLOCKS,
                     )
-                elif cutlass.const_expr(self._planar_index):
-                    cycle, plane_in_grp, grp_stride = _planar_index_in_page_coords(
-                        in_page_vec16,
-                        data_page_vec16,
-                        data_group_vec16,
-                        scale_group_vec16,
-                    )
-                    global_group = cycle * Int64(self._world_size) + Int64(self._rank)
-                    own_dst_vec16 = _planar_index_dst_vec16(
-                        sp * Int64(self._world_size),
-                        global_group,
-                        cycles_per_superpage,
-                        local_page_vec16,
-                        grp_stride,
-                        plane_in_grp,
-                    )
-                    st_global_v4_u32(
-                        dst_base + (own_dst_vec16 << Int64(4)),
-                        v0,
-                        v1,
-                        v2,
-                        v3,
-                    )
-                else:
-                    cycle = in_page_vec16 // group_vec16
-                    in_group_vec16 = in_page_vec16 - cycle * group_vec16
-                    own_dst_vec16 = (
-                        ((sp * cycles_per_superpage + cycle) * Int64(self._world_size))
-                        + Int64(self._rank)
-                    ) * group_vec16 + in_group_vec16
-                    st_global_v4_u32(
-                        dst_base + (own_dst_vec16 << Int64(4)),
-                        v0,
-                        v1,
-                        v2,
-                        v3,
-                    )
-                vec_idx += vec_stride
 
-            # Mid barrier: flush all posted PCIe writes to system scope and
-            # acquire remote peers' writes into our local staging slab.
-            block_pair_barrier(
-                signals,
-                self_signal=signals[self._rank],
-                rank=self._rank,
-                world_size=self._world_size,
-                max_blocks=_MAX_BLOCKS,
-            )
+                # Stage 1: read rank-local physical pages via page_table[0, sp],
+                # push packed 16-byte vectors via posted PCIe stores into every
+                # remote peer's active staging sub-slot, and directly
+                # uninterleave our own rank's slices into dst.
+                vec_idx = vec_start
+                while vec_idx < chunk_vec16:
+                    sp_off = vec_idx // local_page_vec16
+                    in_page_vec16 = vec_idx - sp_off * local_page_vec16
+                    sp = sp_base + sp_off
 
-            # Phase 2: read every remote peer's received chunk from local
-            # L2-coherent staging (ld.global.cg bypasses L1) and uninterleave
-            # directly into dst.
-            vec_idx = vec_start
-            while vec_idx < chunk_vec16:
-                sp_off = vec_idx // local_page_vec16
-                in_page_vec16 = vec_idx - sp_off * local_page_vec16
-                sp = sp_base + sp_off
-                stage_byte_off = vec_idx << Int64(4)
+                    phys = Int32(ld_global_nc_u32(page_table_base + (sp << Int64(2))))
+                    v0 = Uint32(0)
+                    v1 = Uint32(0)
+                    v2 = Uint32(0)
+                    v3 = Uint32(0)
+                    if phys >= Int32(0):
+                        phys_i64 = Int64(phys)
+                        if phys_i64 < num_pages:
+                            src_addr = (
+                                cache_base
+                                + phys_i64 * local_page_bytes
+                                + (in_page_vec16 << Int64(4))
+                            )
+                            v0, v1, v2, v3 = ld_global_nc_v4_u32_pure(src_addr)
 
-                if cutlass.const_expr(self._planar_mode == 2):
-                    sp_out_base = sp * Int64(self._world_size)
-                    step_rt = Int32(1)
-                    while step_rt < Int32(self._world_size):
-                        peer_rt = (Int32(self._rank) + step_rt) % Int32(
-                            self._world_size
-                        )
-                        local_slot = (
-                            peer_rt
-                            if peer_rt < Int32(self._rank)
-                            else (peer_rt - Int32(1))
-                        )
-                        peer_stage_base = (
-                            my_stage_base + Int64(local_slot) * shard_capacity
-                        )
-                        v0, v1, v2, v3 = ld_global_cg_v4_u32(
-                            peer_stage_base + stage_byte_off
-                        )
+                    stage_byte_off = slot_byte_off + (vec_idx << Int64(4))
+                    if cutlass.const_expr(self._world_size <= 4):
+                        for step in cutlass.range_constexpr(1, self._world_size):
+                            peer = (self._rank + step) % self._world_size
+                            remote_slot = (
+                                self._rank if self._rank < peer else (self._rank - 1)
+                            )
+                            remote_base = (
+                                Int64(stagings[peer].toint())
+                                + Int64(remote_slot) * shard_capacity
+                            )
+                            st_global_v4_u32(
+                                remote_base + stage_byte_off, v0, v1, v2, v3
+                            )
+                    else:
+                        step_rt = Int32(1)
+                        while step_rt < Int32(self._world_size):
+                            peer_rt = (Int32(self._rank) + step_rt) % Int32(
+                                self._world_size
+                            )
+                            peer_stage_ptr = Int64(stagings[0].toint())
+                            for p in cutlass.range_constexpr(1, self._world_size):
+                                if peer_rt == Int32(p):
+                                    peer_stage_ptr = Int64(stagings[p].toint())
+                            remote_slot = (
+                                Int32(self._rank)
+                                if Int32(self._rank) < peer_rt
+                                else Int32(self._rank - 1)
+                            )
+                            remote_base = (
+                                peer_stage_ptr + Int64(remote_slot) * shard_capacity
+                            )
+                            st_global_v4_u32(
+                                remote_base + stage_byte_off, v0, v1, v2, v3
+                            )
+                            step_rt += Int32(1)
+
+                    if cutlass.const_expr(self._planar_mode == 2):
                         _store_fp8_planar_vec16(
                             dst_base,
-                            sp_out_base,
+                            sp * Int64(self._world_size),
                             in_page_vec16,
-                            Int64(peer_rt),
+                            Int64(self._rank),
                             Int64(self._world_size),
                             v0,
                             v1,
                             v2,
                             v3,
                         )
-                        step_rt += Int32(1)
-                elif cutlass.const_expr(self._planar_index):
-                    cycle, plane_in_grp, grp_stride = _planar_index_in_page_coords(
-                        in_page_vec16,
-                        data_page_vec16,
-                        data_group_vec16,
-                        scale_group_vec16,
-                    )
-                    cycle_ws = cycle * Int64(self._world_size)
-                    sp_out_base = sp * Int64(self._world_size)
-
-                    if cutlass.const_expr(self._world_size <= 4):
-                        for step in cutlass.range_constexpr(1, self._world_size):
-                            peer = (self._rank + step) % self._world_size
-                            local_slot = peer if peer < self._rank else (peer - 1)
-                            peer_stage_base = (
-                                my_stage_base + Int64(local_slot) * shard_capacity
-                            )
-                            v0, v1, v2, v3 = ld_global_cg_v4_u32(
-                                peer_stage_base + stage_byte_off
-                            )
-                            peer_dst_vec16 = _planar_index_dst_vec16(
-                                sp_out_base,
-                                cycle_ws + Int64(peer),
-                                cycles_per_superpage,
-                                local_page_vec16,
-                                grp_stride,
-                                plane_in_grp,
-                            )
-                            st_global_v4_u32(
-                                dst_base + (peer_dst_vec16 << Int64(4)),
-                                v0,
-                                v1,
-                                v2,
-                                v3,
-                            )
+                    elif cutlass.const_expr(self._planar_index):
+                        cycle, plane_in_grp, grp_stride = _planar_index_in_page_coords(
+                            in_page_vec16,
+                            data_page_vec16,
+                            data_group_vec16,
+                            scale_group_vec16,
+                        )
+                        global_group = cycle * Int64(self._world_size) + Int64(
+                            self._rank
+                        )
+                        own_dst_vec16 = _planar_index_dst_vec16(
+                            sp * Int64(self._world_size),
+                            global_group,
+                            cycles_per_superpage,
+                            local_page_vec16,
+                            grp_stride,
+                            plane_in_grp,
+                        )
+                        st_global_v4_u32(
+                            dst_base + (own_dst_vec16 << Int64(4)),
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                        )
                     else:
+                        cycle = in_page_vec16 // group_vec16
+                        in_group_vec16 = in_page_vec16 - cycle * group_vec16
+                        own_dst_vec16 = (
+                            (
+                                (sp * cycles_per_superpage + cycle)
+                                * Int64(self._world_size)
+                            )
+                            + Int64(self._rank)
+                        ) * group_vec16 + in_group_vec16
+                        st_global_v4_u32(
+                            dst_base + (own_dst_vec16 << Int64(4)),
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                        )
+                    vec_idx += vec_stride
+
+                # Mid barrier: flush all posted PCIe writes to system scope and
+                # acquire remote peers' writes into our local staging sub-slot.
+                # Under ping-pong staging, completing iteration k - 1's mid
+                # barrier also proves every peer completed reading sub-slot
+                # (k & 1) from iteration k - 2 before iteration k reuses it.
+                block_pair_barrier(
+                    signals,
+                    self_signal=signals[self._rank],
+                    rank=self._rank,
+                    world_size=self._world_size,
+                    max_blocks=_MAX_BLOCKS,
+                )
+
+                # Stage 2: read every remote peer's received chunk from local
+                # L2-coherent staging (ld.global.cg bypasses L1) and uninterleave
+                # directly into dst.
+                vec_idx = vec_start
+                while vec_idx < chunk_vec16:
+                    sp_off = vec_idx // local_page_vec16
+                    in_page_vec16 = vec_idx - sp_off * local_page_vec16
+                    sp = sp_base + sp_off
+                    stage_byte_off = slot_byte_off + (vec_idx << Int64(4))
+
+                    if cutlass.const_expr(self._planar_mode == 2):
+                        sp_out_base = sp * Int64(self._world_size)
                         step_rt = Int32(1)
                         while step_rt < Int32(self._world_size):
                             peer_rt = (Int32(self._rank) + step_rt) % Int32(
@@ -637,80 +642,145 @@ class _DCPKVReconstructLaunch:
                             v0, v1, v2, v3 = ld_global_cg_v4_u32(
                                 peer_stage_base + stage_byte_off
                             )
-                            peer_dst_vec16 = _planar_index_dst_vec16(
+                            _store_fp8_planar_vec16(
+                                dst_base,
                                 sp_out_base,
-                                cycle_ws + Int64(peer_rt),
-                                cycles_per_superpage,
-                                local_page_vec16,
-                                grp_stride,
-                                plane_in_grp,
-                            )
-                            st_global_v4_u32(
-                                dst_base + (peer_dst_vec16 << Int64(4)),
+                                in_page_vec16,
+                                Int64(peer_rt),
+                                Int64(self._world_size),
                                 v0,
                                 v1,
                                 v2,
                                 v3,
                             )
                             step_rt += Int32(1)
-                else:
-                    cycle = in_page_vec16 // group_vec16
-                    in_group_vec16 = in_page_vec16 - cycle * group_vec16
-                    dst_cycle_base = (sp * cycles_per_superpage + cycle) * Int64(
-                        self._world_size
-                    )
+                    elif cutlass.const_expr(self._planar_index):
+                        cycle, plane_in_grp, grp_stride = _planar_index_in_page_coords(
+                            in_page_vec16,
+                            data_page_vec16,
+                            data_group_vec16,
+                            scale_group_vec16,
+                        )
+                        cycle_ws = cycle * Int64(self._world_size)
+                        sp_out_base = sp * Int64(self._world_size)
 
-                    if cutlass.const_expr(self._world_size <= 4):
-                        for step in cutlass.range_constexpr(1, self._world_size):
-                            peer = (self._rank + step) % self._world_size
-                            local_slot = peer if peer < self._rank else (peer - 1)
-                            peer_stage_base = (
-                                my_stage_base + Int64(local_slot) * shard_capacity
-                            )
-                            v0, v1, v2, v3 = ld_global_cg_v4_u32(
-                                peer_stage_base + stage_byte_off
-                            )
-                            peer_dst_vec16 = (
-                                dst_cycle_base + Int64(peer)
-                            ) * group_vec16 + in_group_vec16
-                            st_global_v4_u32(
-                                dst_base + (peer_dst_vec16 << Int64(4)),
-                                v0,
-                                v1,
-                                v2,
-                                v3,
-                            )
+                        if cutlass.const_expr(self._world_size <= 4):
+                            for step in cutlass.range_constexpr(1, self._world_size):
+                                peer = (self._rank + step) % self._world_size
+                                local_slot = peer if peer < self._rank else (peer - 1)
+                                peer_stage_base = (
+                                    my_stage_base + Int64(local_slot) * shard_capacity
+                                )
+                                v0, v1, v2, v3 = ld_global_cg_v4_u32(
+                                    peer_stage_base + stage_byte_off
+                                )
+                                peer_dst_vec16 = _planar_index_dst_vec16(
+                                    sp_out_base,
+                                    cycle_ws + Int64(peer),
+                                    cycles_per_superpage,
+                                    local_page_vec16,
+                                    grp_stride,
+                                    plane_in_grp,
+                                )
+                                st_global_v4_u32(
+                                    dst_base + (peer_dst_vec16 << Int64(4)),
+                                    v0,
+                                    v1,
+                                    v2,
+                                    v3,
+                                )
+                        else:
+                            step_rt = Int32(1)
+                            while step_rt < Int32(self._world_size):
+                                peer_rt = (Int32(self._rank) + step_rt) % Int32(
+                                    self._world_size
+                                )
+                                local_slot = (
+                                    peer_rt
+                                    if peer_rt < Int32(self._rank)
+                                    else (peer_rt - Int32(1))
+                                )
+                                peer_stage_base = (
+                                    my_stage_base + Int64(local_slot) * shard_capacity
+                                )
+                                v0, v1, v2, v3 = ld_global_cg_v4_u32(
+                                    peer_stage_base + stage_byte_off
+                                )
+                                peer_dst_vec16 = _planar_index_dst_vec16(
+                                    sp_out_base,
+                                    cycle_ws + Int64(peer_rt),
+                                    cycles_per_superpage,
+                                    local_page_vec16,
+                                    grp_stride,
+                                    plane_in_grp,
+                                )
+                                st_global_v4_u32(
+                                    dst_base + (peer_dst_vec16 << Int64(4)),
+                                    v0,
+                                    v1,
+                                    v2,
+                                    v3,
+                                )
+                                step_rt += Int32(1)
                     else:
-                        step_rt = Int32(1)
-                        while step_rt < Int32(self._world_size):
-                            peer_rt = (Int32(self._rank) + step_rt) % Int32(
-                                self._world_size
-                            )
-                            local_slot = (
-                                peer_rt
-                                if peer_rt < Int32(self._rank)
-                                else (peer_rt - Int32(1))
-                            )
-                            peer_stage_base = (
-                                my_stage_base + Int64(local_slot) * shard_capacity
-                            )
-                            v0, v1, v2, v3 = ld_global_cg_v4_u32(
-                                peer_stage_base + stage_byte_off
-                            )
-                            peer_dst_vec16 = (
-                                dst_cycle_base + Int64(peer_rt)
-                            ) * group_vec16 + in_group_vec16
-                            st_global_v4_u32(
-                                dst_base + (peer_dst_vec16 << Int64(4)),
-                                v0,
-                                v1,
-                                v2,
-                                v3,
-                            )
-                            step_rt += Int32(1)
-                vec_idx += vec_stride
+                        cycle = in_page_vec16 // group_vec16
+                        in_group_vec16 = in_page_vec16 - cycle * group_vec16
+                        dst_cycle_base = (sp * cycles_per_superpage + cycle) * Int64(
+                            self._world_size
+                        )
 
-            base += cur_sp
+                        if cutlass.const_expr(self._world_size <= 4):
+                            for step in cutlass.range_constexpr(1, self._world_size):
+                                peer = (self._rank + step) % self._world_size
+                                local_slot = peer if peer < self._rank else (peer - 1)
+                                peer_stage_base = (
+                                    my_stage_base + Int64(local_slot) * shard_capacity
+                                )
+                                v0, v1, v2, v3 = ld_global_cg_v4_u32(
+                                    peer_stage_base + stage_byte_off
+                                )
+                                peer_dst_vec16 = (
+                                    dst_cycle_base + Int64(peer)
+                                ) * group_vec16 + in_group_vec16
+                                st_global_v4_u32(
+                                    dst_base + (peer_dst_vec16 << Int64(4)),
+                                    v0,
+                                    v1,
+                                    v2,
+                                    v3,
+                                )
+                        else:
+                            step_rt = Int32(1)
+                            while step_rt < Int32(self._world_size):
+                                peer_rt = (Int32(self._rank) + step_rt) % Int32(
+                                    self._world_size
+                                )
+                                local_slot = (
+                                    peer_rt
+                                    if peer_rt < Int32(self._rank)
+                                    else (peer_rt - Int32(1))
+                                )
+                                peer_stage_base = (
+                                    my_stage_base + Int64(local_slot) * shard_capacity
+                                )
+                                v0, v1, v2, v3 = ld_global_cg_v4_u32(
+                                    peer_stage_base + stage_byte_off
+                                )
+                                peer_dst_vec16 = (
+                                    dst_cycle_base + Int64(peer_rt)
+                                ) * group_vec16 + in_group_vec16
+                                st_global_v4_u32(
+                                    dst_base + (peer_dst_vec16 << Int64(4)),
+                                    v0,
+                                    v1,
+                                    v2,
+                                    v3,
+                                )
+                                step_rt += Int32(1)
+                    vec_idx += vec_stride
+
+                sub_slot = sub_slot ^ Int32(1)
+                base += cur_sp
 
 
 @program_cache
@@ -779,7 +849,7 @@ def _get_compiled_dcp_kv_reconstruct(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_kv_reconstruct",
-            3 if planar_mode == 2 else 2,
+            3,
             key,
             labels=("world_size", "rank", "threads", "bounds_i64", "planar_index"),
         ),

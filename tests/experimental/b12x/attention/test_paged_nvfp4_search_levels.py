@@ -54,10 +54,11 @@ def _query(**changes) -> _tuning.PagedNVFP4Query:
 
 
 def test_paged_nvfp4_contract_knobs_and_version():
-    assert _tuning.TUNING.candidate_contract_version == 3
+    assert _tuning.TUNING.candidate_contract_version == 4
     assert [(k.name, k.binding) for k in _tuning.TUNING.knobs] == [
         ("num_stages", ParameterBinding.COMPILE),
         ("split_kv", ParameterBinding.COMPILE),
+        ("split_wave_factor", ParameterBinding.RUNTIME),
     ]
     assert _tuning.TUNING.knobs[1].values == (False, True)
 
@@ -136,16 +137,18 @@ def test_paged_nvfp4_default_effort_races_stages_and_split_kv(
     q = _query(**query_kwargs)
     default = _tuning.default_config(q, device)
     sm_count = _tuning._device_sm_count(device)
-    split_eligible, exp_work_slots, exp_partial_cap = _tuning.resolve_split_kv_config(
-        q, sm_count
-    )
+    all_eligible_wfs = _tuning._eligible_split_wave_factors(q, device)
 
     previous: set[_tuning.PagedNVFP4Config] = set()
     for effort in ("off", "default", "audit"):
         active = replace(q, autotune_effort=effort)
         space = _tuning.TUNING.parameter_space(active, device)
         default_assignment = FrozenMapping(
-            {"num_stages": default.num_stages, "split_kv": default.split_kv}
+            {
+                "num_stages": default.num_stages,
+                "split_kv": default.split_kv,
+                "split_wave_factor": 2 if default.split_kv else None,
+            }
         )
         space.validate(default_assignment)
         assert default_assignment in tuple(space.configurations())
@@ -155,17 +158,38 @@ def test_paged_nvfp4_default_effort_races_stages_and_split_kv(
         assert default in selected
         assert previous <= set(selected)
 
+        expected_wfs = (
+            all_eligible_wfs
+            if effort == "audit"
+            else tuple(
+                wf
+                for wf in all_eligible_wfs
+                if wf in _tuning._SM121_DEFAULT_SPLIT_WAVE_FACTORS
+            )
+        )
+        expected_split_extents = {
+            _tuning.resolve_split_kv_config(active, sm_count, wave_factor=wf)[1:]
+            for wf in expected_wfs
+        }
         if effort == "off":
             assert selected == [default]
         else:
-            expected_splits = (False, True) if split_eligible else (False,)
+            expected_pairs = [(stages, False, 0, 0) for stages in _tuning.STAGE_CHOICES]
+            expected_full = []
+            for stages in _tuning.STAGE_CHOICES:
+                expected_full.append((stages, False, 0, 0))
+                for wf in expected_wfs:
+                    _, slots, cap = _tuning.resolve_split_kv_config(
+                        active, sm_count, wave_factor=wf
+                    )
+                    expected_full.append((stages, True, slots, cap))
             assert len(selected) > 1
-            assert len(selected) <= 6
-            assert [(c.num_stages, c.split_kv) for c in selected] == [
-                (stages, split)
-                for stages in _tuning.STAGE_CHOICES
-                for split in expected_splits
-            ]
+            assert [
+                (c.num_stages, c.split_kv, c.work_slots, c.partial_rows_capacity)
+                for c in selected
+            ] == expected_full
+            if not _tuning._is_sm121(device):
+                assert len(selected) <= 6
 
         for cfg in selected:
             _tuning.validate_config(active, cfg, device)
@@ -176,14 +200,16 @@ def test_paged_nvfp4_default_effort_races_stages_and_split_kv(
             )
             specs = _preparation.scratch_specs(active, cfg, torch.device("cpu"))
             if cfg.split_kv:
-                assert cfg.work_slots == exp_work_slots
-                assert cfg.partial_rows_capacity == exp_partial_cap
+                assert (
+                    cfg.work_slots,
+                    cfg.partial_rows_capacity,
+                ) in expected_split_extents
                 assert [s.name for s in specs] == [
                     "paged_nvfp4.split_o",
                     "paged_nvfp4.split_lse",
                 ]
                 assert specs[0].shape == (
-                    exp_partial_cap,
+                    cfg.partial_rows_capacity,
                     active.num_q_heads,
                     active.head_dim_vo,
                 )
@@ -256,7 +282,9 @@ def test_paged_nvfp4_rejects_invalid_combos_and_smem_overflow(monkeypatch):
         assert all(not cfg.split_kv for cfg in choices)
         with pytest.raises(ValueError, match="correctness"):
             _tuning.TUNING.parameter_space(active, SM121_48).validate(
-                FrozenMapping({"num_stages": 3, "split_kv": True})
+                FrozenMapping(
+                    {"num_stages": 3, "split_kv": True, "split_wave_factor": 2}
+                )
             )
     with pytest.raises(ValueError, match="MSA block-sparse"):
         _tuning.validate_config(
@@ -287,7 +315,9 @@ def test_paged_nvfp4_rejects_invalid_combos_and_smem_overflow(monkeypatch):
         assert all(not cfg.split_kv for cfg in choices)
         with pytest.raises(ValueError, match="correctness"):
             _tuning.TUNING.parameter_space(active, SM120_188).validate(
-                FrozenMapping({"num_stages": 4, "split_kv": True})
+                FrozenMapping(
+                    {"num_stages": 4, "split_kv": True, "split_wave_factor": 2}
+                )
             )
     with pytest.raises(ValueError, match="sliding window"):
         _tuning.validate_config(
@@ -306,20 +336,24 @@ def test_paged_nvfp4_rejects_invalid_combos_and_smem_overflow(monkeypatch):
     q_full = _query(max_q_per_req=4096)
     with pytest.raises(ValueError, match="correctness"):
         _tuning.TUNING.parameter_space(q_full, SM121_48).validate(
-            FrozenMapping({"num_stages": 3, "split_kv": True})
+            FrozenMapping({"num_stages": 3, "split_kv": True, "split_wave_factor": 2})
         )
     with pytest.raises(ValueError, match="split_kv is not eligible"):
         _tuning._materialize(
-            q_full, SM121_48, FrozenMapping({"num_stages": 3, "split_kv": True})
+            q_full,
+            SM121_48,
+            FrozenMapping({"num_stages": 3, "split_kv": True, "split_wave_factor": 2}),
         )
     q_short = _query(max_q_per_req=256)
     with pytest.raises(ValueError, match="correctness"):
         _tuning.TUNING.parameter_space(q_short, None).validate(
-            FrozenMapping({"num_stages": 4, "split_kv": True})
+            FrozenMapping({"num_stages": 4, "split_kv": True, "split_wave_factor": 2})
         )
     with pytest.raises(ValueError, match="split_kv is not eligible"):
         _tuning._materialize(
-            q_short, None, FrozenMapping({"num_stages": 4, "split_kv": True})
+            q_short,
+            None,
+            FrozenMapping({"num_stages": 4, "split_kv": True, "split_wave_factor": 2}),
         )
 
     # 4. Non-split config with non-zero work_slots / partial_rows_capacity is rejected.
@@ -346,7 +380,9 @@ def test_paged_nvfp4_rejects_invalid_combos_and_smem_overflow(monkeypatch):
     assert cfg_smem in choices_smem
     with pytest.raises(ValueError, match="correctness"):
         _tuning.TUNING.parameter_space(q_short, SM120_188).validate(
-            FrozenMapping({"num_stages": 4, "split_kv": False})
+            FrozenMapping(
+                {"num_stages": 4, "split_kv": False, "split_wave_factor": None}
+            )
         )
     with pytest.raises(ValueError, match="shared memory"):
         _tuning.validate_config(
@@ -383,17 +419,17 @@ def test_paged_nvfp4_compile_key_includes_knobs_and_excludes_effort():
     cfg_3_nosplit = _tuning.TUNING.lower(
         plans[1].query,
         SM121_48,
-        FrozenMapping({"num_stages": 3, "split_kv": False}),
+        FrozenMapping({"num_stages": 3, "split_kv": False, "split_wave_factor": None}),
     )
     cfg_4_nosplit = _tuning.TUNING.lower(
         plans[1].query,
         SM121_48,
-        FrozenMapping({"num_stages": 4, "split_kv": False}),
+        FrozenMapping({"num_stages": 4, "split_kv": False, "split_wave_factor": None}),
     )
     cfg_3_split = _tuning.TUNING.lower(
         plans[1].query,
         SM121_48,
-        FrozenMapping({"num_stages": 3, "split_kv": True}),
+        FrozenMapping({"num_stages": 3, "split_kv": True, "split_wave_factor": 2}),
     )
     assert _preparation._compile_key(
         plans[1].query, cfg_3_nosplit

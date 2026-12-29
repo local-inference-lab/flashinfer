@@ -287,6 +287,43 @@ def st_release_sys_global_v4_u32(
 
 
 @dsl_user_op
+def flush_and_store_release_sys_u32(
+    flush_addr: Int64,
+    flag_addr: Int64,
+    value: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Drain prior RO=1 posted BAR1 writes to a peer via a non-posted MRd,
+    then publish a release flag with an un-eliminable hardware dependency."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(flush_addr).ir_value(loc=loc, ip=ip),
+            Int64(flag_addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
+        """
+        {
+            .reg .b32 tmp, val;
+            .reg .pred p;
+            ld.relaxed.sys.global.u32 tmp, [$0];
+            setp.eq.u32 p, tmp, $2;
+            selp.u32 val, tmp, $2, p;
+            st.release.sys.global.u32 [$1], val;
+        }
+        """,
+        "l,l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def add_f16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
     """Add two packed FP16 lanes with round-to-nearest semantics."""
 

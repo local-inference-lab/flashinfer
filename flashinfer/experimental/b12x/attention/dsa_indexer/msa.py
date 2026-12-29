@@ -1,6 +1,6 @@
 """Prepared signed bilinear block selection over a unit-scale FP8 paged cache."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 import torch
 import triton
@@ -10,11 +10,20 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
-from b12x.preparation import Knob, MemoryRequirements, Plan, TuningContract
+from b12x.preparation import (
+    FrozenMapping,
+    Knob,
+    MemoryRequirements,
+    ParameterBinding,
+    ParameterSpace,
+    Plan,
+    TuningContract,
+)
+from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["BLOCK_SLOTS"])
 def _score(
     Q,
     K,
@@ -33,7 +42,7 @@ def _score(
     Q_ROW: tl.constexpr,
     Q_HEAD: tl.constexpr,
     BQ: tl.constexpr,
-    BLOCK_SLOTS: tl.constexpr,
+    BLOCK_SLOTS,
 ):
     tile, request, hb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     head, block_slot = hb // BLOCK_SLOTS, hb % BLOCK_SLOTS
@@ -50,7 +59,9 @@ def _score(
             other=0.0,
         )
         extent = tl.minimum(length, tl.max(pos, 0) + 1)
-        for block in range(block_slot, tl.cdiv(extent, 128), BLOCK_SLOTS):
+        num_blocks = tl.cdiv(extent, 128)
+        block = block_slot
+        while block < num_blocks:
             tokens = block * 128 + tl.arange(0, 128)
             pages = tl.load(
                 Pages + request * TABLE_WIDTH + tokens // PAGE_SIZE,
@@ -74,6 +85,7 @@ def _score(
             )
             maximum = tl.max(scores, axis=1)
             tl.store(Scores + (head * ROWS + rows) * BLOCKS + block, maximum, live)
+            block += BLOCK_SLOTS
 
 
 @triton.jit
@@ -178,11 +190,15 @@ class Query:
     length_dtype: str
     table_dtype: str
     max_q_per_request: int
+    autotune_effort: str = field(default_factory=capture_autotune_effort)
+
+    @property
+    def query_tiles(self):
+        return triton.cdiv(self.max_q_per_request, 16) * self.batch * self.heads
 
     @property
     def block_slots(self):
-        query_tiles = triton.cdiv(self.max_q_per_request, 16) * self.batch * self.heads
-        return min(self.blocks, max(32, triton.cdiv(512, query_tiles)))
+        return min(self.blocks, max(32, triton.cdiv(512, self.query_tiles)))
 
     @property
     def blocks(self):
@@ -192,31 +208,101 @@ class Query:
 @dataclass(frozen=True)
 class Config:
     warps: int = 4
+    block_slots: int | None = None
 
     @classmethod
     def from_config(cls, payload):
-        return cls(**dict(payload))
+        data = dict(payload)
+        allowed = {"warps", "block_slots"}
+        if "warps" not in data or not set(data).issubset(allowed):
+            raise ValueError("MSA config requires warps (plus optional block_slots)")
+        return cls(warps=data["warps"], block_slots=data.get("block_slots"))
+
+
+def _max_valid_block_slots(query: Query) -> int:
+    return max(1, min(query.blocks, 65535 // max(1, query.heads)))
+
+
+def _effective_block_slots(query: Query, config: Config) -> int:
+    if config.block_slots is None:
+        return min(query.block_slots, _max_valid_block_slots(query))
+    return int(config.block_slots)
+
+
+def _block_slot_rungs(query: Query, device) -> tuple[int | None, ...]:
+    if device is None:
+        return (None,)
+    limit = _max_valid_block_slots(query)
+    if limit <= 1:
+        return (None,)
+    default_slots = min(query.block_slots, limit)
+    eff_sms = max(1, int(device.sm_count))
+    qt = max(1, query.query_tiles)
+    one_wave_floor = max(1, eff_sms // qt)
+    one_wave_ceil = max(1, (eff_sms + qt - 1) // qt)
+    raw = {
+        1,
+        default_slots,
+        max(1, default_slots // 2),
+        one_wave_floor,
+        one_wave_ceil,
+        one_wave_floor * 2,
+        one_wave_floor * 3,
+        one_wave_floor * 4,
+    }
+    rungs = tuple(sorted(s for s in raw if 1 <= s <= limit))
+    return (None, *rungs)
 
 
 def _validate(query, config, device):
+    del device
     if config.warps not in (4, 8):
         raise ValueError("MSA scoring supports four or eight warps")
+    if config.block_slots is not None:
+        if type(config.block_slots) is not int or config.block_slots <= 0:
+            raise ValueError("MSA block_slots must be None or a positive integer")
+        if config.block_slots > _max_valid_block_slots(query):
+            raise ValueError("MSA block_slots exceeds block count or CUDA grid.z limit")
+
+
+def _equivalence(query, device, config):
+    del device
+    return FrozenMapping(
+        {"warps": config.warps, "block_slots": _effective_block_slots(query, config)}
+    )
+
+
+def _parameters(query, device):
+    return ParameterSpace.create(
+        CONTRACT.knobs,
+        values={
+            "warps": (4, 8),
+            "block_slots": _block_slot_rungs(query, device),
+        },
+        autotune_effort=query.autotune_effort,
+    )
 
 
 CONTRACT = TuningContract(
     component_id="attention.msa_indexer",
-    query_schema_version=3,
-    config_schema_version=1,
+    query_schema_version=4,
+    config_schema_version=2,
     query_fields=frozenset(f.name for f in fields(Query)),
-    config_fields=frozenset({"warps"}),
+    config_fields=frozenset({"warps", "block_slots"}),
     encode_query=lambda q: {f.name: getattr(q, f.name) for f in fields(Query)},
-    encode_config=lambda c: {"warps": c.warps},
+    encode_config=lambda c: {"warps": c.warps, "block_slots": c.block_slots},
     decode_config=Config.from_config,
     validate_query=lambda q, d: None,
     validate_config=_validate,
     default_config=lambda q, d: Config(),
-    knobs=(Knob(name="warps", values=(4, 8)),),
-    parameters=lambda q, d: {"warps": (4, 8)},
+    knobs=(
+        Knob(name="warps", values=(4, 8), binding=ParameterBinding.COMPILE),
+        Knob(name="block_slots", values=None, binding=ParameterBinding.RUNTIME),
+    ),
+    candidate_contract_version=2,
+    equivalence_key=_equivalence,
+    parameters=_parameters,
+    materialize=lambda q, d, choice: Config.from_config(choice),
 )
 
 
@@ -238,7 +324,6 @@ def _constants(q):
         *q.cache_stride[:2],
         *q.query_stride[:2],
         16,
-        q.block_slots,
     )
 
 
@@ -258,6 +343,7 @@ def compile_msa(payload, warps, ordinal):
             integer(q.position_dtype),
             f32,
             *_constants(q),
+            q.block_slots,
             grid=(
                 triton.cdiv(q.max_q_per_request, 16),
                 q.batch,
@@ -285,14 +371,25 @@ def compile_msa(payload, warps, ordinal):
 class State:
     query: Query
     warps: int
+    block_slots: int
     programs: tuple
 
     def run(self, query, cache, pages, lengths, cu, positions, output, scratch):
         q = self.query
         scores = scratch.view(torch.float32)[: q.heads * q.rows * q.blocks]
         self.programs[0][
-            (triton.cdiv(q.max_q_per_request, 16), q.batch, q.heads * q.block_slots)
-        ](query, cache, pages, lengths, cu, positions, scores, *_constants(q))
+            (triton.cdiv(q.max_q_per_request, 16), q.batch, q.heads * self.block_slots)
+        ](
+            query,
+            cache,
+            pages,
+            lengths,
+            cu,
+            positions,
+            scores,
+            *_constants(q),
+            self.block_slots,
+        )
         self.programs[1][(q.rows, q.heads, 1)](
             scores,
             positions,
@@ -357,12 +454,33 @@ def plan_msa(caps, *, query, cache, page_table, cache_lengths, cu_seqlens_q, pos
         ),
         caps.max_q_per_request,
     )
-    payload = CONTRACT.encode_query(q)
+    compile_payload = FrozenMapping(
+        CONTRACT.encode_query(
+            Query(
+                q.rows,
+                q.batch,
+                q.heads,
+                q.pages,
+                q.page_size,
+                q.cache_stride,
+                q.query_stride,
+                q.position_dtype,
+                q.cu_dtype,
+                q.length_dtype,
+                q.table_dtype,
+                q.max_q_per_request,
+                autotune_effort="default",
+            )
+        )
+    )
 
     def materialize(selection, device):
-        programs = compile_msa(payload, selection.config.warps, device.ordinal)
+        programs = compile_msa(compile_payload, selection.config.warps, device.ordinal)
         load_programs(programs)
-        return attach_programs(State(q, selection.config.warps, programs), programs)
+        slots = _effective_block_slots(q, selection.config)
+        return attach_programs(
+            State(q, selection.config.warps, slots, programs), programs
+        )
 
     return Plan(
         contract=CONTRACT,
@@ -371,7 +489,7 @@ def plan_msa(caps, *, query, cache, page_table, cache_lengths, cu_seqlens_q, pos
         _compile_jobs=lambda config, d: (
             CompileJob.create(
                 "b12x.attention.dsa_indexer.msa:compile_msa",
-                payload,
+                compile_payload,
                 config.warps,
                 d.ordinal,
             ),

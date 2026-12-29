@@ -688,6 +688,12 @@ int roce_enable_ring(roce_ctx_t* c) {
                                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (c->ring_mr[h] == NULL) {
       set_err(c, "register ring mailboxes", errno);
+      for (int j = 0; j < h; j++) {
+        ibv_dereg_mr(c->ring_mr[j]);
+        c->ring_mr[j] = NULL;
+      }
+      free(c->ring);
+      c->ring = NULL;
       return -1;
     }
   }

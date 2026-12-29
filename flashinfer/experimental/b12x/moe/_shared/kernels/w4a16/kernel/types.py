@@ -138,6 +138,7 @@ class _W4A16SmallMDirectLaunch(NamedTuple):
     fast_math: bool
     topk_ids_dtype: torch.dtype
     compile_time_phase: int = 0
+    reserve_sms: int = 0
 
     @property
     def __b12x_dependencies__(self):

@@ -384,15 +384,26 @@ class PCIeHierarchicalAllReduce:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
-        self._slab_ptrs = ()
-        for ptr in self._remote_ptrs:
-            self._ipc.cudaIpcCloseMemHandle(ptr)
-        self._remote_ptrs.clear()
-        dist.barrier(group=self.group)
-        if self._local_ptr:
-            self._ipc.cudaFree(self._local_ptr)
-            self._local_ptr = 0
-        dist.barrier(group=self.group)
+        unmap_error: Exception | None = None
+        try:
+            self._slab_ptrs = ()
+            for ptr in self._remote_ptrs:
+                try:
+                    self._ipc.cudaIpcCloseMemHandle(ptr)
+                except Exception as exc:
+                    if unmap_error is None:
+                        unmap_error = exc
+            if unmap_error is not None:
+                raise unmap_error
+        finally:
+            self._remote_ptrs.clear()
+            dist.barrier(group=self.group)
+            try:
+                if self._local_ptr:
+                    self._ipc.cudaFree(self._local_ptr)
+            finally:
+                self._local_ptr = 0
+                dist.barrier(group=self.group)
 
     def __enter__(self) -> "PCIeHierarchicalAllReduce":
         return self

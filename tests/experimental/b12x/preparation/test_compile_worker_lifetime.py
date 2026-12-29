@@ -238,3 +238,114 @@ def test_compile_pool_releases_activity_on_init_failure_and_close(monkeypatch):
     assert pool2._activity is None
     assert pool2._workers == ()
     assert pool2.summary().peak_parallel_cute_compilations == 3
+
+
+def test_run_job_trims_worker_heap_periodically_on_compile_misses_only(monkeypatch):
+    from contextlib import nullcontext
+    import gc
+    import pickle
+
+    from b12x._lib import compile_pool, compiler, program_cache
+    from b12x._lib.compile_plan import ProgramKey
+
+    program = ProgramKey("cute", "fake_op", "abc123")
+    misses = {"count": 0}
+    trims = []
+    next_delta = {"value": 0}
+
+    class _FakeJob:
+        factory = "fake:compile"
+        args = ()
+
+        def invoke(self):
+            misses["count"] += next_delta["value"]
+            return object()
+
+    monkeypatch.setattr(compile_pool, "_WORKER_TRIM_INTERVAL", 3)
+    monkeypatch.setattr(compile_pool, "_WORKER_COMPILES_SINCE_TRIM", 0)
+    monkeypatch.setattr(compile_pool, "_trim_worker_heap", lambda: trims.append(True))
+    monkeypatch.setattr(
+        compile_pool, "observe_programs", lambda: nullcontext({program})
+    )
+    monkeypatch.setattr(compile_pool, "serialized_compilations", lambda: nullcontext())
+    monkeypatch.setattr(compile_pool, "_planning_artifacts", lambda _res: ())
+    monkeypatch.setattr(compile_pool, "program_keys", lambda _res: (program,))
+    monkeypatch.setattr(program_cache, "evict_unretained", lambda _keep: None)
+    monkeypatch.setattr(
+        compiler, "compile_cache_info", lambda: {"compile_misses": misses["count"]}
+    )
+    monkeypatch.setattr(pickle, "loads", lambda _payload: _FakeJob())
+
+    collections = []
+    callback = lambda phase, info: collections.append((phase, info))  # noqa: E731
+    gc.callbacks.append(callback)
+    try:
+        # Warm cache hits do not advance the trim counter or invoke malloc_trim.
+        next_delta["value"] = 0
+        for _ in range(5):
+            compile_pool._run_job(b"payload", (program,))
+        assert trims == []
+
+        # Compile misses trim once every _WORKER_TRIM_INTERVAL jobs without calling gc.collect().
+        next_delta["value"] = 1
+        compile_pool._run_job(b"payload", (program,))
+        compile_pool._run_job(b"payload", (program,))
+        assert trims == []
+        compile_pool._run_job(b"payload", (program,))
+        assert len(trims) == 1
+        for _ in range(3):
+            compile_pool._run_job(b"payload", (program,))
+        assert len(trims) == 2
+        assert collections == []
+    finally:
+        gc.callbacks.remove(callback)
+
+
+def test_trim_worker_heap_caches_libc_lookup_and_skips_missing_or_windows(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
+    from b12x._lib import compile_pool
+
+    cdll_calls = []
+    trim_args = []
+
+    class _FakeTrim:
+        def __call__(self, pad):
+            trim_args.append(pad)
+            return 1
+
+    fake_trim = _FakeTrim()
+
+    def fake_cdll(name):
+        cdll_calls.append(name)
+        return SimpleNamespace(malloc_trim=fake_trim)
+
+    monkeypatch.setattr(compile_pool, "_LIBC_MALLOC_TRIM", None)
+    monkeypatch.setattr(compile_pool, "_LIBC_MALLOC_TRIM_LOADED", False)
+    monkeypatch.setattr(compile_pool.os, "name", "posix")
+    monkeypatch.setattr(ctypes, "CDLL", fake_cdll)
+
+    compile_pool._trim_worker_heap()
+    compile_pool._trim_worker_heap()
+    assert cdll_calls == [None]
+    assert trim_args == [0, 0]
+
+    # Missing malloc_trim symbol (e.g., musl libc) is cached as a no-op.
+    cdll_calls.clear()
+    monkeypatch.setattr(compile_pool, "_LIBC_MALLOC_TRIM", None)
+    monkeypatch.setattr(compile_pool, "_LIBC_MALLOC_TRIM_LOADED", False)
+    monkeypatch.setattr(
+        ctypes, "CDLL", lambda name: (cdll_calls.append(name), SimpleNamespace())[1]
+    )
+    compile_pool._trim_worker_heap()
+    compile_pool._trim_worker_heap()
+    assert cdll_calls == [None]
+
+    # Windows skips CDLL entirely.
+    cdll_calls.clear()
+    monkeypatch.setattr(compile_pool, "_LIBC_MALLOC_TRIM", None)
+    monkeypatch.setattr(compile_pool, "_LIBC_MALLOC_TRIM_LOADED", False)
+    monkeypatch.setattr(compile_pool.os, "name", "nt")
+    compile_pool._trim_worker_heap()
+    assert cdll_calls == []

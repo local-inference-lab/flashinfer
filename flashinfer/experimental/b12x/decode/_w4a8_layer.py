@@ -107,9 +107,11 @@ from b12x._lib.quant.csf_inline import (
 from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     get_active_sm_count,
+    require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import unpack_bf16x2
@@ -542,45 +544,50 @@ def query_persistent_blocks_per_sm(
     threads: int,
     dynamic_smem_bytes: int = 0,
     allow_load: bool = False,
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
 ) -> int | None:
     """Query actual ``cuOccupancyMaxActiveBlocksPerMultiprocessor`` for a compiled kernel."""
     if not torch.cuda.is_initialized():
         return None
-    if isinstance(compiled_program, DeferredCuTeKernel):
-        resolved = getattr(compiled_program, "_resolved", None)
-        if resolved is None:
-            if (
-                not allow_load
-                or planning()
-                or compile_only_launches_enabled()
-                or torch.cuda.is_current_stream_capturing()
-            ):
-                return None
-            try:
-                resolved = compiled_program._load()
-            except Exception:
-                return None
-        compiled_program = resolved
-    executable = getattr(compiled_program, "_executable", None)
-    if executable is None or not getattr(executable, "kernel_info", None):
-        return None
-    library = cuda.CUlibrary(int(executable.library))
-    min_blocks: int | None = None
-    for name in executable.kernel_info:
-        status, kernel_h = cuda.cuLibraryGetKernel(library, name.encode())
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            continue
-        status, func = cuda.cuKernelGetFunction(kernel_h)
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            continue
-        status, bpsm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
-            func, int(threads), int(dynamic_smem_bytes)
-        )
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            return 0
-        val = int(bpsm)
-        min_blocks = val if min_blocks is None else min(min_blocks, val)
-    return min_blocks
+    with cuda_device_context(device):
+        if isinstance(compiled_program, DeferredCuTeKernel):
+            resolved = getattr(compiled_program, "_resolved", None)
+            if resolved is None:
+                if not allow_load or planning() or compile_only_launches_enabled():
+                    return None
+                if isinstance(stream, torch.cuda.Stream):
+                    with torch.cuda.stream(stream):
+                        capturing = torch.cuda.is_current_stream_capturing()
+                else:
+                    capturing = torch.cuda.is_current_stream_capturing()
+                if capturing:
+                    return None
+                try:
+                    resolved = compiled_program._load()
+                except Exception:
+                    return None
+            compiled_program = resolved
+        executable = getattr(compiled_program, "_executable", None)
+        if executable is None or not getattr(executable, "kernel_info", None):
+            return None
+        library = cuda.CUlibrary(int(executable.library))
+        min_blocks: int | None = None
+        for name in executable.kernel_info:
+            status, kernel_h = cuda.cuLibraryGetKernel(library, name.encode())
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                continue
+            status, func = cuda.cuKernelGetFunction(kernel_h)
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                continue
+            status, bpsm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                func, int(threads), int(dynamic_smem_bytes)
+            )
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                return 0
+            val = int(bpsm)
+            min_blocks = val if min_blocks is None else min(min_blocks, val)
+        return min_blocks
 
 
 @dsl_user_op
@@ -18229,17 +18236,20 @@ def _compile_w4a8_decode_cubin(
         compiled = b12x_compile(
             kernel,
             *fake_args,
-            current_cuda_stream(),
+            current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key(
                 "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 104, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
+        measured_bpsm = query_persistent_blocks_per_sm(
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            device=ordinal,
+        )
     tag_compiled_w4a8_weight_pack(compiled, resolved_pack)
     layout = kernel.scratch_layout()
-    measured_bpsm = query_persistent_blocks_per_sm(
-        compiled, threads=kernel.threads, dynamic_smem_bytes=0
-    )
     bundle = _CompiledW4A8DecodeBundle(
         compiled, kernel, layout, measured_bpsm, resolved_pack
     )
@@ -18356,7 +18366,11 @@ def compile_w4a8_decode_layer(
     measured_bpsm = bundle.measured_bpsm
     if measured_bpsm is None and torch.cuda.is_initialized():
         measured_bpsm = query_persistent_blocks_per_sm(
-            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            allow_load=False,
+            device=ordinal,
         )
         if measured_bpsm is not None:
             bundle.measured_bpsm = measured_bpsm
@@ -18572,18 +18586,6 @@ def compile_w4a8_decode_layer(
                     f"required {layout.work_bytes} B"
                 )
             work_addr = int(work_scratch.data_ptr())
-        measured_bpsm = bundle.measured_bpsm
-        if measured_bpsm is None and torch.cuda.is_initialized():
-            measured_bpsm = query_persistent_blocks_per_sm(
-                compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=True
-            )
-            if measured_bpsm is not None:
-                bundle.measured_bpsm = measured_bpsm
-                run.measured_blocks_per_sm = measured_bpsm
-        if measured_bpsm == 0:
-            raise RuntimeError(
-                "W4A8DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
-            )
         target_dev = (
             resid_in.device
             if resid_in.device.type == "cuda"
@@ -18592,6 +18594,23 @@ def compile_w4a8_decode_layer(
         eff_stream = stream
         if eff_stream is None and torch.cuda.is_initialized():
             eff_stream = torch.cuda.current_stream(target_dev)
+        measured_bpsm = bundle.measured_bpsm
+        if measured_bpsm is None and torch.cuda.is_initialized():
+            measured_bpsm = query_persistent_blocks_per_sm(
+                compiled,
+                threads=kernel.threads,
+                dynamic_smem_bytes=0,
+                allow_load=True,
+                device=target_dev,
+                stream=eff_stream,
+            )
+            if measured_bpsm is not None:
+                bundle.measured_bpsm = measured_bpsm
+                run.measured_blocks_per_sm = measured_bpsm
+        if measured_bpsm == 0:
+            raise RuntimeError(
+                "W4A8DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
+            )
         if measured_bpsm is None and torch.cuda.is_initialized():
             with torch.cuda.device(target_dev):
                 if isinstance(eff_stream, torch.cuda.Stream):
@@ -18604,7 +18623,15 @@ def compile_w4a8_decode_layer(
                     "W4A8DecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
                     "call load_programs() or run one eager warmup launch before capturing"
                 )
-        active_sms = get_active_sm_count(ordinal, stream=eff_stream)
+        active_sms = max(1, int(get_active_sm_count(target_dev, stream=eff_stream)))
+        require_min_compute_sms(
+            active_sms,
+            device=target_dev,
+            stream=eff_stream,
+            owner=(
+                "W4A8DecodeFfnKernel" if kernel.ffn_only else "W4A8DecodeLayerKernel"
+            ),
+        )
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
@@ -18671,37 +18698,47 @@ def compile_w4a8_decode_layer(
         stream_int = (
             eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
         )
-        run_compiled(
-            compiled,
-            (
-                *(
-                    make_ptr(Uint8, addr, cute.AddressSpace.gmem, assumed_align=1)
-                    for addr in ptr_addrs
+        with cuda_device_context(target_dev):
+            run_compiled(
+                compiled,
+                (
+                    *(
+                        make_ptr(Uint8, addr, cute.AddressSpace.gmem, assumed_align=1)
+                        for addr in ptr_addrs
+                    ),
+                    Int64(shard_packs),
+                    Int64(region_packs),
+                    Int64(bank_stride_packs),
+                    Int64(ag_off_packs),
+                    Int64(cs_stride),
+                    make_ptr(
+                        Uint8,
+                        scratch.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=256,
+                    ),
+                    make_ptr(
+                        Uint8, work_addr, cute.AddressSpace.gmem, assumed_align=256
+                    ),
+                    Float32(routed_scaling_factor),
+                    Int32(m),
+                    Int32(eff_wo_groups),
+                    Int32(rank_i32),
+                    Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
+                    Int32(grid_ctas),
+                    cuda_stream_from_int_or_current(stream_int, target_dev),
                 ),
-                Int64(shard_packs),
-                Int64(region_packs),
-                Int64(bank_stride_packs),
-                Int64(ag_off_packs),
-                Int64(cs_stride),
-                make_ptr(
-                    Uint8, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=256
-                ),
-                make_ptr(Uint8, work_addr, cute.AddressSpace.gmem, assumed_align=256),
-                Float32(routed_scaling_factor),
-                Int32(m),
-                Int32(eff_wo_groups),
-                Int32(rank_i32),
-                Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
-                Int32(grid_ctas),
-                cuda_stream_from_int_or_current(stream_int),
-            ),
-        )
+            )
 
     def _refresh_measured_bpsm() -> int | None:
         if not torch.cuda.is_initialized():
             return bundle.measured_bpsm
         bpsm_q = query_persistent_blocks_per_sm(
-            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            allow_load=False,
+            device=ordinal,
         )
         if bpsm_q is not None:
             bundle.measured_bpsm = bpsm_q

@@ -37,11 +37,17 @@ from b12x.attention.dsa_indexer._impl import (
 from b12x.attention.dsa_indexer.msa_reference import (
     MSA_BLOCK_TOKENS,
 )
-from ._tuning import FUSED_MERGE_AUTO, FUSED_MERGE_CHOICES, FUSED_MERGE_COOPERATIVE
+from ._tuning import (
+    FUSED_MERGE_AUTO,
+    FUSED_MERGE_CHOICES,
+    FUSED_MERGE_COOPERATIVE,
+    _fp8_paged_tiled_stream_geometry_supported,
+    _resolve_stream_scorer_ctas_for_sms,
+    _stream_scorer_env_enabled,
+)
 
 _PAGED_INDEX_SUPERTILE_K_ENV = "B12X_PAGED_INDEX_SUPERTILE_K"
 _PAGED_INDEX_SUPERTILE_K_DEFAULT = 32768
-_INDEXER_STREAM_SCORER_ENV = "B12X_INDEXER_STREAM_SCORER"
 _PAGED_INDEX_TILE_BLOCK_Q = 32
 _PAGED_INDEX_TILE_BLOCK_K = 512
 _PAGED_INDEX_HEAD_DIM = 128
@@ -270,6 +276,8 @@ class B12XIndexerPagedScratchCaps:
     fused_merge: str = FUSED_MERGE_AUTO
     # Explicit CTA-per-group override for paged_fused (None uses planner default).
     fused_ctas_per_group: int | None = None
+    # Explicit per-row CTA override for streamed paged_tiled scorer (None uses planner default).
+    stream_scorer_ctas: int | None = None
     reserve_sms: int = 0
     active_sm_count: int = 0
     output_physical_slots: bool = False
@@ -290,6 +298,15 @@ class B12XIndexerPagedScratchCaps:
             raise ValueError(
                 "fused_ctas_per_group must be None or a positive integer, "
                 f"got {self.fused_ctas_per_group!r}"
+            )
+        if self.stream_scorer_ctas is not None and (
+            type(self.stream_scorer_ctas) is not int
+            or self.stream_scorer_ctas <= 0
+            or self.stream_scorer_ctas > 65535
+        ):
+            raise ValueError(
+                "stream_scorer_ctas must be None or an integer in [1, 65535], "
+                f"got {self.stream_scorer_ctas!r}"
             )
         validate_reserve_sms(self.reserve_sms)
         validate_active_sm_count(self.active_sm_count)
@@ -1029,7 +1046,11 @@ def _resolve_indexer_paged_route(
                 route = INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
         else:
             route = INDEXER_PAGED_ROUTE_TILED
-            if os.getenv("B12X_FUSED_INDEXER", "1") != "0":
+            if (
+                os.getenv("B12X_FUSED_INDEXER", "1") != "0"
+                and str(caps.score_mode) == "dsa"
+                and int(caps.page_size) == 64
+            ):
                 from b12x.attention.dsa_indexer.fused_indexer import (
                     resolve_fused_indexer_path,
                 )
@@ -1093,6 +1114,7 @@ def _resolve_indexer_paged_route(
                 topk=int(caps.topk),
                 num_rows=int(caps.max_q_rows),
                 width=int(width),
+                num_heads=int(caps.num_q_heads),
             )
             and _num_q_head_tiles(int(caps.num_q_heads)) in (1, 2, 4)
         ):
@@ -1141,13 +1163,7 @@ def _indexer_paged_scratch_layout(
     caps: B12XIndexerPagedScratchCaps,
 ) -> _B12XIndexerPagedScratchLayout:
     max_q_rows = max(int(caps.max_q_rows), 1)
-    raw_stream_scorer = os.environ.get(_INDEXER_STREAM_SCORER_ENV)
-    stream_scorer = raw_stream_scorer is None or raw_stream_scorer.strip().lower() in {
-        "1",
-        "true",
-        "on",
-        "yes",
-    }
+    stream_scorer = _stream_scorer_env_enabled()
     page_size = max(int(caps.page_size), 1)
     supertile_tokens = _resolve_indexer_paged_supertile_tokens(
         int(caps.paged_tile_logits_k_rows),
@@ -1179,13 +1195,43 @@ def _indexer_paged_scratch_layout(
     persistent_scorer_ctas = max(num_sms * 4, 1)
     if max_q_rows >= 4:
         persistent_scorer_ctas = max(persistent_scorer_ctas // 2, 1)
-    from b12x.attention.dsa_indexer.kernel import _resolve_stream_scorer_ctas_for_sms
-
-    stream_scorer_ctas = _resolve_stream_scorer_ctas_for_sms(
-        num_sms=num_sms,
-        q_rows=max_q_rows,
-        compute_capability=compute_capability,
-    )
+    if caps.stream_scorer_ctas is not None:
+        if route != INDEXER_PAGED_ROUTE_TILED:
+            raise ValueError(
+                f"stream_scorer_ctas requires route={INDEXER_PAGED_ROUTE_TILED!r}, "
+                f"got {route!r}"
+            )
+        if compute_capability is not None and compute_capability not in {
+            (12, 0),
+            (12, 1),
+        }:
+            raise ValueError(
+                "stream_scorer_ctas requires an SM120 or SM121 device, "
+                f"got compute_capability={compute_capability}"
+            )
+        if not _fp8_paged_tiled_stream_geometry_supported(
+            shared_page_table=bool(caps.shared_page_table),
+            mode=caps.mode,
+            has_request_ids=bool(caps.has_request_ids),
+            score_mode=caps.score_mode,
+            page_size=page_size,
+            num_q_heads=int(caps.num_q_heads),
+        ):
+            raise ValueError(
+                "stream_scorer_ctas requires the streamed paged_tiled scorer"
+            )
+        if caps.stream_scorer_ctas > int(caps.max_page_table_width):
+            raise ValueError(
+                f"stream_scorer_ctas ({caps.stream_scorer_ctas}) exceeds "
+                f"max_page_table_width ({caps.max_page_table_width})"
+            )
+        stream_scorer_ctas = int(caps.stream_scorer_ctas)
+    else:
+        stream_scorer_ctas = _resolve_stream_scorer_ctas_for_sms(
+            num_sms=num_sms,
+            q_rows=max_q_rows,
+            compute_capability=compute_capability,
+        )
     fused_ctas_per_group = 1
     fused_merge_threshold = 0
     fused_pack_elements = 0
@@ -2886,6 +2932,7 @@ def plan_indexer_scratch(
     *,
     fused_merge: str = FUSED_MERGE_AUTO,
     fused_ctas_per_group: int | None = None,
+    stream_scorer_ctas: int | None = None,
 ) -> B12XIndexerScratchPlan:
     """Build a private layout after preparation selected its immutable config."""
     if not isinstance(caps, B12XIndexerScratchCaps):
@@ -2896,6 +2943,10 @@ def plan_indexer_scratch(
         caps.cache_format != "fp8" or caps.source_layout != INDEXER_SOURCE_LAYOUT_PAGED
     ):
         raise ValueError("fused_ctas_per_group requires paged FP8 indexer scratch")
+    if stream_scorer_ctas is not None and (
+        caps.cache_format != "fp8" or caps.source_layout != INDEXER_SOURCE_LAYOUT_PAGED
+    ):
+        raise ValueError("stream_scorer_ctas requires paged FP8 indexer scratch")
     if caps.cache_format == "mxfp4":
         from dataclasses import replace
 
@@ -2955,6 +3006,7 @@ def plan_indexer_scratch(
                 num_idx_heads=caps.num_idx_heads,
                 fused_merge=fused_merge,
                 fused_ctas_per_group=fused_ctas_per_group,
+                stream_scorer_ctas=stream_scorer_ctas,
                 reserve_sms=caps.reserve_sms,
                 active_sm_count=caps.active_sm_count,
                 output_physical_slots=caps.output_physical_slots,

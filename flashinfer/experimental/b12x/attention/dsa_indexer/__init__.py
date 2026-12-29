@@ -87,7 +87,8 @@ META = OpMeta(
         "and enables prefill block_k=512 from 384 query rows for 32-head and "
         "64-head packed-contiguous prefill. With --autotune-effort default/audit, "
         "preparation races fp8_route (paged_fused/paged_tiled or "
-        "packed_contiguous/prefill_fused) and fp8_ctas_per_group on SM120/SM121."
+        "packed_contiguous/prefill_fused), fp8_ctas_per_group, and "
+        "fp8_stream_ctas on SM120/SM121."
     ),
 )
 

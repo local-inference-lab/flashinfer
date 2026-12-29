@@ -191,19 +191,46 @@ def _simulate_kernel_multi_rank(
     # Track monotonic barrier epochs and chunk counts across every chunk iteration.
     epochs_per_rank = [0] * world_size
     chunk_sizes: list[int] = []
+    full_chunk_sp = shard_capacity // local_page_bytes
+    half_slot_bytes = (shard_capacity >> 5) << 4
+    if active_sp > 0 and active_sp <= full_chunk_sp:
+        effective_chunk_sp = active_sp
+        ping_pong = False
+        sub_slot_stride = 0
+    elif (
+        active_sp > 0
+        and shard_capacity >= 2 * local_page_bytes
+        and chunk_sp * local_page_bytes <= half_slot_bytes
+    ):
+        effective_chunk_sp = chunk_sp
+        ping_pong = True
+        sub_slot_stride = half_slot_bytes
+    else:
+        effective_chunk_sp = chunk_sp
+        ping_pong = False
+        sub_slot_stride = 0
+
+    if active_sp > 0 and ping_pong:
+        # Single pre-loop entry block_pair_barrier for ping-pong staging.
+        for r in range(world_size):
+            epochs_per_rank[r] += 1
+        assert len(set(epochs_per_rank)) == 1
 
     base = 0
+    sub_slot = 0
     while base < active_sp:
-        cur_sp = min(chunk_sp, active_sp - base)
+        cur_sp = min(effective_chunk_sp, active_sp - base)
         chunk_sizes.append(cur_sp)
         sp_base = s0 + base
         chunk_vec16 = cur_sp * local_page_vec16
         vec_idx = torch.arange(chunk_vec16, dtype=torch.int64)
+        slot_byte_off = sub_slot * sub_slot_stride
 
-        # Entry block_pair_barrier (slot = epoch % 2).
-        for r in range(world_size):
-            epochs_per_rank[r] += 1
-        assert len(set(epochs_per_rank)) == 1
+        if not ping_pong:
+            # Entry block_pair_barrier per chunk for single-slot fallback.
+            for r in range(world_size):
+                epochs_per_rank[r] += 1
+            assert len(set(epochs_per_rank)) == 1
 
         # Phase 1: each rank reads cache[page_table[0, sp]], pushes packed bytes
         # to every remote peer's staging slot, and uninterleaves own rank into dst.
@@ -226,12 +253,12 @@ def _simulate_kernel_multi_rank(
                     packed[sp_off].copy_(page)
             flat_packed = packed.reshape(-1)
             nbytes = int(flat_packed.numel())
-            assert nbytes <= shard_capacity
+            assert nbytes <= (sub_slot_stride if ping_pong else shard_capacity)
 
             for step in range(1, world_size):
                 peer = (r + step) % world_size
                 remote_slot = r if r < peer else (r - 1)
-                off = remote_slot * shard_capacity
+                off = remote_slot * shard_capacity + slot_byte_off
                 staging_slabs[peer][off : off + nbytes].copy_(flat_packed)
 
             if planar_index:
@@ -266,7 +293,7 @@ def _simulate_kernel_multi_rank(
             for step in range(1, world_size):
                 peer = (r + step) % world_size
                 local_slot = peer if peer < r else (peer - 1)
-                off = local_slot * shard_capacity
+                off = local_slot * shard_capacity + slot_byte_off
                 if planar_index:
                     dst_vec16_view = dst_u8[:total_dst_bytes].view(-1, 16)
                     peer_dst_idx = _planar_index_dst_vec16(
@@ -290,9 +317,15 @@ def _simulate_kernel_multi_rank(
                     )
                     dst_view[sp_base : sp_base + cur_sp, :, peer, :].copy_(received)
 
+        if ping_pong:
+            sub_slot ^= 1
         base += cur_sp
 
-    return {"epochs_per_rank": epochs_per_rank, "chunk_sizes": chunk_sizes}
+    return {
+        "epochs_per_rank": epochs_per_rank,
+        "chunk_sizes": chunk_sizes,
+        "ping_pong": ping_pong,
+    }
 
 
 def test_lazy_api_exports_dcp_kv_reconstruct():
@@ -531,9 +564,12 @@ def test_dcp_kv_reconstruct_multi_rank_bit_exact_all_geometries(
             assert stats["epochs_per_rank"] == [0] * dcp_degree
         else:
             assert sum(stats["chunk_sizes"]) == active
-            assert (
-                stats["epochs_per_rank"] == [2 * len(stats["chunk_sizes"])] * dcp_degree
+            expected_epochs = (
+                1 + len(stats["chunk_sizes"])
+                if stats["ping_pong"]
+                else 2 * len(stats["chunk_sizes"])
             )
+            assert stats["epochs_per_rank"] == [expected_epochs] * dcp_degree
 
         for r in range(dcp_degree):
             assert torch.equal(rank_dsts[r], expected)
@@ -597,7 +633,7 @@ def test_tp4_dcp2_subgroups_are_independent_and_bit_exact():
             local_page_bytes=local_page_bytes,
             group_bytes=group_bytes,
         )
-        assert stats["chunk_sizes"] == [4, 2]
+        assert stats["chunk_sizes"] == [2, 2, 2]
         assert stats["epochs_per_rank"] == [4, 4]
         expected = dcp_kv_reconstruct_reference(
             caches,
@@ -1620,9 +1656,12 @@ def test_planar_index_mxfp4_multi_rank_bit_exact_oracle(
             assert stats["epochs_per_rank"] == [0] * dcp_degree
         else:
             assert sum(stats["chunk_sizes"]) == active
-            assert (
-                stats["epochs_per_rank"] == [2 * len(stats["chunk_sizes"])] * dcp_degree
+            expected_epochs = (
+                1 + len(stats["chunk_sizes"])
+                if stats["ping_pong"]
+                else 2 * len(stats["chunk_sizes"])
             )
+            assert stats["epochs_per_rank"] == [expected_epochs] * dcp_degree
 
     # Negative regression check: AoS (planar_index=False) scrambles planar MXFP4 index pages.
     aos_out = dcp_kv_reconstruct_reference(

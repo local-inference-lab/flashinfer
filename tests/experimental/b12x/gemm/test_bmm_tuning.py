@@ -43,7 +43,30 @@ QUALIFIED_SHAPES = (
     ("n", 256, 512),
     ("k", 512, 256),
 )
-M_SWEEP = (1, 16, 17, 31, 32, 48, 63, 64, 65, 96, 127, 128, 256, 512, 1024, 2048, 4096)
+M_SWEEP = (
+    1,
+    16,
+    17,
+    31,
+    32,
+    33,
+    40,
+    48,
+    63,
+    64,
+    65,
+    96,
+    127,
+    128,
+    129,
+    160,
+    192,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+)
 
 
 def _query(
@@ -81,21 +104,23 @@ def _choice_schedules(
 
 
 @pytest.mark.parametrize("ptx92", (False, True))
-def test_effort_off_preserves_legacy_default_config_across_devices_and_geometries(
+def test_effort_off_preserves_legacy_defaults_off_sm121_and_contract_invariants(
     monkeypatch: pytest.MonkeyPatch, ptx92: bool
 ) -> None:
-    """effort=off reproduces the exact legacy _prefill_tile_config heuristic everywhere."""
+    """SM120, SM103, device=None, and PTX<9.2 match legacy defaults; SM121 satisfies all invariants."""
     monkeypatch.setattr(bmm_tuning, "_supports_ptx92_e4m3_to_bf16", lambda: ptx92)
     extra_devices = (
         *DEVICES,
         DeviceIdentity("nvidia", (12, 1), 1, "Synthetic 1 SM"),
+        DeviceIdentity("nvidia", (12, 1), 32, "NVIDIA GB10 (32 SM)"),
+        DeviceIdentity("nvidia", (12, 1), 36, "NVIDIA GB10 (36 SM)"),
         DeviceIdentity("nvidia", (12, 0), 1024, "Synthetic 1024 SM"),
     )
 
     for b_major, k, n in QUALIFIED_SHAPES:
         for batch in (8, 16, 32, 64):
             for m in M_SWEEP:
-                expected_tuple = bmm_policy.default_prefill_tile_config(
+                legacy_tuple = bmm_policy.default_prefill_tile_config(
                     b_major=b_major,
                     groups=batch,
                     m=m,
@@ -103,10 +128,10 @@ def test_effort_off_preserves_legacy_default_config_across_devices_and_geometrie
                     k=k,
                     ptx92_supported=ptx92,
                 )
-                expected_schedule = (
+                legacy_schedule = (
                     "tiny"
-                    if expected_tuple is None
-                    else f"prefill_{expected_tuple[0]}x{expected_tuple[1]}"
+                    if legacy_tuple is None
+                    else f"prefill_{legacy_tuple[0]}x{legacy_tuple[1]}"
                 )
                 q_off = _query(
                     batch=batch,
@@ -120,17 +145,287 @@ def test_effort_off_preserves_legacy_default_config_across_devices_and_geometrie
                 q_aud = replace(q_off, autotune_effort="audit")
                 for device in extra_devices:
                     default_cfg = TUNING.default_config(q_off, device)
-                    assert default_cfg == BmmConfig(
-                        backend="cutedsl", schedule=expected_schedule
-                    )
+                    if (
+                        not ptx92
+                        or device is None
+                        or device.compute_capability != (12, 1)
+                    ):
+                        assert default_cfg == BmmConfig(
+                            backend="cutedsl", schedule=legacy_schedule
+                        )
                     TUNING.validate_query(q_off, device)
                     TUNING.validate_config(q_off, default_cfg, device)
-                    assert _choice_schedules(q_off, device) == (expected_schedule,)
+                    assert _choice_schedules(q_off, device) == (default_cfg.schedule,)
                     def_schedules = _choice_schedules(q_def, device)
                     aud_schedules = _choice_schedules(q_aud, device)
-                    assert expected_schedule in def_schedules
-                    assert expected_schedule in aud_schedules
+                    assert default_cfg.schedule in def_schedules
+                    assert default_cfg.schedule in aud_schedules
                     assert set(def_schedules) <= set(aud_schedules)
+
+
+def test_sm121_default_config_regimes_and_sm_scaling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM121 default_config promotes single-M-tile regimes by active SM count and retains 64x128 for large row tiles."""
+    monkeypatch.setattr(bmm_tuning, "_supports_ptx92_e4m3_to_bf16", lambda: True)
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+    non_sm121 = (SM120_170, SM120_188, sm103, None)
+
+    # M <= 32 stays tiny and M == 64 stays prefill_64x128 across all SM121 SM counts.
+    for sms in (16, 24, 32, 36, 40, 44, 48):
+        dev = DeviceIdentity("nvidia", (12, 1), sms, f"GB10-{sms}")
+        for b_major, k, n in QUALIFIED_SHAPES:
+            for batch in (8, 16, 32, 64):
+                for m in (1, 16, 32):
+                    q = _query(
+                        batch=batch,
+                        max_rows=m,
+                        in_features=k,
+                        out_features=n,
+                        b_major=b_major,
+                        effort="off",
+                    )
+                    assert TUNING.default_config(q, dev).schedule == "tiny"
+                q64 = _query(
+                    batch=batch,
+                    max_rows=64,
+                    in_features=k,
+                    out_features=n,
+                    b_major=b_major,
+                    effort="off",
+                )
+                assert TUNING.default_config(q64, dev).schedule == "prefill_64x128"
+
+    # Regime 1 (33 <= M <= 63): promotes to prefill_64x128 iff tiles_64 >= sms.
+    q_k_b32_m48 = _query(
+        batch=32,
+        max_rows=48,
+        in_features=512,
+        out_features=256,
+        b_major="k",
+        effort="off",
+    )  # tiles_64 = 64
+    q_k_b16_m48 = _query(
+        batch=16,
+        max_rows=48,
+        in_features=512,
+        out_features=256,
+        b_major="k",
+        effort="off",
+    )  # tiles_64 = 32
+    q_n_b16_m33 = _query(
+        batch=16,
+        max_rows=33,
+        in_features=256,
+        out_features=512,
+        b_major="n",
+        effort="off",
+    )  # tiles_64 = 64
+    for sms in (16, 24, 32, 36, 40, 44, 48):
+        dev = DeviceIdentity("nvidia", (12, 1), sms, f"GB10-{sms}")
+        assert TUNING.default_config(q_k_b32_m48, dev).schedule == "prefill_64x128"
+        assert TUNING.default_config(q_n_b16_m33, dev).schedule == "prefill_64x128"
+        expected_b16 = "prefill_64x128" if 32 >= sms else "tiny"
+        assert TUNING.default_config(q_k_b16_m48, dev).schedule == expected_b16
+    for dev in non_sm121:
+        assert TUNING.default_config(q_k_b32_m48, dev).schedule == "tiny"
+        assert TUNING.default_config(q_n_b16_m33, dev).schedule == "tiny"
+
+    # Regime 2 (65 <= M <= 128): promotes to prefill_128x128 iff tiles_128 >= sms.
+    q_k_b32_m96 = _query(
+        batch=32,
+        max_rows=96,
+        in_features=512,
+        out_features=256,
+        b_major="k",
+        effort="off",
+    )  # tiles_128 = 64
+    q_k_b16_m96 = _query(
+        batch=16,
+        max_rows=96,
+        in_features=512,
+        out_features=256,
+        b_major="k",
+        effort="off",
+    )  # tiles_128 = 32
+    q_n_b16_m65 = _query(
+        batch=16,
+        max_rows=65,
+        in_features=256,
+        out_features=512,
+        b_major="n",
+        effort="off",
+    )  # tiles_128 = 64
+    for sms in (16, 24, 32, 36, 40, 44, 48):
+        dev = DeviceIdentity("nvidia", (12, 1), sms, f"GB10-{sms}")
+        assert TUNING.default_config(q_k_b32_m96, dev).schedule == "prefill_128x128"
+        assert TUNING.default_config(q_n_b16_m65, dev).schedule == "prefill_128x128"
+        expected_b16 = "prefill_128x128" if 32 >= sms else "prefill_64x128"
+        assert TUNING.default_config(q_k_b16_m96, dev).schedule == expected_b16
+    for dev in non_sm121:
+        assert TUNING.default_config(q_k_b32_m96, dev).schedule == "prefill_64x128"
+        assert TUNING.default_config(q_n_b16_m65, dev).schedule == "prefill_64x128"
+
+    # Regime 3 (M >= 129): retains prefill_64x128 for 129 <= M <= 192 and for
+    # row-tile working sets >= 16 MiB (B=64 across all qualified geometries), while
+    # preserving legacy defaults for smaller working sets at M >= 256 (e.g. B=32).
+    q_n_b32_m160 = _query(
+        batch=32,
+        max_rows=160,
+        in_features=192,
+        out_features=512,
+        b_major="n",
+        effort="off",
+    )
+    q_k_b64_m512 = _query(
+        batch=64,
+        max_rows=512,
+        in_features=512,
+        out_features=256,
+        b_major="k",
+        effort="off",
+    )
+    q_n_b64_m1024 = _query(
+        batch=64,
+        max_rows=1024,
+        in_features=256,
+        out_features=512,
+        b_major="n",
+        effort="off",
+    )
+    q_n_b32_m1024 = _query(
+        batch=32,
+        max_rows=1024,
+        in_features=192,
+        out_features=512,
+        b_major="n",
+        effort="off",
+    )
+    for dev in (GB10_40, GB10_44, GB10_48):
+        assert TUNING.default_config(q_n_b32_m160, dev).schedule == "prefill_64x128"
+        assert TUNING.default_config(q_k_b64_m512, dev).schedule == "prefill_64x128"
+        assert TUNING.default_config(q_n_b64_m1024, dev).schedule == "prefill_64x128"
+        assert TUNING.default_config(q_n_b32_m1024, dev).schedule == "prefill_128x128"
+        # Competing schedules remain reachable in default and audit effort.
+        assert _choice_schedules(
+            replace(q_k_b64_m512, autotune_effort="default"), dev
+        ) == (
+            "prefill_64x128",
+            "prefill_128x128",
+            "prefill_128x256",
+        )
+    for dev in non_sm121:
+        assert TUNING.default_config(q_n_b32_m160, dev).schedule == "prefill_128x128"
+        assert TUNING.default_config(q_k_b64_m512, dev).schedule == "prefill_128x256"
+        assert TUNING.default_config(q_n_b64_m1024, dev).schedule == "prefill_128x128"
+        assert TUNING.default_config(q_n_b32_m1024, dev).schedule == "prefill_128x128"
+
+    # DetectedDevice-style wrapper exposing .identity is resolved identically.
+    class _DetectedWrapper:
+        def __init__(self, identity: DeviceIdentity) -> None:
+            self.identity = identity
+
+    assert (
+        TUNING.default_config(q_k_b32_m96, _DetectedWrapper(GB10_48)).schedule
+        == "prefill_128x128"
+    )
+    assert (
+        TUNING.default_config(q_k_b64_m512, _DetectedWrapper(GB10_48)).schedule
+        == "prefill_64x128"
+    )
+    assert (
+        TUNING.default_config(q_k_b64_m512, _DetectedWrapper(SM120_188)).schedule
+        == "prefill_128x256"
+    )
+
+
+def test_wrapped_device_identity_sm_count_resolution_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_device_identity resolves wrapped SM121 active SM counts (40/44/48) and fails closed on invalid sm_count."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(bmm_tuning, "_supports_ptx92_e4m3_to_bf16", lambda: True)
+
+    def _wrap(sm_count: object, cc: tuple[int, int] = (12, 1)) -> object:
+        return SimpleNamespace(
+            identity=SimpleNamespace(
+                compute_capability=cc,
+                sm_count=sm_count,
+            )
+        )
+
+    # Wave-boundary shapes: batch=10, N=512 -> 40 tiles; batch=11, N=512 -> 44 tiles.
+    q_m48_40t = _query(
+        batch=10, max_rows=48, in_features=256, out_features=512, b_major="n"
+    )
+    q_m48_44t = _query(
+        batch=11, max_rows=48, in_features=256, out_features=512, b_major="n"
+    )
+    q_m96_40t = _query(
+        batch=10, max_rows=96, in_features=256, out_features=512, b_major="n"
+    )
+    q_m96_44t = _query(
+        batch=11, max_rows=96, in_features=256, out_features=512, b_major="n"
+    )
+
+    for sms, exp_40t_m48, exp_44t_m48, exp_40t_m96, exp_44t_m96 in (
+        (40, "prefill_64x128", "prefill_64x128", "prefill_128x128", "prefill_128x128"),
+        (44, "tiny", "prefill_64x128", "prefill_64x128", "prefill_128x128"),
+        (48, "tiny", "tiny", "prefill_64x128", "prefill_64x128"),
+    ):
+        wrapped = _wrap(sms)
+        assert bmm_tuning._device_sm_count(wrapped) == sms
+        assert TUNING.default_config(q_m48_40t, wrapped).schedule == exp_40t_m48
+        assert TUNING.default_config(q_m48_44t, wrapped).schedule == exp_44t_m48
+        assert TUNING.default_config(q_m96_40t, wrapped).schedule == exp_40t_m96
+        assert TUNING.default_config(q_m96_44t, wrapped).schedule == exp_44t_m96
+
+    # Missing/non-positive/bool sm_count or identity=None must fail closed to legacy defaults.
+    q_m48_b32 = _query(
+        batch=32, max_rows=48, in_features=512, out_features=256, b_major="k"
+    )
+    q_m96_b32 = _query(
+        batch=32, max_rows=96, in_features=512, out_features=256, b_major="k"
+    )
+    q_m512_b64 = _query(
+        batch=64, max_rows=512, in_features=512, out_features=256, b_major="k"
+    )
+    invalid_wrapped = (
+        _wrap(None),
+        _wrap(0),
+        _wrap(-4),
+        _wrap(True),
+        SimpleNamespace(identity=None),
+    )
+    for bad_dev in invalid_wrapped:
+        assert bmm_tuning._device_sm_count(bad_dev) is None
+        for q, legacy_sched in (
+            (q_m48_b32, "tiny"),
+            (q_m96_b32, "prefill_64x128"),
+            (q_m512_b64, "prefill_128x256"),
+        ):
+            cfg = TUNING.default_config(q, bad_dev)
+            assert cfg.schedule == legacy_sched
+            TUNING.validate_config(q, cfg, bad_dev)
+            assert cfg.schedule in _choice_schedules(q, bad_dev)
+
+    # Wrapped-device SM count also governs half-wave pruning in default-effort choices.
+    q_prune = _query(
+        batch=8,
+        max_rows=96,
+        in_features=512,
+        out_features=256,
+        b_major="k",
+        effort="default",
+    )
+    # 128x128 has 16 tiles (< 24 half-wave on 48 SMs), 128x256 has 8 tiles.
+    assert _choice_schedules(q_prune, _wrap(48)) == ("prefill_64x128",)
+    assert _choice_schedules(q_prune, _wrap(None)) == (
+        "prefill_64x128",
+        "prefill_128x128",
+        "prefill_128x256",
+    )
 
 
 def test_default_effort_unlocks_gb10_prefill_tiles_and_stays_compact(
@@ -910,4 +1205,99 @@ def test_bmm_preparation_session_autotune_cuda_parity_and_no_owner_leak(
         assert torch.isfinite(out).all()
         err = (out.double() - reference).abs().max().item()
         assert err <= torch_error * 1.05 + 1e-12
+        graph.reset()
+
+
+@pytest.mark.parametrize(
+    ("major", "k", "n", "batch", "m", "expected_schedule"),
+    [
+        ("k", 512, 256, 32, 48, "prefill_64x128"),
+        ("n", 256, 512, 16, 48, "prefill_64x128"),
+        ("k", 512, 256, 32, 96, "prefill_128x128"),
+        ("n", 256, 512, 32, 96, "prefill_128x128"),
+        ("n", 192, 512, 32, 160, "prefill_64x128"),
+        ("k", 512, 256, 64, 512, "prefill_64x128"),
+        ("n", 256, 512, 64, 512, "prefill_64x128"),
+    ],
+)
+def test_bmm_sm121_default_config_cuda_parity_and_graph_replay(
+    major: str,
+    k: int,
+    n: int,
+    batch: int,
+    m: int,
+    expected_schedule: str,
+) -> None:
+    """Unmocked SM121 autotune_effort=off defaults match FP64 reference from NaN output and replay in CUDAGraph."""
+    from b12x.preparation import PreparationSession, PreparedCall, detect_device
+
+    device = _require_bmm_cuda()
+    detected = detect_device(device)
+    if detected.identity.compute_capability != (12, 1):
+        pytest.skip("SM121-specific default schedule verification requires SM121")
+    if not bmm_policy.supports_ptx92_e4m3_to_bf16():
+        pytest.skip("SM121 prefill schedules require PTX 9.2 (CUDA/NVRTC >= 13.2)")
+
+    lhs, rhs, out, logical = _make_cuda_bmm_fixture(
+        device, major=major, batch=batch, m=m, k=k, n=n, seed=batch * 1000 + m
+    )
+    reference = torch.bmm(lhs.double(), logical.double())
+    torch_error = (torch.bmm(lhs, logical).double() - reference).abs().max().item()
+    spec = _bmm_spec(major)
+
+    q = _query(
+        batch=batch,
+        max_rows=m,
+        in_features=k,
+        out_features=n,
+        b_major=major,
+        effort="off",
+    )
+    bmm_plan = gemm.plan_bmm(q)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                bmm_plan.request(
+                    name=f"sm121_default_{major}_{batch}_{m}",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            lhs, rhs, out, b_major=major, sf_axis=major
+                        )
+                    ),
+                ),
+            )
+        )
+        assert bmm_plan.prepared.selection.config == BmmConfig(
+            backend="cutedsl", schedule=expected_schedule
+        )
+        assert bmm_plan.prepared.owners == ()
+
+        out.fill_(float("nan"))
+        gemm.bmm(lhs, rhs, out, plan=bmm_plan, **spec)
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out).all()
+        err = (out.double() - reference).abs().max().item()
+        assert err <= torch_error * 1.05 + 1e-12
+
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            gemm.bmm(lhs, rhs, out, plan=bmm_plan, **spec)
+        session.freeze()
+        out.fill_(float("nan"))
+        before = torch.cuda.memory_stats(device)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        after = torch.cuda.memory_stats(device)
+        for counter in (
+            "allocation.all.allocated",
+            "allocation.all.freed",
+            "segment.all.allocated",
+            "segment.all.freed",
+        ):
+            assert before[counter] == after[counter]
+        assert torch.isfinite(out).all()
+        err_graph = (out.double() - reference).abs().max().item()
+        assert err_graph <= torch_error * 1.05 + 1e-12
         graph.reset()

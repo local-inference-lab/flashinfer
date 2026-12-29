@@ -95,6 +95,48 @@ def sm120_consumer_pdl_enabled(
     return bool(default)
 
 
+def resolve_sm120_consumer_pdl(
+    device: int | torch.device | str | None,
+    use_pdl: bool | None,
+    *,
+    env_var: str | None = None,
+    default: bool = True,
+) -> bool:
+    """Resolve an explicit or environment-configured SM120 consumer PDL flag.
+
+    Validates strict ``bool`` when ``use_pdl`` is explicitly provided.
+    Otherwise delegates to ``sm120_consumer_pdl_enabled`` when CUDA is
+    available and ``device`` targets CUDA; when CUDA is unavailable (e.g.
+    CPU-only plan declaration targeting ``cuda:0``), resolves ``env_var``,
+    ``B12X_SM120_CONSUMER_PDL``, and ``default`` directly.
+    """
+    if use_pdl is not None:
+        if type(use_pdl) is not bool:
+            raise TypeError(
+                f"use_pdl must be a bool or None, got {type(use_pdl).__name__}"
+            )
+        return use_pdl
+    if device is None or type(device) is int:
+        is_cuda_target = True
+    else:
+        if isinstance(device, bool):
+            return False
+        dev = torch.device(device)
+        is_cuda_target = dev.type == "cuda"
+    if not is_cuda_target:
+        return False
+    if torch.cuda.is_available():
+        return sm120_consumer_pdl_enabled(device, env_var=env_var, default=default)
+    if env_var is not None:
+        specific = parse_pdl_env(os.environ.get(env_var))
+        if specific is not None:
+            return specific
+    global_override = parse_pdl_env(os.environ.get("B12X_SM120_CONSUMER_PDL"))
+    if global_override is not None:
+        return global_override
+    return bool(default)
+
+
 _SM120_SMALL_GRID_PDL_MAX_TOKENS = 256
 
 
@@ -118,6 +160,7 @@ def sm120_small_grid_pdl_enabled(
 
 __all__ = [
     "parse_pdl_env",
+    "resolve_sm120_consumer_pdl",
     "sm120_consumer_pdl_enabled",
     "sm120_small_grid_pdl_enabled",
 ]

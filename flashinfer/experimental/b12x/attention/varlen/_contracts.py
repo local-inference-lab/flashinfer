@@ -10,6 +10,21 @@ import torch
 
 from b12x._lib.compile_plan import compile_only_launches_enabled
 
+try:
+    from torch._subclasses.fake_tensor import FakeTensor as _FakeTensor
+except ImportError:
+    _FakeTensor = ()
+
+try:
+    from torch._subclasses.functional_tensor import (
+        FunctionalTensor as _FunctionalTensor,
+    )
+except ImportError:
+    _FunctionalTensor = ()
+
+_IS_FUNCTIONAL_TENSOR = getattr(torch, "_is_functional_tensor", None)
+_FROM_FUNCTIONAL_TENSOR = getattr(torch, "_from_functional_tensor", None)
+
 INT32_MAX = (1 << 31) - 1
 _FP32_MAX = float(torch.finfo(torch.float32).max)
 _FP32_MIN_NORMAL = float(torch.finfo(torch.float32).tiny)
@@ -17,10 +32,28 @@ _LOG2E = math.log2(math.e)
 _SINK_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
-def is_fake_tensor(tensor: torch.Tensor) -> bool:
-    return bool(getattr(tensor, "_is_fake", False)) or isinstance(
-        tensor, torch._subclasses.fake_tensor.FakeTensor
+def _unwrap_tracing_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    while True:
+        if _FunctionalTensor and isinstance(tensor, _FunctionalTensor):
+            tensor = tensor.elem
+        elif (
+            _IS_FUNCTIONAL_TENSOR is not None
+            and _FROM_FUNCTIONAL_TENSOR is not None
+            and _IS_FUNCTIONAL_TENSOR(tensor)
+        ):
+            tensor = _FROM_FUNCTIONAL_TENSOR(tensor)
+        else:
+            return tensor
+
+
+def _is_raw_fake_tensor(tensor: torch.Tensor) -> bool:
+    return bool(getattr(tensor, "_is_fake", False)) or (
+        bool(_FakeTensor) and isinstance(tensor, _FakeTensor)
     )
+
+
+def is_fake_tensor(tensor: torch.Tensor) -> bool:
+    return _is_raw_fake_tensor(_unwrap_tracing_tensor(tensor))
 
 
 def require_exact_bool(value: object, *, name: str) -> bool:
@@ -152,8 +185,8 @@ def validate_int32_bound(value: int, *, name: str) -> None:
         raise ValueError(f"{name}={value} exceeds int32 kernel launch bounds")
 
 
-def has_internal_overlap(tensor: torch.Tensor) -> bool:
-    if tensor.numel() <= 1:
+def _has_internal_overlap_raw(tensor: torch.Tensor) -> bool:
+    if _is_raw_fake_tensor(tensor) or tensor.numel() <= 1:
         return False
     dims = [
         (int(size), int(stride))
@@ -170,8 +203,13 @@ def has_internal_overlap(tensor: torch.Tensor) -> bool:
     return False
 
 
+def has_internal_overlap(tensor: torch.Tensor) -> bool:
+    return _has_internal_overlap_raw(_unwrap_tracing_tensor(tensor))
+
+
 def check_storage_bounds(tensor: torch.Tensor, *, name: str) -> None:
-    if is_fake_tensor(tensor):
+    tensor = _unwrap_tracing_tensor(tensor)
+    if _is_raw_fake_tensor(tensor):
         return
     offset = int(tensor.storage_offset())
     if offset < 0:
@@ -198,7 +236,8 @@ def check_storage_bounds(tensor: torch.Tensor, *, name: str) -> None:
 
 
 def check_alignment(tensor: torch.Tensor, *, alignment: int, name: str) -> None:
-    if is_fake_tensor(tensor) or tensor.numel() == 0:
+    tensor = _unwrap_tracing_tensor(tensor)
+    if _is_raw_fake_tensor(tensor) or tensor.numel() == 0:
         return
     ptr = tensor.data_ptr()
     if ptr % alignment:
@@ -209,7 +248,8 @@ def check_alignment(tensor: torch.Tensor, *, alignment: int, name: str) -> None:
 
 
 def tensor_byte_span(tensor: torch.Tensor) -> tuple[int, int] | None:
-    if is_fake_tensor(tensor) or tensor.numel() == 0:
+    tensor = _unwrap_tracing_tensor(tensor)
+    if _is_raw_fake_tensor(tensor) or tensor.numel() == 0:
         return None
     base = tensor.data_ptr()
     elem = tensor.element_size()
@@ -252,27 +292,7 @@ def spans_overlap(
     first: torch.Tensor,
     second: torch.Tensor,
 ) -> bool:
-    if first.device != second.device:
-        return False
-    if is_fake_tensor(first) or is_fake_tensor(second):
-        if first is second:
-            return True
-        if first.untyped_storage() is not second.untyped_storage():
-            return False
-        span_a = _fake_storage_byte_span(first)
-        span_b = _fake_storage_byte_span(second)
-        if span_a is None or span_b is None:
-            return False
-        if span_a[0] == span_a[1] or span_b[0] == span_b[1]:
-            return False
-        return span_a[0] < span_b[1] and span_b[0] < span_a[1]
-    if first.numel() == 0 or second.numel() == 0:
-        return False
-    span_a = tensor_byte_span(first)
-    span_b = tensor_byte_span(second)
-    if span_a is None or span_b is None:
-        return False
-    return span_a[0] < span_b[1] and span_b[0] < span_a[1]
+    return _entries_overlap(_span_entry("first", first), _span_entry("second", second))
 
 
 def _span_entry(
@@ -280,17 +300,17 @@ def _span_entry(
 ) -> tuple[
     str, torch.Tensor, torch.device, bool, tuple[int, int] | None, object | None
 ]:
-    fake = is_fake_tensor(tensor)
-    if fake:
+    inner = _unwrap_tracing_tensor(tensor)
+    if _is_raw_fake_tensor(inner):
         return (
             name,
-            tensor,
-            tensor.device,
+            inner,
+            inner.device,
             True,
-            _fake_storage_byte_span(tensor),
-            tensor.untyped_storage(),
+            _fake_storage_byte_span(inner),
+            inner.untyped_storage(),
         )
-    return (name, tensor, tensor.device, False, tensor_byte_span(tensor), None)
+    return (name, inner, inner.device, False, tensor_byte_span(inner), None)
 
 
 def _entries_overlap(
@@ -330,7 +350,7 @@ def require_writable_disjoint(
 ) -> None:
     writable_entries = [_span_entry(name, t) for name, t in writable if t is not None]
     for name, tensor, _, is_fake, _, _ in writable_entries:
-        if not is_fake and has_internal_overlap(tensor):
+        if not is_fake and _has_internal_overlap_raw(tensor):
             raise ValueError(f"{name} must not have internal storage overlap")
     readonly_entries = [_span_entry(name, t) for name, t in readonly if t is not None]
     for idx, entry_a in enumerate(writable_entries):
@@ -389,13 +409,16 @@ def bump_versions(*tensors: torch.Tensor | None) -> None:
     candidates: list[tuple[torch.Tensor, int]] = []
     seen_ids: set[int] = set()
     for tensor in tensors:
-        if tensor is None or is_fake_tensor(tensor) or tensor.is_inference():
+        if tensor is None:
             continue
-        ident = id(tensor)
+        inner = _unwrap_tracing_tensor(tensor)
+        if _is_raw_fake_tensor(inner) or inner.is_inference():
+            continue
+        ident = id(inner)
         if ident in seen_ids:
             continue
         seen_ids.add(ident)
-        candidates.append((tensor, tensor._version))
+        candidates.append((inner, inner._version))
     for tensor, before in candidates:
         if tensor._version == before:
             torch._C._increment_version((tensor,))

@@ -55,7 +55,7 @@ def _query(
 
 
 def test_knobs_bindings_and_contract_version() -> None:
-    assert TUNING.candidate_contract_version == 3
+    assert TUNING.candidate_contract_version == 4
     by_name = {knob.name: knob for knob in TUNING.knobs}
     assert list(by_name) == [
         "q_tile_tokens",
@@ -70,7 +70,7 @@ def test_knobs_bindings_and_contract_version() -> None:
     assert by_name["max_splits"].binding is ParameterBinding.RUNTIME
     assert dict(by_name["max_splits"].when) == {"split_kv": True}
     assert by_name["max_splits"].otherwise == 1
-    assert by_name["min_stages_per_split"].binding is ParameterBinding.COMPILE
+    assert by_name["min_stages_per_split"].binding is ParameterBinding.RUNTIME
     assert dict(by_name["min_stages_per_split"].when) == {"split_kv": True}
     assert by_name["min_stages_per_split"].otherwise is None
 
@@ -113,7 +113,7 @@ def test_default_effort_races_stages_and_split_ladder_across_sm_counts(
 
     assert default_cfg in default_cfgs
     assert _base_default_config(q_default) in default_cfgs
-    assert len(default_cfgs) <= (8 if window_left >= 0 else 16)
+    assert len(default_cfgs) <= (8 if window_left >= 0 else 24)
 
     # num_stages must be un-collapsed on the primary default anchor (q_in_smem=False fits 2,3,4).
     default_stage_slice = {
@@ -334,8 +334,10 @@ def test_parameter_space_validate_rejects_illegal_and_audit_only_assignments() -
     )
     space_default = TUNING.parameter_space(q_default, dev)
 
-    # Audit-only min_stages_per_split=16 (default is 4 for T=256) fails default efficiency predicate.
-    audit_only = {
+    # Runtime-bound min_stages_per_split=16 is now raced under default effort on the
+    # split ladder at zero extra compile cost, while an off-ladder max_splits=5 remains
+    # audit-only and fails the default efficiency predicate.
+    default_alt_floor = {
         "q_tile_tokens": 64,
         "grouped": True,
         "num_stages": 3,
@@ -343,6 +345,12 @@ def test_parameter_space_validate_rejects_illegal_and_audit_only_assignments() -
         "split_kv": True,
         "max_splits": 2,
         "min_stages_per_split": 16,
+    }
+    space_default.validate(default_alt_floor)
+
+    audit_only = {
+        **default_alt_floor,
+        "max_splits": 5,
     }
     with pytest.raises(ValueError, match="efficiency"):
         space_default.validate(audit_only)

@@ -27,6 +27,11 @@ from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
 
 _supports_ptx92_e4m3_to_bf16 = supports_ptx92_e4m3_to_bf16
 _TINY_RACE_MIN_M = 32
+_SM121_COMPUTE_CAPABILITY = (12, 1)
+_SM121_TINY_MULTI_TILE_MIN_M = 33
+_SM121_SINGLE_TILE_128_MAX_M = 128
+_SM121_TWO_TILE_128_TAIL_MAX_M = 192
+_SM121_ROW_TILE_128_L2_CAP_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -71,9 +76,98 @@ def _encode_query(query: BmmQuery) -> dict[str, object]:
     return {name: getattr(query, name) for name in BmmQuery.__dataclass_fields__}
 
 
+def _device_identity(device: DeviceIdentity | None) -> DeviceIdentity | None:
+    if device is None:
+        return None
+    return getattr(device, "identity", device)
+
+
 def _device_sm_count(device: DeviceIdentity | None) -> int | None:
-    raw = None if device is None else getattr(device, "sm_count", None)
+    identity = _device_identity(device)
+    raw = None if identity is None else getattr(identity, "sm_count", None)
     return raw if type(raw) is int and raw > 0 else None
+
+
+def _is_sm121(device: DeviceIdentity | None) -> bool:
+    identity = _device_identity(device)
+    return (
+        identity is not None
+        and getattr(identity, "compute_capability", None) == _SM121_COMPUTE_CAPABILITY
+    )
+
+
+def _row_tile_128_working_set_bytes(
+    *, groups: int, in_features: int, out_features: int
+) -> int:
+    # One M=128 row tile across all groups touches BF16 A [G, 128, K],
+    # FP8 B [G, K, N], and BF16 C [G, 128, N].
+    return int(groups) * (
+        256 * (int(in_features) + int(out_features))
+        + int(in_features) * int(out_features)
+    )
+
+
+def _default_schedule(
+    query: BmmQuery,
+    device: DeviceIdentity | None,
+    *,
+    ptx92_supported: bool,
+) -> str:
+    base = default_schedule(
+        b_major=query.b_major,
+        groups=query.batch,
+        m=query.max_rows,
+        n=query.out_features,
+        k=query.in_features,
+        ptx92_supported=ptx92_supported,
+    )
+    if not ptx92_supported or not _is_sm121(device):
+        return base
+    sms = _device_sm_count(device)
+    if sms is None:
+        return base
+    m = int(query.max_rows)
+    # For 33 <= M <= 63, tiny (tile_m=32) launches two M-tiles and reads B
+    # twice without native PTX 9.2 FP8->BF16 conversion; prefill_64x128 covers
+    # all rows in one M-tile once a full wave fills active SMs.
+    if _SM121_TINY_MULTI_TILE_MIN_M <= m < PREFILL_MIN_M:
+        tiles_64 = schedule_tile_count(
+            groups=query.batch,
+            m=m,
+            n=query.out_features,
+            schedule="prefill_64x128",
+        )
+        if tiles_64 >= sms:
+            return "prefill_64x128"
+        return base
+    # For 65 <= M <= 128, prefill_64x128 launches two M-tiles (two B passes),
+    # while prefill_128x128 covers all rows in one M-tile with evict-first B
+    # loads once a full wave fills active SMs.
+    if PREFILL_MIN_M < m <= _SM121_SINGLE_TILE_128_MAX_M:
+        tiles_128 = schedule_tile_count(
+            groups=query.batch,
+            m=m,
+            n=query.out_features,
+            schedule="prefill_128x128",
+        )
+        if tiles_128 >= sms:
+            return "prefill_128x128"
+        return base
+    # For M >= 129, prefill_64x128 (128 threads, ~34 KiB SMEM -> 2 CTAs/SM on
+    # SM121 100 KiB SMEM) avoids 25-50% padded rows in 129 <= M <= 192 and
+    # keeps per-row-tile traffic inside SM121 24 MiB L2 when a 128-row tile
+    # across all groups reaches 16 MiB.
+    if m > _SM121_SINGLE_TILE_128_MAX_M and (
+        m <= _SM121_TWO_TILE_128_TAIL_MAX_M
+        or _row_tile_128_working_set_bytes(
+            groups=query.batch,
+            in_features=query.in_features,
+            out_features=query.out_features,
+        )
+        >= _SM121_ROW_TILE_128_L2_CAP_BYTES
+    ):
+        return "prefill_64x128"
+    return base
 
 
 def validate_query(query: BmmQuery) -> None:
@@ -132,16 +226,13 @@ def _validate_config(
 
 def _default_config(
     query: BmmQuery,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> BmmConfig:
     return BmmConfig(
         backend="cutedsl",
-        schedule=default_schedule(
-            b_major=query.b_major,
-            groups=query.batch,
-            m=query.max_rows,
-            n=query.out_features,
-            k=query.in_features,
+        schedule=_default_schedule(
+            query,
+            device,
             ptx92_supported=_supports_ptx92_e4m3_to_bf16(),
         ),
     )
@@ -153,12 +244,9 @@ def _tuning_parameters(
 ) -> ParameterSpace:
     ptx92 = _supports_ptx92_e4m3_to_bf16()
     legal_schedules = ALL_SCHEDULES if ptx92 else ("tiny",)
-    default_sched = default_schedule(
-        b_major=query.b_major,
-        groups=query.batch,
-        m=query.max_rows,
-        n=query.out_features,
-        k=query.in_features,
+    default_sched = _default_schedule(
+        query,
+        device,
         ptx92_supported=ptx92,
     )
     sms = _device_sm_count(device)

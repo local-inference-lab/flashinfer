@@ -44,7 +44,7 @@ from ._scratch import (
     variant_key,
     plan_paged_attention_scratch,
 )
-from ._tuning import GqaConfig, GqaQuery, TUNING
+from ._tuning import GqaConfig, GqaQuery, TUNING, _regular_decode_graph_runtime_ctas
 from .planner import (
     _extend_supports_split_kv,
     plan_extend_graph_capacity,
@@ -402,7 +402,8 @@ class _PagedState:
             if _preparing:
                 # Representative tuning tensors do not become serving bindings.
                 self.scratch_plan._q2k_indices_data_ptr = previous_indices
-        key = variant_key(binding)
+        with paged_controls(self.controls):
+            key = variant_key(binding)
         if key not in self.programs:
             raise ValueError(
                 "paged binding requests an undeclared native specialization"
@@ -447,7 +448,8 @@ class _PagedState:
     def run(self, binding):
         if binding.scratch._owner_scratch_plan is not self.scratch_plan:
             raise ValueError("paged binding belongs to a different prepared plan")
-        key = variant_key(binding)
+        with paged_controls(self.controls):
+            key = variant_key(binding)
         try:
             launchers = self.programs[key]
         except KeyError:
@@ -540,6 +542,28 @@ def _install_graph_replay_state(
     )
 
 
+def _compile_config(
+    caps: B12XPagedAttentionScratchCaps,
+    query: GqaQuery,
+    config: GqaConfig,
+) -> GqaConfig:
+    """Canonicalize runtime-only decode residency fields before compilation."""
+    if caps.msa_block_sparse or not _regular_decode_graph_runtime_ctas(query):
+        return config
+    split_kv = config.max_partial_rows > 0
+    direct_work = query.batch_size * config.query_tiles_per_request
+    return replace(
+        config,
+        graph_ctas_per_sm=1,
+        architecture_max_chunks_per_request=1,
+        max_chunks_per_request=1,
+        max_work_items=direct_work,
+        max_partial_rows=query.batch_size if split_kv else 0,
+        worst_page_count=1,
+        base_chunk_pages_runs=((config.max_effective_kv_pages, 1),),
+    )
+
+
 def plan(
     caps: B12XPagedAttentionScratchCaps,
     *,
@@ -582,7 +606,7 @@ def plan(
             CompileJob.create(
                 "b12x.attention.paged._preparation:compile_paged",
                 payload,
-                TUNING.config_payload(config),
+                TUNING.config_payload(_compile_config(caps, query, config)),
                 invocation,
                 CompileJob.DEVICE_ORDINAL,
                 asdict(device.identity),
@@ -595,7 +619,7 @@ def plan(
     def materialize(selection, device):
         programs = compile_paged(
             payload,
-            TUNING.config_payload(selection.config),
+            TUNING.config_payload(_compile_config(caps, query, selection.config)),
             invocation,
             device.ordinal,
             asdict(device.identity),

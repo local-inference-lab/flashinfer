@@ -30,6 +30,9 @@ KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
 PAGE_SIZES = (64, 128)
 SINK_LAYOUTS = ("head", "row")
 STAGE_CHOICES = (2, 3, 4)
+SPLIT_WAVE_FACTORS = (1, 2, 3, 4)
+_DEFAULT_SPLIT_WAVE_FACTOR = 2
+_SM121_DEFAULT_SPLIT_WAVE_FACTORS = (1, 2)
 SMEM_HEADROOM_BYTES = 2048
 _SM121_CAPABILITY = (12, 1)
 MSA_BLOCK_TOKENS = 128
@@ -118,8 +121,12 @@ def _window_allows_split(query: PagedNVFP4Query) -> bool:
 def resolve_split_kv_config(
     query: PagedNVFP4Query,
     sm_count: int,
+    wave_factor: int = _DEFAULT_SPLIT_WAVE_FACTOR,
 ) -> tuple[bool, int, int]:
     """Return ``(split_kv, work_slots, partial_rows_capacity)`` for SM wave fill."""
+    _require_int("wave_factor", wave_factor)
+    if wave_factor <= 0:
+        raise ValueError(f"wave_factor must be positive, got {wave_factor}")
     if (
         sm_count <= 0
         or query.msa_block_sparse
@@ -137,12 +144,42 @@ def resolve_split_kv_config(
         (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
     )
     grid_y *= query.head_dim_vo // vo_tile_width(query.head_dim_qk, query.head_dim_vo)
-    target_ctas = int(sm_count) * 2
+    target_ctas = int(sm_count) * wave_factor
     wave_slots = max(target_ctas // grid_y, 1)
     if max_q_tiles >= wave_slots:
         return False, 0, 0
     partial_rows_capacity = max(query.max_total_q, wave_slots * q_tokens_per_cta)
     return True, int(wave_slots), int(partial_rows_capacity)
+
+
+def _eligible_split_wave_factors(
+    query: PagedNVFP4Query, device: DeviceIdentity | None
+) -> tuple[int, ...]:
+    """Return distinct eligible split wave factors, preserving default wf=2 canonically."""
+    sm_count = _device_sm_count(device)
+    if sm_count <= 0:
+        return ()
+    candidates = (
+        SPLIT_WAVE_FACTORS if _is_sm121(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
+    )
+    seen: set[tuple[int, int]] = set()
+    default_ok, default_slots, default_cap = resolve_split_kv_config(
+        query, sm_count, wave_factor=_DEFAULT_SPLIT_WAVE_FACTOR
+    )
+    if default_ok:
+        seen.add((default_slots, default_cap))
+    eligible: list[int] = []
+    for wf in candidates:
+        if wf == _DEFAULT_SPLIT_WAVE_FACTOR:
+            if default_ok:
+                eligible.append(wf)
+            continue
+        ok, slots, cap = resolve_split_kv_config(query, sm_count, wave_factor=wf)
+        if not ok or (slots, cap) in seen:
+            continue
+        seen.add((slots, cap))
+        eligible.append(wf)
+    return tuple(eligible)
 
 
 def default_stage_rows(head_dim_qk: int, head_dim_vo: int) -> int:
@@ -403,16 +440,31 @@ def _validate_query(query, device):
 
 def _parameters(query: PagedNVFP4Query, device):
     stage_rows = default_stage_rows(query.head_dim_qk, query.head_dim_vo)
-    split_eligible = resolve_split_kv_config(query, _device_sm_count(device))[0]
+    domain_wfs = (
+        SPLIT_WAVE_FACTORS if _is_sm121(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
+    )
+    eligible_wfs = _eligible_split_wave_factors(query, device)
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"num_stages": STAGE_CHOICES},
+        values={
+            "num_stages": STAGE_CHOICES,
+            "split_wave_factor": (None, *domain_wfs),
+        },
         predicates=(
             lambda p: (
                 _stage_bytes(query, stage_rows, p["num_stages"]) + SMEM_HEADROOM_BYTES
                 <= SMEM_LIMIT
             ),
-            lambda p: not p["split_kv"] or split_eligible,
+            lambda p: (
+                (not p["split_kv"] and p["split_wave_factor"] is None)
+                or (p["split_kv"] and p["split_wave_factor"] in eligible_wfs)
+            ),
+        ),
+        efficiency_predicates=(
+            lambda p: (
+                p["split_wave_factor"] is None
+                or p["split_wave_factor"] in _SM121_DEFAULT_SPLIT_WAVE_FACTORS
+            ),
         ),
         autotune_effort=query.autotune_effort,
     )
@@ -424,10 +476,32 @@ def _materialize(query: PagedNVFP4Query, device, choice):
     _require_bool("split_kv", split_kv)
     num_stages = choice.get("num_stages", base.num_stages)
     _require_int("num_stages", num_stages)
-    if split_kv and not base.split_kv:
-        raise ValueError("split_kv is not eligible for this query and device")
-    work_slots = base.work_slots if split_kv else 0
-    partial_rows_capacity = base.partial_rows_capacity if split_kv else 0
+    default_wf = _DEFAULT_SPLIT_WAVE_FACTOR if split_kv else None
+    split_wave_factor = choice.get("split_wave_factor", default_wf)
+    if split_kv:
+        if split_wave_factor is None:
+            raise ValueError("split_kv=True requires an integer split_wave_factor")
+        _require_int("split_wave_factor", split_wave_factor)
+        if split_wave_factor not in SPLIT_WAVE_FACTORS:
+            raise ValueError(
+                f"split_wave_factor must be one of {SPLIT_WAVE_FACTORS}, got {split_wave_factor}"
+            )
+        if not _is_sm121(device) and split_wave_factor != _DEFAULT_SPLIT_WAVE_FACTOR:
+            raise ValueError(
+                "non-default split_wave_factor is supported on SM121 devices only"
+            )
+        eligible, work_slots, partial_rows_capacity = resolve_split_kv_config(
+            query, _device_sm_count(device), wave_factor=split_wave_factor
+        )
+        if not eligible:
+            raise ValueError(
+                "split_kv is not eligible for this query, device, and split_wave_factor"
+            )
+    else:
+        if split_wave_factor is not None:
+            raise ValueError("split_wave_factor must be None when split_kv=False")
+        work_slots = 0
+        partial_rows_capacity = 0
     return PagedNVFP4Config(
         stage_rows=base.stage_rows,
         num_stages=num_stages,
@@ -452,8 +526,9 @@ TUNING = TuningContract(
     knobs=(
         Knob(name="num_stages", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
+        Knob(name="split_wave_factor", values=None, binding=ParameterBinding.RUNTIME),
     ),
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     parameters=_parameters,
     materialize=_materialize,
 )

@@ -23,9 +23,10 @@ from ._dcp_a2a_cute import (
 from ._dcp_cute_common import (
     _FLAG_STRIDE,
     _MAX_RANKS,
+    _fence_acq_rel_sys,
+    _fence_acquire_sys,
     _load_acquire_sys_u32,
-    _store_relaxed_sys_u32,
-    _threadfence_sys,
+    _store_release_sys_u32,
 )
 from ._runtime_gather_cute import SelectedGather
 
@@ -47,16 +48,16 @@ def _lr4_flag(signal, sender, block, slot, word_off: cutlass.Constexpr):
 def _run_lane_ring4_sw4_tp16(
     op, source, output, stages, signals, rows, stride, block, tid
 ):
-    """4-hop TP16 All-Gather with flat per-sender staging and XOR intra-switch order.
+    """2-hop Cross3 -> Switch4 TP16 All-Gather with flat per-sender staging.
 
-    Uses isolated _FLAG_STRIDE word offsets (+4, +5, +6, +7) on graph-epoch parity slot
-    with monotonic tag = generation + 1, making it 100% safe alongside RingGather and
-    RecursiveGather on the same DcpAllToAll channel across unbounded CUDA Graph replays.
+    Under PCIe Relaxed Ordering (RO=1), simultaneous 3-peer cross-island push
+    overlapped with own-shard intra-switch push cuts 4 sequential ring+sw4 hops
+    (4x _threadfence_sys) down to 2 hops (2x _threadfence_sys) while remaining
+    100% arbitrary-bit exact and reusing the exact same staging and flag offsets.
     """
     island = op._rank // 4
     lane = op._rank % 4
-    next_x = ((island + 1) % 4) * 4 + lane
-    prev_x = ((island - 1) % 4) * 4 + lane
+    xpeers = tuple((island ^ s) * 4 + lane for s in (1, 2, 3))
     lpeers = tuple(island * 4 + (lane ^ s) for s in (1, 2, 3))
 
     generation = ld_relaxed_gpu_u32(
@@ -68,7 +69,9 @@ def _run_lane_ring4_sw4_tp16(
     bank = Int64(slot) * stride
 
     local_stage = op._staging_words(stages[op._rank] + bank)
-    next_x_stage = op._staging_words(stages[next_x] + bank)
+    xp0_stage = op._staging_words(stages[xpeers[0]] + bank)
+    xp1_stage = op._staging_words(stages[xpeers[1]] + bank)
+    xp2_stage = op._staging_words(stages[xpeers[2]] + bank)
     lp0_stage = op._staging_words(stages[lpeers[0]] + bank)
     lp1_stage = op._staging_words(stages[lpeers[1]] + bank)
     lp2_stage = op._staging_words(stages[lpeers[2]] + bank)
@@ -79,14 +82,20 @@ def _run_lane_ring4_sw4_tp16(
     first = Int32(block) * Int32(op._threads) + Int32(tid)
     step = Int32(op.blocks * op._threads)
 
-    dst_nx = op._rank if op._rank < next_x else op._rank - 1
+    dst_x0 = op._rank if op._rank < xpeers[0] else op._rank - 1
+    dst_x1 = op._rank if op._rank < xpeers[1] else op._rank - 1
+    dst_x2 = op._rank if op._rank < xpeers[2] else op._rank - 1
     dst_l0 = op._rank if op._rank < lpeers[0] else op._rank - 1
     dst_l1 = op._rank if op._rank < lpeers[1] else op._rank - 1
     dst_l2 = op._rank if op._rank < lpeers[2] else op._rank - 1
-    nx_base = next_x_stage + Int64(dst_nx) * total64 * Int64(4)
+    x0_base = xp0_stage + Int64(dst_x0) * total64 * Int64(4)
+    x1_base = xp1_stage + Int64(dst_x1) * total64 * Int64(4)
+    x2_base = xp2_stage + Int64(dst_x2) * total64 * Int64(4)
     l0_base = lp0_stage + Int64(dst_l0) * total64 * Int64(4)
     l1_base = lp1_stage + Int64(dst_l1) * total64 * Int64(4)
     l2_base = lp2_stage + Int64(dst_l2) * total64 * Int64(4)
+
+    # Hop 1: push own shard to 3 cross-island peers + 3 intra-switch peers + local output.
     idx = first
     while idx < total:
         row = idx // packs
@@ -95,36 +104,37 @@ def _run_lane_ring4_sw4_tp16(
         words = ld_global_v4_u32((source + off).toint())
         out_p = (Int64(row) * Int64(16) + Int64(op._rank)) * Int64(packs) + Int64(pack)
         st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
-        st_global_v4_u32((nx_base + off).toint(), *words)
+        st_global_v4_u32((x0_base + off).toint(), *words)
+        st_global_v4_u32((x1_base + off).toint(), *words)
+        st_global_v4_u32((x2_base + off).toint(), *words)
         st_global_v4_u32((l0_base + off).toint(), *words)
         st_global_v4_u32((l1_base + off).toint(), *words)
         st_global_v4_u32((l2_base + off).toint(), *words)
         idx += step
 
+    _fence_acq_rel_sys()
     cute.arch.sync_threads()
     if Int32(tid) == Int32(0):
-        _threadfence_sys()
-        _store_relaxed_sys_u32(
-            _lr4_flag(signals[next_x], op._rank, block, slot, 4), tag
-        )
-
-    for hop in cutlass.range_constexpr(3):
-        recv_island = (island - hop - 1) % 4
-        recv_rank = recv_island * 4 + lane
-        orig_slot = recv_rank if recv_rank < op._rank else recv_rank - 1
-        if Int32(tid) == Int32(0):
-            f = _lr4_flag(signals[op._rank], prev_x, block, slot, 4 + hop)
+        for xi in cutlass.range_constexpr(3):
+            _store_release_sys_u32(
+                _lr4_flag(signals[xpeers[xi]], op._rank, block, slot, 24), tag
+            )
+        for xi in cutlass.range_constexpr(3):
+            f = _lr4_flag(signals[op._rank], xpeers[xi], block, slot, 24)
             observed = _load_acquire_sys_u32(f)
             while Int32(observed - tag) < Int32(0):
                 observed = _load_acquire_sys_u32(f)
-        cute.arch.sync_threads()
+    cute.arch.sync_threads()
+    _fence_acquire_sys()
 
-        d_nx = recv_rank if recv_rank < next_x else recv_rank - 1
+    # Hop 2: unpack 3 received cross-island shards and forward them to 3 intra-switch peers.
+    for xi in cutlass.range_constexpr(3):
+        recv_rank = xpeers[xi]
+        orig_slot = recv_rank if recv_rank < op._rank else recv_rank - 1
         d_l0 = recv_rank if recv_rank < lpeers[0] else recv_rank - 1
         d_l1 = recv_rank if recv_rank < lpeers[1] else recv_rank - 1
         d_l2 = recv_rank if recv_rank < lpeers[2] else recv_rank - 1
         in_base = local_stage + Int64(orig_slot) * total64 * Int64(4)
-        h_nx = next_x_stage + Int64(d_nx) * total64 * Int64(4)
         h_l0 = lp0_stage + Int64(d_l0) * total64 * Int64(4)
         h_l1 = lp1_stage + Int64(d_l1) * total64 * Int64(4)
         h_l2 = lp2_stage + Int64(d_l2) * total64 * Int64(4)
@@ -138,34 +148,25 @@ def _run_lane_ring4_sw4_tp16(
                 pack
             )
             st_global_v4_u32((output + out_p * Int64(4)).toint(), *words)
-            if cutlass.const_expr(hop < 2):
-                st_global_v4_u32((h_nx + off).toint(), *words)
             st_global_v4_u32((h_l0 + off).toint(), *words)
             st_global_v4_u32((h_l1 + off).toint(), *words)
             st_global_v4_u32((h_l2 + off).toint(), *words)
             idx += step
 
-        if cutlass.const_expr(hop < 2):
-            cute.arch.sync_threads()
-            if Int32(tid) == Int32(0):
-                _threadfence_sys()
-                _store_relaxed_sys_u32(
-                    _lr4_flag(signals[next_x], op._rank, block, slot, 5 + hop), tag
-                )
-
+    _fence_acq_rel_sys()
     cute.arch.sync_threads()
     if Int32(tid) == Int32(0):
-        _threadfence_sys()
         for p_i in cutlass.range_constexpr(3):
-            _store_relaxed_sys_u32(
-                _lr4_flag(signals[lpeers[p_i]], op._rank, block, slot, 7), tag
+            _store_release_sys_u32(
+                _lr4_flag(signals[lpeers[p_i]], op._rank, block, slot, 25), tag
             )
         for p_i in cutlass.range_constexpr(3):
-            f = _lr4_flag(signals[op._rank], lpeers[p_i], block, slot, 7)
+            f = _lr4_flag(signals[op._rank], lpeers[p_i], block, slot, 25)
             observed = _load_acquire_sys_u32(f)
             while Int32(observed - tag) < Int32(0):
                 observed = _load_acquire_sys_u32(f)
     cute.arch.sync_threads()
+    _fence_acquire_sys()
 
     for p_i in cutlass.range_constexpr(3):
         pl = lpeers[p_i] % 4

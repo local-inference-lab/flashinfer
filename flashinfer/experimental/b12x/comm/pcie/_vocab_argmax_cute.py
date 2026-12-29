@@ -69,7 +69,7 @@ def _load_acquire_sys_u32(address: Int64, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Int64(address).ir_value(loc=loc, ip=ip)],
             "ld.acquire.sys.global.u32 $0, [$1];",
-            "=r,l",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -88,7 +88,7 @@ def _store_release_sys_u32(address: Int64, value: Uint32, *, loc=None, ip=None) 
             Uint32(value).ir_value(loc=loc, ip=ip),
         ],
         "st.release.sys.global.u32 [$0], $1;",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -103,12 +103,29 @@ def _fence_sc_sys(*, loc=None, ip=None) -> None:
         None,
         [],
         "fence.sc.sys;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_cv_u64(address: Int64, *, loc=None, ip=None) -> Uint64:
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "ld.global.cv.u64 $0, [$1];",
+            "=l,l,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -447,18 +464,15 @@ class _VocabArgmaxLaunch:
             island_key = initial
             for peer_local in cutlass.range_constexpr(ISLAND_SIZE):
                 peer_rank = island_base_rank + peer_local
-                peer_key_ptr = cute.make_ptr(
-                    Uint64,
+                peer_key_val = _ld_cv_u64(
                     _key_address(
                         Int64(slabs[peer_rank].toint()),
                         _LOCAL_KEY_OFFSET,
                         slot,
                         Int32(row),
-                    ),
-                    cute.AddressSpace.gmem,
-                    assumed_align=8,
+                    )
                 )
-                island_key = cutlass.max(island_key, peer_key_ptr[0])
+                island_key = cutlass.max(island_key, peer_key_val)
             island_key_ptr = cute.make_ptr(
                 Uint64,
                 _key_address(self_base, _ISLAND_KEY_OFFSET, slot, Int32(row)),
@@ -501,18 +515,15 @@ class _VocabArgmaxLaunch:
             for peer_island in cutlass.range_constexpr(MAX_ISLANDS):
                 if cutlass.const_expr(peer_island < self._num_islands):
                     peer_rank = peer_island * ISLAND_SIZE + self._local_rank
-                    peer_key_ptr = cute.make_ptr(
-                        Uint64,
+                    peer_key_val = _ld_cv_u64(
                         _key_address(
                             Int64(slabs[peer_rank].toint()),
                             _ISLAND_KEY_OFFSET,
                             slot,
                             Int32(row),
-                        ),
-                        cute.AddressSpace.gmem,
-                        assumed_align=8,
+                        )
                     )
-                    global_key = cutlass.max(global_key, peer_key_ptr[0])
+                    global_key = cutlass.max(global_key, peer_key_val)
             output[Int64(row)] = _key_index(global_key)
 
 
@@ -559,7 +570,7 @@ def get_vocab_argmax_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.vocab_argmax.bf16",
-            1,
+            2,
             cache_key,
             labels=("world_size", "rank", "wait_nanosleep_cycles"),
         ),

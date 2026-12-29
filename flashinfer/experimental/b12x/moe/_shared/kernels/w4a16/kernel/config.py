@@ -8,6 +8,7 @@ import hashlib
 import hmac
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
+from b12x._lib.utils.device import record_stream_tensors
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.trellis_codebooks import LUT_FP16
 from b12x.moe._shared.trellis_codebooks import MCG
@@ -1406,26 +1407,32 @@ def _w4a16_stream_int_is_capturing(
 
     if device.type != "cuda":
         return False
-    if torch.cuda.is_current_stream_capturing():
-        return True
-    import cuda.bindings.driver as cuda
-
-    current_handle = (
-        int(torch.cuda.current_stream(device).cuda_stream)
-        if current_stream_handle is None
-        else int(current_stream_handle)
+    device_ctx = (
+        torch.cuda.device(device)
+        if torch.cuda.is_available()
+        else contextlib.nullcontext()
     )
-    selected_handle = int(stream_int)
-    if selected_handle == current_handle:
-        return False
-    result, status = cuda.cuStreamIsCapturing(cuda.CUstream(selected_handle))
-    if result == cuda.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
-        return True
-    if result != cuda.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(
-            f"cuStreamIsCapturing failed for the selected W4A16 stream: {result}"
+    with device_ctx:
+        if torch.cuda.is_current_stream_capturing():
+            return True
+        import cuda.bindings.driver as cuda
+
+        current_handle = (
+            int(torch.cuda.current_stream(device).cuda_stream)
+            if current_stream_handle is None
+            else int(current_stream_handle)
         )
-    return int(status) != 0
+        selected_handle = int(stream_int)
+        if selected_handle == current_handle:
+            return False
+        result, status = cuda.cuStreamIsCapturing(cuda.CUstream(selected_handle))
+        if result == cuda.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
+            return True
+        if result != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(
+                f"cuStreamIsCapturing failed for the selected W4A16 stream: {result}"
+            )
+        return int(status) != 0
 
 
 @contextlib.contextmanager
@@ -1452,12 +1459,7 @@ def _record_cuda_launch_stream(tensor: torch.Tensor, stream_int: int) -> None:
 
     if tensor.device.type != "cuda":
         return
-    launch_stream = (
-        torch.cuda.default_stream(tensor.device)
-        if int(stream_int) == 0
-        else torch.cuda.ExternalStream(int(stream_int), device=tensor.device)
-    )
-    tensor.record_stream(launch_stream)
+    record_stream_tensors((tensor,), int(stream_int), device=tensor.device)
 
 
 def _p33_p43_descriptor_required_bytes(

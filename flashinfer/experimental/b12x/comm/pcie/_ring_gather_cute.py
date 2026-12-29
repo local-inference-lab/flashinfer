@@ -31,9 +31,10 @@ from ._dcp_a2a_cute import (
 from ._dcp_cute_common import (
     _FLAG_STRIDE,
     _MAX_RANKS,
+    _fence_acq_rel_sys,
+    _fence_acquire_sys,
     _load_acquire_sys_u32,
-    _store_relaxed_sys_u32,
-    _threadfence_sys,
+    _store_release_sys_u32,
 )
 from ._runtime_gather_cute import SelectedGather
 from ._recursive_gather_cute import _run_lane_ring4_sw4_tp16
@@ -116,11 +117,10 @@ class RingGather(SelectedGather):
             receiving = (self._rank - phase - 1) % self._world_size
             origin = receiving if receiving < self._rank else receiving - 1
             if cutlass.const_expr(phase == 0):
-                # Source stores have no preceding receive-side release.
+                # Drain every warp's BAR1 writes before publishing ready flags.
+                _fence_acq_rel_sys()
                 cute.arch.sync_threads()
             if Int32(tid) == Int32(0):
-                if cutlass.const_expr(phase == 0):
-                    _threadfence_sys()
                 own = signals[self._rank] + Int64(block) * Int64(16)
                 outgoing = Uint32(
                     cute.arch.load(own + Int64(self.next), Uint32)
@@ -140,7 +140,7 @@ class RingGather(SelectedGather):
                         observed = _load_acquire_sys_u32(acknowledged)
                 cute.arch.store(own + Int64(self.next), outgoing)
                 cute.arch.store(own + Int64(self.previous), incoming)
-                _store_relaxed_sys_u32(
+                _store_release_sys_u32(
                     self._flag(signals[self.next], self._rank, block, outgoing),
                     outgoing,
                 )
@@ -149,6 +149,7 @@ class RingGather(SelectedGather):
                 while observed != incoming:
                     observed = _load_acquire_sys_u32(ready)
             cute.arch.sync_threads()
+            _fence_acquire_sys()
             index = first
             while index < total:
                 row = index // packs
@@ -172,10 +173,10 @@ class RingGather(SelectedGather):
                 index += step
             # Distinct origin slots retain forwarding bytes while two ready
             # notifications overlap. ACK permits matching parity slot reuse.
+            _fence_acq_rel_sys()
             cute.arch.sync_threads()
             if Int32(tid) == Int32(0):
-                _threadfence_sys()
-                _store_relaxed_sys_u32(
+                _store_release_sys_u32(
                     self._flag(signals[self.previous], self._rank, block, incoming),
                     incoming,
                 )
@@ -212,10 +213,10 @@ class RingGather(SelectedGather):
     @cute.jit
     def _ready(self, signals, block, tid):
         incoming, outgoing = Uint32(0), Uint32(0)
-        # Single-leader system fence after CTA sync releases all segment writes.
+        # All-warp system fence before CTA sync drains every warp's BAR1 writes.
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
-            _threadfence_sys()
             own = signals[self._rank] + Int64(block) * Int64(16)
             outgoing = Uint32(cute.arch.load(own + Int64(self.next), Uint32)) + Uint32(
                 1
@@ -225,7 +226,7 @@ class RingGather(SelectedGather):
             ) + Uint32(1)
             cute.arch.store(own + Int64(self.next), outgoing)
             cute.arch.store(own + Int64(self.previous), incoming)
-            _store_relaxed_sys_u32(
+            _store_release_sys_u32(
                 self._flag(signals[self.next], self._rank, block, outgoing),
                 outgoing,
             )
@@ -234,16 +235,17 @@ class RingGather(SelectedGather):
             while observed != incoming:
                 observed = _load_acquire_sys_u32(ready)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
         return incoming, outgoing
 
     @cute.jit
     def _acknowledge(self, signals, block, tid, incoming, outgoing):
         # Consume incoming staging into final output before acknowledging
         # it. Waiting for downstream ack bounds each flag to one live hop.
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
-            _threadfence_sys()
-            _store_relaxed_sys_u32(
+            _store_release_sys_u32(
                 self._flag(signals[self.previous], self._rank, block, incoming, True),
                 incoming,
             )
@@ -255,6 +257,7 @@ class RingGather(SelectedGather):
             while observed != outgoing:
                 observed = _load_acquire_sys_u32(acknowledged)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
 
 class VarlenRingGather(RingGather):
@@ -378,7 +381,7 @@ def compile_varlen_ring(world, rank, capacity, bank_bytes):
         Int64(256),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.varlen_ring", 3, (world, rank, capacity, bank_bytes)
+            "comm.pcie.varlen_ring", 4, (world, rank, capacity, bank_bytes)
         ),
     )
 

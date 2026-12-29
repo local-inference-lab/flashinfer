@@ -199,7 +199,11 @@ def test_non_sm121_defaults_and_sm_relative_choices(
     )
     assert TUNING.default_config(q, device) == expected
     default_choices = {cfg for _, cfg in TUNING.choices(q, device)}
-    expected_choice_warps = {4} if forces_4warps else {1, 2, 4}
+    # Split-only queries (max_q_rows <= split_row_limit(kv_heads=2) == 64) never
+    # run the direct kernel, so direct_kv_warps stays pinned to 2.
+    expected_choice_warps = (
+        {4} if forces_4warps else ({2} if max_q_rows <= 64 else {1, 2, 4})
+    )
     assert {cfg.sparse_gqa_direct_kv_warps for cfg in default_choices} == (
         expected_choice_warps
     )

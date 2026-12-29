@@ -181,12 +181,37 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         if rank_major_out:
             metadata["rank_major_out"] = True
         if gather_transport != "word_exchange":
-            from ._dcp_a2a_cute import _gather_pull_enabled
+            from ._dcp_a2a_cute import _gather_pull_enabled, _gather_twohop_enabled
 
             metadata["gather_pull"] = (
                 bool(call["gather_pull"])
                 if call.get("gather_pull") is not None
                 else _gather_pull_enabled(int(runtime.world_size))
+            )
+            if gather_transport == "barrier":
+                if call.get("gather_twohop") is not None:
+                    resolved_twohop = bool(call["gather_twohop"])
+                elif hasattr(runtime, "_gather_twohop_enabled"):
+                    resolved_twohop = bool(runtime._gather_twohop_enabled)
+                else:
+                    resolved_twohop = _gather_twohop_enabled(int(runtime.world_size))
+                if resolved_twohop:
+                    if int(runtime.world_size) not in (8, 16):
+                        raise ValueError(
+                            "gather_twohop requires world_size in (8, 16) with 4-GPU switch islands"
+                        )
+                    if metadata["gather_pull"]:
+                        raise ValueError(
+                            "gather_twohop cannot be combined with gather_pull=True"
+                        )
+                    metadata["gather_twohop"] = True
+            elif call.get("gather_twohop"):
+                raise ValueError(
+                    "gather_twohop all_gather_heads requires barrier transport"
+                )
+        elif call.get("gather_twohop"):
+            raise ValueError(
+                "gather_twohop all_gather_heads requires barrier transport"
             )
         if "submode" in call:
             metadata["submode"] = call["submode"]
@@ -340,6 +365,7 @@ def compile_dcp_surface(query_payload, ordinal):
                     has_gate=has_gate,
                     rank_major_out=rank_major_out,
                     gather_pull=call.get("gather_pull"),
+                    gather_twohop=bool(call.get("gather_twohop", False)),
                 )
                 for slot in (False, True)
             }

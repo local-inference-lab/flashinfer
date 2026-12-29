@@ -1182,3 +1182,152 @@ int main(void) {
     assert proc.returncode == 0, proc.stderr
     run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
     assert run.stdout.strip() == "OK"
+
+
+def test_roce_enable_ring_rolls_back_on_partial_mr_failure(tmp_path):
+    """Partial ibv_reg_mr failure in roce_enable_ring rolls back MRs and clears c->ring."""
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _proxy
+
+    try:
+        compiler = _proxy._compiler()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    proxy_src = Path(_proxy.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_ring_mr_rollback.c"
+    binary = tmp_path / "check_ring_mr_rollback"
+    harness.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <infiniband/verbs.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static struct ibv_mr fake_ring_mrs[4];
+static int reg_calls = 0;
+static int dereg_calls = 0;
+static int fail_on_call = 2;
+
+static struct ibv_mr* test_ibv_reg_mr(struct ibv_pd* pd, void* addr, size_t length, int access) {
+  (void)pd;
+  (void)addr;
+  (void)length;
+  (void)access;
+  reg_calls++;
+  if (reg_calls == fail_on_call) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  int idx = (reg_calls - 1) & 3;
+  fake_ring_mrs[idx].rkey = (uint32_t)(0x4000u + reg_calls);
+  fake_ring_mrs[idx].lkey = (uint32_t)(0x5000u + reg_calls);
+  return &fake_ring_mrs[idx];
+}
+
+static int test_ibv_dereg_mr(struct ibv_mr* mr) {
+  if (mr != NULL) dereg_calls++;
+  return 0;
+}
+
+#undef ibv_reg_mr
+#define ibv_reg_mr(pd, addr, length, access) test_ibv_reg_mr((pd), (addr), (length), (access))
+#undef ibv_dereg_mr
+#define ibv_dereg_mr(mr) test_ibv_dereg_mr((mr))
+
+#include ROCE_PROXY_SOURCE
+#undef NDEBUG
+#include <assert.h>
+
+int main(void) {
+  uint8_t region[4096] = {0};
+  struct ibv_mr region_mr[2] = {{0}, {0}};
+  struct ibv_qp peer_qp[2] = {{0}, {0}};
+  region_mr[0].rkey = 0x1111u;
+  region_mr[1].rkey = 0x1112u;
+  peer_qp[0].qp_num = 0x2221u;
+  peer_qp[1].qp_num = 0x2222u;
+
+  roce_ctx_t ctx = {0};
+  ctx.world = 2;
+  ctx.rank = 0;
+  ctx.n_hca = 2;
+  ctx.n_lane = 1;
+  ctx.region = region;
+  for (int h = 0; h < 2; h++) {
+    ctx.hca[h].mr = &region_mr[h];
+    ctx.hca[h].lid = (uint16_t)(7 + h);
+    ctx.hca[h].mtu = IBV_MTU_4096;
+    ctx.hca[h].qp[1][0] = &peer_qp[h];
+  }
+
+  // Fail ibv_reg_mr on HCA 1 after HCA 0 succeeds.
+  assert(roce_enable_ring(&ctx) == -1);
+  assert(strstr(ctx.err, "register ring mailboxes") != NULL);
+  assert(ctx.ring == NULL);
+  assert(ctx.ring_mr[0] == NULL);
+  assert(ctx.ring_mr[1] == NULL);
+  assert(reg_calls == 2);
+  assert(dereg_calls == 1);
+
+  // Fallback to non-ring roce_local_blob must not dereference NULL ring_mr.
+  roce_blob_t blob;
+  assert(roce_local_blob(&ctx, &blob, sizeof(blob)) == 0);
+  assert(blob.ring_addr == 0);
+  assert(blob.ring_window == 0);
+  assert(blob.ring_bytes == 0);
+  assert(blob.ring_rkey[0] == 0);
+  assert(blob.ring_rkey[1] == 0);
+
+  // Subsequent retry succeeds cleanly once registration succeeds on both HCAs.
+  fail_on_call = 0;
+  assert(roce_enable_ring(&ctx) == 0);
+  assert(ctx.ring != NULL);
+  assert(ctx.ring_mr[0] != NULL);
+  assert(ctx.ring_mr[1] != NULL);
+  assert(roce_local_blob(&ctx, &blob, sizeof(blob)) == 0);
+  assert(blob.ring_addr == (uint64_t)(uintptr_t)ctx.ring);
+  assert(blob.ring_rkey[0] == ctx.ring_mr[0]->rkey);
+  assert(blob.ring_rkey[1] == ctx.ring_mr[1]->rkey);
+
+  for (int h = 0; h < 2; h++) {
+    ibv_dereg_mr(ctx.ring_mr[h]);
+    ctx.ring_mr[h] = NULL;
+  }
+  free(ctx.ring);
+  ctx.ring = NULL;
+  assert(dereg_calls == 3);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"

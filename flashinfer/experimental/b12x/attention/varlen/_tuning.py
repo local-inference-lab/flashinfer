@@ -383,6 +383,17 @@ def _tuning_parameters(
     capacity = utils.get_smem_capacity_in_bytes("sm_120")
     q_width = (query.q_head_dim + 15) // 16 * 16
     v_width = (query.v_head_dim + 15) // 16 * 16
+
+    def _prune_small_tile_n(p) -> bool:
+        if (
+            query.q_head_dim <= 128
+            and query.v_head_dim <= 128
+            and query.max_seqlen_k >= 64
+            and (query.window_size_left < 0 or query.window_size_left >= 48)
+        ):
+            return p["tile_n"] >= 48
+        return True
+
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -399,6 +410,9 @@ def _tuning_parameters(
             # smallest (64, 16) tile floor so large v_head_dim never empties the
             # default candidate space.
             lambda p: _within_accum_budget(p["tile_m"], p["tile_n"], v_width),
+            # Prune dominated narrow tile_n in (16, 32) on D<=128 with >=64 keys
+            # at default effort; audit effort lifts efficiency predicates.
+            _prune_small_tile_n,
         ),
     )
 
@@ -449,7 +463,7 @@ TUNING = TuningContract(
         Knob(name="tile_m", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="tile_n", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=5,
+    candidate_contract_version=6,
     parameters=_tuning_parameters,
     materialize=_materialize_tuning,
 )

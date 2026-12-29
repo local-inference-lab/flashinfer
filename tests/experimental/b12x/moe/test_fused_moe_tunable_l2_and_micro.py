@@ -105,7 +105,7 @@ def _query(
 
 def test_tuning_contract_versions_and_config_roundtrip() -> None:
     assert TUNING.config_schema_version == 40
-    assert TUNING.candidate_contract_version == 94
+    assert TUNING.candidate_contract_version == 95
 
     base = MoeDecodeConfig(
         "dynamic", "triton", None, dynamic_tile_m=128, dynamic_route_mode="grouped"

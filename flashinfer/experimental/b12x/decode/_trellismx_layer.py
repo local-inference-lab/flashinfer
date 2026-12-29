@@ -64,9 +64,11 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     get_active_sm_count,
+    require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import unpack_bf16x2
@@ -4658,16 +4660,19 @@ def _compile_trellismx_decode_pre_ffn_cubin(
         compiled = b12x_compile(
             kernel,
             *fake_args,
-            current_cuda_stream(),
+            current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key(
                 "decode.trellismx_pre_ffn", 20, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
+        measured_bpsm = query_persistent_blocks_per_sm(
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            device=ordinal,
+        )
     layout = kernel.scratch_layout()
-    measured_bpsm = query_persistent_blocks_per_sm(
-        compiled, threads=kernel.threads, dynamic_smem_bytes=0
-    )
     bundle = _CompiledTrellisMXDecodeBundle(compiled, kernel, layout, measured_bpsm)
     return attach_programs(bundle, compiled)
 
@@ -4810,7 +4815,11 @@ def compile_trellismx_decode_pre_ffn(
     measured_bpsm = bundle.measured_bpsm
     if measured_bpsm is None and torch.cuda.is_initialized():
         measured_bpsm = query_persistent_blocks_per_sm(
-            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            allow_load=False,
+            device=ordinal,
         )
         if measured_bpsm is not None:
             bundle.measured_bpsm = measured_bpsm
@@ -4941,18 +4950,6 @@ def compile_trellismx_decode_pre_ffn(
             align_bytes=1,
             label=p8_label,
         )
-        measured_bpsm = bundle.measured_bpsm
-        if measured_bpsm is None and torch.cuda.is_initialized():
-            measured_bpsm = query_persistent_blocks_per_sm(
-                compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=True
-            )
-            if measured_bpsm is not None:
-                bundle.measured_bpsm = measured_bpsm
-                run.measured_blocks_per_sm = measured_bpsm
-        if measured_bpsm == 0:
-            raise RuntimeError(
-                "TrellisMXPreFfnKernel reported 0 active blocks/SM; refusing persistent launch"
-            )
         target_dev = (
             resid_in.device
             if resid_in.device.type == "cuda"
@@ -4961,6 +4958,23 @@ def compile_trellismx_decode_pre_ffn(
         eff_stream = stream
         if eff_stream is None and torch.cuda.is_initialized():
             eff_stream = torch.cuda.current_stream(target_dev)
+        measured_bpsm = bundle.measured_bpsm
+        if measured_bpsm is None and torch.cuda.is_initialized():
+            measured_bpsm = query_persistent_blocks_per_sm(
+                compiled,
+                threads=kernel.threads,
+                dynamic_smem_bytes=0,
+                allow_load=True,
+                device=target_dev,
+                stream=eff_stream,
+            )
+            if measured_bpsm is not None:
+                bundle.measured_bpsm = measured_bpsm
+                run.measured_blocks_per_sm = measured_bpsm
+        if measured_bpsm == 0:
+            raise RuntimeError(
+                "TrellisMXPreFfnKernel reported 0 active blocks/SM; refusing persistent launch"
+            )
         if measured_bpsm is None and torch.cuda.is_initialized():
             with torch.cuda.device(target_dev):
                 if isinstance(eff_stream, torch.cuda.Stream):
@@ -4973,7 +4987,13 @@ def compile_trellismx_decode_pre_ffn(
                     "TrellisMXPreFfnKernel occupancy is unmeasured during CUDA graph capture; "
                     "call load_programs() or run one eager warmup launch before capturing"
                 )
-        active_sms = get_active_sm_count(ordinal, stream=eff_stream)
+        active_sms = max(1, int(get_active_sm_count(target_dev, stream=eff_stream)))
+        require_min_compute_sms(
+            active_sms,
+            device=target_dev,
+            stream=eff_stream,
+            owner="TrellisMXPreFfnKernel",
+        )
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
@@ -5017,30 +5037,34 @@ def compile_trellismx_decode_pre_ffn(
             int(p8_packed_a.data_ptr()),
             int(p8_scale_flat.data_ptr()),
         )
-        run_compiled(
-            compiled,
-            (
-                *(
-                    make_ptr(Uint8, addr, cute.AddressSpace.gmem, assumed_align=1)
-                    for addr in ptr_addrs
+        with cuda_device_context(target_dev):
+            run_compiled(
+                compiled,
+                (
+                    *(
+                        make_ptr(Uint8, addr, cute.AddressSpace.gmem, assumed_align=1)
+                        for addr in ptr_addrs
+                    ),
+                    Int64(shard_packs),
+                    Int64(region_packs),
+                    Int64(bank_stride_packs),
+                    Int64(ag_off_packs),
+                    Int64(cs_stride),
+                    make_ptr(
+                        Uint8,
+                        scratch.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=256,
+                    ),
+                    Float32(routed_scaling_factor),
+                    Int32(m),
+                    Int32(eff_wo),
+                    Int32(rank_i32),
+                    Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
+                    Int32(grid_ctas),
+                    cuda_stream_from_int_or_current(stream_int, target_dev),
                 ),
-                Int64(shard_packs),
-                Int64(region_packs),
-                Int64(bank_stride_packs),
-                Int64(ag_off_packs),
-                Int64(cs_stride),
-                make_ptr(
-                    Uint8, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=256
-                ),
-                Float32(routed_scaling_factor),
-                Int32(m),
-                Int32(eff_wo),
-                Int32(rank_i32),
-                Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
-                Int32(grid_ctas),
-                cuda_stream_from_int_or_current(stream_int),
-            ),
-        )
+            )
         # Return zero-copy views into scratch for Stage 2 P8NativeTPMoE.run_routed_fc1_fc2!
         u8 = scratch.view(torch.uint8)
         topk_ids = (
@@ -5059,7 +5083,11 @@ def compile_trellismx_decode_pre_ffn(
         if not torch.cuda.is_initialized():
             return bundle.measured_bpsm
         bpsm_q = query_persistent_blocks_per_sm(
-            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            allow_load=False,
+            device=ordinal,
         )
         if bpsm_q is not None:
             bundle.measured_bpsm = bpsm_q
@@ -5176,16 +5204,19 @@ def _compile_trellismx_decode_post_ffn_cubin(
         compiled = b12x_compile(
             kernel,
             *fake_args,
-            current_cuda_stream(),
+            current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key(
                 "decode.trellismx_post_ffn", 15, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
+        measured_bpsm = query_persistent_blocks_per_sm(
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            device=ordinal,
+        )
     layout = kernel.scratch_layout()
-    measured_bpsm = query_persistent_blocks_per_sm(
-        compiled, threads=kernel.threads, dynamic_smem_bytes=0
-    )
     bundle = _CompiledTrellisMXDecodeBundle(compiled, kernel, layout, measured_bpsm)
     return attach_programs(bundle, compiled)
 
@@ -5259,7 +5290,11 @@ def compile_trellismx_decode_post_ffn(
     measured_bpsm = bundle.measured_bpsm
     if measured_bpsm is None and torch.cuda.is_initialized():
         measured_bpsm = query_persistent_blocks_per_sm(
-            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            allow_load=False,
+            device=ordinal,
         )
         if measured_bpsm is not None:
             bundle.measured_bpsm = measured_bpsm
@@ -5396,18 +5431,6 @@ def compile_trellismx_decode_post_ffn(
                 f"fp16_route_output={kernel.fp16_route_output}: "
                 f"{route_bytes} B < required {req_route_bytes} B"
             )
-        measured_bpsm = bundle.measured_bpsm
-        if measured_bpsm is None and torch.cuda.is_initialized():
-            measured_bpsm = query_persistent_blocks_per_sm(
-                compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=True
-            )
-            if measured_bpsm is not None:
-                bundle.measured_bpsm = measured_bpsm
-                run.measured_blocks_per_sm = measured_bpsm
-        if measured_bpsm == 0:
-            raise RuntimeError(
-                "TrellisMXPostFfnKernel reported 0 active blocks/SM; refusing persistent launch"
-            )
         target_dev = (
             resid_out.device
             if resid_out.device.type == "cuda"
@@ -5416,6 +5439,23 @@ def compile_trellismx_decode_post_ffn(
         eff_stream = stream
         if eff_stream is None and torch.cuda.is_initialized():
             eff_stream = torch.cuda.current_stream(target_dev)
+        measured_bpsm = bundle.measured_bpsm
+        if measured_bpsm is None and torch.cuda.is_initialized():
+            measured_bpsm = query_persistent_blocks_per_sm(
+                compiled,
+                threads=kernel.threads,
+                dynamic_smem_bytes=0,
+                allow_load=True,
+                device=target_dev,
+                stream=eff_stream,
+            )
+            if measured_bpsm is not None:
+                bundle.measured_bpsm = measured_bpsm
+                run.measured_blocks_per_sm = measured_bpsm
+        if measured_bpsm == 0:
+            raise RuntimeError(
+                "TrellisMXPostFfnKernel reported 0 active blocks/SM; refusing persistent launch"
+            )
         if measured_bpsm is None and torch.cuda.is_initialized():
             with torch.cuda.device(target_dev):
                 if isinstance(eff_stream, torch.cuda.Stream):
@@ -5428,7 +5468,13 @@ def compile_trellismx_decode_post_ffn(
                     "TrellisMXPostFfnKernel occupancy is unmeasured during CUDA graph capture; "
                     "call load_programs() or run one eager warmup launch before capturing"
                 )
-        active_sms = get_active_sm_count(ordinal, stream=eff_stream)
+        active_sms = max(1, int(get_active_sm_count(target_dev, stream=eff_stream)))
+        require_min_compute_sms(
+            active_sms,
+            device=target_dev,
+            stream=eff_stream,
+            owner="TrellisMXPostFfnKernel",
+        )
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
@@ -5462,33 +5508,41 @@ def compile_trellismx_decode_post_ffn(
             _p(stream_mean, fb),
             _p(head_hidden, fb),
         )
-        run_compiled(
-            compiled,
-            (
-                *(
-                    make_ptr(Uint8, addr, cute.AddressSpace.gmem, assumed_align=1)
-                    for addr in ptr_addrs
+        with cuda_device_context(target_dev):
+            run_compiled(
+                compiled,
+                (
+                    *(
+                        make_ptr(Uint8, addr, cute.AddressSpace.gmem, assumed_align=1)
+                        for addr in ptr_addrs
+                    ),
+                    Int64(shard_packs),
+                    Int64(region_packs),
+                    Int64(bank_stride_packs),
+                    Int64(ag_off_packs),
+                    make_ptr(
+                        Uint8,
+                        scratch.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=256,
+                    ),
+                    Int32(m),
+                    Int32(rank_i32),
+                    Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
+                    Int32(grid_ctas),
+                    cuda_stream_from_int_or_current(stream_int, target_dev),
                 ),
-                Int64(shard_packs),
-                Int64(region_packs),
-                Int64(bank_stride_packs),
-                Int64(ag_off_packs),
-                make_ptr(
-                    Uint8, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=256
-                ),
-                Int32(m),
-                Int32(rank_i32),
-                Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
-                Int32(grid_ctas),
-                cuda_stream_from_int_or_current(stream_int),
-            ),
-        )
+            )
 
     def _refresh_measured_bpsm() -> int | None:
         if not torch.cuda.is_initialized():
             return bundle.measured_bpsm
         bpsm_q = query_persistent_blocks_per_sm(
-            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            allow_load=False,
+            device=ordinal,
         )
         if bpsm_q is not None:
             bundle.measured_bpsm = bpsm_q

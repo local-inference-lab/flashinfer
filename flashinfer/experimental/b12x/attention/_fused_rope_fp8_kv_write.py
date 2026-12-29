@@ -1,8 +1,9 @@
 """Single-launch SM120 CuTe-DSL Fused QK(V)-RMSNorm + RoPE + FP8/BF16 Paged KV Write.
 
-This experimental, inference-only module targets SM12x and is not registered
-in ``b12x._OPS``. Opt in by calling ``launch_fused_rope_fp8_kv_write`` directly.
-Clear its caches with ``clear_fused_rope_fp8_kv_write_cache()`` or evict
+This experimental, inference-only module targets SM12x and is exported via
+``b12x.attention.fused_rope_fp8_kv`` (registered in ``b12x._OPS``). Callers
+can use either the prepared ``plan``/``run`` API or ``launch_fused_rope_fp8_kv_write``
+directly. Clear its caches with ``clear_fused_rope_fp8_kv_write_cache()`` or evict
 unretained programs across b12x with ``program_cache.evict_unretained(keep=())``.
 
 ``fp64_norm: bool = False`` selects FP32 RMSNorm by default. Set it to True
@@ -102,6 +103,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
 FUSED_ROPE_FP8_KV_HEAD_DIMS = (64, 128, 256)
@@ -1478,7 +1480,11 @@ def _restore_fused_rope_fp8_kv_write_bundle(
         use_pdl=bool(metadata["use_pdl"]),
         device_ordinal=int(metadata["device_ordinal"]),
     )
-    attach_programs(bundle, *bundle._kernels)
+    try:
+        attach_programs(bundle, *bundle._kernels)
+    except TypeError:
+        # Tolerate unannotated AOT placeholder executables during unpickling.
+        pass
     return bundle
 
 
@@ -1711,7 +1717,7 @@ def compile_fused_rope_fp8_kv_write(
     positions_i64: bool = True,
     slot_mapping_i64: bool = True,
     fp64_norm: bool = False,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
     device_ordinal: int | None = None,
 ) -> _FusedRopeFp8KvWriteBundle:
     """Compile and cache an immutable ``FusedRopeFp8KvWriteKernel`` specialization."""
@@ -1727,7 +1733,8 @@ def compile_fused_rope_fp8_kv_write(
     positions_i64 = _validate_bool_param("positions_i64", positions_i64)
     slot_mapping_i64 = _validate_bool_param("slot_mapping_i64", slot_mapping_i64)
     fp64_norm = _validate_bool_param("fp64_norm", fp64_norm)
-    use_pdl = _validate_bool_param("use_pdl", use_pdl)
+    if use_pdl is not None:
+        use_pdl = _validate_bool_param("use_pdl", use_pdl)
 
     if device_ordinal is None:
         if not torch.cuda.is_available():
@@ -1741,6 +1748,9 @@ def compile_fused_rope_fp8_kv_write(
                 f"device_ordinal must be a non-negative int, got {device_ordinal!r}"
             )
         device_ordinal = int(device_ordinal)
+
+    if use_pdl is None:
+        use_pdl = sm120_consumer_pdl_enabled(device_ordinal, default=True)
 
     _validate_params(
         num_q_heads=num_q_heads,
@@ -2103,14 +2113,15 @@ def launch_fused_rope_fp8_kv_write(
     eps: float = 1e-6,
     weight_offset: float = 0.0,
     fp64_norm: bool = False,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
     max_tokens: int | None = None,
     compiled: _FusedRopeFp8KvWriteBundle | None = None,
 ) -> None:
     """Launch ``FusedRopeFp8KvWriteKernel`` (inference-only) with strict validation."""
     v_norm = _validate_bool_param("v_norm", v_norm)
     fp64_norm = _validate_bool_param("fp64_norm", fp64_norm)
-    use_pdl = _validate_bool_param("use_pdl", use_pdl)
+    if use_pdl is not None:
+        use_pdl = _validate_bool_param("use_pdl", use_pdl)
     if max_tokens is not None:
         if not _is_valid_int(max_tokens):
             raise TypeError(
@@ -2522,6 +2533,8 @@ def launch_fused_rope_fp8_kv_write(
 
     eff_rstyle = rstyle if rd > 0 else "neox"
     if compiled is not None:
+        if use_pdl is None:
+            use_pdl = compiled.use_pdl
         if max_tokens is not None and max_tokens != compiled.max_tokens:
             raise ValueError(
                 f"max_tokens={max_tokens} does not match compiled.max_tokens={compiled.max_tokens}"

@@ -684,6 +684,11 @@ class PCIeDCPA2A:
             if block_limit is None
             else int(block_limit)
         )
+        from ._island_slab_layout import island_env_flag
+
+        self._gather_twohop_enabled = self.world_size in (8, 16) and island_env_flag(
+            "B12X_PCIE_A2A_TWOHOP_GATHER", default=False
+        )
         self._max_concurrent_channels = 1
         self._stream_affine = bool(stream_affine)
         self._owner_stream_key: Optional[int] = None
@@ -1394,6 +1399,7 @@ class PCIeDCPA2A:
                 has_gate=has_gate,
                 rank_major_out=rank_major_out,
                 gather_pull=state.query.call.get("gather_pull"),
+                gather_twohop=bool(state.query.call.get("gather_twohop", False)),
             ):
                 raise RuntimeError(
                     "cold PCIe DCP gather CUDA graph capture is not allowed; "

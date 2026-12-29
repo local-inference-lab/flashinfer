@@ -6,7 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
-from b12x.preparation.types import Plan, plan_from_handle, require_prepared
+from b12x.preparation._tracing import resolve_fake_plan_handle
+from b12x.preparation.types import plan_from_handle, require_prepared
 from ._cute_prefill_config import require_qwen_cute_tensors
 from ._impl import _validate_eps
 from ._preparation import validate_static_tensors
@@ -282,23 +283,25 @@ def _mtp_feedback_fake(
     eps: float,
     plan_handle: int,
 ) -> None:
-    plan = plan_from_handle(int(plan_handle))
-    if not isinstance(plan, Plan):
-        raise TypeError(
-            f"sequence.mtp_feedback requires a Plan, got {type(plan).__name__}"
+    plan = resolve_fake_plan_handle(plan_handle, component_id="sequence.mtp_feedback")
+    if plan is not None:
+        prepared = plan._prepared
+        plan_device = (
+            prepared.state.layout.caps.device
+            if prepared is not None
+            else torch.device(plan._device)
         )
-    if plan.component_id != "sequence.mtp_feedback":
-        raise ValueError(
-            f"plan belongs to {plan.component_id}, not sequence.mtp_feedback"
-        )
-    prepared = plan._prepared
-    if prepared is not None and prepared.closed:
-        raise RuntimeError("sequence.mtp_feedback plan resources have been released")
-    plan_device = (
-        prepared.state.layout.caps.device
-        if prepared is not None
-        else torch.device(plan._device)
-    )
+        query = plan.query
+    else:
+        if not isinstance(token_embedding, torch.Tensor):
+            raise TypeError(
+                "token_embedding must be a torch.Tensor, got "
+                f"{type(token_embedding).__name__}"
+            )
+        plan_device = token_embedding.device
+        if plan_device.type not in ("cuda", "meta"):
+            raise ValueError(f"MTP feedback requires a CUDA device, got {plan_device}")
+        query = None
     all_tensors = (
         token_embedding,
         multi_state,
@@ -314,7 +317,7 @@ def _mtp_feedback_fake(
         for tensor in all_tensors
     )
     validate_static_tensors(
-        plan.query,
+        query,
         plan_device,
         token_embedding,
         multi_state,

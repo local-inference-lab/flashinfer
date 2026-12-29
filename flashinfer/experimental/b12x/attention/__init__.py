@@ -6,6 +6,7 @@
   192/128, 128/128 or 64/64 heads; BF16, FP8, or NVFP4 4-or-6 MAE K KV; sinks,
   windows, non-causal, ragged verify).
 - ``paged_kv_write``: prepared BF16/FP8/NVFP4 cache writes with independent head dimensions.
+- ``isocast``: SM120/SM121 IsoCast v3 compressed paged KV decode and super-block packing (~3.4x smaller KV).
 - ``paged_nvfp4``: SM120 FP8-MMA chunked prefill attention over paged block-16
   NVFP4 (4-or-6 MAE K, max/6 V) caches (KV writes and decode/verify live in
   ``paged_kv_write`` and ``paged_decode``).
@@ -14,6 +15,7 @@
 - ``sparse_mla``: top-k-selected MLA, including strided physical records.
 - ``compressed_sparse_mla``: sparse MLA directly from compressed KV pages
   (DSV4).
+- ``isoindex``: SM120/SM121 two-pass 2-bit sparse attention indexer for QSA and signed-weight DSA64.
 - ``dsa_indexer``: the DSA index stage — quantize -> score -> select.
 - ``qsa``: grouped-selector sparse GQA over caller-populated, read-only main
   BF16 paged K/V.
@@ -31,11 +33,14 @@ _OP_MODULES = (
     "paged_decode",
     "paged_kv_write",
     "paged_nvfp4",
+    "isocast",
+    "fused_rope_fp8_kv",
     "fused_rope_nvfp4_kv",
     "dense_mla",
     "sparse_mla",
     "compressed_sparse_mla",
     "dsa_indexer",
+    "isoindex",
     "row_topk",
     "qsa",
     "relative_decode",

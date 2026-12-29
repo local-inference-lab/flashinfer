@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 
 from b12x._lib.compile_plan import compile_only_launches_enabled
-from b12x._lib.runtime_control import kernel_resolution_frozen
+from b12x.preparation._tracing import resolve_fake_plan_handle
 from b12x.preparation.types import Plan, plan_from_handle, require_prepared
 
 from .._fused_moe_combine_norm import (
@@ -19,26 +19,28 @@ from .._fused_moe_combine_norm import (
 from ._preparation import validate_prepared_operands
 
 
-def _resolve_fake_plan(plan_handle: int) -> tuple[Plan, torch.device]:
-    plan = plan_from_handle(int(plan_handle))
-    if not isinstance(plan, Plan):
-        raise TypeError(f"moe.combine_norm requires a Plan, got {type(plan).__name__}")
-    if plan.component_id != "moe.combine_norm":
-        raise ValueError(f"plan belongs to {plan.component_id}, not moe.combine_norm")
+def _resolve_fake_plan(
+    plan_handle: int, *, expert_outputs: object
+) -> tuple[Plan | None, torch.device]:
+    plan = resolve_fake_plan_handle(
+        plan_handle, component_id="moe.combine_norm", check_frozen=True
+    )
+    if plan is None:
+        if not isinstance(expert_outputs, torch.Tensor):
+            raise TypeError(
+                f"expert_outputs must be a torch.Tensor, got {type(expert_outputs).__name__}"
+            )
+        device = expert_outputs.device
+        if device.type not in ("cuda", "meta"):
+            raise ValueError("moe.combine_norm requires a CUDA device")
+        return None, device
     prepared = plan._prepared
-    if prepared is not None and prepared.closed:
-        raise RuntimeError("moe.combine_norm plan resources have been released")
     if prepared is not None:
         device = prepared.state.device
+    elif plan._device is not None:
+        device = torch.device(plan._device)
     else:
-        if kernel_resolution_frozen():
-            raise RuntimeError(
-                "moe.combine_norm plan is not prepared and kernel resolution is frozen"
-            )
-        if plan._device is not None:
-            device = torch.device(plan._device)
-        else:
-            raise RuntimeError("moe.combine_norm plan has no target device")
+        raise RuntimeError("moe.combine_norm plan has no target device")
     if device.type != "cuda":
         raise ValueError("moe.combine_norm requires a CUDA device")
     return plan, device
@@ -86,9 +88,9 @@ def _fused_moe_combine_residual_norm_fake(
     norm_weight: torch.Tensor | None,
     eps: float,
 ) -> None:
-    plan, device = _resolve_fake_plan(plan_handle)
+    plan, device = _resolve_fake_plan(plan_handle, expert_outputs=expert_outputs)
     validate_prepared_operands(
-        plan.query,
+        None if plan is None else plan.query,
         device,
         expert_outputs,
         unpermute_indices,

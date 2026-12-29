@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import math
 
 from b12x.preparation._efficiency import (
+    AutotuneEffort,
     capture_autotune_effort,
     powers_of_two,
 )
@@ -21,7 +22,19 @@ from b12x.preparation import (
     TuningContract,
 )
 
-from .planner import Budget, choose_num_splits
+from .planner import (
+    Budget,
+    _MAX_GRID_YZ,
+    _MAX_INT32,
+    _require_exact_bool,
+    _require_exact_int,
+    choose_num_splits,
+)
+
+_MAX_Q_ROWS = 65_536
+_MAX_CACHE_TOKENS = 1_048_576
+_MAX_QUANT_NUMEL = (1 << 31) - 1024
+_VALID_AUTOTUNE_EFFORTS = frozenset(e.value for e in AutotuneEffort)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -85,19 +98,42 @@ class DenseMlaQuery:
 @dataclass(frozen=True, kw_only=True)
 class DenseMlaConfig:
     max_splits: int
+    split_kv: bool | None = None
+
+    def __post_init__(self) -> None:
+        ms = _require_exact_int("max_splits", self.max_splits)
+        if not 1 <= ms <= _MAX_GRID_YZ:
+            raise ValueError(f"dense MLA max_splits must be in [1, {_MAX_GRID_YZ}]")
+        if self.split_kv is None:
+            split_kv = ms > 1
+        else:
+            split_kv = _require_exact_bool("split_kv", self.split_kv)
+            if split_kv != (ms > 1):
+                raise ValueError(
+                    f"dense MLA split_kv={split_kv} is inconsistent with max_splits={ms}"
+                )
+        object.__setattr__(self, "split_kv", split_kv)
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "DenseMlaConfig":
-        if set(payload) != {"max_splits"}:
-            raise ValueError("dense MLA configs require exactly max_splits")
+        if set(payload) != {"split_kv", "max_splits"}:
+            raise ValueError("dense MLA configs require split_kv and max_splits")
+        split_kv = payload["split_kv"]
         value = payload["max_splits"]
+        if type(split_kv) is not bool:
+            raise TypeError("dense MLA split_kv must be a boolean")
         if not isinstance(value, int) or isinstance(value, bool):
             raise TypeError("dense MLA max_splits must be an integer")
-        return cls(max_splits=value)
+        return cls(split_kv=split_kv, max_splits=value)
 
 
 def _query_tile(query: DenseMlaQuery) -> int:
-    if query.mode == "decode" or query.max_batch != 1 or query.window_size is not None:
+    if (
+        query.mode == "decode"
+        or query.max_batch != 1
+        or query.window_size is not None
+        or query.qk_head_dim > 576
+    ):
         return 1
     if query.kv_dtype == "float8_e4m3fn" and query.query_rows >= 3:
         return 4
@@ -374,11 +410,85 @@ def _default_config(
 def _validate_query(query: DenseMlaQuery, _device: DeviceIdentity | None) -> None:
     if not isinstance(query, DenseMlaQuery):
         raise TypeError("query must be DenseMlaQuery")
+    if query.mode not in ("decode", "extend", "verify"):
+        raise ValueError(f"unsupported dense MLA mode {query.mode!r}")
+    if query.kv_dtype not in ("bfloat16", "float8_e4m3fn"):
+        raise TypeError("dense MLA KV must be bfloat16 or float8_e4m3fn")
+    if query.q_dtype not in ("bfloat16", "float8_e4m3fn"):
+        raise TypeError("dense MLA query must be bfloat16 or float8_e4m3fn")
+    if query.q_dtype != query.kv_dtype and not (
+        query.q_dtype == "bfloat16" and query.kv_dtype == "float8_e4m3fn"
+    ):
+        raise TypeError(
+            "dense MLA supports matching query/cache dtypes or a bfloat16 "
+            "query with a float8_e4m3fn cache"
+        )
+    if query.partial_dtype not in ("bfloat16", "float32"):
+        raise TypeError("dense MLA partial_dtype must be bfloat16 or float32")
+    num_q_heads = _require_exact_int("num_q_heads", query.num_q_heads)
+    qk_head_dim = _require_exact_int("qk_head_dim", query.qk_head_dim)
+    v_head_dim = _require_exact_int("v_head_dim", query.v_head_dim)
+    page_size = _require_exact_int("page_size", query.page_size)
+    query_rows = _require_exact_int("query_rows", query.query_rows)
+    max_batch = _require_exact_int("max_batch", query.max_batch)
+    cache_tokens = _require_exact_int("cache_tokens", query.cache_tokens)
+    physical_record_width = _require_exact_int(
+        "physical_record_width", query.physical_record_width
+    )
+    max_page_table_width = _require_exact_int(
+        "max_page_table_width", query.max_page_table_width
+    )
+    num_cache_pages = _require_exact_int("num_cache_pages", query.num_cache_pages)
+    _require_exact_bool("causal", query.causal)
+    _require_exact_bool("use_cuda_graph", query.use_cuda_graph)
+    if query.window_size is not None:
+        w = _require_exact_int("window_size", query.window_size)
+        if w <= 0 or w > _MAX_INT32:
+            raise ValueError(f"window_size must be in [1, {_MAX_INT32}] or None")
+    effort = query.autotune_effort
+    effort_val = effort.value if isinstance(effort, AutotuneEffort) else effort
+    if not isinstance(effort_val, str) or effort_val not in _VALID_AUTOTUNE_EFFORTS:
+        raise ValueError(
+            f"autotune_effort must be one of {sorted(_VALID_AUTOTUNE_EFFORTS)}, "
+            f"got {effort!r}"
+        )
+    if (qk_head_dim, v_head_dim) not in ((576, 512), (1088, 1024)):
+        raise ValueError(
+            "dense MLA supports logical (QK, V) widths (576, 512) and (1088, 1024)"
+        )
+    if qk_head_dim == 1088 and query.kv_dtype == "bfloat16":
+        raise ValueError(
+            "dense MLA BF16 with (1088, 1024) geometry exceeds SM120 shared memory"
+        )
+    if physical_record_width < qk_head_dim or physical_record_width > _MAX_INT32:
+        raise ValueError("physical_record_width must cover the logical key record")
+    if not 1 <= num_q_heads <= _MAX_GRID_YZ:
+        raise ValueError(f"num_q_heads must be in [1, {_MAX_GRID_YZ}]")
+    if page_size <= 0 or page_size > _MAX_INT32 or (page_size != 1 and page_size % 16):
+        raise ValueError("page_size must be 1 or a positive multiple of 16")
+    if not 1 <= query_rows <= _MAX_Q_ROWS:
+        raise ValueError(f"query_rows must be in [1, {_MAX_Q_ROWS}]")
+    if not 1 <= max_batch <= query_rows:
+        raise ValueError(f"max_batch must be in [1, {query_rows}]")
+    if not 1 <= cache_tokens <= _MAX_CACHE_TOKENS:
+        raise ValueError(f"cache_tokens must be in [1, {_MAX_CACHE_TOKENS}]")
+    min_width = (cache_tokens + page_size - 1) // page_size
+    if max_page_table_width < min_width or max_page_table_width > _MAX_INT32:
+        raise ValueError(f"max_page_table_width must be in [{min_width}, {_MAX_INT32}]")
+    if num_cache_pages <= 0 or num_cache_pages > _MAX_INT32:
+        raise ValueError(f"num_cache_pages must be in [1, {_MAX_INT32}]")
+    if (
+        query.q_dtype != query.kv_dtype
+        and query_rows * num_q_heads * qk_head_dim > _MAX_QUANT_NUMEL
+    ):
+        raise ValueError(
+            "mixed BF16/E4M3 dense MLA query tensor exceeds Int32 quantizer capacity"
+        )
     Budget(max_splits=query.max_splits, max_partial_rows=query.max_partial_rows)
 
 
 def _split_capacity(query: DenseMlaQuery) -> int:
-    capacity = max(1, (query.cache_tokens + 63) // 64)
+    capacity = min(_MAX_GRID_YZ, max(1, (query.cache_tokens + 63) // 64))
     if query.max_splits is not None:
         capacity = min(capacity, int(query.max_splits))
     if query.max_partial_rows is not None:
@@ -394,14 +504,18 @@ def _validate_config(
     config: DenseMlaConfig,
     _device: DeviceIdentity | None,
 ) -> None:
+    _validate_query(query, _device)
     if not isinstance(config, DenseMlaConfig):
         raise TypeError("config must be DenseMlaConfig")
-    if config.max_splits <= 0:
+    max_splits = _require_exact_int("max_splits", config.max_splits)
+    if max_splits <= 0:
         raise ValueError("dense MLA max_splits must be positive")
+    if max_splits > _MAX_GRID_YZ:
+        raise ValueError(f"dense MLA max_splits must be <= {_MAX_GRID_YZ}")
     max_chunks = max(1, (query.cache_tokens + 63) // 64)
-    if config.max_splits > max_chunks:
+    if max_splits > max_chunks:
         raise ValueError("dense MLA max_splits cannot exceed the cache chunk count")
-    if config.max_splits > _split_capacity(query):
+    if max_splits > _split_capacity(query):
         raise ValueError("dense MLA max_splits exceeds the caller scratch budget")
 
 
@@ -415,19 +529,45 @@ def _tuning_parameters(query: DenseMlaQuery, device: DeviceIdentity | None):
         if quotient == 1:
             break
         divisor = (capacity - 1) // (quotient - 1) + 1
+    if getattr(device, "compute_capability", None) == (12, 1):
+        # Expose 48-SM wave-aligned split rungs at zero extra compile cost
+        # because max_splits is runtime-bound under split_kv=True.
+        for rung in (3, 6, 12, 24, 48):
+            if rung <= capacity:
+                splits.add(rung)
     splits.add(_default_config(query, device).max_splits)
+    if capacity <= 1:
+        split_kv_values: tuple[bool, ...] = (False,)
+        max_splits_values: object = (1,)
+    else:
+        split_kv_values = (False, True)
+        max_splits_values = range(2, capacity + 1)
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"max_splits": range(1, capacity + 1)},
+        values={
+            "split_kv": split_kv_values,
+            "max_splits": max_splits_values,
+        },
         autotune_effort=query.autotune_effort,
         efficiency_predicates=(lambda p: p["max_splits"] in splits,),
+    )
+
+
+def _materialize_tuning(
+    _query: DenseMlaQuery,
+    _device: DeviceIdentity | None,
+    choice: FrozenMapping,
+) -> DenseMlaConfig:
+    return DenseMlaConfig(
+        split_kv=bool(choice["split_kv"]),
+        max_splits=int(choice["max_splits"]),
     )
 
 
 TUNING = TuningContract(
     component_id="attention.mla",
     query_schema_version=24,
-    config_schema_version=23,
+    config_schema_version=24,
     query_fields=frozenset(
         {
             "mode",
@@ -453,16 +593,26 @@ TUNING = TuningContract(
             "autotune_effort",
         }
     ),
-    config_fields=frozenset({"max_splits"}),
+    config_fields=frozenset({"split_kv", "max_splits"}),
     encode_query=DenseMlaQuery.to_dict,
     encode_config=asdict,
     decode_config=DenseMlaConfig.from_config,
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    knobs=(Knob(name="max_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=5,
+    knobs=(
+        Knob(name="split_kv", values=None, binding=ParameterBinding.COMPILE),
+        Knob(
+            name="max_splits",
+            values=None,
+            binding=ParameterBinding.RUNTIME,
+            when=FrozenMapping({"split_kv": True}),
+            otherwise=1,
+        ),
+    ),
+    candidate_contract_version=6,
     parameters=_tuning_parameters,
+    materialize=_materialize_tuning,
 )
 
 

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -1297,28 +1299,39 @@ def test_paged_nvfp4_gqa_geometries_and_unsplit_head_splits(
     pages_per_req = (seq_len + page_size - 1) // page_size
     total_pages = batch * pages_per_req
     writer = _prepare_kv_writer(hkv, d, page_size, device)
+    extra_unsplit_decl = None
     if mode == "decode":
-        decl = _prepare(
-            paged_decode.plan(
-                paged_decode.Caps(
-                    device=device,
-                    num_q_heads=hq,
-                    num_kv_heads=hkv,
-                    head_dim_qk=d,
-                    head_dim_vo=d,
-                    page_size=page_size,
-                    max_batch=batch,
-                    max_q_per_req=q_per_req,
-                    kv_dtype="nvfp4_4o6k",
-                    window_left=window_left,
-                )
-            ),
-            device,
+        caps = paged_decode.Caps(
+            device=device,
+            num_q_heads=hq,
+            num_kv_heads=hkv,
+            head_dim_qk=d,
+            head_dim_vo=d,
+            page_size=page_size,
+            max_batch=batch,
+            max_q_per_req=q_per_req,
+            kv_dtype="nvfp4_4o6k",
+            window_left=window_left,
         )
+        decl = _prepare(paged_decode.plan(caps), device)
         if expect_unsplit_head_splits:
             cfg = require_prepared(decl, "attention.paged_decode").config
             assert cfg.split_kv is False
-            assert cfg.head_splits > 1
+            if torch.cuda.get_device_capability(device) == (12, 1):
+                # SM121 intentionally defaults bounded sliding-window decode to head_splits=1
+                # to avoid redundant DRAM KV reads; also verify explicit head_splits=4 parity.
+                assert cfg.head_splits == 1
+                extra_unsplit_decl = _prepare(
+                    paged_decode.plan(caps, override=replace(cfg, head_splits=4)),
+                    device,
+                )
+                extra_cfg = require_prepared(
+                    extra_unsplit_decl, "attention.paged_decode"
+                ).config
+                assert extra_cfg.split_kv is False
+                assert extra_cfg.head_splits == 4
+            else:
+                assert cfg.head_splits > 1
     else:
         decl = _prepare(
             paged_nvfp4.plan(
@@ -1403,6 +1416,33 @@ def test_paged_nvfp4_gqa_geometries_and_unsplit_head_splits(
     assert rel_l2.item() < (5e-3 if mode == "decode" else 4e-2), (
         f"rel_l2={rel_l2.item()}"
     )
+    if extra_unsplit_decl is not None:
+        extra_scratch = _alloc_scratch(extra_unsplit_decl, device)
+        extra_out = torch.full_like(q, float("nan"))
+        paged_decode.run(
+            paged_decode.bind(
+                extra_unsplit_decl,
+                scratch=extra_scratch,
+                q=q,
+                k_cache=k_cache,
+                k_scales=k_scales.view(torch.float8_e4m3fn),
+                v_cache=v_cache,
+                v_scales=v_scales.view(torch.float8_e4m3fn),
+                output=extra_out,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+            )
+        )
+        assert torch.isfinite(extra_out).all()
+        extra_rel_l2 = (
+            extra_out.float() - ref.float()
+        ).norm() / ref.float().norm().clamp_min(1e-6)
+        extra_cos = torch.nn.functional.cosine_similarity(
+            extra_out.float().flatten(), ref.float().flatten(), dim=0
+        )
+        assert extra_cos.item() > 0.9999, f"extra_cos={extra_cos.item()}"
+        assert extra_rel_l2.item() < 5e-3, f"extra_rel_l2={extra_rel_l2.item()}"
 
 
 @requires_sm120
@@ -2283,11 +2323,29 @@ def test_paged_nvfp4_sm121_d256_split_relbias_default_stages_cpu():
             assert cfg_other in [cfg for _, cfg in TUNING.choices(q, dev)]
 
         # Contract invariants across all autotune efforts.
-        all_pairs = [(stages, split) for stages in (2, 3, 4) for split in (False, True)]
+        from b12x.attention.paged_nvfp4._tuning import (
+            _SM121_DEFAULT_SPLIT_WAVE_FACTORS,
+            _eligible_split_wave_factors,
+        )
+
+        eligible_wfs = _eligible_split_wave_factors(q, sm121)
+        default_wfs = tuple(
+            wf for wf in eligible_wfs if wf in _SM121_DEFAULT_SPLIT_WAVE_FACTORS
+        )
+        default_pairs = [
+            (stages, split)
+            for stages in (2, 3, 4)
+            for split in (False, *((True,) * len(default_wfs)))
+        ]
+        audit_pairs = [
+            (stages, split)
+            for stages in (2, 3, 4)
+            for split in (False, *((True,) * len(eligible_wfs)))
+        ]
         for effort, expected in (
             ("off", [(3, True)]),
-            ("default", all_pairs),
-            ("audit", all_pairs),
+            ("default", default_pairs),
+            ("audit", audit_pairs),
         ):
             eq = _replace(q, autotune_effort=effort)
             cfg_eq = default_config(eq, sm121)
@@ -2642,7 +2700,13 @@ def test_paged_nvfp4_tunable_stages_and_split_kv_parity_and_cuda_graph(tmp_path)
                 override=TUNING.lower(
                     base_plan.query,
                     sess.device.identity,
-                    FrozenMapping({"num_stages": stages, "split_kv": split}),
+                    FrozenMapping(
+                        {
+                            "num_stages": stages,
+                            "split_kv": split,
+                            "split_wave_factor": 2 if split else None,
+                        }
+                    ),
                 ),
             )
             for stages, split in pairs
@@ -2760,7 +2824,10 @@ def test_paged_nvfp4_tunable_stages_and_split_kv_parity_and_cuda_graph(tmp_path)
         device=device, autotune=True, compile_workers=0, cache_dir=tmp_path
     ) as sess:
         eligible = TUNING.eligible_plan(tuned_plan.query, sess.device.identity)
-        assert len(eligible.candidates) == 6
+        expected_candidates = (
+            9 if sess.device.identity.compute_capability == (12, 1) else 6
+        )
+        assert len(eligible.candidates) == expected_candidates
         sess.prepare(
             (
                 tuned_plan.request(

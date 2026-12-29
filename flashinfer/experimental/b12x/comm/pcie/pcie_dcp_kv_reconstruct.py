@@ -12,10 +12,17 @@ Key properties:
   (``USES_DMA_COPY = False``): safe to execute alongside asynchronous
   host-to-device memory transfers without copy-engine peer edges.
 - **Dynamic device-scalar bounds ``[start_sp, end_sp)``**: single persistent
-  CUDA-graph-safe launch that executes ``0`` loop iterations when
-  ``end_sp <= start_sp`` and loops in ``chunk_sp = shard_capacity // local_page_bytes``
-  batches up to 1M context without fixed-``max_superpages`` over-transfer or
-  transient ``send_u8`` / ``recv_u8`` staging allocations.
+  CUDA-graph-safe launch that executes ``0`` loop iterations and ``0`` barriers
+  when ``end_sp <= start_sp``, transfers windows fitting within
+  ``shard_capacity // local_page_bytes`` in one full-slot chunk (``2`` barriers),
+  and loops over larger windows in double-buffered ping-pong half-slot chunks
+  (``sub_slot_stride = (shard_capacity // 2) & ~15``, falling back to
+  single-slot staging when ``shard_capacity < 2 * local_page_bytes``) without
+  fixed-``max_superpages`` over-transfer or transient staging allocations.
+- **Per-call CTA grid override (``blocks``)**: ``reconstruct(..., blocks=...)``
+  accepts an optional positive integer CTA count clamped to ``[1, self.blocks]``
+  (rank-invariantly bounded by ``min_visible_sms``) so background prefetch calls
+  can run with a smaller grid while delta calls use the full channel grid.
 - **Disjoint ``Memory::Peer`` slab**: owns its own symmetric staging + signal
   slab allocated via ``ipc``, 100% disjoint from ``DmaAllReduce`` /
   ``prefill_collective``.
@@ -50,12 +57,19 @@ from .pcie_oneshot import (
     _cuda_device_index,
     _current_stream_key,
     _device_guard,
-    _is_current_stream_capturing,
+    _is_current_stream_capturing as _raw_is_current_stream_capturing,
     _normalize_device,
     _OwnedSharedBuffer,
     _require_collective_contract,
     _run_collective_preallocation_setup,
 )
+
+
+def _is_current_stream_capturing(device: torch.device) -> bool:
+    """Return True when ``device``'s current CUDA stream is capturing outside torch.compile."""
+    if torch.compiler.is_compiling():
+        return False
+    return bool(_raw_is_current_stream_capturing(device))
 
 
 SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 9, 16)
@@ -181,6 +195,36 @@ def compute_chunk_superpages(
     if max_superpages <= 0:
         raise ValueError("max_superpages must be positive")
     return min(int(max_superpages), int(shard_capacity) // int(local_page_bytes))
+
+
+def compute_ping_pong_chunk_geometry(
+    shard_capacity: int,
+    local_page_bytes: int,
+    max_superpages: int,
+) -> tuple[int, int]:
+    """Return ``(chunk_sp, sub_slot_stride)`` for double-buffered ping-pong staging.
+
+    When ``shard_capacity >= 2 * local_page_bytes``, each remote sender's
+    ``shard_capacity`` staging slot is split into two 16-byte-aligned half-slots
+    of ``sub_slot_stride = (shard_capacity // 2) & ~15`` bytes and each chunk
+    processes ``min(max_superpages, sub_slot_stride // local_page_bytes)``
+    superpages. When ``shard_capacity < 2 * local_page_bytes``, falls back to
+    single-slot staging with ``sub_slot_stride = 0`` and ``chunk_sp`` from
+    :func:`compute_chunk_superpages`.
+    """
+    single_slot_chunk = compute_chunk_superpages(
+        shard_capacity=shard_capacity,
+        local_page_bytes=local_page_bytes,
+        max_superpages=max_superpages,
+    )
+    cap = int(shard_capacity)
+    lp_bytes = int(local_page_bytes)
+    max_sp = int(max_superpages)
+    if cap < 2 * lp_bytes:
+        return single_slot_chunk, 0
+    sub_slot_stride = (cap // 2) & ~15
+    chunk_sp = min(max_sp, sub_slot_stride // lp_bytes)
+    return chunk_sp, sub_slot_stride
 
 
 def dcp_kv_reconstruct_reference(
@@ -479,7 +523,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
 
     @property
     def blocks(self) -> int:
-        """Fixed rank-invariant CTA grid size for race-free per-CTA barriers."""
+        """Maximum rank-invariant CTA grid size for race-free per-CTA barriers."""
         return self._blocks
 
     @property
@@ -487,13 +531,22 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         """Threads per CTA."""
         return self._threads
 
+    def _resolve_launch_blocks(self, blocks: int | None) -> int:
+        """Validate and clamp a per-call CTA grid override into ``[1, self._blocks]``."""
+        if blocks is None:
+            return self._blocks
+        if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks <= 0:
+            raise ValueError(f"blocks must be a positive int or None, got {blocks!r}")
+        return min(int(blocks), self._blocks)
+
     def chunk_sp_for(self, *, local_page_bytes: int, max_superpages: int) -> int:
-        """Return superpages processed per barrier epoch for ``local_page_bytes``."""
-        return compute_chunk_superpages(
-            shard_capacity=self.shard_capacity,
-            local_page_bytes=local_page_bytes,
-            max_superpages=max_superpages,
+        """Return superpages processed per chunk for ``local_page_bytes``."""
+        chunk_sp, _ = compute_ping_pong_chunk_geometry(
+            self.shard_capacity,
+            local_page_bytes,
+            max_superpages,
         )
+        return chunk_sp
 
     @classmethod
     def from_exchange_group(
@@ -695,11 +748,18 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         local_page_bytes: int,
         group_bytes: int,
         planar_index: bool | int = False,
+        blocks: int | None = None,
         coordinator=None,
     ) -> Plan:
-        """Declare and prepare a DCP KV reconstruct plan through ``PreparationSession``."""
+        """Declare and prepare a DCP KV reconstruct plan through ``PreparationSession``.
+
+        ``blocks`` governs only the priming call executed during preparation; it is not
+        retained in the returned ``Plan``. Callers that require a reduced CTA grid at
+        runtime must pass ``blocks`` explicitly to ``reconstruct(..., plan=plan)``.
+        """
         from ._owner_preparation import prepared_call
 
+        self._resolve_launch_blocks(blocks)
         declared = self.plan(
             cache,
             page_table,
@@ -726,6 +786,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                         local_page_bytes=local_page_bytes,
                         group_bytes=group_bytes,
                         planar_index=planar_index,
+                        blocks=blocks,
                     ),
                     collective=self.collective(key=name),
                 ),
@@ -865,6 +926,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         local_page_bytes: int,
         group_bytes: int,
         planar_index: bool | int = False,
+        blocks: int | None = None,
     ) -> torch.Tensor:
         """Invoke an already-materialized ``_OwnerState`` launcher during session priming."""
         state.require_runtime(self)
@@ -893,6 +955,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
             local_page_bytes=local_page_bytes,
             group_bytes=group_bytes,
             planar_index=planar_index,
+            blocks=blocks,
             launcher=state.launcher(),
         )
 
@@ -908,6 +971,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         local_page_bytes: int,
         group_bytes: int,
         planar_index: bool | int = False,
+        blocks: int | None = None,
         plan: Plan | None = None,
         launcher: Callable | None = None,
     ) -> torch.Tensor:
@@ -915,9 +979,20 @@ class PCIeDCPKVReconstruct(_IPCChannel):
 
         Executes a single persistent CUDA-graph-safe CuTe DSL launch that reads
         the device scalars ``start_sp`` and ``end_sp``, clamps both bounds to
-        ``[0, max_superpages]``, runs ``0`` iterations when the clamped
-        ``end_sp <= start_sp``, and loops in chunks of
-        ``chunk_sp = min(max_superpages, shard_capacity // local_page_bytes)``.
+        ``[0, max_superpages]``, and selects the staging mode from the clamped
+        active count ``active_sp = max(0, end_sp - start_sp)``:
+        ``0`` loop iterations and ``0`` barriers when ``active_sp == 0``;
+        one full-slot chunk (``2`` barriers) when
+        ``0 < active_sp <= shard_capacity // local_page_bytes``;
+        double-buffered half-slot ping-pong chunks (``1 + N`` barriers, sized
+        by :func:`compute_ping_pong_chunk_geometry`) when
+        ``active_sp > shard_capacity // local_page_bytes`` and
+        ``shard_capacity >= 2 * local_page_bytes``; and single-slot chunking
+        (``2 * N`` barriers) for smaller staging slots.
+
+        When ``blocks`` is provided, it must be a positive ``int`` (non-``bool``)
+        and is clamped to ``[1, self.blocks]`` for that launch; when ``None``,
+        the launch uses ``self.blocks``.
 
         When ``planar_index=0`` / ``False`` (default), pages are AoS
         ``[cycles_per_superpage, group_bytes]`` (e.g. NVFP4 latent pages).
@@ -928,8 +1003,8 @@ class PCIeDCPKVReconstruct(_IPCChannel):
 
         SPMD precondition: all participating ranks must pass identical
         ``max_superpages``, ``local_page_bytes``, ``group_bytes``,
-        ``planar_index``, and ``(start_sp, end_sp)`` values on each call.
-        During CUDA graph capture, callers must wrap launches in
+        ``planar_index``, ``blocks``, and ``(start_sp, end_sp)`` values on each
+        call. During CUDA graph capture, callers must wrap launches in
         ``with channel.capture(stream=...):`` and either pass a prepared
         ``plan`` or call :meth:`prepare_kernel` for each
         ``(bounds_i64, planar_index)`` variant before capture begins.
@@ -938,6 +1013,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
             raise ValueError("cannot pass both plan and launcher")
         if self._closed:
             raise RuntimeError("PCIeDCPKVReconstruct is closed")
+        launch_blocks = self._resolve_launch_blocks(blocks)
         for name, tensor in (
             ("cache", cache),
             ("page_table", page_table),
@@ -1010,10 +1086,10 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                 group_bytes=g_bytes,
                 cycles_per_superpage=cycles,
             )
-        chunk_sp = compute_chunk_superpages(
-            shard_capacity=self.shard_capacity,
-            local_page_bytes=lp_bytes,
-            max_superpages=max_sp,
+        chunk_sp, _ = compute_ping_pong_chunk_geometry(
+            self.shard_capacity,
+            lp_bytes,
+            max_sp,
         )
 
         cache_bytes = int(cache.numel()) * int(cache.element_size())
@@ -1036,33 +1112,47 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         start_ptr = int(start_sp.data_ptr())
         end_ptr = int(end_sp.data_ptr())
 
-        if (
-            not hasattr(cache, "fake_mode")
-            and not hasattr(dst, "fake_mode")
-            and not hasattr(page_table, "fake_mode")
-        ):
+        dst_is_real = not hasattr(dst, "fake_mode")
+        if dst_is_real and not hasattr(cache, "fake_mode"):
             if (
                 cache_ptr < dst_ptr + required_dst_bytes
                 and dst_ptr < cache_ptr + cache_bytes
             ):
                 raise ValueError("PCIeDCPKVReconstruct dst overlaps cache storage")
+        if dst_is_real and not hasattr(page_table, "fake_mode"):
             pt_bytes = int(page_table.numel()) * int(page_table.element_size())
             if pt_ptr < dst_ptr + required_dst_bytes and dst_ptr < pt_ptr + pt_bytes:
                 raise ValueError("PCIeDCPKVReconstruct dst overlaps page_table storage")
-            if self.device.type == "cuda":
-                if cache_ptr % 16 != 0 or dst_ptr % 16 != 0:
-                    raise ValueError(
-                        "PCIeDCPKVReconstruct requires 16-byte aligned cache and dst pointers"
-                    )
-                if pt_ptr % 4 != 0:
-                    raise ValueError(
-                        "PCIeDCPKVReconstruct requires 4-byte aligned page_table pointer"
-                    )
-                bound_align = 8 if bounds_i64 else 4
-                if start_ptr % bound_align != 0 or end_ptr % bound_align != 0:
-                    raise ValueError(
-                        f"PCIeDCPKVReconstruct requires {bound_align}-byte aligned start_sp and end_sp pointers"
-                    )
+        if dst_is_real and not hasattr(start_sp, "fake_mode"):
+            start_bytes = int(start_sp.numel()) * int(start_sp.element_size())
+            if (
+                start_ptr < dst_ptr + required_dst_bytes
+                and dst_ptr < start_ptr + start_bytes
+            ):
+                raise ValueError("PCIeDCPKVReconstruct dst overlaps start_sp storage")
+        if dst_is_real and not hasattr(end_sp, "fake_mode"):
+            end_bytes = int(end_sp.numel()) * int(end_sp.element_size())
+            if end_ptr < dst_ptr + required_dst_bytes and dst_ptr < end_ptr + end_bytes:
+                raise ValueError("PCIeDCPKVReconstruct dst overlaps end_sp storage")
+
+        if self.device.type == "cuda":
+            if (not hasattr(cache, "fake_mode") and cache_ptr % 16 != 0) or (
+                dst_is_real and dst_ptr % 16 != 0
+            ):
+                raise ValueError(
+                    "PCIeDCPKVReconstruct requires 16-byte aligned cache and dst pointers"
+                )
+            if not hasattr(page_table, "fake_mode") and pt_ptr % 4 != 0:
+                raise ValueError(
+                    "PCIeDCPKVReconstruct requires 4-byte aligned page_table pointer"
+                )
+            bound_align = 8 if bounds_i64 else 4
+            if (
+                not hasattr(start_sp, "fake_mode") and start_ptr % bound_align != 0
+            ) or (not hasattr(end_sp, "fake_mode") and end_ptr % bound_align != 0):
+                raise ValueError(
+                    f"PCIeDCPKVReconstruct requires {bound_align}-byte aligned start_sp and end_sp pointers"
+                )
 
         launcher_key = (bounds_i64, planar_mode)
         if plan is not None:
@@ -1130,7 +1220,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                 cycles_per_superpage=cycles,
                 chunk_sp=chunk_sp,
                 shard_capacity=self._layout.shard_capacity,
-                blocks=self._blocks,
+                blocks=launch_blocks,
             )
         return dst
 
@@ -1143,5 +1233,6 @@ __all__ = [
     "SCRATCH_ALIGN",
     "SUPPORTED_WORLD_SIZES",
     "compute_chunk_superpages",
+    "compute_ping_pong_chunk_geometry",
     "dcp_kv_reconstruct_reference",
 ]

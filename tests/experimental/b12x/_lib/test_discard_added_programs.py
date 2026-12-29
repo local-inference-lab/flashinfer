@@ -245,3 +245,42 @@ def test_failed_first_use_preparation_keeps_earlier_programs_and_graphs():
     out_b = blockscaled.mm(x_b, w_b, plan=plan_b)
     assert out_b.shape == (8, 384)
     assert torch.isfinite(out_b.float()).all()
+
+
+def test_track_live_kernel_reentrant_gc_cleanup_no_deadlock_or_orphan():
+    """Re-entrant weakref GC cleanup inside _LIVE_PROGRAMS_LOCK must neither
+    deadlock nor orphan newly tracked kernels for the same ProgramKey."""
+    import gc
+    from b12x._lib import compile_plan as cp
+
+    class _DummyKernel:
+        pass
+
+    program = cp.ProgramKey(dialect="test", key="reentrant-gc-key")
+    registry: dict[cp.ProgramKey, dict[int, object]] = {}
+
+    # Seed one kernel that becomes collectible, then verify a re-entrant
+    # cleanup triggered while _LIVE_PROGRAMS_LOCK is held does not deadlock
+    # and does not orphan a live kernel tracked for the same ProgramKey.
+    k_dead = _DummyKernel()
+    cp._track_live_kernel(registry, program, k_dead)
+    assert cp._live_kernels_for(registry, program) == (k_dead,)
+
+    # Simulate cyclic GC triggering weakref cleanup while _LIVE_PROGRAMS_LOCK is held.
+    with cp._LIVE_PROGRAMS_LOCK:
+        del k_dead
+        gc.collect()
+        assert program not in registry
+        k_live = _DummyKernel()
+        cp._track_live_kernel(registry, program, k_live)
+
+    assert cp._live_kernels_for(registry, program) == (k_live,)
+
+    # Simulate bucket replacement during re-entrant cleanup: _untrack_live_kernel
+    # must only remove registry[program] when it still holds the emptied bucket.
+    k_live2 = _DummyKernel()
+    cp._track_live_kernel(registry, program, k_live2)
+    cp._untrack_live_kernel(registry, program, k_live)
+    assert cp._live_kernels_for(registry, program) == (k_live2,)
+    cp._untrack_live_kernel(registry, program, k_live2)
+    assert program not in registry

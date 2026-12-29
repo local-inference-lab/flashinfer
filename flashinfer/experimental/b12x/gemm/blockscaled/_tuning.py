@@ -114,12 +114,22 @@ def _nvfp4_tc_gemv_evict_ck128_applicable(
     tile_n: int,
     split_k: int,
     mma_warps: int,
+    *,
+    device=None,
 ) -> bool:
     """Return True when ``evict_ck128`` changes NVFP4/MXFP4 TC-GEMV codegen."""
+    min_bytes = (
+        12 << 20
+        if (
+            device is not None
+            and getattr(device, "compute_capability", None) == (12, 1)
+        )
+        else (16 << 20)
+    )
     if (
         query.recipe not in ("nvfp4", "mxfp4")
         or tile_n not in (64, 128)
-        or (query.out_features * query.padded_in_features // 2) < (16 << 20)
+        or (query.out_features * query.padded_in_features // 2) < min_bytes
     ):
         return False
     from ._nvfp4_tc_gemv import effective_nvfp4_tc_gemv_chunk_k
@@ -1179,7 +1189,9 @@ def _tc_gemv_activation_staging_bytes(query) -> int:
     return 0
 
 
-def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
+def mxfp8_a16_tc_gemv_splits(
+    query, n_per_cta: int = 16, device=None, *, include_wide_vocab_search: bool = False
+):
     from ._mxfp8_tc_gemv import (
         mxfp8_tc_gemv_active_k,
         mxfp8_tc_gemv_workspace_bytes,
@@ -1223,8 +1235,16 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             or (
                 sm121_dsmem
                 and sk in (2, 4)
-                and n_blocks <= 1536
-                and n_blocks * sk >= min_ctas
+                and (
+                    (n_blocks <= 1536 and n_blocks * sk >= min_ctas)
+                    or (
+                        include_wide_vocab_search
+                        and query.out_features >= 32768
+                        and active_k >= 4096
+                        and chunks % 24 != 0
+                        and query.num_tokens <= 32
+                    )
+                )
             )
             or (
                 sm121_dsmem
@@ -1882,9 +1902,14 @@ def _tuning_parameters(query, device):
         else:
             inner = quantized_query(query, expected_m=quantized_expected_m(query))
             dense_configs += tuple(
-                DENSE_TUNING.config_payload(config)
-                for _, config in DENSE_TUNING.choices(inner, device)
-                if config.prefill_variant is None
+                dict.fromkeys(
+                    DENSE_TUNING.config_payload(
+                        replace(config, prefill_variant=None)
+                        if config.prefill_variant is not None
+                        else config
+                    )
+                    for _, config in DENSE_TUNING.choices(inner, device)
+                )
             )
 
     from b12x._lib.utils.dsmem import (
@@ -1956,7 +1981,9 @@ def _tuning_parameters(query, device):
         )
         tc_legal_64 = ()
         tc_legal_128 = ()
-        tc_splits_16 = mxfp8_a16_tc_gemv_splits(query, 16, device=device)
+        tc_splits_16 = mxfp8_a16_tc_gemv_splits(
+            query, 16, device=device, include_wide_vocab_search=True
+        )
         tc_n32_ok = (
             query.num_tokens
             >= (
@@ -2231,7 +2258,7 @@ def _tuning_parameters(query, device):
                             return False
                     if parameters["tc_gemv_evict_ck128"] is not None:
                         if not _nvfp4_tc_gemv_evict_ck128_applicable(
-                            query, tile_n, sk, warps
+                            query, tile_n, sk, warps, device=device
                         ):
                             return False
                     return True
@@ -2464,20 +2491,21 @@ def _tuning_parameters(query, device):
             ):
                 return True
             if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
-                # On SM120 decode (M <= 16), Q-RoPE-eligible short-K wide MXFP8
-                # projections (1024 <= K <= 1536, N >= 3072, identity input,
-                # e.g. DSA index_q K=1280/1536 N=4096 and MLA q_b K=1024/1280/1536
-                # N=12288..32768) rely on a16_backend="tc_gemv" so
-                # prepare_tc_gemv_rope can fuse Q-RoPE into the epilogue. TMA A16
-                # (a16_backend="auto", DenseGemmKernel in mode="a16") is incompatible
-                # with both prepare_tc_gemv_rope and prepare_dense_rope, so
-                # letting it win standalone micro-races forces an extra Q-RoPE kernel
-                # launch per layer. Non-Q-RoPE shapes (K < 1024 such as TP=4 shared
-                # down-projections K=576/640 N=5120, N < 3072, or SwiGLU inputs)
-                # retain TMA A16 so lower-CTA DenseGemmKernel remains selectable.
+                # On SM120 and SM121 decode (M <= 16), Q-RoPE-eligible short-K
+                # wide MXFP8 projections (1024 <= K <= 1536, N >= 3072, identity
+                # input, e.g. DSA index_q K=1280/1536 N=4096 and MLA q_b
+                # K=1024/1280/1536 N=12288..32768) rely on a16_backend="tc_gemv"
+                # so prepare_tc_gemv_rope can fuse Q-RoPE into the epilogue. TMA
+                # A16 (a16_backend="auto", DenseGemmKernel in mode="a16") is
+                # incompatible with both prepare_tc_gemv_rope and
+                # prepare_dense_rope, so letting it win standalone micro-races
+                # forces an extra Q-RoPE kernel launch per layer. Non-Q-RoPE
+                # shapes (K < 1024 such as TP=4 shared down-projections
+                # K=576/640 N=5120, N < 3072, or SwiGLU inputs) retain TMA A16
+                # so lower-CTA DenseGemmKernel remains selectable.
                 if (
                     device is not None
-                    and device.compute_capability == (12, 0)
+                    and device.compute_capability in ((12, 0), (12, 1))
                     and query.num_tokens <= 16
                     and 1024 <= query.padded_in_features <= 1536
                     and query.out_features >= 3072
@@ -2676,9 +2704,11 @@ def _tuning_parameters(query, device):
                 )
             ):
                 allowed_warps.append(2)
-            if chunks_per_split % 12 == 0:
+            eff_w12 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 12)
+            eff_w24 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 24)
+            if eff_w12 > max(eff_w4, eff_w8):
                 allowed_warps.append(12)
-            if query.num_tokens <= 16 and chunks_per_split % 24 == 0:
+            if query.num_tokens <= 32 and eff_w24 > max(eff_w4, eff_w8, eff_w12):
                 allowed_warps.append(24)
             return warps in allowed_warps
         if chunks_per_split % 8 == 0 and (query.num_tokens <= 16 or small_sm):
@@ -2741,11 +2771,11 @@ def _tuning_parameters(query, device):
     )
     evict_ck128_possible = nvfp4_tc_gemv and (
         any(
-            _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4)
+            _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4, device=device)
             for sk in tc_legal_64
         )
         or any(
-            _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8)
+            _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8, device=device)
             for sk in tc_legal_128
         )
     )
@@ -2889,6 +2919,8 @@ def _equivalence(query, device, config):
                 and dense.get("tile_k") == 64
             ):
                 pv = "v15_241_dp"
+            elif dense.get("prefill_variant") is not None:
+                pv = dense.get("prefill_variant")
             else:
                 from b12x._lib.dense_gemm._prefill_128x256 import (
                     streamk_should_auto_enable,
@@ -3132,7 +3164,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=89,
+    candidate_contract_version=91,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

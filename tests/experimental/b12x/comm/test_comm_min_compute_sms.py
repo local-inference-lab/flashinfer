@@ -673,7 +673,22 @@ def test_roce_spin_barrier_launchers_record_min_compute_sms_and_reject_undersize
                 "roce_oneshot",
                 8,
                 lambda: r_one(
-                    16, 32, 64, 1024, 64, 128, 192, 256, 4096, 16, 32, 48, 64, 1000, 8
+                    16,
+                    32,
+                    64,
+                    1024,
+                    64,
+                    128,
+                    192,
+                    256,
+                    4096,
+                    16,
+                    32,
+                    48,
+                    56,
+                    64,
+                    1000,
+                    8,
                 ),
             ),
             (

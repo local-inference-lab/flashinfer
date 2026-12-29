@@ -38,8 +38,6 @@ from b12x._lib.utils.device import (
     current_cuda_stream,
     effective_cooperative_sms,
     get_active_sm_count,
-    get_max_active_clusters,
-    get_num_sm,
 )
 from b12x._lib.utils.pointers import make_ptr
 from cutlass.cutlass_dsl import Int32
@@ -349,6 +347,7 @@ class TPW4A16Workspace:
     planned_pipeline_stages: int | None = None
     planned_small_m_occupancy: int | None = None
     planned_prefill_fused_sum_fp32: bool = False
+    planned_sms: int | None = None
     planned_fused_moe_launches: dict[object, object] = field(default_factory=dict)
     planned_topk_sum_launches: dict[object, object] = field(default_factory=dict)
     # Mapped direct-route launches, keyed by exact live token count. These
@@ -941,6 +940,7 @@ class _TPCoreWorkspacePlan:
     intermediate_hadamard: bool = False
     route_block_size_m: int | None = None
     prefill_fused_sum_fp32: bool = False
+    planned_sms: int | None = None
     tensor_specs: Tuple[_TensorAllocSpec, ...] = ()
 
 
@@ -3782,6 +3782,7 @@ def _w4a8_dynamic_materialized_enabled(
 
 
 _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS = 3072
+_MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS = 24
 _W4A8_PACKED_M32_MIN_TOKENS = 256
 _W4A8_PACKED_M32_MAX_TOKENS = 2048
 
@@ -3811,7 +3812,11 @@ def _w4a8_asym_csf_phase2_core_eligible(
         return False
     if hidden_size is not None and int(hidden_size) % 256 != 0:
         return False
-    if intermediate_size is not None and int(intermediate_size) % 64 != 0:
+    required_inter_align = 128 if activation == "clamped_relu2" else 64
+    if (
+        intermediate_size is not None
+        and int(intermediate_size) % required_inter_align != 0
+    ):
         return False
     return True
 
@@ -4066,7 +4071,7 @@ _MICRO_KERNEL_CACHE: Dict[Tuple, object] = {}
 _DYNAMIC_KERNEL_CACHE: Dict[Tuple, object] = {}
 register_program_cache(_MICRO_KERNEL_CACHE)
 register_program_cache(_DYNAMIC_KERNEL_CACHE)
-_MAC_CACHE: Dict[Tuple[int, str], int] = {}  # (device_idx, impl) → max_active_clusters
+_MAC_CACHE: Dict[Tuple[int | None, str, int], int] = {}  # (ordinal, impl, active_sms)
 # Micro owns the tiny tail below this routed-row cutover; dynamic owns the rest.
 # The measured GLM crossover under CUDA graph replay is 64 routed rows.
 _MICRO_DYNAMIC_CUTOVER_PAIRS_DEFAULT = 64
@@ -5021,7 +5026,10 @@ def _heuristic_moe_decode_config(
         and (
             query.num_tokens < 4096
             or (
-                capability == (12, 0)
+                (
+                    capability == (12, 0)
+                    or (capability == (12, 1) and dynamic_tile_m == 128)
+                )
                 and query.csf_inline_scales
                 and query.activation != CLAMPED_RELU2
             )
@@ -5170,7 +5178,7 @@ def _packed_input_binding_views(
     packed_input_scale: torch.Tensor,
 ) -> _PackedInputBindingViews:
     sf_dtype = cutlass.Float8E4M3FN
-    # Keep as uint8 — the float4 element type is conveyed to CUTLASS via
+    # Keep as uint8: the float4 element type is conveyed to CUTLASS via
     # _gptr / compile-time dtype, and dlpack does not support float4.
     return _PackedInputBindingViews(
         packed_a_view=packed_input.permute(1, 2, 0),
@@ -5887,7 +5895,7 @@ def _plan_core_workspace(
             route_blocks_capacity = (
                 route_slots_capacity + block_size_m - 1
             ) // block_size_m
-            sms = max(1, int(get_num_sm(device)))
+            sms = max(1, int(get_active_sm_count(device)))
             fc1_cols = 2 * int(n)
             tensor_specs = (
                 _TensorAllocSpec(
@@ -5981,6 +5989,7 @@ def _plan_core_workspace(
                 trellis_codebook="mcg",
                 intermediate_hadamard=False,
                 route_block_size_m=block_size_m,
+                planned_sms=sms,
                 tensor_specs=tensor_specs,
             )
         if full_rotation and not projection_mixed_trellis:
@@ -6089,7 +6098,7 @@ def _plan_core_workspace(
         route_blocks_capacity = 1
         fc1_c_tmp_elements = 1
         fc2_c_tmp_elements = 1
-        sms = max(1, int(get_num_sm(device)))
+        sms = max(1, int(get_active_sm_count(device)))
         topk = max(int(num_topk), 1)
         token_capacity = (routed_capacity + topk - 1) // topk
         direct_route_slots_by_block: dict[int, int] = {}
@@ -6384,6 +6393,7 @@ def _plan_core_workspace(
             intermediate_hadamard=bool(intermediate_hadamard),
             route_block_size_m=w4a16_block_size_m,
             prefill_fused_sum_fp32=use_prefill_fused_sum,
+            planned_sms=sms,
             tensor_specs=tuple(tensor_specs),
         )
 
@@ -6976,6 +6986,7 @@ def _materialize_workspace_from_core_arena(
             intermediate_hadamard=plan.intermediate_hadamard,
             route_block_size_m=plan.route_block_size_m,
             planned_prefill_fused_sum_fp32=plan.prefill_fused_sum_fp32,
+            planned_sms=plan.planned_sms,
             volatile_launch_state=bool(volatile_launch_state),
         )
     if a1_gscale is None or a2_gscale is None:
@@ -8618,7 +8629,7 @@ def _ensure_w13_kernel_order_inplace(
 
     The gated micro/dynamic kernels consume fused FC1 weights as [up; gate]
     ("w13"). vLLM fuses [gate; up], so flip the caller's weight and block-scale
-    storage once at first use — the load-time mirror of the W4A16 prepare-path
+    storage once at first use, the load-time mirror of the W4A16 prepare-path
     row rotation. Mutates caller storage in place.
     """
     reg_key = (w1_fp4.data_ptr(), w1_blockscale.data_ptr())
@@ -8642,7 +8653,7 @@ def _ensure_w13_kernel_order_inplace(
         sl[:, :n] = sl[:, n:]
         sl[:, n:] = tmp
     if quant_mode in ("w4a8_mx", "w8a8_mx"):
-        # MXFP4 and MXFP8 sources carry plain [E, 2n, K//32] grids — swap rows
+        # MXFP4 and MXFP8 sources carry plain [E, 2n, K//32] grids. Swap rows
         # directly (the byte width of the payload differs, the grid does not).
         grid = _as_e8m0_k32_grid(w1_blockscale, 2 * n, k, name="w1_blockscale")
         tmp = grid[:, :n].clone()
@@ -9009,7 +9020,7 @@ def _get_weight_views(
         w2_storage=w2_fp4,
         w2_scale_storage=w2_scale_storage,
     )
-    # Keep as uint8 for dlpack compatibility — torch float4 types are not
+    # Keep as uint8 for dlpack compatibility: torch float4 types are not
     # supported by dlpack, and sglang may load weights as native float4.
     # The CUTLASS kernel receives the element type via _gptr / compile-time
     # dtype, not from the torch tensor dtype.
@@ -9055,7 +9066,7 @@ def _get_weight_views(
             )
         else:
             # w4a8_mx: the checkpoint E8M0 K/32 grids feed the kernel
-            # directly. Residuals stay None — the w4a8_mx kernel neither
+            # directly. Residuals stay None: the w4a8_mx kernel neither
             # stages nor reads them (const_expr-gated) and the launch
             # substitutes dummy pointers.
             views.sfb_w13_mx = w13_sf
@@ -9484,7 +9495,7 @@ def _prepare_w8a8_from_mxfp8_source(
 ):
     """Prepare MXFP8 experts and resolve their dynamic-launch views.
 
-    Weight codes stay source-native and byte-exact ([E, N, K] uint8 — no
+    Weight codes stay source-native and byte-exact ([E, N, K] uint8, no
     requantization and no re-packing); UE8M0 grids are validated and swizzled
     to the MMA layout by the canonical helpers, and per-expert alphas come
     from the ``*_weight_scale_2`` globals divided by the reciprocal activation
@@ -11973,10 +11984,24 @@ def _resolve_workspace(
         )
         req_packed_numel = _tensor_numel(req_packed_shape)
         req_scale_numel = _tensor_numel(req_scale_shape)
+    w4a16_sm_too_small = False
+    w4a16_active_sms: int | None = None
+    w4a16_planned_sms: int | None = None
+    if isinstance(resolved, TPW4A16Workspace):
+        w4a16_active_sms = max(1, int(get_active_sm_count(plan.device)))
+        w4a16_planned_sms = getattr(resolved, "planned_sms", None)
+        if w4a16_planned_sms is not None and w4a16_active_sms > w4a16_planned_sms:
+            w4a16_sm_too_small = True
+        elif (
+            resolved.kernel_workspace is not None
+            and resolved.kernel_workspace.numel() < w4a16_active_sms * 4 + 2
+        ):
+            w4a16_sm_too_small = True
     needs_growth = (
         resolved.state_E < plan.state_E
         or resolved.max_rows < plan.max_rows
         or nvfp4_tc_too_small
+        or w4a16_sm_too_small
         or (
             isinstance(resolved, (TPDynamicWorkspace, TPMicroWorkspace))
             and resolved.routed_rows_capacity < plan.routed_rows
@@ -12010,10 +12035,16 @@ def _resolve_workspace(
     )
     if needs_growth:
         if workspace.frozen:
+            sm_detail = (
+                f", active_sms={w4a16_active_sms}, planned_sms={w4a16_planned_sms}"
+                if w4a16_sm_too_small
+                else ""
+            )
             raise RuntimeError(
                 "frozen MoE workspace pool capacity is too small for a requested "
                 f"launch: implementation={plan.implementation!r}, quant_mode={plan.quant_mode!r}, "
                 f"tokens={plan.max_tokens_per_launch}, routed_rows={plan.routed_rows}"
+                f"{sm_detail}"
             )
         if plan.implementation == "w4a16" and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
@@ -14161,6 +14192,13 @@ def materialize_tp_moe_arena_workspaces(
                     or existing.route_block_size_m != core_plan.route_block_size_m
                     or existing.planned_pipeline_stages != resolved_stages
                     or existing.planned_small_m_occupancy != resolved_occ
+                    or (
+                        core_plan.planned_sms is not None
+                        and (
+                            getattr(existing, "planned_sms", None) is None
+                            or existing.planned_sms < core_plan.planned_sms
+                        )
+                    )
                 ):
                     pass
                 else:
@@ -14971,33 +15009,26 @@ def _get_impl_mac(
     device: torch.device | None = None,
     stream: object | None = None,
 ) -> int:
-    target_device = device if device is not None else torch.device("cuda")
-    dev_idx = (
-        target_device.index
-        if target_device.type == "cuda" and target_device.index is not None
-        else torch.cuda.current_device()
-    )
-    sm_count = get_active_sm_count(target_device, stream=stream)
-    key = (dev_idx, impl, sm_count)
+    if device is None or (device.type == "cuda" and device.index is None):
+        device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = get_active_sm_count(device, stream=stream)
+    key = (device.index, impl, sm_count)
     mac = _MAC_CACHE.get(key)
-    mac_limit = min(get_max_active_clusters(1), sm_count)
-    override_name = f"B12X_{impl.upper()}_MAX_ACTIVE_CLUSTERS"
-    if impl.startswith("dynamic"):
-        mac_override = _first_env(
-            override_name,
-            "B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS",
-            "B12X_LEVEL10_MAX_ACTIVE_CLUSTERS",
-        )
-    else:
-        mac_override = _first_env(override_name)
     if mac is None:
-        if mac_override is not None:
-            mac = max(1, min(int(mac_override), mac_limit))
+        override_name = f"B12X_{impl.upper()}_MAX_ACTIVE_CLUSTERS"
+        if impl.startswith("dynamic"):
+            mac_override = _first_env(
+                override_name,
+                "B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS",
+                "B12X_LEVEL10_MAX_ACTIVE_CLUSTERS",
+            )
         else:
-            mac = mac_limit
+            mac_override = _first_env(override_name)
+        # One CTA per cluster: the launch stream's active SM count is the limit.
+        mac = sm_count
+        if mac_override is not None:
+            mac = max(1, min(int(mac_override), sm_count))
         _MAC_CACHE[key] = mac
-    if mac_override is not None:
-        return mac
     return mac
 
 
@@ -16499,7 +16530,7 @@ def _get_dynamic_kernel(
     )
     topk_ids_align = 4 if topk_ids_dtype == torch.int32 else 8
 
-    # a_input, topk_ids, topk_weights, scatter_output are pointers — shapes
+    # a_input, topk_ids, topk_weights, scatter_output are pointers. Shapes
     # are constructed at runtime from num_tokens Int32.
     a_input_fake = make_ptr(
         cutlass.Float8E4M3FN if prequantized_input else a_dtype,
@@ -17265,6 +17296,7 @@ def _launch_dynamic_flat(
         compiled,
         max_active_clusters=mac,
         reserve_sms=launch_reserve_sms,
+        reserved_sms=reserve_sms,
         device=a.device,
         stream=launch_stream,
         uses_cooperative_frontend=(
@@ -18722,6 +18754,7 @@ def _launch_compact_micro_flat(
         w1_prefill_global=w1_prefill_global,
         w2_prefill_global=w2_prefill_global,
         cooperative=True,
+        reserve_sms=reserve_sms,
     )
 
 

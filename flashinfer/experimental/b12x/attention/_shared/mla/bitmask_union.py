@@ -55,7 +55,7 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_shared_u8,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 
 _TREE_THREADS = 512
 _TREE_WARPS = _TREE_THREADS // 32
@@ -1558,7 +1558,7 @@ def bitmask_union_merge(
         _to_cute_tensor(rlen_arg, cutlass.Int32, leading_dim=1, assumed_align=4),
         Int32(b),
         Int32(u_max),
-        current_cuda_stream(),
+        current_cuda_stream(selected_indices.device),
     )
 
     cache_key = (
@@ -1605,12 +1605,13 @@ def bitmask_union_merge(
             "union_len",
         ),
     )
-    b12x_launch(
-        kernel,
-        compile_spec=spec,
-        compile_args=args,
-        runtime_args=args,
-    )
+    with cuda_device_context(selected_indices.device):
+        b12x_launch(
+            kernel,
+            compile_spec=spec,
+            compile_args=args,
+            runtime_args=args,
+        )
     return unique_keys, mask_bits, union_len
 
 

@@ -801,6 +801,28 @@ def _compile_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
 
 
+def _compile_config(
+    query: PagedNVFP4Query, config: PagedNVFP4Config
+) -> PagedNVFP4Config:
+    """Canonicalize runtime-only split extents so CompileJob deduplicates across wave factors."""
+    if not config.split_kv:
+        return config
+    _, q_tokens_per_cta, _ = prefill_grid_geometry(
+        query.group_size,
+        query.num_kv_heads,
+        head_dim_qk=query.head_dim_qk,
+        head_dim_vo=query.head_dim_vo,
+    )
+    min_work_slots = query.max_batch * (
+        (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
+    )
+    return replace(
+        config,
+        work_slots=min_work_slots,
+        partial_rows_capacity=query.max_total_q,
+    )
+
+
 @program_cache(scope="preparation")
 def compile_paged_nvfp4(query_payload, config_payload, ordinal):
     from ._prefill_kernel import (
@@ -1908,7 +1930,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             CompileJob.create(
                 "b12x.attention.paged_nvfp4._preparation:compile_paged_nvfp4",
                 TUNING.encode_query(compile_query),
-                config.to_dict(),
+                _compile_config(compile_query, config).to_dict(),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -1926,7 +1948,9 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         dev = torch.device("cuda", ordinal)
         with torch.cuda.device(ordinal):
             programs = compile_paged_nvfp4(
-                TUNING.encode_query(compile_query), cfg.to_dict(), ordinal
+                TUNING.encode_query(compile_query),
+                _compile_config(compile_query, cfg).to_dict(),
+                ordinal,
             )
             load_programs(programs)
             if query.caller_owned_placeholders:

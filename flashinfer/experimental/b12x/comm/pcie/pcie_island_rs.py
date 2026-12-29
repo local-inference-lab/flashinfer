@@ -13,12 +13,18 @@ from torch.distributed import ProcessGroup
 from b12x._lib.utils.device import get_visible_sm_count
 from b12x.preparation.types import Plan, require_prepared
 
-from ._island_copy import copy_scratch_bytes
 from ._island_rs_cute import (
     GROUP_TIMING_FIELDS,
     HEADER_BYTES,
     MAX_BLOCKS,
     island_rs_peers,
+)
+from ._island_slab_layout import (
+    ISLAND_SIZE as _ISLAND_SIZE,
+    ISLAND_SLAB_ALIGNMENT as _ALIGNMENT,
+    align_up as _align_up,
+    island_env_flag,
+    island_slab_layout_for_max_elements,
 )
 from ._cuda_ipc import CudaRTLibrary
 from .pcie_oneshot import (
@@ -31,8 +37,6 @@ from .pcie_oneshot import (
 
 SUPPORTED_WORLD_SIZES = (16,)
 SUPPORTED_BLOCKS = (1, 2, 4, 8, 16, 32, 64)
-_ISLAND_SIZE = 4
-_ALIGNMENT = 256
 
 
 def _validate_output_overlap(inp, out):
@@ -58,10 +62,6 @@ def _validate_disjoint_output(inp, out):
         and out.data_ptr() < inp.data_ptr() + inp.nbytes
     ):
         raise ValueError("island collective requires disjoint input and output storage")
-
-
-def _align_up(value: int, alignment: int = _ALIGNMENT) -> int:
-    return (int(value) + alignment - 1) // alignment * alignment
 
 
 def _threads_from_env() -> int:
@@ -158,22 +158,32 @@ class PCIeIslandRSAllReduce:
         self.threads = _threads_from_env()
         self.threads_override = "B12X_PCIE_ISLAND_RS_THREADS" in os.environ
         self.wait_nanosleep_cycles = _wait_nanosleep_cycles_from_env()
+        self.ro_allreduce_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_RO_ALLREDUCE", default=False
+        )
+        self.ro_fused_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_RO_FUSED", default=False
+        )
+        self.a2a_bulk_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_A2A_BULK", default=False
+        )
+        self.default_sm_budget = min(int(self.blocks), int(sms))
 
-        max_pairs = self.max_elements // 2
         # Quarter stride in BF16x2 words. Every transient region has two slots
         # selected by the device generation so a rank cannot overwrite data a
         # slower peer is still consuming from the preceding invocation.
-        self.quarter_capacity = _align_up(
-            (max_pairs + _ISLAND_SIZE - 1) // _ISLAND_SIZE, 8
-        )
-        quarter_bytes = self.quarter_capacity * 4
-        vector_bytes = quarter_bytes * _ISLAND_SIZE
-        self.stage_offset = _align_up(HEADER_BYTES)
-        self.part_offset = _align_up(self.stage_offset + 2 * vector_bytes)
-        self.final_offset = _align_up(self.part_offset + 2 * quarter_bytes)
-        self.slab_bytes = _align_up(
-            self.final_offset + 2 * vector_bytes
-        ) + copy_scratch_bytes(self.quarter_capacity)
+        layout = island_slab_layout_for_max_elements(self.max_elements)
+        self.quarter_capacity = layout.quarter_capacity
+        self.stage_offset = layout.stage_offset
+        self.part_offset = layout.part_offset
+        self.final_offset = layout.final_offset
+        self.copy_base = layout.copy_base
+        self.a2a_off_in_copy = layout.a2a_off_in_copy
+        self.ro_offset = layout.ro_offset
+        self.ro_slot_bytes = layout.ro_slot_bytes
+        self.ws_offset = layout.ws_offset
+        self.ws_slot_bytes = layout.ws_slot_bytes
+        self.slab_bytes = layout.slab_bytes
 
         self._ipc = CudaRTLibrary() if ipc is None else ipc
         self._ipc.cudaSetDevice(self.device.index or 0)
@@ -463,6 +473,12 @@ class PCIeIslandRSAllReduce:
     def _run_prepared_a2a(
         self, launcher, inp, out, st, c, blocks, stream, *, active_blocks=None
     ):
+        a2a_kwargs = (
+            {"a2a_off": self.a2a_off_in_copy}
+            if getattr(launcher, "_accepts_a2a_off", False) is True
+            and hasattr(self, "a2a_off_in_copy")
+            else {}
+        )
         with torch.cuda.device(self.device):
             launcher(
                 self._slab_ptrs,
@@ -477,6 +493,7 @@ class PCIeIslandRSAllReduce:
                 blocks,
                 stream,
                 active_blocks=active_blocks,
+                **a2a_kwargs,
             )
         return out
 
@@ -490,11 +507,46 @@ class PCIeIslandRSAllReduce:
     def _run_prepared(self, launcher, inp, out, blocks, stream, *, active_blocks=None):
         """Invoke an already-prepared native launcher after caller validation."""
         records = self._group_timing_records
+        inp_ptr = int(inp.data_ptr())
+        out_ptr = int(out.data_ptr())
+        if getattr(launcher, "_is_island_ro_allreduce", False) is True:
+            if records is not None:
+                raise ValueError(
+                    "IslandRO all_reduce does not support bind_group_timing; "
+                    "disable B12X_PCIE_ISLAND_RO_ALLREDUCE or clear group timing "
+                    "uniformly across all ranks to avoid wire-protocol mismatch"
+                )
+            # Collective invariant: all 16 ranks must provide uniformly aligned
+            # (all 16B-aligned or all non-16B-aligned) operands so every rank
+            # executes the same wire protocol (IslandRO vs IslandRS fallback).
+            if (inp_ptr | out_ptr) % 16 == 0:
+                with torch.cuda.device(self.device):
+                    launcher(
+                        self._slab_ptrs,
+                        inp_ptr,
+                        out_ptr,
+                        self.ro_offset,
+                        self.ro_slot_bytes,
+                        inp.numel(),
+                        stream=stream,
+                        active_blocks=blocks
+                        if active_blocks is None
+                        else active_blocks,
+                    )
+                return out
+            launcher = launcher._island_rs_fallback
+        ws_kwargs = (
+            {"ws_offset": self.ws_offset, "ws_slot_bytes": self.ws_slot_bytes}
+            if getattr(launcher, "_accepts_ws_region", False) is True
+            and hasattr(self, "ws_offset")
+            and hasattr(self, "ws_slot_bytes")
+            else {}
+        )
         with torch.cuda.device(self.device):
             launcher(
                 self._slab_ptrs,
-                inp.data_ptr(),
-                out.data_ptr(),
+                inp_ptr,
+                out_ptr,
                 self.stage_offset,
                 self.part_offset,
                 self.final_offset,
@@ -507,6 +559,7 @@ class PCIeIslandRSAllReduce:
                 timing_calls=0 if records is None else records.shape[0],
                 timing_blocks=0 if records is None else records.shape[1],
                 timing_slices=0 if records is None else records.shape[3],
+                **ws_kwargs,
             )
         return out
 
@@ -577,18 +630,29 @@ class PCIeIslandRSAllReduce:
             torch.cuda.synchronize(self.device)
         self._group_timing_records = None
         dist.barrier(group=self.group)
-        self._slab_ptrs = ()
-        for ptr in self._remote_ptrs:
-            self._ipc.cudaIpcCloseMemHandle(ptr)
-        self._remote_ptrs.clear()
-        dist.barrier(group=self.group)
-        if self._local_ptr:
-            self._ipc.cudaFree(self._local_ptr)
-            self._local_ptr = 0
-        dist.barrier(group=self.group)
-        if self._packet_transport is not None:
-            self._packet_transport.close()
-            self._packet_transport = None
+        unmap_error: Exception | None = None
+        try:
+            self._slab_ptrs = ()
+            for ptr in self._remote_ptrs:
+                try:
+                    self._ipc.cudaIpcCloseMemHandle(ptr)
+                except Exception as exc:
+                    if unmap_error is None:
+                        unmap_error = exc
+            if unmap_error is not None:
+                raise unmap_error
+        finally:
+            self._remote_ptrs.clear()
+            dist.barrier(group=self.group)
+            try:
+                if self._local_ptr:
+                    self._ipc.cudaFree(self._local_ptr)
+            finally:
+                self._local_ptr = 0
+                dist.barrier(group=self.group)
+                if self._packet_transport is not None:
+                    self._packet_transport.close()
+                    self._packet_transport = None
 
 
 __all__ = [

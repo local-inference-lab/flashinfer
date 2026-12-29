@@ -1452,6 +1452,8 @@ def _coordinated_close_channels(
         for channel in unique_channels:
             channel._free_ipc_exports()
         barrier()
+        for channel in unique_channels:
+            channel._coordinated_close_complete = True
         return
 
     unmap_errors = _run_close_phase(
@@ -1494,8 +1496,7 @@ def _coordinated_close_channels(
 
     barrier()
     for channel in unique_channels:
-        if hasattr(channel, "_close_ipc_imports_strict"):
-            channel._coordinated_close_complete = True
+        channel._coordinated_close_complete = True
 
 
 def _run_close_phase(

@@ -1105,20 +1105,26 @@ def _csf_inline_eligible(query, config):
         and config.backend in {"micro", "dynamic"}
         and query.quant_mode == "w4a8_mx"
     ):
-        activation_ok = query.activation == "silu" or (
-            config.backend == "dynamic"
-            and (
-                config.dynamic_tile_m in {64, 128}
-                or (config.dynamic_tile_m == 32 and config.packed_m32)
+        activation_ok = (
+            query.activation == "silu"
+            or (
+                config.backend == "dynamic"
+                and (
+                    config.dynamic_tile_m in {64, 128}
+                    or (config.dynamic_tile_m == 32 and config.packed_m32)
+                )
+                and query.activation == "situ"
             )
-            and query.activation == "situ"
+            or (config.backend == "dynamic" and query.activation == CLAMPED_RELU2)
         )
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
             and query.source_format == "fp4_e8m0_k32"
             and activation_ok
             and query.hidden_size % 256 == 0
-            and query.intermediate_size % 64 == 0
+            and query.intermediate_size
+            % (128 if query.activation == CLAMPED_RELU2 else 64)
+            == 0
             and (config.backend != "dynamic" or tile_n_ok)
         )
     if query.csf_inline_scales and config.backend == "w4a16":
@@ -2143,6 +2149,7 @@ def _sm121_csf_default_config(
         )
         if (
             ((nvfp4 and config.dynamic_tile_m in {16, 32}) or w4a8_inline_ok)
+            and query.activation != CLAMPED_RELU2
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= 8
             and config.dynamic_tile_m is not None
@@ -2172,7 +2179,10 @@ def _csf_default_config(query, config, device):
         or device.compute_capability not in {(12, 0), (12, 1)}
     ):
         return config
-    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+    from ._impl import (
+        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+        _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS,
+    )
 
     prefill_full_inline_suppressed = (
         device.compute_capability == (12, 0)
@@ -2224,7 +2234,7 @@ def _csf_default_config(query, config, device):
     if device.compute_capability == (12, 1):
         result = _sm121_csf_default_config(query, config)
         p2_min_tokens = (
-            24
+            _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS
             if query.activation == CLAMPED_RELU2
             else _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
         )
@@ -2305,6 +2315,7 @@ def _csf_default_config(query, config, device):
         csf_inline_scales=bool(
             not prefill_full_inline_suppressed
             and not sm120_small_expert_expanded
+            and query.activation != CLAMPED_RELU2
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
@@ -3278,7 +3289,7 @@ def _tuning_parameters(query, device):
         if compact_w4a8:
             if prequant_triton_lock and p["route_planner"] != "triton":
                 return False
-            if not is_sm121 and query.num_tokens >= 128 and pinned_tile_m is None:
+            if query.num_tokens >= 128 and pinned_tile_m is None:
                 tm = p["dynamic_tile_m"]
                 if (
                     tm in {16, 64}
@@ -3313,7 +3324,7 @@ def _tuning_parameters(query, device):
                     if p["packed_m32"] != packed_m32_band:
                         return False
         if (
-            is_sm120
+            (is_sm120 or (is_sm121 and p["dynamic_tile_m"] == 128))
             and p["route_planner"] == "triton"
             and p["dynamic_route_mode"] == "grouped"
         ):
@@ -3327,8 +3338,9 @@ def _tuning_parameters(query, device):
                 split_phase_pdl=True,
             )
             if _split_phase_pdl_eligible(launch_query, probe_pdl, device):
-                # Default effort locks split_phase_pdl to packed_m32 (True for
-                # packed_m32, False for M128); AUDIT effort explores both.
+                # Default effort locks split_phase_pdl to packed_m32 on SM120
+                # (True for packed_m32, False for M128) and locks M128 to False
+                # on SM121 (leaving SM121 packed_m32 unlocked); AUDIT explores both.
                 if p["split_phase_pdl"] != bool(p["packed_m32"]):
                     return False
         return True
@@ -3951,7 +3963,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=94,
+    candidate_contract_version=95,
     knobs=(
         Knob(
             name="backend",

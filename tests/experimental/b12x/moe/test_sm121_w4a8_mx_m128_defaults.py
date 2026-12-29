@@ -639,10 +639,16 @@ def test_sm121_m128_autotuner_reachability_and_no_pruning(
     else:
         tiles = {c.dynamic_tile_m for c in choices if c.backend == "dynamic"}
         assert 128 in tiles
-        assert 64 in tiles
-        if intermediate_size % 128 == 64:
-            assert 16 in tiles
+        if intermediate_size % 128 == 64 or effort == "audit":
+            assert 64 in tiles
+            if intermediate_size % 128 == 64:
+                assert 16 in tiles
+            else:
+                assert 32 in tiles
         else:
+            # Non-compact W4A8-MX at effort="default" prunes dominated M16/M64
+            # tiles on SM121 while keeping M32 and M128 raced (M<=2048).
+            assert 64 not in tiles
             assert 32 in tiles
 
 

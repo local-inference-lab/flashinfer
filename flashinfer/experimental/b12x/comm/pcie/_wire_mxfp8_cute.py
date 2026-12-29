@@ -1302,25 +1302,27 @@ def launch_wire_mxfp8_rsag(
     release_dependents: bool = False,
     device=None,
     stream: cuda.CUstream | None = None,
+    launcher: Callable | None = None,
 ) -> None:
     """Launch the compiled single-shot fused PCIe RS + RMSNorm + MXFP8 AG kernel."""
     if len(staging_ptrs) != 8 or len(signal_ptrs) != 8:
         raise ValueError("staging_ptrs and signal_ptrs must each have length 8")
-    launcher = get_wire_mxfp8_rsag_launcher(
-        world_size=world_size,
-        rank=rank,
-        rs_wire=rs_wire,
-        row_elems=row_elems,
-        has_residual=has_residual,
-        write_residual_out=write_residual_out,
-        write_scale_rows=write_scale_rows,
-        write_scale_mma=write_scale_mma,
-        zero_centered=zero_centered,
-        threads=threads,
-        pairwise=pairwise,
-        release_dependents=release_dependents,
-        device=device,
-    )
+    if launcher is None:
+        launcher = get_wire_mxfp8_rsag_launcher(
+            world_size=world_size,
+            rank=rank,
+            rs_wire=rs_wire,
+            row_elems=row_elems,
+            has_residual=has_residual,
+            write_residual_out=write_residual_out,
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
+            zero_centered=zero_centered,
+            threads=threads,
+            pairwise=pairwise,
+            release_dependents=release_dependents,
+            device=device,
+        )
     cuda_stream = current_cuda_stream() if stream is None else stream
     require_min_compute_sms(
         int(grid_x),

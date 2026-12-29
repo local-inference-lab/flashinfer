@@ -117,6 +117,7 @@ def _make_runtime(
     rt._epoch_address = 0x60000000
     rt._pipe_counter_address = 0x70000000
     rt._poison_address = 0x80000000
+    rt._oneshot_ready_address = 0x80000008
     rt.check_health = lambda: None
     rt._order_stream = lambda capturing: None
     rt._mark_stream = lambda capturing: None

@@ -451,6 +451,13 @@ def _distinct_split_caps(
     return tuple(sorted(distinct))
 
 
+def _split_only_query(query: QsaQuery) -> bool:
+    """Return True when only the split sparse-GQA kernel can execute at runtime."""
+    return query.attention_splits != 0 or query.max_q_rows <= split_row_limit(
+        query.kv_heads
+    )
+
+
 def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpace:
     default_cap = _default_config(query, device).sparse_gqa_split_cta_cap
     sm_count = _active_sm_count(device)
@@ -461,6 +468,10 @@ def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpac
     values = {"sparse_gqa_split_cta_cap": cap_values}
     if query.selected_forward_fp8:
         values["sparse_gqa_direct_kv_warps"] = (FP8_DIRECT_KV_WARPS,)
+    elif _split_only_query(query):
+        # Split sparse-GQA hardcodes kv_warps=2 (_sparse_gqa.py:compile_sparse_paged_gqa),
+        # so direct_kv_warps never affects runtime execution when direct cannot run.
+        values["sparse_gqa_direct_kv_warps"] = (2,)
     predicates = (
         (lambda choice: choice["sparse_gqa_direct_kv_warps"] == 4,)
         if _force_direct_4warps(query, device)
@@ -500,7 +511,7 @@ TUNING = TuningContract(
         ),
     ),
     parameters=_parameters,
-    candidate_contract_version=10,
+    candidate_contract_version=11,
 )
 
 

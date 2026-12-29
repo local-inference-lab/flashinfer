@@ -168,7 +168,7 @@ def test_sm121_wave_align_and_verify_defaults_and_non_sm121_invariance(
         assert TUNING.default_config(q, dev) == DenseMlaConfig(max_splits=expected)
         TUNING.validate_config(q, DenseMlaConfig(max_splits=expected), dev)
 
-    assert TUNING.candidate_contract_version == 5
+    assert TUNING.candidate_contract_version == 6
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -166,8 +168,19 @@ def test_sm121_clamped_relu2_prefill_promotes_to_m128(
         for c in choices
         if c.backend == "dynamic" and c.dynamic_tile_m is not None
     }
-    expected_tiles = {32, 64, 128} if prequantized_input else {16, 32, 64, 128}
-    assert expected_tiles.issubset(dynamic_tiles)
+    expected_default_tiles = {128} if num_tokens > 2048 else {32, 128}
+    assert expected_default_tiles.issubset(dynamic_tiles)
+    audit_choices = [
+        entry[1]
+        for entry in TUNING.choices(replace(query, autotune_effort="audit"), _SM121)
+    ]
+    audit_tiles = {
+        c.dynamic_tile_m
+        for c in audit_choices
+        if c.backend == "dynamic" and c.dynamic_tile_m is not None
+    }
+    expected_audit_tiles = {32, 64, 128} if prequantized_input else {16, 32, 64, 128}
+    assert expected_audit_tiles.issubset(audit_tiles)
 
 
 @pytest.mark.parametrize(

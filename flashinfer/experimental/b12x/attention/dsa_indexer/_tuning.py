@@ -49,6 +49,64 @@ FP8_ROUTE_CHOICES = (
     FP8_ROUTE_PACKED_CONTIGUOUS,
     FP8_ROUTE_PREFILL_FUSED,
 )
+
+_INDEXER_STREAM_SCORER_ENV = "B12X_INDEXER_STREAM_SCORER"
+_SM121_STREAM_SCORER_MAX_SMS = 48
+_SM121_STREAM_SCORER_MAX_SPLIT_CTAS = 4
+_SM121_STREAM_SCORER_MIN_WAVE_GAIN_PCT = 78
+
+
+def _stream_scorer_env_enabled() -> bool:
+    raw = os.environ.get(_INDEXER_STREAM_SCORER_ENV)
+    if raw is None:
+        return True
+    return raw.strip().lower() in {"1", "true", "on", "yes"}
+
+
+def _resolve_stream_scorer_ctas_for_sms(
+    *,
+    num_sms: int,
+    q_rows: int,
+    compute_capability: tuple[int, int] | None = None,
+) -> int:
+    """Resolve per-row CTA count for the 512-thread streamed paged scorer.
+
+    Non-SM121 devices keep ``ceil(num_sms / q_rows)`` (minimum 1). On SM121
+    (at most 48 SMs, 1 resident 512-thread CTA per SM due to ~70-76 KiB SMEM
+    against the 99 KiB opt-in limit), ``ceil`` pushes
+    non-divisor row counts into a partial second wave, and power-of-two row
+    counts such as 32 and 64 leave one-third of SMs idle in the tail wave.
+    Starting from the single-wave floor ``max(1, num_sms // q_rows)`` avoids
+    spilling into a partial wave, and splitting each row across 2..4 CTAs when
+    that reduces wave-normalized scorer work ``ceil(q_rows * sc / num_sms) / sc``
+    by at least 22% fills whole SM waves (for example, 3 CTAs/row at 32 and 64
+    rows yields 96 and 192 CTAs, or 2 and 4 full waves on 48 SMs).
+    """
+    sms = max(1, int(num_sms))
+    rows = max(1, int(q_rows))
+    default_ctas = max(1, (sms + rows - 1) // rows)
+    if compute_capability != (12, 1) or sms > _SM121_STREAM_SCORER_MAX_SMS:
+        return default_ctas
+    base_ctas = max(1, sms // rows)
+    base_waves = (rows * base_ctas + sms - 1) // sms
+    best_ctas = base_ctas
+    best_waves = base_waves
+    for ctas in range(1, _SM121_STREAM_SCORER_MAX_SPLIT_CTAS + 1):
+        waves = (rows * ctas + sms - 1) // sms
+        if waves * best_ctas < best_waves * ctas or (
+            waves * best_ctas == best_waves * ctas and ctas < best_ctas
+        ):
+            best_ctas = ctas
+            best_waves = waves
+    if (
+        best_ctas > base_ctas
+        and best_waves * base_ctas * 100
+        > base_waves * best_ctas * _SM121_STREAM_SCORER_MIN_WAVE_GAIN_PCT
+    ):
+        return base_ctas
+    return best_ctas
+
+
 _SM12X_CAPABILITIES = frozenset({(12, 0), (12, 1)})
 _BACKEND = "native"
 
@@ -94,16 +152,17 @@ class DsaIndexerConfig:
     mxfp4: FusedMXFP4Config | None = None
     fp8_route: str = FP8_ROUTE_AUTO
     fp8_ctas_per_group: int | None = None
+    fp8_stream_ctas: int | None = None
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "DsaIndexerConfig":
         required = {"backend", "fused_merge", "mxfp4"}
-        allowed = required | {"fp8_route", "fp8_ctas_per_group"}
+        allowed = required | {"fp8_route", "fp8_ctas_per_group", "fp8_stream_ctas"}
         keys = set(payload)
         if not required.issubset(keys) or not keys.issubset(allowed):
             raise ValueError(
                 "DSA indexer config requires backend, fused_merge and mxfp4 "
-                "(plus optional fp8_route and fp8_ctas_per_group)"
+                "(plus optional fp8_route, fp8_ctas_per_group, and fp8_stream_ctas)"
             )
         fused = payload["mxfp4"]
         return cls(
@@ -112,6 +171,7 @@ class DsaIndexerConfig:
             mxfp4=None if fused is None else FusedMXFP4Config.from_config(fused),
             fp8_route=payload.get("fp8_route", FP8_ROUTE_AUTO),
             fp8_ctas_per_group=payload.get("fp8_ctas_per_group", None),
+            fp8_stream_ctas=payload.get("fp8_stream_ctas", None),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -121,6 +181,7 @@ class DsaIndexerConfig:
             "mxfp4": None if self.mxfp4 is None else self.mxfp4.to_dict(),
             "fp8_route": self.fp8_route,
             "fp8_ctas_per_group": self.fp8_ctas_per_group,
+            "fp8_stream_ctas": self.fp8_stream_ctas,
         }
 
 
@@ -314,6 +375,7 @@ def _fp8_paged_fused_kernel_supported(query: DsaIndexerQuery) -> bool:
         topk=query.top_k,
         num_rows=query.max_q_rows,
         width=query.max_page_table_width * query.page_size,
+        num_heads=query.num_q_heads,
     ) and _num_q_head_tiles(query.num_q_heads) in (1, 2, 4)
 
 
@@ -323,6 +385,97 @@ def _fp8_paged_fused_supported(
     return device_compute_capability(
         device
     ) in _SM12X_CAPABILITIES and _fp8_paged_fused_kernel_supported(query)
+
+
+def _fp8_paged_tiled_stream_geometry_supported(
+    *,
+    shared_page_table: bool,
+    mode: str,
+    has_request_ids: bool,
+    score_mode: str,
+    page_size: int,
+    num_q_heads: int,
+) -> bool:
+    """Return whether paged_tiled geometry is eligible for the streamed scorer."""
+    if (
+        shared_page_table
+        or mode == "prefill"
+        or has_request_ids
+        or score_mode != "dsa"
+        or int(page_size) != 64
+        or not _stream_scorer_env_enabled()
+    ):
+        return False
+    num_q_head_tiles = max((int(num_q_heads) + 15) // 16, 1)
+    return num_q_head_tiles in (1, 2, 4)
+
+
+def _fp8_paged_tiled_stream_kernel_supported(query: DsaIndexerQuery) -> bool:
+    """Return whether the streamed paged_tiled scorer structurally runs this query."""
+    if query.cache_format != "fp8" or query.source_layout != "paged":
+        return False
+    return _fp8_paged_tiled_stream_geometry_supported(
+        shared_page_table=bool(query.shared_page_table),
+        mode=query.mode,
+        has_request_ids=query.operands.get("request_ids") is not None,
+        score_mode=query.score_mode,
+        page_size=int(query.page_size),
+        num_q_heads=int(query.num_q_heads),
+    )
+
+
+def _fp8_paged_tiled_stream_supported(
+    query: DsaIndexerQuery, device: DeviceIdentity | None
+) -> bool:
+    return device_compute_capability(
+        device
+    ) in _SM12X_CAPABILITIES and _fp8_paged_tiled_stream_kernel_supported(query)
+
+
+def _fp8_default_stream_ctas(
+    query: DsaIndexerQuery, device: DeviceIdentity | None
+) -> int:
+    if device is None and query.active_sm_count == 0:
+        return 1
+    return _resolve_stream_scorer_ctas_for_sms(
+        num_sms=effective_device_sms(query, device),
+        q_rows=query.max_q_rows,
+        compute_capability=device_compute_capability(device),
+    )
+
+
+def _fp8_stream_cta_rungs(
+    query: DsaIndexerQuery, device: DeviceIdentity | None
+) -> tuple[tuple[int, ...], frozenset[int]]:
+    """Return ``(all_rungs, default_rungs)`` for runtime ``fp8_stream_ctas``."""
+    default_sc = _fp8_default_stream_ctas(query, device)
+    eff_sms = effective_device_sms(query, device)
+    rows = max(1, int(query.max_q_rows))
+    max_pages = max(1, int(query.max_page_table_width))
+    limit = min(max_pages, 65535)
+    cap = min(limit, max(eff_sms * 2, default_sc * 4))
+    default_set: set[int] = {
+        1,
+        default_sc,
+        max(1, default_sc // 2),
+        min(cap, default_sc * 2),
+        max(1, eff_sms // rows),
+        max(1, (eff_sms + rows - 1) // rows),
+    }
+    if rows >= 8:
+        default_set.update((2, 3, 4))
+    default_rungs = frozenset(c for c in default_set if 1 <= c <= limit)
+    audit_extra = {
+        max(1, default_sc // 4),
+        min(cap, default_sc * 4),
+        2,
+        3,
+        4,
+    }
+    all_rungs = tuple(
+        sorted(c for c in (default_rungs | audit_extra) if 1 <= c <= limit)
+    )
+    return all_rungs, default_rungs
 
 
 def _descriptor_is_contiguous(shape: object, strides: object) -> bool:
@@ -460,9 +613,8 @@ def _resolve_fp8_effective_route(
         ):
             return FP8_ROUTE_PREFILL_FUSED
         return FP8_ROUTE_PACKED_CONTIGUOUS
-    if os.getenv("B12X_FUSED_INDEXER", "1") != "0":
+    if _fp8_paged_fused_kernel_supported(query):
         from .fused_indexer import resolve_fused_indexer_path
-        from .kernel import _num_q_head_tiles
 
         if resolve_fused_indexer_path(
             topk=query.top_k,
@@ -470,7 +622,7 @@ def _resolve_fp8_effective_route(
             width=query.max_page_table_width * query.page_size,
             num_heads=query.num_q_heads,
             compute_capability=cap,
-        ) and _num_q_head_tiles(query.num_q_heads) in (1, 2, 4):
+        ):
             return FP8_ROUTE_PAGED_FUSED
     return FP8_ROUTE_PAGED_TILED
 
@@ -506,9 +658,19 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
         type(config.fp8_ctas_per_group) is not int or config.fp8_ctas_per_group <= 0
     ):
         raise ValueError("fp8_ctas_per_group must be None or a positive integer")
+    if config.fp8_stream_ctas is not None and (
+        type(config.fp8_stream_ctas) is not int
+        or config.fp8_stream_ctas <= 0
+        or config.fp8_stream_ctas > 65535
+    ):
+        raise ValueError("fp8_stream_ctas must be None or an integer in [1, 65535]")
 
     if query.cache_format == "mxfp4":
-        if config.fp8_route != FP8_ROUTE_AUTO or config.fp8_ctas_per_group is not None:
+        if (
+            config.fp8_route != FP8_ROUTE_AUTO
+            or config.fp8_ctas_per_group is not None
+            or config.fp8_stream_ctas is not None
+        ):
             raise ValueError("FP8 route and CTA overrides require the FP8 cache recipe")
         if not isinstance(config.mxfp4, FusedMXFP4Config):
             raise ValueError("MXFP4 requires a fused configuration")
@@ -648,10 +810,6 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                     raise ValueError(
                         "paged_fused fp8_route requires an SM120 or SM121 device"
                     )
-                if not _fp8_paged_fused_kernel_supported(query):
-                    raise ValueError(
-                        "paged_fused fp8_route is unavailable for this query"
-                    )
             elif config.fp8_route == FP8_ROUTE_PAGED_TILED:
                 if query.shared_page_table or query.mode == "prefill":
                     raise ValueError("paged_tiled fp8_route is decode-only")
@@ -674,6 +832,10 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
         ):
             raise ValueError(f"{query.route} route requires an SM120 or SM121 device")
         eff_route = _resolve_fp8_effective_route(query, config, _device)
+        if eff_route == FP8_ROUTE_PAGED_FUSED and not _fp8_paged_fused_kernel_supported(
+            query
+        ):
+            raise ValueError("paged_fused fp8_route is unavailable for this query")
         if (
             eff_route == FP8_ROUTE_PACKED_CONTIGUOUS
             and not _fp8_packed_contiguous_weights_supported(query)
@@ -715,6 +877,20 @@ def _validate_config(query, config: DsaIndexerConfig, _device) -> None:
                     raise ValueError(
                         "cooperative FP8 fused merge exceeds active SM resident capacity"
                     )
+        if config.fp8_stream_ctas is not None:
+            if (
+                _device is not None
+                and device_compute_capability(_device) not in _SM12X_CAPABILITIES
+            ):
+                raise ValueError("fp8_stream_ctas requires an SM120 or SM121 device")
+            if eff_route != FP8_ROUTE_PAGED_TILED:
+                raise ValueError("fp8_stream_ctas requires the paged_tiled FP8 route")
+            if not _fp8_paged_tiled_stream_kernel_supported(query):
+                raise ValueError(
+                    "fp8_stream_ctas requires the streamed paged_tiled scorer"
+                )
+            if config.fp8_stream_ctas > query.max_page_table_width:
+                raise ValueError("fp8_stream_ctas exceeds max_page_table_width")
 
 
 def _default(query, device) -> DsaIndexerConfig:
@@ -755,6 +931,17 @@ def _equivalence(query, device, config):
             }
         )
     eff_route = _resolve_fp8_effective_route(query, config, device)
+    if eff_route == FP8_ROUTE_PAGED_TILED:
+        if _fp8_paged_tiled_stream_supported(query, device):
+            stream_ctas = (
+                int(config.fp8_stream_ctas)
+                if config.fp8_stream_ctas is not None
+                else _fp8_default_stream_ctas(query, device)
+            )
+            return FrozenMapping(
+                {"fp8_route": eff_route, "fp8_stream_ctas": stream_ctas}
+            )
+        return FrozenMapping({"fp8_route": eff_route})
     if eff_route != FP8_ROUTE_PAGED_FUSED:
         return FrozenMapping({"fp8_route": eff_route})
 
@@ -847,13 +1034,14 @@ def _parameters(query, device):
             )
             cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
         elif query.max_q_rows >= 512 and not query.max_candidates:
+            cap = device_compute_capability(device)
             mq_qt = multiquery_q_tile(
                 query.max_q_rows,
                 query.num_q_heads,
                 width=tuning_width,
                 hierarchical=bool(query.candidate_topk_blocks),
                 sms=eff_sms,
-                compute_capability=device_compute_capability(device),
+                compute_capability=cap,
             )
             mq_cap = multiquery_ctas(
                 query.max_q_rows,
@@ -861,6 +1049,7 @@ def _parameters(query, device):
                 eff_sms,
                 mq_qt,
                 hierarchical=bool(query.candidate_topk_blocks),
+                compute_capability=cap,
             )
             if mq_cap == 1:
                 cta_values = tuple(sorted({1, def_c}))
@@ -1081,8 +1270,10 @@ def _parameters(query, device):
 
     fp8_route_values: tuple[str, ...] = (FP8_ROUTE_AUTO,)
     fp8_cta_values: tuple[int | None, ...] = (None,)
+    fp8_stream_cta_values: tuple[int | None, ...] = (None,)
     predicates: tuple = ()
     if query.cache_format == "fp8" and query.route == "auto":
+        stream_supported = _fp8_paged_tiled_stream_supported(query, device)
         if _fp8_paged_fused_supported(query, device):
             default_c = _fp8_default_ctas_per_group(query, device)
             eff_sms = effective_device_sms(query, device)
@@ -1108,10 +1299,49 @@ def _parameters(query, device):
                 FP8_ROUTE_PAGED_TILED,
             )
             fp8_cta_values = (None, *rungs)
-            predicates = (
-                lambda p: (p["fp8_ctas_per_group"] is None)
-                if p["fp8_route"] != FP8_ROUTE_PAGED_FUSED
-                else (p["fp8_ctas_per_group"] is not None),
+            if stream_supported:
+                all_stream_rungs, default_stream_rungs = _fp8_stream_cta_rungs(
+                    query, device
+                )
+                fp8_stream_cta_values = (None, *all_stream_rungs)
+                predicates = (
+                    lambda p: (
+                        p["fp8_ctas_per_group"] is None and p["fp8_stream_ctas"] is None
+                    )
+                    if p["fp8_route"] == FP8_ROUTE_AUTO
+                    else (
+                        (
+                            p["fp8_ctas_per_group"] is not None
+                            and p["fp8_stream_ctas"] is None
+                        )
+                        if p["fp8_route"] == FP8_ROUTE_PAGED_FUSED
+                        else (
+                            p["fp8_ctas_per_group"] is None
+                            and p["fp8_stream_ctas"] is not None
+                        )
+                    ),
+                )
+                eff_preds.append(
+                    lambda p, allowed=default_stream_rungs: (
+                        p["fp8_route"] != FP8_ROUTE_PAGED_TILED
+                        or p["fp8_stream_ctas"] in allowed
+                    )
+                )
+            else:
+                predicates = (
+                    lambda p: (p["fp8_ctas_per_group"] is None)
+                    if p["fp8_route"] != FP8_ROUTE_PAGED_FUSED
+                    else (p["fp8_ctas_per_group"] is not None),
+                )
+        elif stream_supported:
+            all_stream_rungs, default_stream_rungs = _fp8_stream_cta_rungs(
+                query, device
+            )
+            fp8_stream_cta_values = (None, *all_stream_rungs)
+            eff_preds.append(
+                lambda p, allowed=default_stream_rungs: (
+                    p["fp8_stream_ctas"] is None or p["fp8_stream_ctas"] in allowed
+                )
             )
         elif _fp8_prefill_fused_supported(query, device):
             if _fp8_packed_contiguous_weights_supported(query):
@@ -1131,6 +1361,7 @@ def _parameters(query, device):
             "mxfp4": choices,
             "fp8_route": fp8_route_values,
             "fp8_ctas_per_group": fp8_cta_values,
+            "fp8_stream_ctas": fp8_stream_cta_values,
         },
         predicates=predicates,
         efficiency_predicates=tuple(eff_preds),
@@ -1141,7 +1372,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="attention.dsa_indexer",
     query_schema_version=26,
-    config_schema_version=26,
+    config_schema_version=27,
     query_fields=frozenset(DsaIndexerQuery.__dataclass_fields__),
     config_fields=frozenset(DsaIndexerConfig.__dataclass_fields__),
     encode_query=_encode_query,
@@ -1156,8 +1387,9 @@ TUNING = TuningContract(
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="fp8_route", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="fp8_ctas_per_group", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="fp8_stream_ctas", values=None, binding=ParameterBinding.RUNTIME),
     ),
-    candidate_contract_version=20,
+    candidate_contract_version=21,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

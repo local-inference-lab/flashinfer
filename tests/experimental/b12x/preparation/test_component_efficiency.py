@@ -315,13 +315,17 @@ def test_mla_keeps_quotients_and_explicit_split_caps(device):
         config = module.DenseMlaConfig(
             max_splits=next(x for x in range(1, capacity + 1) if x not in splits)
         )
+        assignment = {
+            "split_kv": config.max_splits > 1,
+            "max_splits": config.max_splits,
+        }
         with pytest.raises(ValueError, match="efficiency predicates"):
-            space.validate(asdict(config))
+            space.validate(assignment)
         assert (
             module.TUNING.configure(query, device=device, override=config).pinned
             == config
         )
-        assert module.TUNING.lower(audit, device, asdict(config)) == config
+        assert module.TUNING.lower(audit, device, assignment) == config
         with pytest.raises(ValueError, match="cannot exceed"):
             module.TUNING.configure(
                 audit,
@@ -413,6 +417,7 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
                 "apply_chunk_efficiency_policy": True,
                 "extend_bf16_wide_tile": None,
                 "extend_fp8_pv_repack": None,
+                "extend_fp8_kv_repack_d128": None,
             }
         )
     module.TUNING.parameter_space(
@@ -424,6 +429,7 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
             "apply_chunk_efficiency_policy": True,
             "extend_bf16_wide_tile": None,
             "extend_fp8_pv_repack": None,
+            "extend_fp8_kv_repack_d128": None,
         }
     )
     explicit = replace(query, requested_graph_ctas_per_sm=5, force_split_kv=True)
@@ -437,6 +443,7 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
             "apply_chunk_efficiency_policy": True,
             "extend_bf16_wide_tile": None,
             "extend_fp8_pv_repack": None,
+            "extend_fp8_kv_repack_d128": None,
         }
     ]
 

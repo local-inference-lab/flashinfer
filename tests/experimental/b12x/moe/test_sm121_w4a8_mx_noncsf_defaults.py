@@ -647,12 +647,19 @@ def test_sm121_autotuner_retains_competing_micro_and_tiles() -> None:
         128,
     }
 
-    # Prefill DSV4-TP2 M=1024 retains M16/M32/M64/M128.
+    # Prefill DSV4-TP2 M=1024 prunes M16/M64 under default and retains all tiles under audit.
     q_pre = _make_query(
         num_experts=256, hidden_size=7168, intermediate_size=1024, num_tokens=1024
     )
     choices_pre = [c for _, c in TUNING.choices(q_pre, _SM121)]
     assert {c.dynamic_tile_m for c in choices_pre if c.backend == "dynamic"} == {
+        32,
+        128,
+    }
+    audit_pre = [
+        c for _, c in TUNING.choices(replace(q_pre, autotune_effort="audit"), _SM121)
+    ]
+    assert {c.dynamic_tile_m for c in audit_pre if c.backend == "dynamic"} == {
         16,
         32,
         64,

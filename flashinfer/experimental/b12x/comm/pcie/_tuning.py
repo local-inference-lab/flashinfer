@@ -50,6 +50,7 @@ SURFACES = {
     "DcpAllToAllPool.kimi_topk16": (2, 4, 8, 16),
     "DcpTopKOwnerExchange.stage_candidates": (2, 3, 4, 6, 8, 9, 16),
     "SmP2PAllGather.all_gather_to_dst": (2, 3, 4, 6, 8, 9, 16),
+    "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag": (2, 3, 4, 6, 8),
     "DcpKvGather.gather": (2, 3, 4, 6, 8, 9, 16),
     "DcpKvReconstruct.reconstruct": (2, 3, 4, 6, 8, 9, 16),
     "VocabParallelArgmax.fused_add_argmax": (8, 12, 16),
@@ -122,8 +123,10 @@ def _validate_query(query: PcieQuery, device) -> None:
             scattered = query.call.get("cross_island_rsag", False)
             dma = query.call.get("cross_island_dma", False)
             cross_push = query.call.get("cross_island_push", False)
+            ro_allreduce = query.call.get("island_ro_allreduce", False)
             if any(
-                type(value) is not bool for value in (push, scattered, dma, cross_push)
+                type(value) is not bool
+                for value in (push, scattered, dma, cross_push, ro_allreduce)
             ):
                 raise TypeError("island protocol choices must be booleans")
             if dma and not (push and scattered):
@@ -134,6 +137,26 @@ def _validate_query(query: PcieQuery, device) -> None:
                 raise ValueError(
                     "cross-island push requires local push without cross-island DMA"
                 )
+        if query.surface in (
+            "PCIeIslandRSAllReduce.reduce_scatter",
+            "PCIeIslandRSAllReduce.all_gather",
+            "PCIeIslandRSAllReduce.row_to_col_all_to_all",
+        ):
+            transport = query.call.get("transport", "sm_local")
+            if transport not in ("sm_local", "ce_local", "ws_ro"):
+                raise ValueError(
+                    f"unsupported island row-shard transport {transport!r}"
+                )
+            if (
+                transport != "sm_local"
+                and query.surface == "PCIeIslandRSAllReduce.row_to_col_all_to_all"
+            ):
+                raise ValueError(
+                    f"{transport} transport is not supported for row_to_col_all_to_all"
+                )
+        if query.surface == "PCIeIslandRSAllReduce.row_to_col_all_to_all":
+            if type(query.call.get("a2a_bulk", False)) is not bool:
+                raise TypeError("island a2a_bulk choice must be a boolean")
         blocks, active = query.call["blocks"], query.call["active_blocks"]
         if (
             type(blocks) is not int
@@ -202,6 +225,22 @@ def _validate_query(query: PcieQuery, device) -> None:
             raise ValueError(
                 "rank_major_out all_gather_heads requires barrier transport"
             )
+        gather_twohop = query.call.get("gather_twohop", False)
+        if type(gather_twohop) is not bool:
+            raise ValueError("all_gather_heads gather_twohop must be a bool")
+        if gather_twohop:
+            if transport != "barrier":
+                raise ValueError(
+                    "gather_twohop all_gather_heads requires barrier transport"
+                )
+            if query.world_size not in (8, 16):
+                raise ValueError(
+                    "gather_twohop all_gather_heads requires world_size in (8, 16)"
+                )
+            if query.call.get("gather_pull", False):
+                raise ValueError(
+                    "gather_twohop all_gather_heads cannot be combined with gather_pull"
+                )
         if transport in GATHER_MODES:
             validate_gather(query)
         elif transport not in ("barrier", "word_exchange"):
@@ -369,6 +408,6 @@ def _validate_query(query: PcieQuery, device) -> None:
         )
 
 
-TUNING = replace(TUNING, query_schema_version=49, validate_query=_validate_query)
+TUNING = replace(TUNING, query_schema_version=50, validate_query=_validate_query)
 
 __all__ = ["PcieQuery", "PcieConfig", "SURFACES", "TUNING"]

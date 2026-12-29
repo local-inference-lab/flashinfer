@@ -14,10 +14,11 @@ tuning keys. Every caller still binds its own serving operands.
 | Staged `AllReduce.all_reduce`, direct peer groups | Native pull; LL and Simple peer push; BF16 payload-ready full reduction and reduce-scatter/all-gather (plus TP8 topology-aware 2-GPU-island and 2+2+4 variants); provisioned BF16 two-shot |
 | Staged fused residual addition and RMSNorm | Native staged transports compatible with declared input, residual, normalization, grouping, and output arithmetic |
 | DCP `all_gather_heads` and `lse_reduce_scatter`, TP2/4/8 | Thread count and block limit; equivalent effective grids are measured once; word exchange (`dcp_word`) for bounded aligned gathers |
-| DCP `all_gather_heads`, TP4/8/16 | Ring on TP4/8/16; phased, recursive, and TP8 2+2+4 push (`dcp_topo224_push`) profiles on TP8/16, on SM120 devices with at least 64 SMs |
+| DCP `all_gather_heads`, TP4/8/16 | Ring on TP4/8/16; phased, recursive, and TP8 2+2+4 push (`dcp_topo224_push`) profiles on TP8/16, on SM120 devices with at least 64 SMs; opt-in 2-hop 4-GPU-island push (`_gather_push_twohop`, `B12X_PCIE_A2A_TWOHOP_GATHER=1` / `gather_twohop=True`, default off) with non-posted MRd-drained pair barriers on TP8/16 when `batch * local_packs >= 4096` |
 | DCP `lse_reduce_scatter`, TP4 | Direct and XOR pairwise push schedules |
 | BF16 two-shot push, TP4 | Direct and XOR pairwise payload schedules |
-| IslandRS `all_reduce`, TP16 | Thread and active-CTA counts; four SM transports combining local pull or push with cross-island full reduction or reduce-scatter/all-gather; hybrid local SM writes and cross-island copy-engine transfers |
+| IslandRS `all_reduce`, TP16 | Thread and active-CTA counts; SM transports combining local pull or push with cross-island full reduction, reduce-scatter/all-gather, or cross-island push; opt-in zero-fence Lamport `IslandRO` (`ro_offset`, `+0.0 -> -0.0` sentinel, `B12X_PCIE_ISLAND_RO_ALLREDUCE=1`, default off, rejects `bind_group_timing`, uniform-rank 16B alignment fallback to `_IslandRSLaunch`); hybrid local SM writes and cross-island copy-engine transfers |
+| IslandRS `reduce_scatter` / `all_gather` / `row_to_col_all_to_all`, TP16 | `sm_local` and `ce_local` packet transports; opt-in `ws_ro` single-kernel warp-specialized RS/AG (`ws_offset`, default `active_blocks=32`, non-posted MRd drain, runtime 16B fallback to `sm_local`); opt-in `_A2A4x4Bulk` single-kernel 2-hop `row_to_col_all_to_all` (`B12X_PCIE_ISLAND_A2A_BULK=1`, default off, non-posted MRd drain) |
 
 Payload-ready transports require their reserved incoming slots, BF16 support,
 and sufficient SMs to keep their grid resident. Two-shot retains its native
@@ -88,11 +89,47 @@ and final readiness tags use signed modular ordering to support generation wrap.
 
 The hybrid transport, `island_hybrid_rsag`, uses eight transfer batches. Local
 SM writes overlap cross-island copies on a dedicated native CUDA stream.
-Packet scratch and rendezvous flags occupy a separate region of the channel
-slab. At a 14 MiB BF16 input capacity, this region adds 22.75 MiB plus 256 bytes
-per rank. The channel owns the stream and events until queued work drains during
-close. The transport advances the SM protocol's buffer generations and
-communication epochs so serialized calls can alternate transports.
+Shared slab layout is defined centrally in `_island_slab_layout.py`:
+- Copy scratch starts at `copy_base = align256(final_offset + 2 * vector_bytes)`
+  with a 4096-byte flag header (`[0..255]` rendezvous counters/arrivals and
+  `[256..4095]` persistent `_A2A4x4Bulk` epoch and per-CTA flags), followed by
+  packet staging (`stage`, `inbox`, `assembled`), `island_row` cross-island
+  staging (`copy_base + 4096 + parity * quarter_capacity * 12`), and the isolated
+  2-bank `_A2A4x4Bulk` staging region at `a2a_off`.
+- Isolated zero-initialized 2-slot Lamport `IslandRO` storage resides at
+  `ro_offset` (`RO_HEADER_BYTES + 2 * ro_slot_bytes_for_capacity()`) and serves
+  opt-in zero-fence `IslandRO` all-reduce (`B12X_PCIE_ISLAND_RO_ALLREDUCE=1`,
+  default off, resolved into `PcieQuery.call["island_ro_allreduce"]`) and opt-in
+  fused decode epilogues (`B12X_PCIE_ISLAND_RO_FUSED=1`, default off, resolved
+  onto the runtime owner; `run_island_mix7168` keeps `mode == 0` on the standard
+  IslandV4 launcher). `IslandRO` raises `ValueError` if `bind_group_timing` is
+  attached; where runtime 16-byte alignment fallback is retained (`IslandRO`,
+  `ws_ro`, `_A2A4x4Bulk`), all 16 ranks must pass uniformly aligned operands so
+  every rank enters the same wire protocol.
+- Isolated 2-slot warp-specialized RS/AG storage resides at `ws_offset`
+  (`ws_region_bytes(quarter_capacity)`) for `transport="ws_ro"` (default
+  `active_blocks=32`, falling back to `sm_local` when pointers or sizes are not
+  16-byte aligned).
+
+The channel owns the stream and events until queued work drains during
+close. The hybrid/packet transports advance the SM protocol's buffer generations
+and communication epochs so serialized calls can alternate transports.
+
+### PCIe Relaxed Ordering (RO=1) synchronization coverage
+
+Under PCIe Relaxed Ordering, posted BAR1 flag stores can overtake posted BAR1
+payload writes unless drained or carried in-band with data:
+- **Non-posted MRd drain (`flush_and_store_release_sys_u32`):** used by
+  `_subset_pair_barrier_ro` (2-hop `AllGatherHeads`), `_Rendezvous`,
+  `_A2A4x4Bulk`, and `_island_ws_cute` (`ws_ro` RS/AG).
+- **Data-carried in-band synchronization (no separate flag TLP):** used by
+  `IslandRO` Lamport zero-sentinel (`+0.0 -> -0.0` BF16 encoding) and TP16
+  Kimi router LL2+2 epoch-tagged 64-bit stores (`_kimi_route_cute.py`).
+- **All-warp `fence.acq_rel.sys` + `st.release.sys` + trailing `fence.acquire.sys`
+  + `ld.global.cv` (no non-posted MRd drain):** used by legacy staged/push
+  collectives (`_island_rs_cute`, `_dcp_cute_common`, `island_row`,
+  `_oneshot_cute`, `_ring_gather_cute`, `_recursive_gather_cute`,
+  `_island_gather_cute`, `_vocab_argmax_cute`).
 
 Default-effort tuning groups compatible FP16 and BF16 plain all-reduce
 payloads and contiguous BF16 IslandRS payloads by transfer size. It uses

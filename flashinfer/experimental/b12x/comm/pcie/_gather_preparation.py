@@ -69,6 +69,8 @@ def validate_query(query):
     call = query.call
     if call.get("rank_major_out", False):
         raise ValueError("selected gather does not support rank_major_out")
+    if call.get("gather_twohop", False):
+        raise ValueError("selected gather does not support gather_twohop")
     shape = call["shape"]
     if (
         len(shape) != 3

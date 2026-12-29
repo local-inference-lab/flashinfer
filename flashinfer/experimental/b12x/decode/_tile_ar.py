@@ -56,9 +56,11 @@ from b12x._lib.intrinsics.sync import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     get_active_sm_count,
+    require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import (
@@ -1691,7 +1693,7 @@ def compile_tile_allreduce(
         compiled = b12x_compile(
             kernel,
             *fake,
-            current_cuda_stream(),
+            current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key("decode.tile_ar", 3, key),
         )
 
@@ -1726,47 +1728,78 @@ def compile_tile_allreduce(
             bank_stride_packs=bank_stride_packs,
             ag_off_packs=ag_off_packs,
         )
+        target_dev = (
+            inp.device if inp.device.type == "cuda" else torch.device("cuda", ordinal)
+        )
         eff_stream = stream
         if (
             eff_stream is None
             and inp.device.type == "cuda"
             and torch.cuda.is_initialized()
         ):
-            eff_stream = torch.cuda.current_stream(inp.device)
+            eff_stream = torch.cuda.current_stream(target_dev)
+        active_sms = max(1, int(get_active_sm_count(target_dev, stream=eff_stream)))
         total_tiles = m * (hidden_size // TILE_COLS)
         warps = threads // 32
         default_grid = min(
             max(1, (total_tiles + warps - 1) // warps),
-            max(1, get_active_sm_count(ordinal, stream=eff_stream)),
+            active_sms,
         )
-        eff_grid = default_grid if grid_x is None else int(grid_x)
+        if grid_x is None:
+            eff_grid = default_grid
+        else:
+            if isinstance(grid_x, bool) or not isinstance(grid_x, int) or grid_x <= 0:
+                raise ValueError(
+                    f"TileAllReduceKernel grid_x must be a positive integer, got {grid_x!r}"
+                )
+            eff_grid = min(int(grid_x), active_sms)
+        if kernel.world_size > 1 and kernel.transport != "bypass":
+            require_min_compute_sms(
+                eff_grid,
+                device=target_dev,
+                stream=eff_stream,
+                owner="TileAllReduceKernel",
+            )
         stream_int = (
             eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
         )
-        run_compiled(
-            compiled,
-            (
-                make_ptr(
-                    Int64, peer_table_address, cute.AddressSpace.gmem, assumed_align=8
+        with cuda_device_context(target_dev):
+            run_compiled(
+                compiled,
+                (
+                    make_ptr(
+                        Int64,
+                        peer_table_address,
+                        cute.AddressSpace.gmem,
+                        assumed_align=8,
+                    ),
+                    make_ptr(
+                        Int64,
+                        signal_table_address,
+                        cute.AddressSpace.gmem,
+                        assumed_align=8,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        inp.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        out.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    Int64(shard_packs),
+                    Int64(region_packs),
+                    Int64(bank_stride_packs),
+                    Int64(ag_off_packs),
+                    Int32(m),
+                    Int32(eff_grid),
+                    cuda_stream_from_int_or_current(stream_int, target_dev),
                 ),
-                make_ptr(
-                    Int64, signal_table_address, cute.AddressSpace.gmem, assumed_align=8
-                ),
-                make_ptr(
-                    BFloat16, inp.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                Int64(shard_packs),
-                Int64(region_packs),
-                Int64(bank_stride_packs),
-                Int64(ag_off_packs),
-                Int32(m),
-                Int32(eff_grid),
-                cuda_stream_from_int_or_current(stream_int),
-            ),
-        )
+            )
 
     return attach_programs(run, compiled)
 

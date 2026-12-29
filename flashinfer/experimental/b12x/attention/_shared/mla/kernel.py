@@ -55,7 +55,11 @@ from b12x._lib.intrinsics.sync import (
     fence_acq_rel_gpu,
     st_relaxed_gpu_u32,
 )
-from b12x._lib.utils.device import get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 from .decode_math import (
@@ -3394,7 +3398,7 @@ def _sparse_mla_decode_grid_flat_launch(
         else int(mid_out.data_ptr()) % 16 == 0
     )
     mid_out_align = 16 if mid_out_aligned_16 else 2
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = current_cuda_stream(q_all.device)
 
     if per_token_len:
         pertok_base = (
@@ -3538,7 +3542,8 @@ def _sparse_mla_decode_grid_flat_launch(
     # the pointer/scalar tuple above; do not rebuild traits, layouts, kernels, or
     # compile keys on serving replay.
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        with cuda_device_context(q_all.device):
+            return run_compiled(_prepared, args)
 
     cw = int(cand_window)
     bufs = int(kv_bufs)
@@ -3818,14 +3823,13 @@ def _sparse_mla_decode_grid_flat_launch(
         entry = kernel.call_extra_pertok if has_extra else kernel.call_pertok
     else:
         entry = kernel.call_extra if has_extra else kernel
-    if _prepared is not None:
-        return run_compiled(_prepared, args)
-    return b12x_launch(
-        entry,
-        compile_spec=compile_spec,
-        compile_args=args,
-        runtime_args=args,
-    )
+    with cuda_device_context(q_all.device):
+        return b12x_launch(
+            entry,
+            compile_spec=compile_spec,
+            compile_args=args,
+            runtime_args=args,
+        )
 
 
 @torch.library.custom_op(
@@ -4289,6 +4293,7 @@ def prepare_unified_decode_launch(
             direct_output=direct_output,
             return_lse=bool(return_lse),
             sm_count=sm_count,
+            device=q_all.device,
         )
         h24_fused_merge = bool(
             not direct_output
@@ -4946,6 +4951,7 @@ def run_unified_decode(
             direct_output=direct_output,
             return_lse=bool(return_lse),
             sm_count=sm_count,
+            device=q_all.device,
         )
         h24_fused_merge = bool(
             not direct_output
