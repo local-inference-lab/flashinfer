@@ -199,6 +199,68 @@ class Bvt32PrepAMxfp8Kernel:
 # =============================================================================
 
 
+_BVT32_ROUTE_GROUP_MAX_CTAS = 180
+_BVT32_ROUTE_GROUP_MAX_ZERO_CTAS = _BVT32_ROUTE_GROUP_MAX_CTAS - 1
+
+
+def bvt32_route_group_grid_x(
+    m_tokens: int | Int32, topk: int, *, zero_invalid_routes: bool
+):
+    """Compute launch grid.x for Bvt32RouteGroupKernel.
+
+    Shared by both Python callers/tests (int) and CuTe DSL launch staging
+    (Int32). CTA 0 performs route grouping and valid-route scatter. When
+    invalid-route zeroing is enabled, up to _BVT32_ROUTE_GROUP_MAX_ZERO_CTAS
+    worker CTAs (8 warps each) clear invalid rows concurrently across SMs,
+    capping total launch grid.x at _BVT32_ROUTE_GROUP_MAX_CTAS (180).
+    """
+    if not zero_invalid_routes:
+        return 1
+    r_total = m_tokens * topk
+    zero_ctas = cutlass.min(
+        _BVT32_ROUTE_GROUP_MAX_ZERO_CTAS,
+        (cutlass.max(0, r_total) + 7) >> 3,
+    )
+    return 1 + zero_ctas
+
+
+@cute.jit
+def _zero_invalid_routes_coalesced(
+    tids_i64: Int64,
+    rt_out_i64: Int64,
+    r_total: Int32,
+    n_experts: Int32,
+    gw: Int32,
+    nw: Int32,
+    lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    route_is_fp16: cutlass.Constexpr[bool],
+):
+    """Zero invalid routes_out rows with warp-coalesced 16-byte global stores."""
+    row_bytes = (
+        Int64(hidden * 2) if cutlass.const_expr(route_is_fp16) else Int64(hidden * 4)
+    )
+    n_vec16 = (
+        Int32(hidden // 8) if cutlass.const_expr(route_is_fp16) else Int32(hidden // 4)
+    )
+    r = gw
+    while r < r_total:
+        eid = b3_ld_nc_i32(tids_i64 + Int64(r) * Int64(4))
+        if eid < Int32(0) or eid >= n_experts:
+            row_addr = rt_out_i64 + Int64(r) * row_bytes
+            j = lane
+            while j < n_vec16:
+                b3_st_global_v4_u32(
+                    row_addr + Int64(j) * Int64(16),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+                j = j + Int32(32)
+        r = r + nw
+
+
 class Bvt32RouteGroupKernel:
     max_rregcount = 64
 
@@ -236,6 +298,9 @@ class Bvt32RouteGroupKernel:
         m_tokens: Int32,
         stream: cuda.CUstream,
     ):
+        grid_x = bvt32_route_group_grid_x(
+            m_tokens, self.topk, zero_invalid_routes=self.zero_invalid_routes
+        )
         self.kernel(
             topk_ids_ptr,
             expert_rates_ptr,
@@ -247,12 +312,13 @@ class Bvt32RouteGroupKernel:
             d_meta_ptr,
             routes_out_ptr,
             m_tokens,
-        ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream)
+        ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _route_group_block0(
         self,
-        topk_ids_ptr: cute.Pointer,
+        s_wcnt2: Uint32,
+        tids_i64: Int64,
         expert_rates_ptr: cute.Pointer,
         d_sorted_tok_ptr: cute.Pointer,
         d_sorted_route_ptr: cute.Pointer,
@@ -260,14 +326,12 @@ class Bvt32RouteGroupKernel:
         d_tile_off_ptr: cute.Pointer,
         d_tile_cnt_ptr: cute.Pointer,
         d_meta_ptr: cute.Pointer,
-        routes_out_ptr: cute.Pointer,
-        m_tokens: Int32,
-    ):
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-        # SMEM: s_wcnt2[4*512]=2048 u32, s_cnt[512], s_off[512], s_toff_hi[512], s_toff_lo[512], s_wsum_{r,th,tl}[16 each]
-        smem = cute.arch.alloc_smem(Uint32, 4 * 512 + 4 * 512 + 48, alignment=16)
-        s_wcnt2 = shared_ptr_to_u32(smem)
+        tid: Int32,
+        warp: Int32,
+        lane: Int32,
+        R: Int32,
+        E: Int32,
+    ) -> Int32:
         s_cnt = s_wcnt2 + Uint32(4 * 512 * 4)
         s_off = s_cnt + Uint32(512 * 4)
         s_toff_hi = s_off + Uint32(512 * 4)
@@ -275,13 +339,6 @@ class Bvt32RouteGroupKernel:
         s_wsum_r = s_toff_lo + Uint32(512 * 4)
         s_wsum_th = s_wsum_r + Uint32(16 * 4)
         s_wsum_tl = s_wsum_th + Uint32(16 * 4)
-
-        tidx, _, _ = cute.arch.thread_idx()
-        tid = Int32(tidx)
-        warp = tid >> Int32(5)
-        lane = tid & Int32(31)
-        R = m_tokens * Int32(self.topk)
-        E = Int32(self.experts)
         tile_m = Int32(1 << self.tile_m_shift)
 
         for i in cutlass.range_constexpr(8):
@@ -304,7 +361,6 @@ class Bvt32RouteGroupKernel:
         w_hi = warp & Int32(1)
         w_inc = Uint32(0x00010000) if w_hi != Int32(0) else Uint32(1)
 
-        tids_i64 = Int64(topk_ids_ptr.toint())
         r = r_beg + lane
         while r < r_end:
             eid = b3_ld_nc_i32(tids_i64 + Int64(r) * Int64(4))
@@ -403,102 +459,179 @@ class Bvt32RouteGroupKernel:
                 b3_st_global_i32(Int64(d_meta_ptr.toint()), wth + wtl)
         cute.arch.sync_threads()
 
-        total_hi = b3_ld_shared_i32(s_wsum_th + Uint32(15 * 4))
-        teid_i64 = Int64(d_tile_eid_ptr.toint())
-        toff_i64 = Int64(d_tile_off_ptr.toint())
-        tcnt_i64 = Int64(d_tile_cnt_ptr.toint())
-        for p in cutlass.range_constexpr(2):
-            e = Int32(p * 256) + tid
-            if e < E:
-                wg = e >> Int32(5)
-                br = (
-                    b3_ld_shared_i32(s_wsum_r + Uint32((wg - Int32(1)) << Int32(2)))
-                    if wg > Int32(0)
-                    else Int32(0)
-                )
-                bth = (
-                    b3_ld_shared_i32(s_wsum_th + Uint32((wg - Int32(1)) << Int32(2)))
-                    if wg > Int32(0)
-                    else Int32(0)
-                )
-                btl = (
-                    b3_ld_shared_i32(s_wsum_tl + Uint32((wg - Int32(1)) << Int32(2)))
-                    if wg > Int32(0)
-                    else Int32(0)
-                )
-                c_pack = b3_ld_shared_i32(s_cnt + Uint32(e << Int32(2)))
-                c = c_pack >> Int32(1)
-                is_hi_i = c_pack & Int32(1)
-                ob = b3_ld_shared_i32(s_off + Uint32(e << Int32(2))) + br
-                tb = (
-                    (b3_ld_shared_i32(s_toff_hi + Uint32(e << Int32(2))) + bth)
-                    if is_hi_i != Int32(0)
-                    else (
-                        total_hi
-                        + b3_ld_shared_i32(s_toff_lo + Uint32(e << Int32(2)))
-                        + btl
+        total_valid = b3_ld_shared_i32(s_wsum_r + Uint32(15 * 4))
+        if total_valid > Int32(0):
+            total_hi = b3_ld_shared_i32(s_wsum_th + Uint32(15 * 4))
+            teid_i64 = Int64(d_tile_eid_ptr.toint())
+            toff_i64 = Int64(d_tile_off_ptr.toint())
+            tcnt_i64 = Int64(d_tile_cnt_ptr.toint())
+            for p in cutlass.range_constexpr(2):
+                e = Int32(p * 256) + tid
+                if e < E:
+                    wg = e >> Int32(5)
+                    br = (
+                        b3_ld_shared_i32(s_wsum_r + Uint32((wg - Int32(1)) << Int32(2)))
+                        if wg > Int32(0)
+                        else Int32(0)
                     )
-                )
-                b3_st_shared_i32(s_off + Uint32(e << Int32(2)), ob)
-                if c > Int32(0):
-                    nt = (c + tile_m - Int32(1)) >> Int32(self.tile_m_shift)
-                    ti = Int32(0)
-                    while ti < nt:
-                        m_off = ti << Int32(self.tile_m_shift)
-                        rem = c - m_off
-                        cnt_t = rem if rem < tile_m else tile_m
-                        g_off = Int64(tb + ti) * Int64(4)
-                        b3_st_global_i32(teid_i64 + g_off, e)
-                        b3_st_global_i32(toff_i64 + g_off, ob + m_off)
-                        b3_st_global_i32(tcnt_i64 + g_off, cnt_t)
-                        ti = ti + Int32(1)
-        cute.arch.sync_threads()
+                    bth = (
+                        b3_ld_shared_i32(
+                            s_wsum_th + Uint32((wg - Int32(1)) << Int32(2))
+                        )
+                        if wg > Int32(0)
+                        else Int32(0)
+                    )
+                    btl = (
+                        b3_ld_shared_i32(
+                            s_wsum_tl + Uint32((wg - Int32(1)) << Int32(2))
+                        )
+                        if wg > Int32(0)
+                        else Int32(0)
+                    )
+                    c_pack = b3_ld_shared_i32(s_cnt + Uint32(e << Int32(2)))
+                    c = c_pack >> Int32(1)
+                    is_hi_i = c_pack & Int32(1)
+                    ob = b3_ld_shared_i32(s_off + Uint32(e << Int32(2))) + br
+                    tb = (
+                        (b3_ld_shared_i32(s_toff_hi + Uint32(e << Int32(2))) + bth)
+                        if is_hi_i != Int32(0)
+                        else (
+                            total_hi
+                            + b3_ld_shared_i32(s_toff_lo + Uint32(e << Int32(2)))
+                            + btl
+                        )
+                    )
+                    b3_st_shared_i32(s_off + Uint32(e << Int32(2)), ob)
+                    if c > Int32(0):
+                        nt = (c + tile_m - Int32(1)) >> Int32(self.tile_m_shift)
+                        ti = Int32(0)
+                        while ti < nt:
+                            m_off = ti << Int32(self.tile_m_shift)
+                            rem = c - m_off
+                            cnt_t = rem if rem < tile_m else tile_m
+                            g_off = Int64(tb + ti) * Int64(4)
+                            b3_st_global_i32(teid_i64 + g_off, e)
+                            b3_st_global_i32(toff_i64 + g_off, ob + m_off)
+                            b3_st_global_i32(tcnt_i64 + g_off, cnt_t)
+                            ti = ti + Int32(1)
+            cute.arch.sync_threads()
 
-        stok_i64 = Int64(d_sorted_tok_ptr.toint())
-        srt_i64 = Int64(d_sorted_route_ptr.toint())
-        rt_out_i64 = Int64(routes_out_ptr.toint())
-        r = r_beg + lane
-        while r < r_end:
-            eid = b3_ld_nc_i32(tids_i64 + Int64(r) * Int64(4))
-            if eid >= Int32(0) and eid < E:
-                old = b3_atomic_add_shared_u32(
-                    s_wcnt2 + Uint32(((w_pair * Int32(512) + eid) << Int32(2))), w_inc
+            stok_i64 = Int64(d_sorted_tok_ptr.toint())
+            srt_i64 = Int64(d_sorted_route_ptr.toint())
+            r = r_beg + lane
+            while r < r_end:
+                eid = b3_ld_nc_i32(tids_i64 + Int64(r) * Int64(4))
+                if eid >= Int32(0) and eid < E:
+                    old = b3_atomic_add_shared_u32(
+                        s_wcnt2 + Uint32(((w_pair * Int32(512) + eid) << Int32(2))),
+                        w_inc,
+                    )
+                    rel = (
+                        Int32(old >> Uint32(16))
+                        if w_hi != Int32(0)
+                        else Int32(old & Uint32(0xFFFF))
+                    )
+                    dst = b3_ld_shared_i32(s_off + Uint32(eid << Int32(2))) + rel
+                    tok = r // Int32(self.topk)
+                    b3_st_global_i32(stok_i64 + Int64(dst) * Int64(4), tok)
+                    b3_st_global_i32(srt_i64 + Int64(dst) * Int64(4), r)
+                r = r + Int32(32)
+        return total_valid
+
+    @cute.kernel
+    def kernel(
+        self,
+        topk_ids_ptr: cute.Pointer,
+        expert_rates_ptr: cute.Pointer,
+        d_sorted_tok_ptr: cute.Pointer,
+        d_sorted_route_ptr: cute.Pointer,
+        d_tile_eid_ptr: cute.Pointer,
+        d_tile_off_ptr: cute.Pointer,
+        d_tile_cnt_ptr: cute.Pointer,
+        d_meta_ptr: cute.Pointer,
+        routes_out_ptr: cute.Pointer,
+        m_tokens: Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        # SMEM: s_wcnt2[4*512]=2048 u32, s_cnt[512], s_off[512], s_toff_hi[512], s_toff_lo[512], s_wsum_{r,th,tl}[16 each]
+        smem = cute.arch.alloc_smem(Uint32, 4 * 512 + 4 * 512 + 48, alignment=16)
+        s_wcnt2 = shared_ptr_to_u32(smem)
+
+        tidx, _, _ = cute.arch.thread_idx()
+        tid = Int32(tidx)
+        warp = tid >> Int32(5)
+        lane = tid & Int32(31)
+        R = m_tokens * Int32(self.topk) if m_tokens > Int32(0) else Int32(0)
+        E = Int32(self.experts)
+        tids_i64 = Int64(topk_ids_ptr.toint())
+
+        if cutlass.const_expr(self.zero_invalid_routes):
+            bidx, _, _ = cute.arch.block_idx()
+            gdx, _, _ = cute.arch.grid_dim()
+            rt_out_i64 = Int64(routes_out_ptr.toint())
+            if Int32(bidx) != Int32(0):
+                # Dedicated worker CTAs clear invalid routes concurrently with CTA 0.
+                nw = (Int32(gdx) - Int32(1)) * Int32(8)
+                gw = (Int32(bidx) - Int32(1)) * Int32(8) + warp
+                _zero_invalid_routes_coalesced(
+                    tids_i64,
+                    rt_out_i64,
+                    R,
+                    E,
+                    gw,
+                    nw,
+                    lane,
+                    self.hidden,
+                    self.route_is_fp16,
                 )
-                rel = (
-                    Int32(old >> Uint32(16))
-                    if w_hi != Int32(0)
-                    else Int32(old & Uint32(0xFFFF))
+            else:
+                total_valid = self._route_group_block0(
+                    s_wcnt2,
+                    tids_i64,
+                    expert_rates_ptr,
+                    d_sorted_tok_ptr,
+                    d_sorted_route_ptr,
+                    d_tile_eid_ptr,
+                    d_tile_off_ptr,
+                    d_tile_cnt_ptr,
+                    d_meta_ptr,
+                    tid,
+                    warp,
+                    lane,
+                    R,
+                    E,
                 )
-                dst = b3_ld_shared_i32(s_off + Uint32(eid << Int32(2))) + rel
-                tok = r // Int32(self.topk)
-                b3_st_global_i32(stok_i64 + Int64(dst) * Int64(4), tok)
-                b3_st_global_i32(srt_i64 + Int64(dst) * Int64(4), r)
-            elif cutlass.const_expr(self.zero_invalid_routes):
-                if cutlass.const_expr(self.route_is_fp16):
-                    row_addr = rt_out_i64 + Int64(r) * Int64(self.hidden * 2)
-                    i = Int32(0)
-                    while i < Int32(self.hidden // 8):
-                        b3_st_global_v4_u32(
-                            row_addr + Int64(i) * Int64(16),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                        )
-                        i = i + Int32(1)
-                else:
-                    row_addr = rt_out_i64 + Int64(r) * Int64(self.hidden * 4)
-                    i = Int32(0)
-                    while i < Int32(self.hidden // 4):
-                        b3_st_global_v4_u32(
-                            row_addr + Int64(i) * Int64(16),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                            Uint32(0),
-                        )
-                        i = i + Int32(1)
-            r = r + Int32(32)
+                # Single-CTA fallback remains coalesced if launched with grid.x == 1.
+                if Int32(gdx) == Int32(1) and total_valid < R:
+                    _zero_invalid_routes_coalesced(
+                        tids_i64,
+                        rt_out_i64,
+                        R,
+                        E,
+                        warp,
+                        Int32(8),
+                        lane,
+                        self.hidden,
+                        self.route_is_fp16,
+                    )
+        else:
+            self._route_group_block0(
+                s_wcnt2,
+                tids_i64,
+                expert_rates_ptr,
+                d_sorted_tok_ptr,
+                d_sorted_route_ptr,
+                d_tile_eid_ptr,
+                d_tile_off_ptr,
+                d_tile_cnt_ptr,
+                d_meta_ptr,
+                tid,
+                warp,
+                lane,
+                R,
+                E,
+            )
         cute.arch.sync_threads()
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()

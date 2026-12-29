@@ -374,3 +374,177 @@ def test_bvt32_all_regimes_and_invalid_routes_cuda(m_tokens: int):
             out_r0.float().flatten(), out_r1.float().flatten(), dim=0
         ).item()
         assert cos > 0.998, f"Regime 0 vs Regime 1 cosine mismatch: {cos}"
+
+
+def test_bvt32_route_group_grid_policy():
+    from b12x.moe._shared.p8.bvt32.kernels_decode import (
+        _BVT32_ROUTE_GROUP_MAX_CTAS,
+        _BVT32_ROUTE_GROUP_MAX_ZERO_CTAS,
+        bvt32_route_group_grid_x,
+    )
+
+    assert _BVT32_ROUTE_GROUP_MAX_CTAS == 180
+    assert _BVT32_ROUTE_GROUP_MAX_ZERO_CTAS == 179
+    for m_tokens in (-1, 0, 1, 16, 64, 238, 239, 256, 512, 8192):
+        assert bvt32_route_group_grid_x(m_tokens, 6, zero_invalid_routes=False) == 1
+    assert bvt32_route_group_grid_x(-1, 6, zero_invalid_routes=True) == 1
+    assert bvt32_route_group_grid_x(0, 6, zero_invalid_routes=True) == 1
+    assert bvt32_route_group_grid_x(1, 1, zero_invalid_routes=True) == 2
+    assert bvt32_route_group_grid_x(1, 6, zero_invalid_routes=True) == 2
+    assert bvt32_route_group_grid_x(16, 6, zero_invalid_routes=True) == 13
+    assert bvt32_route_group_grid_x(64, 6, zero_invalid_routes=True) == 49
+    assert bvt32_route_group_grid_x(237, 6, zero_invalid_routes=True) == 179
+    assert (
+        bvt32_route_group_grid_x(238, 6, zero_invalid_routes=True)
+        == _BVT32_ROUTE_GROUP_MAX_CTAS
+    )
+    assert (
+        bvt32_route_group_grid_x(239, 6, zero_invalid_routes=True)
+        == _BVT32_ROUTE_GROUP_MAX_CTAS
+    )
+    assert (
+        bvt32_route_group_grid_x(256, 6, zero_invalid_routes=True)
+        == _BVT32_ROUTE_GROUP_MAX_CTAS
+    )
+    assert (
+        bvt32_route_group_grid_x(512, 6, zero_invalid_routes=True)
+        == _BVT32_ROUTE_GROUP_MAX_CTAS
+    )
+    assert (
+        bvt32_route_group_grid_x(8192, 6, zero_invalid_routes=True)
+        == _BVT32_ROUTE_GROUP_MAX_CTAS
+    )
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+@pytest.mark.parametrize("route_is_fp16", [True, False])
+@pytest.mark.parametrize("tile_m_shift", [4, 6, 7])
+@pytest.mark.parametrize("m_tokens", [0, 1, 16, 64, 256, 512])
+def test_bvt32_route_group_invalid_zeroing_cuda(
+    route_is_fp16: bool, tile_m_shift: int, m_tokens: int
+):
+    from cutlass.cutlass_dsl import Int32
+    from b12x._lib.compiler import compile as b12x_compile
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.p8.bvt32.kernels_decode import Bvt32RouteGroupKernel
+    from b12x.moe._shared.p8.bvt32.runtime import _fake_ptrs, _ptr
+
+    dev = torch.device("cuda:0")
+    experts = 32
+    topk = 6
+    hidden = 512
+    tile_m = 1 << tile_m_shift
+    stream = current_cuda_stream()
+    kern = Bvt32RouteGroupKernel(
+        experts=experts,
+        topk=topk,
+        hidden=hidden,
+        tile_m_shift=tile_m_shift,
+        zero_invalid_routes=True,
+        route_is_fp16=route_is_fp16,
+        use_pdl=True,
+    )
+    prog = b12x_compile(
+        kern,
+        *_fake_ptrs(9),
+        Int32(0),
+        stream,
+        options="--opt-level 3 --ptxas-options=--maxrregcount=64",
+    )
+
+    rates = torch.tensor(
+        [1 if (e % 2 == 0) else 5 for e in range(experts)],
+        dtype=torch.uint8,
+        device=dev,
+    )
+    r_total = max(m_tokens * topk, 1)
+    max_tiles = r_total + experts
+    rt_dtype = torch.float16 if route_is_fp16 else torch.float32
+    poison_val = 3.25
+
+    for mode in ("mixed", "all_invalid", "all_valid"):
+        if m_tokens == 0:
+            topk_ids = torch.empty((0,), dtype=torch.int32, device=dev)
+            routes_out = torch.full((1, hidden), poison_val, dtype=rt_dtype, device=dev)
+        else:
+            torch.manual_seed(1000 + m_tokens + tile_m_shift * 17)
+            if mode == "all_invalid":
+                topk_ids = torch.full(
+                    (m_tokens * topk,), -1, dtype=torch.int32, device=dev
+                )
+            elif mode == "all_valid":
+                topk_ids = torch.randint(
+                    0, experts, (m_tokens * topk,), dtype=torch.int32, device=dev
+                )
+            else:
+                topk_ids = torch.randint(
+                    0, experts, (m_tokens * topk,), dtype=torch.int32, device=dev
+                )
+                topk_ids[::3] = -1
+                topk_ids[1::7] = experts
+                topk_ids[2::11] = experts + 5
+            routes_out = torch.full(
+                (m_tokens * topk, hidden), poison_val, dtype=rt_dtype, device=dev
+            )
+
+        d_sorted_tok = torch.full((r_total,), -99, dtype=torch.int32, device=dev)
+        d_sorted_route = torch.full((r_total,), -99, dtype=torch.int32, device=dev)
+        d_tile_eid = torch.full((max_tiles,), -99, dtype=torch.int32, device=dev)
+        d_tile_off = torch.full((max_tiles,), -99, dtype=torch.int32, device=dev)
+        d_tile_cnt = torch.full((max_tiles,), -99, dtype=torch.int32, device=dev)
+        d_meta = torch.tensor([77, 88, 99], dtype=torch.int32, device=dev)
+
+        prog(
+            _ptr(topk_ids),
+            _ptr(rates),
+            _ptr(d_sorted_tok),
+            _ptr(d_sorted_route),
+            _ptr(d_tile_eid),
+            _ptr(d_tile_off),
+            _ptr(d_tile_cnt),
+            _ptr(d_meta),
+            _ptr(routes_out),
+            Int32(m_tokens),
+            stream,
+        )
+        torch.cuda.synchronize()
+
+        meta = d_meta.cpu().tolist()
+        assert meta[1] == 0 and meta[2] == 0
+        ids_cpu = topk_ids.cpu().tolist()
+        valid_mask = [0 <= eid < experts for eid in ids_cpu]
+        expected_tiles = 0
+        for e in range(experts):
+            cnt_e = sum(1 for eid in ids_cpu if eid == e)
+            if cnt_e > 0:
+                expected_tiles += (cnt_e + tile_m - 1) // tile_m
+        assert meta[0] == expected_tiles
+
+        if m_tokens == 0:
+            assert (routes_out == poison_val).all()
+            continue
+
+        rt_cpu = routes_out.cpu()
+        for r, is_valid in enumerate(valid_mask):
+            if is_valid:
+                assert (rt_cpu[r] == poison_val).all()
+            else:
+                assert (rt_cpu[r] == 0).all()
+
+        if expected_tiles > 0:
+            teid = d_tile_eid[:expected_tiles].cpu().tolist()
+            toff = d_tile_off[:expected_tiles].cpu().tolist()
+            tcnt = d_tile_cnt[:expected_tiles].cpu().tolist()
+            rates_cpu = rates.cpu().tolist()
+            hi_flags = [1 if rates_cpu[e] >= 5 else 0 for e in teid]
+            assert hi_flags == sorted(hi_flags, reverse=True)
+            stok = d_sorted_tok[: sum(tcnt)].cpu().tolist()
+            srt = d_sorted_route[: sum(tcnt)].cpu().tolist()
+            seen_routes: list[int] = []
+            for e, off, cnt in zip(teid, toff, tcnt):
+                for j in range(cnt):
+                    rr = srt[off + j]
+                    assert stok[off + j] == rr // topk
+                    assert ids_cpu[rr] == e
+                    seen_routes.append(rr)
+            assert sorted(seen_routes) == [r for r, v in enumerate(valid_mask) if v]
