@@ -24,6 +24,11 @@ from b12x.moe._shared.kernels.w4a16.kernel.gemm import W4A16GemmKernel
 from ..conftest import require_b12x
 
 _REQUIRE_OVER_4G_VRAM_BYTES = 8 * (1 << 30)
+_SIGNED_ELEM_WIDEN_RE = re.compile(r"\bmul\.wide\.s32\s+%rd\d+,\s+%r\d+,\s+(?:2|4);")
+_SIGNED_BF16_WIDEN_RE = re.compile(r"\bmul\.wide\.s32\s+%rd\d+,\s+%r\d+,\s+2;")
+_WIDE_STRIDE_MUL_RE = re.compile(
+    r"\bmul\.wide\.[su]32\s+%rd\d+,\s+%r\d+,\s+(?!2;|4;)\d+;"
+)
 
 
 def _make_fused_kernel(
@@ -171,6 +176,76 @@ class _ActivationHarness:
         grid_x: Int32,
     ):
         self.zero_fc2_kernel(fc2_flat, active_m).launch(
+            grid=(grid_x, 1, 1),
+            block=(self.fused.cta_threads, 1, 1),
+        )
+
+
+class _ActivationAmaxHarness:
+    def __init__(self, fused_kernel: W4A16FusedMoeKernel):
+        self.fused = fused_kernel
+
+    @cute.kernel
+    def kernel(
+        self,
+        a_bf16_flat: cute.Tensor,
+        activated_bf16_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        activation_amax_flat: cute.Tensor,
+        layer_idx: Int32,
+        active_m: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[cute.struct.MemRange[Uint32, 64], 128]
+
+        storage = smem.allocate(Storage)
+        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
+        self.fused._collect_activation_amax_epilogue(
+            a_bf16_flat,
+            activated_bf16_flat,
+            packed_route_indices,
+            block_expert_ids,
+            packed_route_count,
+            activation_amax_flat,
+            layer_idx,
+            smem_base,
+            Int32(tidx),
+            Int32(bidx),
+            Int32(gdim),
+            active_m,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        a_bf16_flat: cute.Tensor,
+        activated_bf16_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        activation_amax_flat: cute.Tensor,
+        layer_idx: Int32,
+        active_m: Int32,
+        grid_x: Int32,
+    ):
+        self.kernel(
+            a_bf16_flat,
+            activated_bf16_flat,
+            packed_route_indices,
+            block_expert_ids,
+            packed_route_count,
+            activation_amax_flat,
+            layer_idx,
+            active_m,
+        ).launch(
             grid=(grid_x, 1, 1),
             block=(self.fused.cta_threads, 1, 1),
         )
@@ -471,11 +546,14 @@ def test_fused_activation_ptx_uses_64bit_loop_and_offsets(
     assert re.search(r"\bsetp\.(?:ge|lt|gt|le)\.[su]64\b", ptx), (
         f"{case_name}: expected 64-bit loop bound comparison in PTX"
     )
-    assert re.search(r"\bmul\.wide\.[su]32\b", ptx), (
-        f"{case_name}: expected 64-bit widening multiply for active_m * top_k * stride"
+    assert _WIDE_STRIDE_MUL_RE.search(ptx), (
+        f"{case_name}: expected 64-bit widening stride multiply for active_m * top_k * stride"
     )
-    assert not re.search(r"\bcvt\.s64\.s32\b", ptx), (
-        f"{case_name}: unexpected 32-bit-to-64-bit sign extension in activation indexing PTX"
+    assert re.search(r"\bshl\.b64\b", ptx), (
+        f"{case_name}: expected 64-bit element-to-byte shift in activation PTX"
+    )
+    assert not _SIGNED_ELEM_WIDEN_RE.search(ptx), (
+        f"{case_name}: unexpected signed 32-bit element-to-byte widening in activation PTX"
     )
 
 
@@ -492,8 +570,136 @@ def test_fused_zero_fc2_output_ptx_uses_64bit_loop(tmp_path: Path):
         Int32(1),
     )
     assert re.search(r"\bsetp\.(?:ge|lt|gt|le)\.[su]64\b", ptx)
-    assert re.search(r"\bmul\.wide\.[su]32\b", ptx)
-    assert not re.search(r"\bcvt\.s64\.s32\b", ptx)
+    assert _WIDE_STRIDE_MUL_RE.search(ptx)
+    assert re.search(r"\bshl\.b64\b", ptx)
+    assert not _SIGNED_ELEM_WIDEN_RE.search(ptx)
+
+
+def test_fused_collect_activation_amax_ptx_uses_64bit_offsets(tmp_path: Path):
+    require_b12x()
+    fused = _make_fused_kernel(hidden_size=4096, intermediate_size=4096, top_k=8)
+    harness = _ActivationAmaxHarness(fused)
+    a_small = torch.empty((64,), dtype=torch.bfloat16, device="cuda")
+    act_small = torch.empty((64,), dtype=torch.bfloat16, device="cuda")
+    i32_small = torch.empty((16,), dtype=torch.int32, device="cuda")
+    f32_small = torch.empty((16,), dtype=torch.float32, device="cuda")
+    ptx = _compile_and_read_ptx(
+        tmp_path,
+        harness,
+        cute.runtime.from_dlpack(a_small, assumed_align=16),
+        cute.runtime.from_dlpack(act_small, assumed_align=16),
+        cute.runtime.from_dlpack(i32_small, assumed_align=4),
+        cute.runtime.from_dlpack(i32_small, assumed_align=4),
+        cute.runtime.from_dlpack(i32_small, assumed_align=4),
+        cute.runtime.from_dlpack(f32_small, assumed_align=4),
+        Int32(0),
+        Int32(1),
+        Int32(1),
+    )
+    assert _WIDE_STRIDE_MUL_RE.search(ptx), (
+        "expected 64-bit widening row-stride multiply in _collect_activation_amax_epilogue PTX"
+    )
+    assert re.search(r"\bshl\.b64\b", ptx), (
+        "expected 64-bit element-to-byte shift in _collect_activation_amax_epilogue PTX"
+    )
+    assert not _SIGNED_BF16_WIDEN_RE.search(ptx), (
+        "unexpected signed 32-bit BF16 element-to-byte widening in _collect_activation_amax_epilogue PTX"
+    )
+
+
+def test_fused_collect_activation_amax_executes_past_2pow31_elements():
+    """Run _collect_activation_amax_epilogue on a >4.0 GiB (>2^31-element) activated buffer."""
+    require_b12x()
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < _REQUIRE_OVER_4G_VRAM_BYTES:
+        pytest.skip(
+            f"requires at least 8 GiB free GPU memory, got {free_bytes / (1 << 30):.2f} GiB"
+        )
+
+    hidden = 128
+    intermediate = 4096
+    top_k = 8
+    # 65,537 * 8 = 524,296 live routes; activated has 524,296 * 4096 = 2,147,516,416 (> 2^31) elements.
+    active_m = 65_537
+    live_routes = active_m * top_k
+    route_high = 524_289
+    token_high = route_high // top_k
+    assert live_routes * intermediate > (1 << 31)
+    assert route_high * intermediate > (1 << 31)
+
+    fused = _make_fused_kernel(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        top_k=top_k,
+        activation="silu",
+        element_dtype="bf16",
+    )
+    harness = _ActivationAmaxHarness(fused)
+
+    a_bf16 = None
+    activated_bf16 = None
+    try:
+        a_bf16 = torch.zeros((active_m, hidden), dtype=torch.bfloat16, device="cuda")
+        activated_bf16 = torch.zeros(
+            (live_routes, intermediate), dtype=torch.bfloat16, device="cuda"
+        )
+        a_bf16[0, 17] = torch.tensor(1.25, dtype=torch.bfloat16, device="cuda")
+        a_bf16[token_high, 100] = torch.tensor(
+            -7.25, dtype=torch.bfloat16, device="cuda"
+        )
+        activated_bf16[0, 33] = torch.tensor(2.5, dtype=torch.bfloat16, device="cuda")
+        activated_bf16[route_high, 3000] = torch.tensor(
+            -11.5, dtype=torch.bfloat16, device="cuda"
+        )
+
+        packed_route_indices = torch.full(
+            (fused.moe_block_size,), -1, dtype=torch.int32, device="cuda"
+        )
+        packed_route_indices[0] = 0
+        packed_route_indices[1] = route_high
+        target_expert = 3
+        block_expert_ids = torch.tensor(
+            [target_expert], dtype=torch.int32, device="cuda"
+        )
+        packed_route_count = torch.tensor([2], dtype=torch.int32, device="cuda")
+        layer_idx = 1
+        activation_amax = torch.zeros(
+            (2 * fused.num_experts * 2,), dtype=torch.float32, device="cuda"
+        )
+
+        compiled = cute.compile(
+            harness,
+            cute.runtime.from_dlpack(a_bf16.view(-1), assumed_align=16),
+            cute.runtime.from_dlpack(activated_bf16.view(-1), assumed_align=16),
+            cute.runtime.from_dlpack(packed_route_indices, assumed_align=4),
+            cute.runtime.from_dlpack(block_expert_ids, assumed_align=4),
+            cute.runtime.from_dlpack(packed_route_count, assumed_align=4),
+            cute.runtime.from_dlpack(activation_amax, assumed_align=4),
+            Int32(layer_idx),
+            Int32(active_m),
+            Int32(fused.num_experts),
+        )
+        compiled(
+            cute.runtime.from_dlpack(a_bf16.view(-1), assumed_align=16),
+            cute.runtime.from_dlpack(activated_bf16.view(-1), assumed_align=16),
+            cute.runtime.from_dlpack(packed_route_indices, assumed_align=4),
+            cute.runtime.from_dlpack(block_expert_ids, assumed_align=4),
+            cute.runtime.from_dlpack(packed_route_count, assumed_align=4),
+            cute.runtime.from_dlpack(activation_amax, assumed_align=4),
+            Int32(layer_idx),
+            Int32(active_m),
+            Int32(fused.num_experts),
+        )
+        torch.cuda.synchronize()
+
+        expected = torch.zeros_like(activation_amax)
+        base = (layer_idx * fused.num_experts + target_expert) * 2
+        expected[base + 0] = 7.25
+        expected[base + 1] = 11.5
+        assert torch.equal(activation_amax, expected)
+    finally:
+        del a_bf16, activated_bf16
+        torch.cuda.empty_cache()
 
 
 @pytest.mark.parametrize(
@@ -612,7 +818,11 @@ def test_gemm_packed_weight_and_scale_offsets_exceed_int32_without_wrap(tmp_path
         Int32(3),
         Int32(5),
     )
-    for expert_idx, output_n_tile, tile_idx in ((1025, 3, 5), (8193, 7, 11)):
+    for expert_idx, output_n_tile, tile_idx in (
+        (1025, 3, 5),
+        (8193, 7, 11),
+        (32769, 7, 11),
+    ):
         compiled_off(
             cute.runtime.from_dlpack(out_i64, assumed_align=16),
             Int32(expert_idx),
@@ -636,11 +846,14 @@ def test_gemm_packed_weight_and_scale_offsets_exceed_int32_without_wrap(tmp_path
 
         assert vals == [exp_b_base, exp_s_off, exp_b_i32, exp_s_i32]
         assert exp_b_i32 > (1 << 31)
-        if expert_idx == 8193:
+        if expert_idx >= 8193:
             assert exp_s_i32 > (1 << 31)
+        if expert_idx == 32769:
+            assert exp_s_off > (1 << 31)
 
     # 2. PTX verification of _stage_k_tile_async (packed B + scales + dual_a):
-    #    ensure no 32-bit sign-extension feeds cp.async global source pointers.
+    #    ensure 64-bit widening multiplies and shifts feed cp.async global source pointers
+    #    without signed 32-bit element-to-byte widening.
     a_small = torch.empty((64,), dtype=torch.bfloat16, device="cuda")
     b_small = torch.empty((64,), dtype=torch.int32, device="cuda")
     s_small = torch.empty((64,), dtype=torch.int32, device="cuda")
@@ -655,11 +868,14 @@ def test_gemm_packed_weight_and_scale_offsets_exceed_int32_without_wrap(tmp_path
         Int32(gemm.n_tiles // 2),
         Int32(0),
     )
-    assert re.search(r"\bmul\.wide\.[su]32\b", ptx), (
-        "expected 64-bit widening multiply in packed staging PTX"
+    assert _WIDE_STRIDE_MUL_RE.search(ptx), (
+        "expected 64-bit widening stride multiply in packed staging PTX"
     )
-    assert not re.search(r"\bcvt\.s64\.s32\b", ptx), (
-        "unexpected signed 32-bit narrowing/sign-extension in packed B/scale/dual_a staging PTX"
+    assert re.search(r"\bshl\.b64\b", ptx), (
+        "expected 64-bit byte-offset shift in packed staging PTX"
+    )
+    assert not _SIGNED_ELEM_WIDEN_RE.search(ptx), (
+        "unexpected signed 32-bit element-to-byte widening in packed B/scale/dual_a staging PTX"
     )
 
 

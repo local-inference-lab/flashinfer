@@ -1106,16 +1106,21 @@ class W4A16GemmKernel:
     ):
         a_bf16_flat = cute.make_tensor(
             a_bf16_ptr,
-            layout=cute.make_layout((active_m * Int32(self.size_k),), stride=(1,)),
+            layout=cute.make_layout(
+                (Int64(active_m) * Int64(self.size_k),), stride=(1,)
+            ),
         )
         a_alt_bf16_flat = cute.make_tensor(
             a_alt_bf16_ptr,
-            layout=cute.make_layout((active_m * Int32(self.size_k),), stride=(1,)),
+            layout=cute.make_layout(
+                (Int64(active_m) * Int64(self.size_k),), stride=(1,)
+            ),
         )
         c_bf16_flat = cute.make_tensor(
             c_bf16_ptr,
             layout=cute.make_layout(
-                (active_m * Int32(self.top_k) * Int32(self.size_n),), stride=(1,)
+                (Int64(active_m) * Int64(self.top_k) * Int64(self.size_n),),
+                stride=(1,),
             ),
         )
         grid = (grid_x, 1, 1)

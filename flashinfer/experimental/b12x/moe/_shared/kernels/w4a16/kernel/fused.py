@@ -3045,18 +3045,22 @@ class W4A16FusedMoeKernel:
                         route_idx = packed_route_indices[route_pos].to(Int32)
                         if route_idx >= Int32(0) and route_idx < live_routes:
                             token_idx = route_idx // Int32(self.top_k)
+                            a_row_base = Int64(token_idx) * Int64(self.hidden_size)
                             fc1_col = tid
                             while fc1_col < Int32(self.hidden_size):
-                                v1 = a_bf16_flat[
-                                    token_idx * Int32(self.hidden_size) + fc1_col
-                                ].to(cutlass.Float32)
+                                v1 = a_bf16_flat[a_row_base + Int64(fc1_col)].to(
+                                    cutlass.Float32
+                                )
                                 local_fc1 = fmax_f32(local_fc1, fabs_f32(v1))
                                 fc1_col += Int32(self.cta_threads)
 
+                            act_row_base = Int64(route_idx) * Int64(
+                                self.intermediate_size
+                            )
                             fc2_col = tid
                             while fc2_col < Int32(self.intermediate_size):
                                 v2 = activated_bf16_flat[
-                                    route_idx * Int32(self.intermediate_size) + fc2_col
+                                    act_row_base + Int64(fc2_col)
                                 ].to(cutlass.Float32)
                                 local_fc2 = fmax_f32(local_fc2, fabs_f32(v2))
                                 fc2_col += Int32(self.cta_threads)
