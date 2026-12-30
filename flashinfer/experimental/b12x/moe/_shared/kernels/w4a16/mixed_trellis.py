@@ -3399,7 +3399,7 @@ def _validate_mixed_trellis_tier_storage(
     )
     w2_elements = int(tier.w2.numel())
     # The FC2 expert count is independent of the FC1 gate/up slot counts.
-    # Its upper bound is the descriptor's 8-bit tier-local index range.
+    # Its upper bound is the descriptor's 16-bit tier-local index range.
     if (
         tier.w2.dtype != torch.int32
         or w2_expert_stride <= 0

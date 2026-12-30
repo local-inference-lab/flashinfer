@@ -50,7 +50,7 @@ def resolve_mixed_trellis_tiers(
     normalized = tuple(sorted({normalize_trellis_bits(b) for b in tier_bits}))
     if len(normalized) == 2:
         candidates: tuple[int | float, ...] = (
-            (3, 4, 5) if codebook == "mcg" else (2, 2.5, 3, 3.5, 4, 5, 6)
+            (3, 4, 5) if codebook == "mcg" else (2, 3, 4, 5, 6, 2.5, 3.5)
         )
         for candidate in candidates:
             if candidate not in normalized:

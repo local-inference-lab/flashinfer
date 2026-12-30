@@ -504,7 +504,9 @@ and four-tier MUL1 plans are supported for both gated activations and ungated
 K3, 2- and 3-tier MCG plans are capped at K3/K4/K5, and 4-tier MCG plans may
 include K6. Projection-tiered MUL1 ungated plans use the canonical
 `clamped_relu2` rounding (`bf16(scale * tanh(x / scale))`, ReLU, then square in
-the FP16 element precision).
+BF16 without post-scale FP16 rounding when `rotation_input_dtype != "fp16"` to
+avoid `> 65,504` FP16 overflow, or square in FP16 with post-scale FP16 rounding
+on the `fp16` branch).
 
 W4A16 full-rotation Trellis plans can expose unweighted route outputs with
 `ExecutionCapacity(output_layout="routes")`. Route outputs are always
@@ -524,10 +526,13 @@ activation and FP32 output dtypes).
 Ungated full-rotation Trellis MoE (including mixed-tier MUL1 and EXL3 route
 outputs) defaults its FC2 C matrix to BF16 (`fc2_output_dtype="bf16"`) even
 though the GEMM operands and intermediate caches are FP16; `zero_fc2_output`
-writes BF16 zeros accordingly. The ungated activation squares ReLU(clamped)
-values in FP16 element precision and rounds the post-scale product back to FP16
-before the intermediate Hadamard, matching the canonical references. Gated
-plans retain the activation-dtype C matrix unless explicitly overridden.
+writes BF16 zeros accordingly. When `rotation_input_dtype != "fp16"`, the
+ungated activation preserves BF16 post-ReLU² squaring without post-scale FP16
+rounding to avoid `> 65,504` FP16 overflow; on the `fp16` branch, it squares
+ReLU(clamped) values in FP16 element precision and rounds the post-scale
+product back to FP16 before the intermediate Hadamard, matching the canonical
+references. Gated plans retain the activation-dtype C matrix unless explicitly
+overridden.
 
 CPU contract checks:
 

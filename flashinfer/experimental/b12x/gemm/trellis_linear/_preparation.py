@@ -281,7 +281,13 @@ class _TrellisExecutionState:
                 raise ValueError(
                     f"Trellis {name} workspace form differs from preparation"
                 )
-        resolved_weight = self.weight if weight is None else weight
+        resolved_weight = (
+            self.weight
+            if weight is None
+            else _validate_weight_matches_query(
+                self.query, weight, expected_device=self.device
+            )
+        )
         if torch.compiler.is_compiling():
             return _emit_dense(
                 self,
@@ -607,6 +613,37 @@ def _emit_dense(
     return output
 
 
+def _validate_weight_matches_query(
+    query: TrellisQuery,
+    weight: object,
+    *,
+    expected_device: torch.device | None = None,
+) -> PreparedTrellis256DenseWeight:
+    if not isinstance(weight, PreparedTrellis256DenseWeight):
+        raise TypeError("Trellis plan requires PreparedTrellis256DenseWeight")
+    if expected_device is not None and weight.trellis.device != expected_device:
+        raise ValueError("Trellis weight device differs from prepared plan")
+    if (
+        query.in_features,
+        query.out_features,
+        query.compute_dtype,
+        query.codebook,
+        query.bits,
+        query.pair_kind,
+        query.rate_axis,
+    ) != (
+        weight.in_features,
+        weight.out_features,
+        _dtype_name(weight.params_dtype),
+        weight.trellis_codebook,
+        weight.trellis_bits,
+        weight.trellis_pair_kind,
+        weight.trellis_rate_axis,
+    ):
+        raise ValueError("Trellis declaration metadata differs from prepared weight")
+    return weight
+
+
 def plan(
     query: TrellisQuery,
     *,
@@ -619,8 +656,7 @@ def plan(
     """Declare an exact-M Trellis plan; all code is loaded by the session."""
     if not isinstance(query, TrellisQuery):
         raise TypeError("Trellis plan requires TrellisQuery")
-    if not isinstance(weight, PreparedTrellis256DenseWeight):
-        raise TypeError("Trellis plan requires PreparedTrellis256DenseWeight")
+    weight = _validate_weight_matches_query(query, weight)
     invocation = FrozenMapping(invocation)
     if invocation:
         raise ValueError("Trellis invocation semantics belong in TrellisQuery")
@@ -651,24 +687,6 @@ def plan(
             )
     elif query.c_tmp_mode != ("provided" if c_tmp is not None else "internal"):
         raise ValueError("Trellis c_tmp metadata differs from the supplied workspace")
-    if (
-        query.in_features,
-        query.out_features,
-        query.compute_dtype,
-        query.codebook,
-        query.bits,
-        query.pair_kind,
-        query.rate_axis,
-    ) != (
-        weight.in_features,
-        weight.out_features,
-        _dtype_name(weight.params_dtype),
-        weight.trellis_codebook,
-        weight.trellis_bits,
-        weight.trellis_pair_kind,
-        weight.trellis_rate_axis,
-    ):
-        raise ValueError("Trellis declaration metadata differs from prepared weight")
 
     def compile_jobs(config, device):
         return (

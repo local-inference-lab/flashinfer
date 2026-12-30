@@ -241,6 +241,7 @@ def compile_w4a16_gemm(
         size_n=int(size_n),
         size_k=int(size_k),
         num_experts=int(num_experts),
+        element_dtype=kernel.element_dtype,
         output_dtype=kernel.output_dtype,
     )
     attach_programs(result, compiled)

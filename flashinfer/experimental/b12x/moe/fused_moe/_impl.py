@@ -11781,12 +11781,13 @@ def _w4a16_preplanned_launches(
         raise ValueError("W4A16 route mode must be 'auto', 'direct', or 'packed'")
     if not workspace.planned_token_counts:
         return None, None
-    if workspace.raw_routes and route_output_dtype is None:
+    raw_routes = bool(getattr(workspace, "raw_routes", False))
+    if raw_routes and route_output_dtype is None:
         route_output_dtype = _w4a16_element_dtype(workspace.dtype)
 
     def sum_launch(capacity: int, route_ids: torch.dtype, mapped: bool):
         key: tuple[object, ...] = (capacity, route_ids, mapped)
-        if workspace.raw_routes:
+        if raw_routes:
             key = (*key, route_output_dtype)
         return workspace.planned_topk_sum_launches.get(key)
 

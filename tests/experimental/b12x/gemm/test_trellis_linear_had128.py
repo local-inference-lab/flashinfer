@@ -694,3 +694,379 @@ def test_trellis_linear_c_tmp_mode_call_parity_and_cudagraph() -> None:
     y_ref = x.float() @ w_ref.transpose(0, 1)
     rel = (out.float() - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
     assert float(rel) < 2e-2, f"rel_err={float(rel)}"
+
+
+def test_trellis_linear_weight_override_validation() -> None:
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+
+    from b12x.gemm.trellis_linear._preparation import (
+        _TrellisExecutionState,
+        _validate_weight_matches_query,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import (
+        run_trellis256_dense,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.types import (
+        W4A16GemmCompileResult,
+        _W4A16GemmLaunch,
+    )
+    from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+    from b12x.moe.fused_moe.trellis import resolve_mixed_trellis_tiers
+
+    assert resolve_mixed_trellis_tiers("mul1", (2, 3)) == (2, 3, 4)
+
+    from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        _trellis256_payload_byte_bounds,
+    )
+
+    def _make_weight(
+        *,
+        in_features: int = 128,
+        out_features: int = 128,
+        params_dtype: torch.dtype = torch.float16,
+        trellis_bits: int | float = 3,
+        trellis_codebook: str = "mul1",
+        trellis_pair_kind: str | None = None,
+        trellis_rate_axis: str | None = None,
+        device: str = "cpu",
+    ) -> PreparedTrellis256DenseWeight:
+        min_bytes, _, _ = _trellis256_payload_byte_bounds(
+            num_experts=1,
+            size_k=in_features,
+            size_n=out_features,
+            trellis_bits=trellis_bits,
+            pair_kind=trellis_pair_kind,
+        )
+        shape = (
+            (in_features // 16, out_features // 16, trellis_tile_i16(trellis_bits) // 2)
+            if trellis_pair_kind is None
+            else (min_bytes // 4,)
+        )
+        return PreparedTrellis256DenseWeight(
+            trellis=torch.empty(shape, dtype=torch.int32, device=device),
+            suh=torch.empty((in_features,), dtype=torch.float16, device=device),
+            svh=torch.empty((out_features,), dtype=torch.float16, device=device),
+            scale=torch.empty((1,), dtype=torch.uint8, device=device),
+            global_scale=torch.empty((1,), dtype=torch.float32, device=device),
+            workspace=torch.empty((1,), dtype=torch.int32, device=device),
+            in_features=in_features,
+            out_features=out_features,
+            params_dtype=params_dtype,
+            trellis_bits=trellis_bits,
+            trellis_codebook=trellis_codebook,
+            trellis_pair_kind=trellis_pair_kind,
+            trellis_rate_axis=trellis_rate_axis,
+        )
+
+    base_fp16 = _make_weight(params_dtype=torch.float16)
+    base_bf16 = _make_weight(params_dtype=torch.bfloat16)
+    x = torch.zeros((16, 128), dtype=torch.bfloat16, device="cpu")
+    out = torch.empty((16, 128), dtype=torch.bfloat16, device="cpu")
+    c_tmp = torch.empty((16,), dtype=torch.float32, device="cpu")
+
+    def _make_state(w: PreparedTrellis256DenseWeight, *, device: torch.device):
+        q = trellis_linear.query_from_weight(
+            w,
+            max_rows=16,
+            input_dtype=torch.bfloat16,
+            output_mode="provided",
+            c_tmp_mode="call",
+            hadamard_128=None,
+        )
+        fake_kernel = W4A16GemmCompileResult(
+            compiled=object(),
+            tile_n=128,
+            tile_k=128,
+            moe_block_size=16,
+            max_m_blocks=1,
+            blocks_per_sm=1,
+            weight_layout="trellis_t256",
+            w13_layout="packed",
+            dense_route_fast_path=True,
+            trellis_bits=w.trellis_bits,
+            trellis_codebook=w.trellis_codebook,
+            trellis_pair_kind=w.trellis_pair_kind,
+            trellis_rate_axis=w.trellis_rate_axis,
+            size_n=w.out_features,
+            size_k=w.in_features,
+            num_experts=1,
+            element_dtype="fp16" if w.params_dtype == torch.float16 else "bf16",
+            output_dtype="bf16",
+        )
+        return _TrellisExecutionState(
+            query=q,
+            weight=w,
+            device=device,
+            launch=_W4A16GemmLaunch(kernel=fake_kernel, c_tmp=None),
+            execution_lut=None,
+            hadamard_128=SimpleNamespace(),
+            grid_cap=1,
+            c_tmp_owner=None,
+            c_tmp_elements=16,
+        )
+
+    state_fp16 = _make_state(base_fp16, device=torch.device("cpu"))
+    state_bf16 = _make_state(base_bf16, device=torch.device("cpu"))
+
+    with pytest.raises(TypeError, match="PreparedTrellis256DenseWeight"):
+        state_fp16.run(x, output=out, c_tmp=c_tmp, weight="not-a-weight")
+
+    for bad in (
+        _make_weight(params_dtype=torch.bfloat16),
+        _make_weight(in_features=256),
+        _make_weight(out_features=256),
+        _make_weight(trellis_codebook="mcg"),
+        _make_weight(trellis_bits=4),
+        _make_weight(trellis_pair_kind="p24", trellis_rate_axis="k"),
+    ):
+        with pytest.raises(ValueError, match="declaration metadata differs"):
+            state_fp16.run(x, output=out, c_tmp=c_tmp, weight=bad)
+
+    with pytest.raises(ValueError, match="declaration metadata differs"):
+        state_bf16.run(x, output=out, c_tmp=c_tmp, weight=base_fp16)
+
+    state_cuda_dev = dc_replace(state_fp16, device=torch.device("cuda", 0))
+    with pytest.raises(ValueError, match="weight device differs"):
+        _validate_weight_matches_query(
+            state_cuda_dev.query, base_fp16, expected_device=torch.device("cuda", 0)
+        )
+
+    assert (
+        W4A16GemmCompileResult(
+            compiled=object(),
+            tile_n=128,
+            tile_k=128,
+            moe_block_size=16,
+            max_m_blocks=1,
+            blocks_per_sm=1,
+        ).element_dtype
+        == "bf16"
+    )
+    assert callable(run_trellis256_dense)
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
+def test_trellis_linear_weight_override_parity_cudagraph_and_mismatch() -> None:
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import (
+        run_trellis256_dense,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16GemmLaunch
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    k, n, bits, m = 512, 256, 5, 16
+    tile_words = trellis_tile_i16(bits)
+
+    def _make_gpu_weight(seed: int, *, params_dtype: torch.dtype):
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        trellis = torch.randint(
+            -32768,
+            32767,
+            (k // 16, n // 16, tile_words),
+            generator=gen,
+            dtype=torch.int16,
+        ).to(device=device)
+        suh = (torch.randn((k,), generator=gen) * 0.1 + 1.0).to(
+            device=device, dtype=torch.float16
+        )
+        svh = (torch.randn((n,), generator=gen) * 0.1 + 1.0).to(
+            device=device, dtype=torch.float16
+        )
+        return (
+            trellis_linear.prepare_weight(
+                trellis, suh, svh, codebook="mul1", params_dtype=params_dtype
+            ),
+            trellis,
+            suh,
+            svh,
+        )
+
+    weight_a, _, _, _ = _make_gpu_weight(9101, params_dtype=torch.float16)
+    weight_b, trellis_b, suh_b, svh_b = _make_gpu_weight(
+        9202, params_dtype=torch.float16
+    )
+    weight_bf16, _, _, _ = _make_gpu_weight(9303, params_dtype=torch.bfloat16)
+    weight_fp16_other, _, _, _ = _make_gpu_weight(9404, params_dtype=torch.float16)
+
+    gen_x = torch.Generator(device="cpu").manual_seed(9505)
+    x = (torch.randn((m, k), generator=gen_x) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    out_a = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    out_b = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    rotated_f16 = torch.empty((m, k), dtype=torch.float16, device=device)
+    rotated_compute = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+    gemm_output = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+
+    query_fp16 = trellis_linear.query_from_weight(
+        weight_a,
+        max_rows=m,
+        input_dtype=torch.bfloat16,
+        output_mode="provided",
+        c_tmp_mode="call",
+        hadamard_128=None,
+        gemm_output_provided=True,
+        input_f16_provided=False,
+        rotated_f16_provided=True,
+        output_f16_provided=False,
+    )
+    pl_fp16 = trellis_linear.plan(query_fp16, weight=weight_a, hadamard_128=None)
+
+    query_bf16 = trellis_linear.query_from_weight(
+        weight_bf16,
+        max_rows=m,
+        input_dtype=torch.bfloat16,
+        output_mode="provided",
+        c_tmp_mode="call",
+        hadamard_128=None,
+        gemm_output_provided=True,
+        input_f16_provided=False,
+        rotated_f16_provided=True,
+        rotated_compute_provided=True,
+        output_f16_provided=False,
+    )
+    pl_bf16 = trellis_linear.plan(query_bf16, weight=weight_bf16, hadamard_128=None)
+
+    def _make_call_fp16(state):
+        c_tmp = torch.empty((state.c_tmp_elements,), dtype=torch.float32, device=device)
+        return PreparedCall(
+            run=lambda: state.run(
+                x,
+                output=out_a,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                c_tmp=c_tmp,
+            ),
+            produce=lambda: None,
+        )
+
+    def _make_call_bf16(state):
+        c_tmp = torch.empty((state.c_tmp_elements,), dtype=torch.float32, device=device)
+        return PreparedCall(
+            run=lambda: state.run(
+                x,
+                output=out_a,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                rotated_compute=rotated_compute,
+                c_tmp=c_tmp,
+            ),
+            produce=lambda: None,
+        )
+
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare(
+            (
+                pl_fp16.request(name="tl_override_fp16", prepare_call=_make_call_fp16),
+                pl_bf16.request(name="tl_override_bf16", prepare_call=_make_call_bf16),
+            )
+        )
+        state_fp16 = require_prepared(pl_fp16, "gemm.trellis_linear", device)
+        state_bf16 = require_prepared(pl_bf16, "gemm.trellis_linear", device)
+        assert state_fp16.launch.kernel.element_dtype == "fp16"
+        assert state_bf16.launch.kernel.element_dtype == "bf16"
+
+        c_tmp_fp16 = torch.empty(
+            (state_fp16.c_tmp_elements,), dtype=torch.float32, device=device
+        )
+        c_tmp_bf16 = torch.empty(
+            (state_bf16.c_tmp_elements,), dtype=torch.float32, device=device
+        )
+
+        # Compatible FP16 override succeeds eagerly and under CUDA graph replay.
+        trellis_linear.run(
+            x,
+            plan=pl_fp16,
+            output=out_a,
+            gemm_output=gemm_output,
+            rotated_f16=rotated_f16,
+            c_tmp=c_tmp_fp16,
+        )
+        trellis_linear.run(
+            x,
+            plan=pl_fp16,
+            output=out_b,
+            gemm_output=gemm_output,
+            rotated_f16=rotated_f16,
+            c_tmp=c_tmp_fp16,
+            weight=weight_b,
+        )
+        torch.cuda.synchronize(device)
+        assert not torch.equal(out_a, out_b)
+        out_b_eager = out_b.clone()
+
+        graph = torch.cuda.CUDAGraph()
+        out_b.fill_(float("nan"))
+        with torch.cuda.graph(graph):
+            trellis_linear.run(
+                x,
+                plan=pl_fp16,
+                output=out_b,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                c_tmp=c_tmp_fp16,
+                weight=weight_b,
+            )
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.equal(out_b, out_b_eager)
+
+        lut = _mul1_lut_fp16(device)
+        h128 = _hadamard_128(device)
+        w_b_ref = _dequantize_mul1_matrix(trellis_b, bits, suh_b, svh_b, lut, h128)
+        y_b_ref = x.float() @ w_b_ref.transpose(0, 1)
+        rel_b = (out_b.float() - y_b_ref).norm() / y_b_ref.norm().clamp_min(1e-6)
+        assert float(rel_b) < 2e-2, f"rel_err={float(rel_b)}"
+
+        # Mismatched params_dtype rejected by trellis_linear.run() and direct run_trellis256_dense().
+        with pytest.raises(ValueError, match="declaration metadata differs"):
+            trellis_linear.run(
+                x,
+                plan=pl_fp16,
+                output=out_b,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                c_tmp=c_tmp_fp16,
+                weight=weight_bf16,
+            )
+        with pytest.raises(ValueError, match="launcher metadata differs"):
+            run_trellis256_dense(
+                x,
+                weight_bf16,
+                launch=_W4A16GemmLaunch(
+                    kernel=state_fp16.launch.kernel, c_tmp=c_tmp_fp16
+                ),
+                execution_lut=state_fp16.execution_lut,
+                grid_cap=state_fp16.grid_cap,
+                output=out_b,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                rotated_compute=rotated_compute,
+                hadamard_128=state_fp16.hadamard_128,
+            )
+
+        with pytest.raises(ValueError, match="declaration metadata differs"):
+            trellis_linear.run(
+                x,
+                plan=pl_bf16,
+                output=out_b,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                rotated_compute=rotated_compute,
+                c_tmp=c_tmp_bf16,
+                weight=weight_fp16_other,
+            )
+        with pytest.raises(ValueError, match="launcher metadata differs"):
+            run_trellis256_dense(
+                x,
+                weight_fp16_other,
+                launch=_W4A16GemmLaunch(
+                    kernel=state_bf16.launch.kernel, c_tmp=c_tmp_bf16
+                ),
+                execution_lut=state_bf16.execution_lut,
+                grid_cap=state_bf16.grid_cap,
+                output=out_b,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                hadamard_128=state_bf16.hadamard_128,
+            )

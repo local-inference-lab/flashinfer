@@ -27,6 +27,7 @@ class W4A16GemmCompileResult:
     size_n: int = 0
     size_k: int = 0
     num_experts: int = 0
+    element_dtype: str = "bf16"
     output_dtype: str | None = None
 
 
