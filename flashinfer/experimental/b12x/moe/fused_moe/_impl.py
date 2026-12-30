@@ -14251,6 +14251,11 @@ def materialize_tp_moe_arena_workspaces(
         raise TypeError("caps must be a TPMoEScratchCaps")
     t0 = time.perf_counter() if _B12X_TIMING else 0.0
     weight_plan = caps.weight_plan
+    if _uses_projection_mixed_trellis(weight_plan):
+        raise ValueError(
+            "materialize_tp_moe_arena_workspaces does not support projection-mixed "
+            "Trellis workspaces; use plan_execution() / TPMoEScratchPlan instead"
+        )
     max_tokens = caps.max_tokens
     num_topk = caps.num_topk
     device = caps.device

@@ -1884,3 +1884,136 @@ def test_full_rotation_prefill_capacity_reuses_native_launchers(
         assert tuple(tensor.data_ptr() for tensor in (*scratch, output)) == addresses
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize("pipeline_stages", [None, 3])
+def test_mixed_k3_k4_lut_e4m3_smem_offset_exceeds_driver(
+    pipeline_stages: int | None,
+) -> None:
+    """Two-tier lut_e4m3 kernel must place the shared LUT past tier1's sh_a region."""
+    from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import W4A16MixedTrellisKernel
+
+    def _make(num_experts: int, bits: int) -> W4A16FusedMoeKernel:
+        return W4A16FusedMoeKernel(
+            size_m=2,
+            hidden_size=384,
+            intermediate_size=384,
+            num_experts=num_experts,
+            top_k=2,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            fc1_tile_n=128,
+            fc1_tile_k=128,
+            fc2_tile_n=128,
+            fc2_tile_k=128,
+            moe_block_size=8,
+            max_m_blocks=8,
+            fc2_moe_block_size=8,
+            fc2_schedule_route_block_factor=1,
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=bits,
+            trellis_codebook="lut_e4m3",
+            intermediate_rotation=True,
+            full_rotation=True,
+            rotation_input_dtype="bf16",
+            broadcast_suh=False,
+            schedule_whole_tiles=True,
+            pipeline_stages=pipeline_stages,
+            small_m_occupancy=1,
+        )
+
+    kernel = W4A16MixedTrellisKernel(
+        driver=_make(4, 3),
+        tier0=_make(2, 3),
+        tier1=_make(2, 4),
+    )
+    assert kernel.driver.lut_e4m3_smem
+    assert kernel.lut_e4m3_smem_off > kernel.driver.lut_e4m3_smem_off
+    assert kernel.lut_e4m3_smem_off >= kernel.tier1.lut_e4m3_smem_off
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
+@pytest.mark.parametrize(
+    ("hidden", "intermediate", "pipeline_stages"),
+    [
+        (384, 384, None),
+        (128, 128, 3),
+    ],
+)
+def test_mixed_k3_k4_lut_e4m3_large_k_and_stages3_parity(
+    hidden: int,
+    intermediate: int,
+    pipeline_stages: int | None,
+) -> None:
+    """Guard 2-tier lut_e4m3 against tier1 sh_a overwriting the shared LUT."""
+    torch.manual_seed(20261230)
+    device = torch.device("cuda", torch.cuda.current_device())
+    m, topk = 2, 2
+    tier0 = _prepared(
+        experts=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        bits=3,
+        seed=501,
+        device=device,
+        codebook="lut_e4m3",
+    )
+    tier1 = _prepared(
+        experts=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        bits=4,
+        seed=601,
+        device=device,
+        codebook="lut_e4m3",
+    )
+    x = (torch.randn((m, hidden), device=device) * 1.0e-3).to(torch.bfloat16)
+    topk_ids = torch.tensor([[0, 1], [3, 2]], dtype=torch.int32, device=device)
+    topk_weights = torch.tensor(
+        [[0.65, 0.35], [0.2, 0.8]], dtype=torch.float32, device=device
+    )
+    map0 = torch.tensor([1, -1, 0, -1], dtype=torch.int32, device=device)
+    map1 = torch.tensor([-1, 1, -1, 0], dtype=torch.int32, device=device)
+    serial = _serial_tier(x, tier0, topk_weights, topk_ids, map0)
+    serial = serial + _serial_tier(x, tier1, topk_weights, topk_ids, map1)
+    torch.cuda.synchronize(device)
+
+    props = torch.cuda.get_device_properties(device)
+    launch = compile_mixed_trellis(
+        size_m=m,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        tier0_num_experts=2,
+        tier1_num_experts=2,
+        top_k=topk,
+        max_m_blocks=8,
+        sms=int(props.multi_processor_count),
+        max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=(128, 128, 128, 128),
+        route_ids_dtype=torch.int32,
+        trellis_codebook="lut_e4m3",
+        pipeline_stages=pipeline_stages,
+    )
+    global_to_combined, descriptor = build_tiered_maps((2, 0), (3, 1), device=device)
+    rotations = combine_trellis_rotations(tier0, tier1)
+    buffers = make_mixed_trellis_buffers(
+        launch, device=device, sms=int(props.multi_processor_count)
+    )
+    binding = bind_mixed_trellis(
+        tier0,
+        tier1,
+        global_to_combined,
+        descriptor,
+        rotations,
+        launch,
+    )
+    actual = run_bound_mixed_trellis(x, topk_weights, topk_ids, binding, buffers)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(actual).all()
+    relative = (actual - serial).norm() / serial.norm().clamp_min(1.0e-12)
+    assert float(relative) < 4.0e-3, f"rel_err={float(relative)}"

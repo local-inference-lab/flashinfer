@@ -663,3 +663,51 @@ def test_gpu_ergo_raw_routes_fc2_gemm_bf16_overflow_parity_and_cudagraph(
     assert float(y_got.abs().max()) > 65_504.0, f"got max={float(y_got.abs().max())}"
     rel = (y_got - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
     assert float(rel) < 2e-2, f"rel_err={float(rel)}"
+
+
+def test_materialize_tp_moe_arena_workspaces_rejects_projection_mixed_trellis() -> None:
+    from b12x.moe.fused_moe._impl import (
+        TPMoEScratchCaps,
+        allocate_tp_moe_workspace_pool,
+        materialize_tp_moe_arena_workspaces,
+    )
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig
+
+    wp = fused_moe.plan_weights(
+        source=TrellisSource(
+            config=_mul1_config("per_expert_projection"),
+            tier_bits=(2, 3, 4),
+            extent=TrellisExtent(
+                global_intermediate_size=1024,
+                first_slot=0,
+                slot_count=8,
+            ),
+        ),
+        activation=ActivationSpec(
+            mode=ActivationMode.A16,
+            nonlinearity="relu2",
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=MoEGeometry(num_experts=8, hidden_size=256, intermediate_size=256),
+    )
+    caps = TPMoEScratchCaps(
+        weight_plan=wp._impl,
+        max_tokens=16,
+        num_topk=2,
+        device=torch.device("cpu"),
+        decode_config=MoeDecodeConfig(
+            backend="w4a16",
+            route_planner="internal",
+            max_active_clusters=None,
+            w4a16_route_mode="packed",
+        ),
+        quant_mode="w4a16",
+        output_layout="routes",
+        core_token_counts=(16,),
+    )
+    pool = allocate_tp_moe_workspace_pool()
+    with pytest.raises(
+        ValueError, match="does not support projection-mixed Trellis workspaces"
+    ):
+        materialize_tp_moe_arena_workspaces(pool, caps=caps)

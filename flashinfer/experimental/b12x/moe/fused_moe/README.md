@@ -519,13 +519,13 @@ plans element-dtype raw-route sums. Invalid route entries (negative or unmapped
 route IDs) are unspecified; consumers must mask them with the route IDs before
 applying weights. For the prepared-plan path, `plan_execution(...)` declares
 `output_layout="routes"` and `bind(..., output=route_output)` accepts the 3-D
-buffer. For the pool/arena path, materialize the workspace with
-`TPMoEScratchCaps(output_layout="routes")` through
+buffer. For the pool/arena path, materialize **non-mixed (uniform)** W4A16 routes
+workspaces with `TPMoEScratchCaps(output_layout="routes")` through
 `materialize_tp_moe_arena_workspaces` and bind the resulting workspace with the
-same 3-D `output` (the pool key includes the output layout; non-mixed routes
-workspaces preplan routed top-k sum launches for the activation and FP32 output
-dtypes, while projection-mixed workspaces preplan only the element-dtype route
-sum).
+same 3-D `output` (the pool key includes the output layout and preplans routed
+top-k sum launches for the activation and FP32 output dtypes). Projection-mixed
+(tiered) routes use the prepared-plan (`plan_execution` / `TPMoEScratchPlan`)
+path; `materialize_tp_moe_arena_workspaces` rejects projection-mixed plans.
 
 Ungated full-rotation Trellis MoE (including mixed-tier MUL1 and EXL3 route
 outputs) defaults its FC2 C matrix to BF16 (`fc2_output_dtype="bf16"`) even

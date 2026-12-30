@@ -60,6 +60,7 @@ class W4A16Hadamard128CompileResult:
     compiled: object
     input_dtype: str = "fp16"
     output_dtype: str = "fp16"
+    device: int | None = None
 
 
 class W4A16Hadamard128Kernel:
@@ -265,6 +266,7 @@ def compile_w4a16_hadamard128(
         compiled=compiled,
         input_dtype=in_dtype,
         output_dtype=out_dtype,
+        device=device,
     )
     attach_programs(result, compiled)
     _HAD128_CACHE[cache_key] = result
@@ -329,6 +331,7 @@ def make_in_tree_hadamard_128(
                 has_pre
                 and not has_post
                 and pre_launcher is not None
+                and pre_launcher.device in (None, x.device.index)
                 and pre_launcher.input_dtype == in_dtype
                 and pre_launcher.output_dtype == out_dtype
             ):
@@ -337,6 +340,7 @@ def make_in_tree_hadamard_128(
                 has_post
                 and not has_pre
                 and post_launcher is not None
+                and post_launcher.device in (None, x.device.index)
                 and post_launcher.input_dtype == in_dtype
                 and post_launcher.output_dtype == out_dtype
             ):

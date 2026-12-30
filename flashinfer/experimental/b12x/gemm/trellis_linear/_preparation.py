@@ -292,7 +292,10 @@ class _TrellisExecutionState:
             self.weight
             if weight is None
             else _validate_weight_matches_query(
-                self.query, weight, expected_device=self.device
+                self.query,
+                weight,
+                expected_device=self.device,
+                context="Trellis run",
             )
         )
         if torch.compiler.is_compiling():
@@ -625,9 +628,10 @@ def _validate_weight_matches_query(
     weight: object,
     *,
     expected_device: torch.device | None = None,
+    context: str = "Trellis plan",
 ) -> PreparedTrellis256DenseWeight:
     if not isinstance(weight, PreparedTrellis256DenseWeight):
-        raise TypeError("Trellis plan requires PreparedTrellis256DenseWeight")
+        raise TypeError(f"{context} requires PreparedTrellis256DenseWeight")
     if expected_device is not None and weight.trellis.device != expected_device:
         raise ValueError("Trellis weight device differs from prepared plan")
     if (

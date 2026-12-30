@@ -148,7 +148,7 @@ class MixedTrellisBinding:
     total_experts: int
     route_num_experts: int
     device: torch.device
-    tier_pointers: tuple[tuple[object, ...], ...]
+    tier_pointers: tuple[object, ...]
     descriptor_map_ptr: object
     intermediate_rotations_ptr: object
     gate_suh_ptr: object
@@ -321,7 +321,7 @@ class W4A16MixedTrellisKernel:
 
     # Persistent compile keys do not include launch source text. Change this
     # version whenever the compiled argument or tensor-layout contract changes.
-    ABI_VERSION = 15
+    ABI_VERSION = 16
     _CACHE_TAG: ClassVar[str] = "w4a16_mixed_trellis"
 
     def __init__(
@@ -946,12 +946,12 @@ class W4A16MixedTrellisKernel:
         if cutlass.const_expr(self.driver.lut_e4m3_smem):
             self.driver._lut_smem_copy(
                 trellis_lut_addr,
-                smem_base + Int32(self.driver.lut_e4m3_smem_off),
+                smem_base + Int32(self.lut_e4m3_smem_off),
                 _LUT_E4M3_SMEM_REGION_BYTES,
                 tid,
             )
             cute.arch.sync_threads()
-            phase_lut_addr = Int64(smem_base + Int32(self.driver.lut_e4m3_smem_off))
+            phase_lut_addr = Int64(smem_base + Int32(self.lut_e4m3_smem_off))
         fc1_emit = partial(
             self._emit_tier_tile,
             True,
@@ -2935,11 +2935,7 @@ def _mixed_trellis_output_spec(launch) -> tuple[bool, str, torch.dtype]:
 
     topk_sum = launch.topk_sum
     raw_routes = bool(getattr(topk_sum, "raw_routes", False))
-    output_dtype = (
-        getattr(topk_sum, "output_dtype", None)
-        or getattr(launch, "output_dtype", None)
-        or "fp32"
-    )
+    output_dtype = getattr(topk_sum, "output_dtype", None) or "fp32"
     resolved = str(output_dtype).lower()
     torch_dtype = _MIXED_TRELLIS_OUTPUT_DTYPES.get(resolved)
     if torch_dtype is None:
@@ -3019,6 +3015,7 @@ def _make_mixed_trellis_buffers(
     rotation_gate = torch.empty(
         (capacity_rows, launch.hidden_size), dtype=torch.float16, device=device
     )
+    fc2_dtype = getattr(launch.topk_sum, "element_dtype", "fp16")
     return MixedTrellisBuffers(
         rotation_gate=rotation_gate,
         rotation_up=(
@@ -3034,7 +3031,9 @@ def _make_mixed_trellis_buffers(
             dtype=torch.float16,
             device=device,
         ),
-        fc2=rotation_gate.view(torch.bfloat16 if not is_gated else torch.float16),
+        fc2=rotation_gate.view(
+            torch.bfloat16 if fc2_dtype == "bf16" else torch.float16
+        ),
         output=torch.empty(
             (
                 (launch.size_m, launch.top_k, launch.hidden_size)
@@ -3080,7 +3079,9 @@ def _make_mixed_trellis_buffers(
 
 
 def make_mixed_trellis_buffers(
-    launch: MixedTrellisCompileResult,
+    launch: MixedTrellisCompileResult
+    | MixedTrellis3CompileResult
+    | MixedTrellis4CompileResult,
     *,
     device: torch.device,
     sms: int,
@@ -3093,32 +3094,8 @@ def make_mixed_trellis_buffers(
     )
 
 
-def make_mixed_trellis3_buffers(
-    launch: MixedTrellis3CompileResult,
-    *,
-    device: torch.device,
-    sms: int,
-) -> MixedTrellisBuffers:
-    return _make_mixed_trellis_buffers(
-        launch,
-        device=device,
-        sms=sms,
-        route_num_experts=int(launch.topk_sum.route_num_experts),
-    )
-
-
-def make_mixed_trellis4_buffers(
-    launch: MixedTrellis4CompileResult,
-    *,
-    device: torch.device,
-    sms: int,
-) -> MixedTrellisBuffers:
-    return _make_mixed_trellis_buffers(
-        launch,
-        device=device,
-        sms=sms,
-        route_num_experts=int(launch.topk_sum.route_num_experts),
-    )
+make_mixed_trellis3_buffers = make_mixed_trellis_buffers
+make_mixed_trellis4_buffers = make_mixed_trellis_buffers
 
 
 def build_ordered_maps(
@@ -3780,7 +3757,9 @@ def _bind_mixed_trellis_artifacts(
         "total_experts": total_experts,
         "route_num_experts": route_num_experts,
         "device": device,
-        "tier_pointers": tuple(_mixed_trellis_tier_pointers(tier) for tier in tiers),
+        "tier_pointers": tuple(
+            ptr for tier in tiers for ptr in _mixed_trellis_tier_pointers(tier)
+        ),
         "descriptor_map_ptr": make_ptr(
             cutlass.Int32,
             descriptor_map.data_ptr(),
@@ -3993,7 +3972,7 @@ def _run_bound_mixed_trellis_ntier(
         stream=stream,
         owner=owner,
     )
-    tier_count = len(binding.tier_pointers)
+    tier_count = len(binding.fc2_counts)
     tier_num_experts = tuple(
         Int32(int(getattr(launch, f"tier{idx}_num_experts")))
         for idx in range(tier_count)
@@ -4026,7 +4005,7 @@ def _run_bound_mixed_trellis_ntier(
                 if buffers.rotation_up is not None
                 else buffers.rotation_gate.view(-1)
             ),
-            *(ptr for tier_ptrs in binding.tier_pointers for ptr in tier_ptrs),
+            *binding.tier_pointers,
             buffers.fc1.view(-1),
             buffers.activated.view(-1),
             buffers.fc2.view(fc2_torch_dtype).view(-1),
@@ -4054,6 +4033,7 @@ def _run_bound_mixed_trellis_ntier(
             stream,
             **tier_kwargs,
         )
+    _, output_dtype, _ = _mixed_trellis_output_spec(launch)
     launch.topk_sum.compiled(
         make_ptr(
             fc2_cutlass_dtype,
@@ -4062,14 +4042,12 @@ def _run_bound_mixed_trellis_ntier(
             assumed_align=16,
         ),
         make_ptr(
-            _cutlass_topk_sum_output_dtype(
-                getattr(launch.topk_sum, "output_dtype", None) or "fp32"
-            ),
+            _cutlass_topk_sum_output_dtype(output_dtype),
             buffers.output.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=_w4a16_topk_sum_output_assumed_align(
                 full_rotation=True,
-                output_dtype=getattr(launch.topk_sum, "output_dtype", None) or "fp32",
+                output_dtype=output_dtype,
             ),
         ),
         make_ptr(
