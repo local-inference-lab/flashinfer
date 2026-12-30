@@ -4639,7 +4639,7 @@ def _run_bound_mixed_trellis_ntier(
                 if buffers.rotation_up is not None
                 else buffers.rotation_gate.view(-1)
             ),
-            *binding.tier_pointers,
+            *(ptr for tier_ptrs in binding.tier_pointers for ptr in tier_ptrs),
             buffers.fc1.view(-1),
             buffers.activated.view(-1),
             buffers.fc2.view(fc2_torch_dtype).view(-1),
