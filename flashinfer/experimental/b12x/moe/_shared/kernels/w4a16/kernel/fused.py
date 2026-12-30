@@ -421,7 +421,6 @@ class W4A16FusedMoeKernel:
         # zero expert stride.
         self.broadcast_suh = bool(broadcast_suh)
         self.rotation_input_dtype = str(rotation_input_dtype)
-        self.rotation_input_is_fp16 = self.rotation_input_dtype == "fp16"
         resolved_fc2_output_dtype = (
             ("bf16" if (self.full_rotation and not is_gated) else element_dtype)
             if fc2_output_dtype is None

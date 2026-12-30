@@ -40,7 +40,6 @@ from b12x._lib.utils.pointers import make_ptr
 from .host import (
     max_packed_route_slots,
     packed_gemm_scratch_elements,
-    route_pack_warmup_token_counts,
     validate_activation,
 )
 from b12x.moe._shared.kernels.activations import (
@@ -2549,7 +2548,7 @@ def _compile_mixed_trellis_tiered(
             "two-tier mixed Trellis does not support the MUL1 codebook; "
             "use the uniform W4A16 Trellis path"
         )
-    if trellis_codebook not in ("mcg", MUL1):
+    if tier_count >= 3 and trellis_codebook not in ("mcg", MUL1):
         raise ValueError(
             f"{tier_word}-tier mixed Trellis supports only the MCG or MUL1 codebook; "
             f"got {trellis_codebook!r}"
