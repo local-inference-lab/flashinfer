@@ -89,6 +89,8 @@ def run(
     rotated_compute: Optional[torch.Tensor] = None,
     gemm_output_f16: Optional[torch.Tensor] = None,
     output_f16: Optional[torch.Tensor] = None,
+    c_tmp: Optional[torch.Tensor] = None,
+    weight: Optional[PreparedWeight] = None,
 ) -> torch.Tensor:
     """Run a session-prepared exact-M Trellis declaration."""
     state = require_prepared(plan, "gemm.trellis_linear", x.device)
@@ -102,6 +104,8 @@ def run(
         gemm_output_f16=gemm_output_f16,
         output_f16=output_f16,
         plan_handle=plan.handle,
+        c_tmp=c_tmp,
+        weight=weight,
     )
 
 

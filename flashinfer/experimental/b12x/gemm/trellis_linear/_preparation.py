@@ -206,6 +206,7 @@ class _TrellisExecutionState:
     # to the size of the launch buffer they were built with.
     c_tmp_elements: int | None = None
     extra_dependencies: tuple[object, ...] = ()
+    c_tmp_elements: int = 0
 
     def __post_init__(self) -> None:
         if self.c_tmp_elements is None and self.launch.c_tmp is not None:
@@ -227,8 +228,11 @@ class _TrellisExecutionState:
         gemm_output_f16=None,
         output_f16=None,
         plan_handle=None,
+        c_tmp=None,
+        weight=None,
     ):
         from b12x.moe._shared.kernels.w4a16.kernel.execution import run_trellis256_dense
+        from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16GemmLaunch
 
         if plan_handle is None:
             plan_handle = self.plan_handle
@@ -244,6 +248,27 @@ class _TrellisExecutionState:
             raise ValueError("Trellis plan requires its exact planned [M, K] input")
         if (output is None) != (self.query.output_mode == "functional"):
             raise ValueError("Trellis output mode differs from preparation")
+        if self.query.c_tmp_mode == "call":
+            if (
+                c_tmp is None
+                or not isinstance(c_tmp, torch.Tensor)
+                or c_tmp.device != self.device
+                or c_tmp.dtype != torch.float32
+                or not c_tmp.is_contiguous()
+                or int(c_tmp.data_ptr()) % 16
+                or c_tmp.numel() < self.c_tmp_elements
+            ):
+                raise ValueError(
+                    "call-time Trellis c_tmp must be contiguous 16-byte-aligned float32 "
+                    f"on {self.device} with at least {self.c_tmp_elements} elements"
+                )
+            launch = _W4A16GemmLaunch(kernel=self.launch.kernel, c_tmp=c_tmp)
+        else:
+            if c_tmp is not None:
+                raise ValueError(
+                    "Trellis c_tmp is only accepted when c_tmp_mode='call'"
+                )
+            launch = self.launch
         for name in (
             "gemm_output",
             "input_f16",
@@ -256,6 +281,7 @@ class _TrellisExecutionState:
                 raise ValueError(
                     f"Trellis {name} workspace form differs from preparation"
                 )
+        resolved_weight = self.weight if weight is None else weight
         if torch.compiler.is_compiling():
             return _emit_dense(
                 self,
@@ -268,11 +294,13 @@ class _TrellisExecutionState:
                 gemm_output_f16,
                 output_f16,
                 plan_handle=plan_handle,
+                c_tmp=launch.c_tmp,
+                weight=resolved_weight,
             )
         return run_trellis256_dense(
             x,
-            self.weight,
-            launch=self.launch,
+            resolved_weight,
+            launch=launch,
             execution_lut=self.execution_lut,
             grid_cap=self.grid_cap,
             output=output,
@@ -534,14 +562,18 @@ def _emit_dense(
     gemm_output_f16: torch.Tensor | None,
     output_f16: torch.Tensor | None,
     plan_handle: int,
+    c_tmp: torch.Tensor | None = None,
+    weight: PreparedTrellis256DenseWeight | None = None,
 ):
+    resolved_weight = state.weight if weight is None else weight
+    resolved_c_tmp = state.launch.c_tmp if c_tmp is None else c_tmp
     weight_tensors = (
-        state.weight.trellis,
-        state.weight.suh,
-        state.weight.svh,
-        state.weight.scale,
-        state.weight.global_scale,
-        state.weight.workspace,
+        resolved_weight.trellis,
+        resolved_weight.suh,
+        resolved_weight.svh,
+        resolved_weight.scale,
+        resolved_weight.global_scale,
+        resolved_weight.workspace,
     )
     # Optional mutated scratch arguments must be passed positionally: torch's
     # ADInplaceOrView fallback indexes mutated positional args by schema index
@@ -558,7 +590,7 @@ def _emit_dense(
         return _trellis_dense_run_functional(
             x,
             *weight_tensors,
-            state.launch.c_tmp,
+            resolved_c_tmp,
             state.execution_lut,
             plan_handle,
             *scratch_args,
@@ -566,7 +598,7 @@ def _emit_dense(
     _trellis_dense_run(
         x,
         *weight_tensors,
-        state.launch.c_tmp,
+        resolved_c_tmp,
         output,
         state.execution_lut,
         plan_handle,
@@ -612,7 +644,12 @@ def plan(
         raise ValueError(
             "Trellis in-tree transform metadata differs from the supplied transform"
         )
-    if query.c_tmp_mode != ("provided" if c_tmp is not None else "internal"):
+    if query.c_tmp_mode == "call":
+        if c_tmp is not None:
+            raise ValueError(
+                "Trellis c_tmp must be None at plan() time when c_tmp_mode='call'"
+            )
+    elif query.c_tmp_mode != ("provided" if c_tmp is not None else "internal"):
         raise ValueError("Trellis c_tmp metadata differs from the supplied workspace")
     if (
         query.in_features,
@@ -648,7 +685,15 @@ def plan(
         elements = _c_tmp_elements(query, config, device.identity.sm_count)
         specs = []
         persistent = []
-        if c_tmp is not None:
+        if query.c_tmp_mode == "call":
+            specs.append(
+                scratch_buffer_spec(
+                    "trellis_linear.c_tmp",
+                    nbytes=elements * 4,
+                    device=torch.device("cuda", device.ordinal),
+                )
+            )
+        elif c_tmp is not None:
             if (
                 c_tmp.device != torch.device("cuda", device.ordinal)
                 or c_tmp.dtype != torch.float32
@@ -715,7 +760,9 @@ def plan(
         elements = _c_tmp_elements(query, config, device.identity.sm_count)
         resolved_device = torch.device("cuda", device.ordinal)
         c_tmp_owner = None
-        if c_tmp is None:
+        if query.c_tmp_mode == "call":
+            scratch = None
+        elif c_tmp is None:
             c_tmp_owner = (
                 "gemm.trellis_linear.c_tmp",
                 current_plan(),
@@ -769,6 +816,7 @@ def plan(
             plan_handle=current_plan().handle,
             c_tmp_elements=int(elements),
             extra_dependencies=extra_deps,
+            c_tmp_elements=int(elements),
         )
 
     return Plan(

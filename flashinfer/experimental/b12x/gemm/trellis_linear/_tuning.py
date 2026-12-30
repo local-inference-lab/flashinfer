@@ -59,7 +59,7 @@ def validate_query(query):
         or query.compute_dtype not in ("float16", "bfloat16")
         or query.output_dtype != query.input_dtype
         or query.output_mode not in ("functional", "provided")
-        or query.c_tmp_mode not in ("internal", "provided")
+        or query.c_tmp_mode not in ("internal", "provided", "call")
         or query.transform_mode not in ("extension", "supplied")
         or any(
             type(value) is not bool

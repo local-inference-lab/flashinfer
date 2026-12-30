@@ -549,3 +549,148 @@ def test_in_tree_hadamard_128_8byte_aligned_views() -> None:
     assert torch.allclose(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
     rel = (out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
     assert float(rel) < 5e-3
+
+
+def test_trellis_linear_c_tmp_mode_call_rejects_plan_time_buffer() -> None:
+    from b12x.gemm.trellis_linear._preparation import (
+        _TrellisExecutionState,
+        plan as tl_plan,
+    )
+    from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+
+    weight = PreparedTrellis256DenseWeight(
+        trellis=torch.empty((8, 8, 24), dtype=torch.int32),
+        suh=torch.empty((128,), dtype=torch.float16),
+        svh=torch.empty((128,), dtype=torch.float16),
+        scale=torch.empty((1,), dtype=torch.uint8),
+        global_scale=torch.empty((1,), dtype=torch.float32),
+        workspace=torch.empty((1,), dtype=torch.int32),
+        in_features=128,
+        out_features=128,
+        params_dtype=torch.float16,
+        trellis_bits=3,
+        trellis_codebook="mul1",
+    )
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=16,
+        input_dtype=torch.bfloat16,
+        output_mode="provided",
+        c_tmp_mode="call",
+        hadamard_128=None,
+    )
+    with pytest.raises(ValueError, match="must be None at plan\\(\\) time"):
+        tl_plan(
+            query,
+            weight=weight,
+            c_tmp=torch.empty((16,), dtype=torch.float32),
+        )
+    assert _TrellisExecutionState.__dataclass_fields__["c_tmp_elements"].default == 0
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
+def test_trellis_linear_c_tmp_mode_call_parity_and_cudagraph() -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device="cpu").manual_seed(9010)
+    k, n, bits, m = 512, 256, 5, 16
+    tile_words = trellis_tile_i16(bits)
+    trellis = torch.randint(
+        -32768, 32767, (k // 16, n // 16, tile_words), generator=gen, dtype=torch.int16
+    ).to(device=device)
+    suh = (torch.randn((k,), generator=gen) * 0.1 + 1.0).to(
+        device=device, dtype=torch.float16
+    )
+    svh = (torch.randn((n,), generator=gen) * 0.1 + 1.0).to(
+        device=device, dtype=torch.float16
+    )
+    weight = trellis_linear.prepare_weight(
+        trellis, suh, svh, codebook="mul1", params_dtype=torch.float16
+    )
+    x = (torch.randn((m, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    rotated_f16 = torch.empty((m, k), dtype=torch.float16, device=device)
+    gemm_output = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=torch.bfloat16,
+        output_mode="provided",
+        c_tmp_mode="call",
+        hadamard_128=None,
+        gemm_output_provided=True,
+        input_f16_provided=False,
+        rotated_f16_provided=True,
+        output_f16_provided=False,
+    )
+    pl = trellis_linear.plan(query, weight=weight, hadamard_128=None)
+
+    def _make_call(state):
+        c_tmp = torch.empty((state.c_tmp_elements,), dtype=torch.float32, device=device)
+        return PreparedCall(
+            run=lambda: state.run(
+                x,
+                output=out,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                c_tmp=c_tmp,
+            ),
+            produce=lambda: None,
+        )
+
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare((pl.request(name="tl_call_c_tmp", prepare_call=_make_call),))
+        state = require_prepared(pl, "gemm.trellis_linear", device)
+        assert state.launch.c_tmp is None
+        mem = pl.memory_requirements()
+        c_tmp_specs = [s for s in mem.scratch if s.name == "trellis_linear.c_tmp"]
+        assert len(c_tmp_specs) == 1
+        assert c_tmp_specs[0].nbytes == state.c_tmp_elements * 4
+        assert not any(
+            isinstance(p.key, tuple) and p.key[0] == "gemm.trellis_linear.c_tmp"
+            for p in mem.persistent
+        )
+        with pytest.raises(ValueError, match="call-time Trellis c_tmp"):
+            state.run(
+                x,
+                output=out,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                c_tmp=None,
+            )
+
+        c_tmp = torch.empty((state.c_tmp_elements,), dtype=torch.float32, device=device)
+        trellis_linear.run(
+            x,
+            plan=pl,
+            output=out,
+            gemm_output=gemm_output,
+            rotated_f16=rotated_f16,
+            c_tmp=c_tmp,
+        )
+        torch.cuda.synchronize(device)
+        out_eager = out.clone()
+
+        graph = torch.cuda.CUDAGraph()
+        out.fill_(float("nan"))
+        with torch.cuda.graph(graph):
+            trellis_linear.run(
+                x,
+                plan=pl,
+                output=out,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+                c_tmp=c_tmp,
+            )
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.equal(out, out_eager)
+
+    lut = _mul1_lut_fp16(device)
+    h128 = _hadamard_128(device)
+    w_ref = _dequantize_mul1_matrix(trellis, bits, suh, svh, lut, h128)
+    y_ref = x.float() @ w_ref.transpose(0, 1)
+    rel = (out.float() - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
+    assert float(rel) < 2e-2, f"rel_err={float(rel)}"
