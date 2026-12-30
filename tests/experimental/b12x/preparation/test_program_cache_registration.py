@@ -503,3 +503,109 @@ def test_mixed_trellis_caches_attach_programs_and_evict_cleanly(
         assert len(cache) == 1
         assert program_cache.evict_unretained(()) >= 1
         assert not cache
+
+
+def test_process_program_cache_distinguishes_int_bool_float_keys() -> None:
+    """Process-scoped @program_cache separates 0/False/0.0 and 1/True/1.0 like preparation scope."""
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    @program_cache.program_cache
+    def _positional(width, flag_or_device):
+        calls.append(((width, flag_or_device), {}))
+        return (type(flag_or_device).__name__, width, flag_or_device)
+
+    @program_cache.program_cache
+    def _keyword(*, device):
+        calls.append(((), {"device": device}))
+        return (type(device).__name__, device)
+
+    @program_cache.program_cache
+    def _single(val):
+        calls.append(((val,), {}))
+        return (type(val).__name__, val)
+
+    ctx_value: list[object] = [0]
+
+    @program_cache.program_cache(context_key=lambda width, ordinal: ctx_value[0])
+    def _with_context(width, ordinal):
+        calls.append(((width, ordinal, ctx_value[0]), {}))
+        return (type(ordinal).__name__, type(ctx_value[0]).__name__, width, ordinal)
+
+    try:
+        variants = (0, False, 0.0, 1, True, 1.0)
+
+        # Multi-argument positional calls must not alias across int/bool/float.
+        pos_results = [_positional(128, v) for v in variants]
+        assert pos_results == [(type(v).__name__, 128, v) for v in variants]
+        assert _positional.cache_info().misses == len(variants)
+        assert _positional.cache_info().currsize == len(variants)
+        for expected, v in zip(pos_results, variants, strict=True):
+            assert _positional(128, v) == expected
+        assert _positional.cache_info().hits == len(variants)
+
+        # Keyword calls must not alias across int/bool/float.
+        kw_results = [_keyword(device=v) for v in variants]
+        assert kw_results == [(type(v).__name__, v) for v in variants]
+        assert _keyword.cache_info().misses == len(variants)
+        assert _keyword.cache_info().currsize == len(variants)
+        for expected, v in zip(kw_results, variants, strict=True):
+            assert _keyword(device=v) == expected
+        assert _keyword.cache_info().hits == len(variants)
+
+        # Single-argument calls must not alias (e.g. False vs 0.0, True vs 1.0).
+        single_results = [_single(v) for v in variants]
+        assert single_results == [(type(v).__name__, v) for v in variants]
+        assert _single.cache_info().misses == len(variants)
+        assert _single.cache_info().currsize == len(variants)
+
+        # context_key path must separate both argument types and context-key types.
+        ctx_results = []
+        for ctx_v in (0, False, 0.0):
+            ctx_value[0] = ctx_v
+            ctx_results.append(_with_context(128, 1))
+        ctx_value[0] = 0
+        ctx_results.append(_with_context(128, True))
+        ctx_results.append(_with_context(128, 1.0))
+        assert ctx_results == [
+            ("int", "int", 128, 1),
+            ("int", "bool", 128, 1),
+            ("int", "float", 128, 1),
+            ("bool", "int", 128, True),
+            ("float", "int", 128, 1.0),
+        ]
+        assert _with_context.cache_info().misses == 5
+        assert _with_context.cache_info().currsize == 5
+        ctx_value[0] = False
+        assert _with_context(128, 1) == ("int", "bool", 128, 1)
+        assert _with_context.cache_info().hits == 1
+    finally:
+        for fn in (_positional, _keyword, _single, _with_context):
+            fn.cache_clear()
+
+
+def test_process_program_cache_warm_entries_do_not_bypass_body_type_validation() -> (
+    None
+):
+    """Warm int 0/1 entries must not let bool/float arguments skip validation inside the body."""
+
+    @program_cache.program_cache
+    def _compile_for_device(width, device_index=0):
+        if type(device_index) is not int or device_index < 0:
+            raise ValueError(
+                f"device_index must be a non-negative int, got {device_index!r}"
+            )
+        return (width, device_index)
+
+    try:
+        assert _compile_for_device(256, 0) == (256, 0)
+        assert _compile_for_device(256, 1) == (256, 1)
+        assert _compile_for_device(256, device_index=0) == (256, 0)
+        assert _compile_for_device(256, device_index=1) == (256, 1)
+
+        for bad in (False, True, 0.0, 1.0):
+            with pytest.raises(ValueError, match="device_index"):
+                _compile_for_device(256, bad)
+            with pytest.raises(ValueError, match="device_index"):
+                _compile_for_device(256, device_index=bad)
+    finally:
+        _compile_for_device.cache_clear()

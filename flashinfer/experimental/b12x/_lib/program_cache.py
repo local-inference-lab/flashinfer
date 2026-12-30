@@ -488,9 +488,9 @@ class program_cache:
             return scope.call(self, args, kwargs)
         if self._context_key is not None:
             extra = self._context_key(*args, **kwargs)
-            key = functools._make_key((*args, extra), kwargs, typed=False)
+            key = functools._make_key((*args, extra), kwargs, typed=True)
         else:
-            key = functools._make_key(args, kwargs, typed=False)
+            key = functools._make_key(args, kwargs, typed=True)
         return self._call_with_key(key, args, kwargs)
 
     def _call_with_key(self, key, args, kwargs):
