@@ -68,7 +68,11 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _trellis256_execution_lut,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
-from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
+from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
+    _cutlass_topk_sum_output_dtype,
+    _w4a16_topk_sum_output_assumed_align,
+    compile_w4a16_topk_sum,
+)
 from b12x.moe._shared.kernels.w4a16.kernel.execution import pack_topk_routes_by_expert
 
 
@@ -286,6 +290,7 @@ def _init_mixed_trellis_kernel(
         "has_relu2_clamp",
         "relu2_clamp_scale",
         "rotation_input_dtype",
+        "fc2_output_dtype",
         "broadcast_suh",
         "trellis_codebook",
         "cta_threads",
@@ -357,7 +362,7 @@ class W4A16MixedTrellisKernel:
 
     # Persistent compile keys do not include launch source text. Change this
     # version whenever the compiled argument or tensor-layout contract changes.
-    ABI_VERSION = 14
+    ABI_VERSION = 15
     _CACHE_TAG: ClassVar[str] = "w4a16_mixed_trellis"
 
     def __init__(
@@ -1039,7 +1044,7 @@ class W4A16MixedTrellisKernel:
 class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
     """One cooperative grid over three native Trellis bitrates."""
 
-    ABI_VERSION = 7
+    ABI_VERSION = 9
     _CACHE_TAG: ClassVar[str] = "w4a16_mixed_trellis3"
 
     def __init__(
@@ -1678,7 +1683,7 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
 class W4A16MixedTrellis4Kernel(W4A16MixedTrellisKernel):
     """One cooperative grid over four native Trellis bitrates."""
 
-    ABI_VERSION = 1
+    ABI_VERSION = 3
     _CACHE_TAG: ClassVar[str] = "w4a16_mixed_trellis4"
 
     def __init__(
@@ -2550,6 +2555,8 @@ def compile_mixed_trellis(
     route_num_experts: int | None = None,
     reserve_sms: int = 0,
     pipeline_stages: int | None = None,
+    raw_routes: bool = False,
+    output_dtype: str | None = None,
 ) -> MixedTrellisCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -2652,6 +2659,8 @@ def compile_mixed_trellis(
         route_ids_dtype=route_ids_dtype,
         use_expert_map=True,
         broadcast_svh=broadcast_svh,
+        output_dtype=output_dtype,
+        raw_routes=raw_routes,
     )
     cached = _CACHE.get(cache_key)
     if cached is not None:
@@ -2812,6 +2821,8 @@ def compile_mixed_trellis3(
     activation: str = "silu",
     relu2_clamp_scale: float | None = None,
     pipeline_stages: int | None = None,
+    raw_routes: bool = False,
+    output_dtype: str | None = None,
 ) -> MixedTrellis3CompileResult:
     """Compile the dedicated three-bitrate cooperative Trellis grid."""
 
@@ -2931,17 +2942,21 @@ def compile_mixed_trellis3(
         int(max_m_blocks),
     )
     cache_key = (device, compile_key)
+    fc2_output_dtype = kernel.driver.fc2_output_dtype
+    fc2_cutlass_dtype = _cutlass_element_dtype(fc2_output_dtype)
     topk_sum = compile_w4a16_topk_sum(
         m=size_m,
         topk=top_k,
         hidden_size=hidden_size,
-        element_dtype="fp16",
+        element_dtype=fc2_output_dtype,
         full_rotation=True,
         num_experts=total_experts,
         route_num_experts=route_num_experts,
         route_ids_dtype=route_ids_dtype,
         use_expert_map=True,
         broadcast_svh=broadcast_svh,
+        output_dtype=output_dtype,
+        raw_routes=raw_routes,
     )
     cached = _CACHE3.get(cache_key)
     if cached is not None:
@@ -2996,7 +3011,7 @@ def compile_mixed_trellis3(
         *tier_args(),
         tensor(cutlass_dtype, compile_rows * fc1_cols),
         tensor(cutlass_dtype, compile_rows * intermediate_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
+        tensor(fc2_cutlass_dtype, compile_rows * hidden_size),
         tensor(cutlass.Int32, moe_block_size),
         tensor(cutlass.Int32, 1),
         tensor(cutlass.Int32, 1, align=4),
@@ -3107,6 +3122,8 @@ def compile_mixed_trellis4(
     activation: str = "silu",
     relu2_clamp_scale: float | None = None,
     pipeline_stages: int | None = None,
+    raw_routes: bool = False,
+    output_dtype: str | None = None,
 ) -> MixedTrellis4CompileResult:
     """Compile the dedicated four-bitrate cooperative Trellis grid."""
 
@@ -3225,17 +3242,21 @@ def compile_mixed_trellis4(
         int(max_m_blocks),
     )
     cache_key = (device, compile_key)
+    fc2_output_dtype = kernel.driver.fc2_output_dtype
+    fc2_cutlass_dtype = _cutlass_element_dtype(fc2_output_dtype)
     topk_sum = compile_w4a16_topk_sum(
         m=size_m,
         topk=top_k,
         hidden_size=hidden_size,
-        element_dtype="fp16",
+        element_dtype=fc2_output_dtype,
         full_rotation=True,
         num_experts=total_experts,
         route_num_experts=route_num_experts,
         route_ids_dtype=route_ids_dtype,
         use_expert_map=True,
         broadcast_svh=broadcast_svh,
+        output_dtype=output_dtype,
+        raw_routes=raw_routes,
     )
     cached = _CACHE4.get(cache_key)
     if cached is not None:
@@ -3292,7 +3313,7 @@ def compile_mixed_trellis4(
         *tier_args(),
         tensor(cutlass_dtype, compile_rows * fc1_cols),
         tensor(cutlass_dtype, compile_rows * intermediate_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
+        tensor(fc2_cutlass_dtype, compile_rows * hidden_size),
         tensor(cutlass.Int32, moe_block_size),
         tensor(cutlass.Int32, 1),
         tensor(cutlass.Int32, 1, align=4),
@@ -3421,7 +3442,7 @@ def _make_mixed_trellis_buffers(
             dtype=torch.float16,
             device=device,
         ),
-        fc2=rotation_gate,
+        fc2=rotation_gate.view(torch.bfloat16 if not is_gated else torch.float16),
         output=torch.empty(
             (launch.size_m, launch.hidden_size), dtype=torch.float32, device=device
         ),
@@ -4288,10 +4309,15 @@ def run_bound_mixed_trellis(
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Float32,
+            _cutlass_topk_sum_output_dtype(
+                getattr(launch.topk_sum, "output_dtype", None) or "fp32"
+            ),
             buffers.output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=16,
+            assumed_align=_w4a16_topk_sum_output_assumed_align(
+                full_rotation=True,
+                output_dtype=getattr(launch.topk_sum, "output_dtype", None) or "fp32",
+            ),
         ),
         make_ptr(
             cutlass.Float32,
@@ -4626,6 +4652,9 @@ def run_bound_mixed_trellis3(
         stream=stream,
         owner="W4A16MixedTrellis3Kernel",
     )
+    fc2_dtype = getattr(launch.topk_sum, "element_dtype", "fp16")
+    fc2_torch_dtype = torch.bfloat16 if fc2_dtype == "bf16" else torch.float16
+    fc2_cutlass_dtype = _cutlass_element_dtype(fc2_dtype)
     with sm_scope:
         launch.compiled(
             make_ptr(
@@ -4645,7 +4674,7 @@ def run_bound_mixed_trellis3(
             *binding.tier_pointers[2],
             buffers.fc1.view(-1),
             buffers.activated.view(-1),
-            buffers.fc2.view(-1),
+            buffers.fc2.view(fc2_torch_dtype).view(-1),
             packed,
             block_experts,
             packed_count,
@@ -4681,16 +4710,21 @@ def run_bound_mixed_trellis3(
         )
     launch.topk_sum.compiled(
         make_ptr(
-            cutlass.Float16,
+            fc2_cutlass_dtype,
             buffers.fc2.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Float32,
+            _cutlass_topk_sum_output_dtype(
+                getattr(launch.topk_sum, "output_dtype", None) or "fp32"
+            ),
             buffers.output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=16,
+            assumed_align=_w4a16_topk_sum_output_assumed_align(
+                full_rotation=True,
+                output_dtype=getattr(launch.topk_sum, "output_dtype", None) or "fp32",
+            ),
         ),
         make_ptr(
             cutlass.Float32,
@@ -5032,6 +5066,9 @@ def run_bound_mixed_trellis4(
         stream=stream,
         owner="W4A16MixedTrellis4Kernel",
     )
+    fc2_dtype = getattr(launch.topk_sum, "element_dtype", "fp16")
+    fc2_torch_dtype = torch.bfloat16 if fc2_dtype == "bf16" else torch.float16
+    fc2_cutlass_dtype = _cutlass_element_dtype(fc2_dtype)
     with sm_scope:
         launch.compiled(
             make_ptr(
@@ -5052,7 +5089,7 @@ def run_bound_mixed_trellis4(
             *binding.tier_pointers[3],
             buffers.fc1.view(-1),
             buffers.activated.view(-1),
-            buffers.fc2.view(-1),
+            buffers.fc2.view(fc2_torch_dtype).view(-1),
             packed,
             block_experts,
             packed_count,
@@ -5092,16 +5129,21 @@ def run_bound_mixed_trellis4(
         )
     launch.topk_sum.compiled(
         make_ptr(
-            cutlass.Float16,
+            fc2_cutlass_dtype,
             buffers.fc2.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Float32,
+            _cutlass_topk_sum_output_dtype(
+                getattr(launch.topk_sum, "output_dtype", None) or "fp32"
+            ),
             buffers.output.data_ptr(),
             cute.AddressSpace.gmem,
-            assumed_align=16,
+            assumed_align=_w4a16_topk_sum_output_assumed_align(
+                full_rotation=True,
+                output_dtype=getattr(launch.topk_sum, "output_dtype", None) or "fp32",
+            ),
         ),
         make_ptr(
             cutlass.Float32,

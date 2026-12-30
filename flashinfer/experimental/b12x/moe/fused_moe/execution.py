@@ -97,6 +97,12 @@ def supports_route_output(
         effective = frozenset({_packed_recipe(experts.plan.source, mode)})
     else:
         effective = impl.quant_modes
+    if (
+        effective == frozenset({"w4a16"})
+        and impl.source_format in ("b12x_trellis", "exl3")
+        and not impl.intermediate_hadamard
+    ):
+        return True
     return (
         effective == frozenset({"nvfp4"})
         or (

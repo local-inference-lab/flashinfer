@@ -27,6 +27,7 @@ class W4A16GemmCompileResult:
     size_n: int = 0
     size_k: int = 0
     num_experts: int = 0
+    output_dtype: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,8 @@ class W4A16TopKSumCompileResult:
     vec8_tiles_h: int | None = None
     discard_input: bool = False
     output_dtype: str | None = None
+    raw_routes: bool = False
+    element_dtype: str = "bf16"
 
 
 @dataclass(frozen=True)
@@ -120,6 +123,7 @@ class W4A16FusedMoeCompileResult:
     fc2_pipeline_stages: int = -1
     relu2_clamp_scale: float | None = None
     cooperative_launch: bool = True
+    fc2_output_dtype: str | None = None
 
 
 @dataclass(frozen=True)
