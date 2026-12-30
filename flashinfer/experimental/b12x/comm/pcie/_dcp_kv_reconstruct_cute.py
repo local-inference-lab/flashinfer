@@ -924,6 +924,15 @@ def _get_compiled_dcp_kv_reconstruct(
 __all__ = [
     "_MAX_BLOCKS",
     "_MAX_PEERS",
+    "_M5_LOCAL_PAGE_BYTES",
     "_DCPKVReconstructLaunch",
+    "_DCPKVReconstructM5Launch",
     "_get_compiled_dcp_kv_reconstruct",
+    "_get_compiled_dcp_kv_reconstruct_m5",
 ]
+
+from ._dcp_kv_reconstruct_m5_cute import (  # noqa: E402, F401
+    _M5_LOCAL_PAGE_BYTES,
+    _DCPKVReconstructM5Launch,
+    _get_compiled_dcp_kv_reconstruct_m5,
+)

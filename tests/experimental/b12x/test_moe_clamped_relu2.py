@@ -708,9 +708,14 @@ def test_w4a8_materialized_phase1_clamped_relu2_contract_and_policy():
         )
         assert p1_c16.is_clamped_relu2 and not p1_c16.is_gated
         assert p1_c16.relu2_clamp_scale == 16.0
-        assert p1_c16.stage_bytes == (
-            p1_gated.stage_bytes - p1_gated.b_payload_bytes - p1_gated.sfb_bytes
-        )
+        if source_tile_m == 128:
+            # Ungated M128 uses tile_n=128 (2x columns in the same stage SMEM as gated tile_n=64).
+            assert p1_c16.tile_n == 128
+            assert p1_c16.stage_bytes == p1_gated.stage_bytes
+        else:
+            assert p1_c16.stage_bytes == (
+                p1_gated.stage_bytes - p1_gated.b_payload_bytes - p1_gated.sfb_bytes
+            )
         assert p1_c16.shared_words * 4 <= (24576 if source_tile_m == 32 else 49152)
         assert p1_c16.__cache_key__ != p1_gated.__cache_key__
         assert p1_c16.__cache_key__ != p1_c8.__cache_key__
