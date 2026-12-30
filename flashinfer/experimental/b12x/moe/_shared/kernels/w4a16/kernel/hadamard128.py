@@ -237,13 +237,13 @@ def compile_w4a16_hadamard128(
         "cute.compile", target=kernel, cache_key=cache_key
     )
     x_fake_ptr = make_ptr(
-        _cutlass_had128_dtype(in_dtype), 16, cute.AddressSpace.gmem, assumed_align=16
+        _cutlass_had128_dtype(in_dtype), 8, cute.AddressSpace.gmem, assumed_align=8
     )
     out_fake_ptr = make_ptr(
-        _cutlass_had128_dtype(out_dtype), 16, cute.AddressSpace.gmem, assumed_align=16
+        _cutlass_had128_dtype(out_dtype), 8, cute.AddressSpace.gmem, assumed_align=8
     )
     scale_fake_ptr = make_ptr(
-        cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16
+        cutlass.Float16, 8, cute.AddressSpace.gmem, assumed_align=8
     )
     compiled = b12x_compile(
         kernel,
@@ -257,7 +257,7 @@ def compile_w4a16_hadamard128(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.hadamard128",
-            3,
+            4,
             compile_key,
         ),
     )

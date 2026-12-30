@@ -101,12 +101,15 @@ def _w4a16_weight_flat_elements(
 
 
 def clear_w4a16_kernel_cache() -> None:
+    from .hadamard128 import _HAD128_CACHE
+
     _CACHE.clear()
     _FUSED_CACHE.clear()
     _ACTIVATION_CACHE.clear()
     _SUM_CACHE.clear()
     _SMALL_M_DIRECT_CACHE.clear()
     _FC2_DIRECT_CACHE.clear()
+    _HAD128_CACHE.clear()
 
 
 def _validate_topk_ids(
@@ -240,13 +243,7 @@ def _trellis256_dense_launch_geometry(
 
 
 def _resolve_exl3_hadamard_128(hadamard_128):
-    if hadamard_128 is None:
-        from b12x.moe._shared.kernels.w4a16.kernel.hadamard128 import (
-            make_in_tree_hadamard_128,
-        )
-
-        return make_in_tree_hadamard_128()
-    elif not callable(hadamard_128):
+    if not callable(hadamard_128):
         hadamard_128 = getattr(hadamard_128, "had_r_128", None)
     if not callable(hadamard_128):
         raise TypeError("hadamard_128 must be callable or expose had_r_128")

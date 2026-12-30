@@ -1390,3 +1390,130 @@ def test_gpu_mixed_mul1_zero_lut_and_cold_cudagraph_capture(
     fused_moe.run(binding=bnd_eager)
     torch.cuda.synchronize(device)
     assert torch.equal(out, eager)
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120 or SM121 GPU")
+def test_gpu_clamped_relu2_activation_kernel_bf16_rounding_before_square() -> None:
+    """Verify W4A16ActivationKernel rounds clamped tanh output to bf16 before squaring."""
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.kernels.w4a16.kernel.activation_launch import (
+        compile_w4a16_activation,
+    )
+    from cutlass.cutlass_dsl import Int32
+
+    device = torch.device("cuda", 0)
+    clamp_scale = 16.0
+    vals = torch.linspace(-24.0, 24.0, 128, dtype=torch.float32)
+    # Include values right around the clamp saturation knee where fp32/fp16/bf16 rounding diverges.
+    boundary = torch.tensor(
+        [0.5, 4.0, 8.0, 12.0, 15.9, 16.0, 16.1, 20.0, 32.0, 64.0, -16.0, -32.0],
+        dtype=torch.float32,
+    )
+    vals[: boundary.numel()] = boundary
+    fc1 = vals.to(device=device, dtype=torch.float16).contiguous()
+    act_out = torch.empty_like(fc1)
+
+    launch = compile_w4a16_activation(
+        rows=1,
+        intermediate_size=128,
+        activation="clamped_relu2",
+        element_dtype="fp16",
+        fast_math=False,
+        relu2_clamp_scale=clamp_scale,
+    )
+    launch.compiled(fc1, act_out, Int32(1), current_cuda_stream())
+    torch.cuda.synchronize(device)
+
+    x_f32 = fc1.to(torch.float32)
+    clamped = (
+        (clamp_scale * torch.tanh(x_f32 / clamp_scale))
+        .to(torch.bfloat16)
+        .to(torch.float32)
+    )
+    ref = (torch.relu(clamped) ** 2).to(torch.float16)
+    assert torch.equal(act_out, ref), (
+        f"mismatch max_diff={(act_out.float() - ref.float()).abs().max().item()}"
+    )
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120 or SM121 GPU")
+def test_gpu_zero_fc2_output_ungated_full_rotation_bf16() -> None:
+    """Verify _zero_fc2_output stores bf16 zero (not fp16 zero) when fc2_output_dtype='bf16'."""
+    import cutlass
+    import cutlass.cute as cute
+    from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
+    from cutlass.cutlass_dsl import Int32
+
+    device = torch.device("cuda", 0)
+    fused = W4A16FusedMoeKernel(
+        size_m=4,
+        hidden_size=256,
+        intermediate_size=256,
+        num_experts=8,
+        top_k=2,
+        activation="clamped_relu2",
+        relu2_clamp_scale=16.0,
+        apply_router_weight_on_input=False,
+        zero_fc2_output=True,
+        fc1_tile_n=128,
+        fc1_tile_k=128,
+        fc2_tile_n=128,
+        fc2_tile_k=128,
+        moe_block_size=8,
+        max_m_blocks=8,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="packed",
+        trellis_bits=3,
+        trellis_codebook=MUL1,
+        intermediate_rotation=True,
+        full_rotation=True,
+        rotation_input_dtype="bf16",
+        fc2_output_dtype="bf16",
+    )
+    assert fused.element_dtype == "fp16"
+    assert fused.fc2_output_dtype == "bf16"
+
+    class _ZeroFc2Harness:
+        def __init__(self, kernel_obj):
+            self.fused = kernel_obj
+
+        def zero_kernel(self, fc2_flat, active_m):
+            tidx, _, _ = cute.arch.thread_idx()
+            bidx, _, _ = cute.arch.block_idx()
+            gdim, _, _ = cute.arch.grid_dim()
+            self.fused._zero_fc2_output(
+                fc2_flat,
+                Int32(tidx),
+                Int32(bidx),
+                Int32(gdim),
+                active_m,
+            )
+
+        def __call__(self, fc2_flat, active_m, grid_x):
+            self.zero_kernel(fc2_flat, active_m).launch(
+                grid=(grid_x, 1, 1),
+                block=(self.fused.cta_threads, 1, 1),
+            )
+
+    _ZeroFc2Harness.zero_kernel.__annotations__ = {
+        "fc2_flat": cute.Tensor,
+        "active_m": Int32,
+    }
+    _ZeroFc2Harness.__call__.__annotations__ = {
+        "fc2_flat": cute.Tensor,
+        "active_m": Int32,
+        "grid_x": Int32,
+    }
+    _ZeroFc2Harness.zero_kernel = cute.kernel(_ZeroFc2Harness.zero_kernel)
+    _ZeroFc2Harness.__call__ = cute.jit(_ZeroFc2Harness.__call__)
+
+    fc2 = torch.full((4 * 2 * 256,), float("nan"), dtype=torch.bfloat16, device=device)
+    fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16, (fc2.numel(),), assumed_align=16
+    )
+    compiled = cute.compile(_ZeroFc2Harness(fused), fake, Int32(4), Int32(4))
+    compiled(fc2, Int32(4), Int32(4))
+    torch.cuda.synchronize(device)
+    assert torch.equal(fc2, torch.zeros_like(fc2))

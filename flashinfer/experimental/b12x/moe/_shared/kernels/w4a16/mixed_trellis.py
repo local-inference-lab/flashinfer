@@ -138,14 +138,14 @@ class MixedTrellisRotations:
 class MixedTrellisBinding:
     """Validated fixed artifacts for a two-tier launch."""
 
-    launch: MixedTrellisCompileResult
-    tiers: tuple[MixedTrellisTier, MixedTrellisTier]
+    launch: object
+    tiers: tuple[MixedTrellisTier, ...]
     global_to_combined: torch.Tensor
     descriptor_map: torch.Tensor
     rotations: MixedTrellisRotations
-    gate_counts: tuple[int, int]
-    up_counts: tuple[int, int]
-    fc2_counts: tuple[int, int]
+    gate_counts: tuple[int, ...]
+    up_counts: tuple[int, ...]
+    fc2_counts: tuple[int, ...]
     total_experts: int
     route_num_experts: int
     device: torch.device
@@ -160,53 +160,13 @@ class MixedTrellisBinding:
 
 
 @dataclass(frozen=True)
-class MixedTrellis3Binding:
+class MixedTrellis3Binding(MixedTrellisBinding):
     """Validated fixed artifacts for a three-tier launch."""
 
-    launch: MixedTrellis3CompileResult
-    tiers: tuple[MixedTrellisTier, MixedTrellisTier, MixedTrellisTier]
-    global_to_combined: torch.Tensor
-    descriptor_map: torch.Tensor
-    rotations: MixedTrellisRotations
-    gate_counts: tuple[int, int, int]
-    up_counts: tuple[int, int, int]
-    fc2_counts: tuple[int, int, int]
-    total_experts: int
-    route_num_experts: int
-    device: torch.device
-    tier_pointers: tuple[tuple[object, ...], ...]
-    descriptor_map_ptr: object
-    intermediate_rotations_ptr: object
-    gate_suh_ptr: object
-    up_suh_ptr: object
-    global_to_combined_ptr: object
-    down_svh_ptr: object
-    trellis_lut_ptr: object
-
 
 @dataclass(frozen=True)
-class MixedTrellis4Binding:
+class MixedTrellis4Binding(MixedTrellisBinding):
     """Validated fixed artifacts for a four-tier launch."""
-
-    launch: MixedTrellis4CompileResult
-    tiers: tuple[MixedTrellisTier, MixedTrellisTier, MixedTrellisTier, MixedTrellisTier]
-    global_to_combined: torch.Tensor
-    descriptor_map: torch.Tensor
-    rotations: MixedTrellisRotations
-    gate_counts: tuple[int, int, int, int]
-    up_counts: tuple[int, int, int, int]
-    fc2_counts: tuple[int, int, int, int]
-    total_experts: int
-    route_num_experts: int
-    device: torch.device
-    tier_pointers: tuple[tuple[object, ...], ...]
-    descriptor_map_ptr: object
-    intermediate_rotations_ptr: object
-    gate_suh_ptr: object
-    up_suh_ptr: object
-    global_to_combined_ptr: object
-    down_svh_ptr: object
-    trellis_lut_ptr: object
 
 
 @dataclass
@@ -4062,174 +4022,14 @@ def run_bound_mixed_trellis(
     buffers: MixedTrellisBuffers,
 ) -> torch.Tensor:
     """Run a graph-safe K3/K4 launch from a validated binding."""
-
-    launch = binding.launch
-    if x.ndim != 2 or int(x.shape[1]) != int(launch.hidden_size):
-        raise ValueError(
-            "mixed Trellis input must have shape "
-            f"[M, {int(launch.hidden_size)}], got {tuple(x.shape)}"
-        )
-    m = int(x.shape[0])
-    if m <= 0:
-        raise ValueError(f"mixed Trellis requires at least one active row, got {m}")
-    if m > launch.size_m:
-        raise ValueError(f"active rows {m} exceed launch capacity {launch.size_m}")
-    expected_route_shape = (m, int(launch.top_k))
-    for name, tensor in (("topk_ids", topk_ids), ("topk_weights", topk_weights)):
-        if tuple(tensor.shape) != expected_route_shape:
-            raise ValueError(
-                f"mixed Trellis {name} must have shape {expected_route_shape}, "
-                f"got {tuple(tensor.shape)}"
-            )
-    expected_input_dtype = (
-        torch.bfloat16 if launch.rotation_input_dtype == "bf16" else torch.float16
-    )
-    for name, tensor, expected_dtype in (
-        ("input", x, expected_input_dtype),
-        ("topk_ids", topk_ids, launch.route_ids_dtype),
-        ("topk_weights", topk_weights, torch.float32),
-    ):
-        if tensor.dtype != expected_dtype:
-            raise TypeError(
-                f"mixed Trellis {name} must be {expected_dtype}, got {tensor.dtype}"
-            )
-        if tensor.device != binding.device:
-            raise ValueError(
-                f"mixed Trellis {name} must be on {binding.device}, got {tensor.device}"
-            )
-        if not tensor.is_contiguous():
-            raise ValueError(f"mixed Trellis {name} must be contiguous")
-    if int(x.data_ptr()) % 16 != 0:
-        raise ValueError("mixed Trellis input must have at least 16-byte alignment")
-    _validate_mixed_trellis_output_buffer(buffers, launch, m=m)
-
-    required_route_slots = max_packed_route_slots(
-        m * launch.top_k, launch.moe_block_size, binding.route_num_experts
-    )
-    required_route_blocks = (
-        required_route_slots + launch.moe_block_size - 1
-    ) // launch.moe_block_size
-    if required_route_blocks > launch.max_m_blocks:
-        raise RuntimeError(
-            "mixed Trellis request requires "
-            f"{required_route_blocks} route blocks, but the launch supports "
-            f"{launch.max_m_blocks}"
-        )
-    if buffers.packed_route_indices.numel() < required_route_slots:
-        raise RuntimeError(
-            "mixed Trellis packed-route buffer is below request capacity"
-        )
-    if buffers.block_expert_ids.numel() < required_route_blocks:
-        raise RuntimeError(
-            "mixed Trellis block-expert buffer is below request capacity"
-        )
-    packed, block_experts, packed_count = pack_topk_routes_by_expert(
+    return _run_bound_mixed_trellis_ntier(
+        x,
+        topk_weights,
         topk_ids,
-        launch.moe_block_size,
-        binding.route_num_experts,
-        expert_map=binding.global_to_combined,
-        packed_route_indices=buffers.packed_route_indices,
-        block_expert_ids=buffers.block_expert_ids,
-        packed_route_count=buffers.packed_route_count,
-        expert_offsets=buffers.expert_offsets,
-        expert_counts=buffers.expert_counts,
-        launches=launch.route_pack_launches,
-    )
-    # Caller-owned scratch arenas share storage across sibling layers and poison
-    # passes between bind() and execution; reset the cooperative barrier state on
-    # the active stream before each kernel launch (matching uniform full_rotation).
-    buffers.workspace.zero_()
-    stream = current_cuda_stream()
-    grid_x, sm_scope = _mixed_trellis_launch_grid_and_scope(
-        device=binding.device,
-        sms=launch.sms,
-        blocks_per_sm=launch.blocks_per_sm,
-        reserve_sms=launch.reserve_sms,
-        stream=stream,
+        binding,
+        buffers,
         owner="W4A16MixedTrellisKernel",
     )
-    with sm_scope:
-        launch.compiled(
-            make_ptr(
-                _cutlass_element_dtype(launch.rotation_input_dtype),
-                x.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            buffers.rotation_gate.view(-1),
-            buffers.rotation_up.view(-1),
-            *binding.tier_pointers[0],
-            *binding.tier_pointers[1],
-            buffers.fc1.view(-1),
-            buffers.activated.view(-1),
-            buffers.fc2.view(-1),
-            packed,
-            block_experts,
-            packed_count,
-            binding.descriptor_map_ptr,
-            make_ptr(
-                cutlass.Float32,
-                topk_weights.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            buffers.fc1_scratch,
-            buffers.fc2_scratch,
-            buffers.workspace,
-            binding.intermediate_rotations_ptr,
-            binding.gate_suh_ptr,
-            binding.up_suh_ptr,
-            binding.trellis_lut_ptr,
-            Int32(launch.tier0_num_experts),
-            Int32(launch.tier1_num_experts),
-            Int32(binding.fc2_counts[0]),
-            Int32(binding.fc2_counts[1]),
-            m,
-            grid_x,
-            stream,
-            tier0_gate_experts=Int32(binding.gate_counts[0]),
-            tier1_gate_experts=Int32(binding.gate_counts[1]),
-            tier0_up_experts=Int32(binding.up_counts[0]),
-            tier1_up_experts=Int32(binding.up_counts[1]),
-        )
-    launch.topk_sum.compiled(
-        make_ptr(
-            cutlass.Float16,
-            buffers.fc2.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            _cutlass_topk_sum_output_dtype(
-                getattr(launch.topk_sum, "output_dtype", None) or "fp32"
-            ),
-            buffers.output.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=_w4a16_topk_sum_output_assumed_align(
-                full_rotation=True,
-                output_dtype=getattr(launch.topk_sum, "output_dtype", None) or "fp32",
-            ),
-        ),
-        make_ptr(
-            cutlass.Float32,
-            topk_weights.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Int32 if topk_ids.dtype == torch.int32 else cutlass.Int64,
-            topk_ids.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4 if topk_ids.dtype == torch.int32 else 8,
-        ),
-        binding.global_to_combined_ptr,
-        binding.down_svh_ptr,
-        Int32(launch.topk_sum.num_experts),
-        Int32(launch.topk_sum.route_num_experts),
-        m,
-        stream,
-    )
-    return buffers.output[:m]
 
 
 def _mixed_trellis_projection_counts_n(

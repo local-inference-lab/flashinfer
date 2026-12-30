@@ -211,7 +211,10 @@ class W4A16ActivationKernel:
                 x = fc1_flat[idx].to(cutlass.Float32)
                 if cutlass.const_expr(self.has_relu2_clamp):
                     cscale = cutlass.Float32(self.relu2_clamp_scale)
-                    x = cscale * cute.math.tanh(x / cscale, fastmath=self.fast_math)
+                    inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
+                    x = cutlass.BFloat16(
+                        cscale * cute.math.tanh(x * inv_cscale, fastmath=self.fast_math)
+                    ).to(cutlass.Float32)
                 if x < cutlass.Float32(0.0):
                     x = cutlass.Float32(0.0)
                 activated_flat[idx] = self._cast_elem(x * x)

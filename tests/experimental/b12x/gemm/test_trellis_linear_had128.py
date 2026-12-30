@@ -394,3 +394,67 @@ def test_trellis_linear_mul1_bf16_gemm_output_overflow() -> None:
     y_ref = x.float() @ w_ref.transpose(0, 1)
     rel = (out.float() - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
     assert float(rel) < 2e-2, f"rel_err={float(rel)}"
+
+
+def test_clear_w4a16_kernel_cache_clears_had128_and_resolve_rejects_none() -> None:
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import (
+        _resolve_exl3_hadamard_128,
+        clear_w4a16_kernel_cache,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.hadamard128 import _HAD128_CACHE
+
+    sentinel = ("_test_sentinel",)
+    _HAD128_CACHE[sentinel] = object()  # type: ignore[assignment]
+    try:
+        clear_w4a16_kernel_cache()
+        assert sentinel not in _HAD128_CACHE
+        assert len(_HAD128_CACHE) == 0
+    finally:
+        _HAD128_CACHE.pop(sentinel, None)
+
+    with pytest.raises(TypeError, match="hadamard_128 must be callable"):
+        _resolve_exl3_hadamard_128(None)
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
+def test_in_tree_hadamard_128_8byte_aligned_views() -> None:
+    """Verify in-tree Hadamard-128 runs accurately on 8-byte (non-16-byte) aligned pointers."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device="cpu").manual_seed(4242)
+    rows, cols = 8, 256
+    pad = 4  # 4 * 2 bytes = 8-byte offset -> data_ptr() % 16 == 8
+
+    x_backing = torch.empty((rows, cols + 8), dtype=torch.float16, device=device)
+    out_backing = torch.empty((rows, cols + 8), dtype=torch.float16, device=device)
+    pre_backing = torch.empty((cols + 8,), dtype=torch.float16, device=device)
+    post_backing = torch.empty((cols + 8,), dtype=torch.float16, device=device)
+
+    x_vals = (torch.randn((rows, cols), generator=gen) * 0.5).to(
+        device=device, dtype=torch.float16
+    )
+    pre_vals = (torch.randn((cols,), generator=gen) * 0.25 + 1.0).to(
+        device=device, dtype=torch.float16
+    )
+    post_vals = (torch.randn((cols,), generator=gen) * 0.25 + 1.0).to(
+        device=device, dtype=torch.float16
+    )
+    # Build contiguous 8-byte-aligned views using flat storage slices.
+    x = x_backing.view(-1)[pad : pad + rows * cols].view(rows, cols)
+    out = out_backing.view(-1)[pad : pad + rows * cols].view(rows, cols)
+    pre = pre_backing[pad : pad + cols]
+    post = post_backing[pad : pad + cols]
+    assert x.is_contiguous() and out.is_contiguous()
+    assert x.data_ptr() % 16 == 8 and out.data_ptr() % 16 == 8
+    assert pre.data_ptr() % 16 == 8 and post.data_ptr() % 16 == 8
+
+    x.copy_(x_vals)
+    pre.copy_(pre_vals)
+    post.copy_(post_vals)
+    had = make_in_tree_hadamard_128()
+    had(x, out, pre, post, 1.0)
+    torch.cuda.synchronize(device)
+
+    ref = _ref_had128(x_vals, pre_vals, post_vals, 1.0, _hadamard_128(device))
+    assert torch.allclose(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+    rel = (out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+    assert float(rel) < 5e-3

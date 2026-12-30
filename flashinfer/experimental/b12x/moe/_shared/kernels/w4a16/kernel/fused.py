@@ -3020,18 +3020,22 @@ class W4A16FusedMoeKernel:
                     if cutlass.const_expr(self.has_relu2_clamp):
                         cscale = cutlass.Float32(self.relu2_clamp_scale)
                         inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
-                        ig0 = cscale * cute.math.tanh(
-                            ig0 * inv_cscale, fastmath=self.fast_math
-                        )
-                        ig1 = cscale * cute.math.tanh(
-                            ig1 * inv_cscale, fastmath=self.fast_math
-                        )
-                        ig2 = cscale * cute.math.tanh(
-                            ig2 * inv_cscale, fastmath=self.fast_math
-                        )
-                        ig3 = cscale * cute.math.tanh(
-                            ig3 * inv_cscale, fastmath=self.fast_math
-                        )
+                        ig0 = cutlass.BFloat16(
+                            cscale
+                            * cute.math.tanh(ig0 * inv_cscale, fastmath=self.fast_math)
+                        ).to(cutlass.Float32)
+                        ig1 = cutlass.BFloat16(
+                            cscale
+                            * cute.math.tanh(ig1 * inv_cscale, fastmath=self.fast_math)
+                        ).to(cutlass.Float32)
+                        ig2 = cutlass.BFloat16(
+                            cscale
+                            * cute.math.tanh(ig2 * inv_cscale, fastmath=self.fast_math)
+                        ).to(cutlass.Float32)
+                        ig3 = cutlass.BFloat16(
+                            cscale
+                            * cute.math.tanh(ig3 * inv_cscale, fastmath=self.fast_math)
+                        ).to(cutlass.Float32)
                     z = cutlass.Float32(0.0)
                     if ig0 < z:
                         ig0 = z
@@ -3079,7 +3083,7 @@ class W4A16FusedMoeKernel:
         zero = (
             cutlass.Float16(0.0)
             if cutlass.const_expr(self.fc2_output_dtype == "fp16")
-            else self._cast_elem(cutlass.Float32(0.0))
+            else cutlass.BFloat16(0.0)
         )
         while idx < total:
             fc2_bf16_flat[idx] = zero
@@ -3562,7 +3566,7 @@ class W4A16FusedMoeKernel:
                 if cutlass.const_expr(self.has_relu2_clamp):
                     cscale = cutlass.Float32(self.relu2_clamp_scale)
                     inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
-                    x = self._cast_elem(
+                    x = cutlass.BFloat16(
                         cscale * cute.math.tanh(x * inv_cscale, fastmath=self.fast_math)
                     ).to(cutlass.Float32)
                 if x < cutlass.Float32(0.0):

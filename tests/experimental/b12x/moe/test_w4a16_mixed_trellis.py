@@ -26,6 +26,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     _check_descriptor_projection_counts,
     _mixed_route_num_experts,
     _require_capture_safe_descriptor_metadata,
+    _run_bound_mixed_trellis_ntier,
     _validate_mixed_trellis_tier_storage,
     bind_mixed_trellis,
     bind_mixed_trellis3,
@@ -245,7 +246,7 @@ def test_mixed_kernel_tracks_shared_moe_body_contract(
 def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     """Keep the direct compiled top-k launch aligned with its runtime ABI."""
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(run_bound_mixed_trellis)))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(_run_bound_mixed_trellis_ntier)))
     calls = [
         node
         for node in ast.walk(tree)
@@ -267,7 +268,10 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     ]
 
 
-@pytest.mark.parametrize("runner", [run_bound_mixed_trellis, run_bound_mixed_trellis3])
+@pytest.mark.parametrize(
+    "runner",
+    [_run_bound_mixed_trellis_ntier, run_bound_mixed_trellis, run_bound_mixed_trellis3],
+)
 def test_bound_mixed_runtime_does_not_revalidate_fixed_artifacts(runner) -> None:
     """Serving validates only request tensors and preallocated capacity."""
 
