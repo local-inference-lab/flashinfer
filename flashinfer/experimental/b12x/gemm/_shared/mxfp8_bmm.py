@@ -79,7 +79,7 @@ from b12x._lib.intrinsics.memory import (
     st_shared_v4_u32,
 )
 from b12x.preparation.types import plan_from_handle, require_prepared
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, record_stream_tensors
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
@@ -2789,6 +2789,16 @@ def _run(
     _launch_prepared(a, b_values, b_scales, out, launch=launch, stream=stream)
 
 
+def _record_stream_if_needed(
+    tensors: tuple[Optional[torch.Tensor], ...],
+    device: torch.device,
+    stream: int,
+) -> None:
+    if device.type != "cuda":
+        return
+    record_stream_tensors(tensors, int(stream), device=device)
+
+
 def _launch_prepared(
     a: torch.Tensor,
     b_values: torch.Tensor,
@@ -2801,13 +2811,7 @@ def _launch_prepared(
     """Launch an already selected and compiled BMM specialization."""
 
     if stream is not None:
-        launch_stream = (
-            torch.cuda.default_stream(a.device)
-            if int(stream) == 0
-            else torch.cuda.ExternalStream(int(stream), device=a.device)
-        )
-        for tensor in (a, b_values, b_scales, out):
-            tensor.record_stream(launch_stream)
+        _record_stream_if_needed((a, b_values, b_scales, out), a.device, int(stream))
     stream_int = (
         int(stream)
         if stream is not None
@@ -3052,16 +3056,9 @@ def _launch_mla_query_prepared(
     """Launch an already selected fused MLA query specialization."""
 
     if stream is not None:
-        launch_stream = (
-            torch.cuda.default_stream(a.device)
-            if int(stream) == 0
-            else torch.cuda.ExternalStream(int(stream), device=a.device)
+        _record_stream_if_needed(
+            (a, b_values, b_scales, q_pe, out, q_scale), a.device, int(stream)
         )
-        tensors = [a, b_values, b_scales, q_pe, out]
-        if q_scale is not None:
-            tensors.append(q_scale)
-        for tensor in tensors:
-            tensor.record_stream(launch_stream)
     stream_int = (
         int(stream)
         if stream is not None

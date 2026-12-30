@@ -96,8 +96,8 @@ def mhc_default_res_cs_store(
     """Resolve default streaming ``.cs`` residual store policy for ``_FusedPartial``.
 
     Decode always uses ``.cs`` stores; prefill enables ``.cs`` stores once
-    ``residual_bytes > mhc_l2_size_bytes(device)`` (24 MiB on SM121, 96 MiB on
-    SM120, SM103, and unspecified devices).
+    ``residual_bytes > mhc_l2_size_bytes(device)`` (queried from device L2
+    capacity with 24 MiB SM121 / 96 MiB fallback).
     """
     if is_decode:
         return True

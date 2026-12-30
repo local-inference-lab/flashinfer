@@ -404,7 +404,7 @@ class _OneshotLaunch(_PackedMath):
                 "input on two ranks"
             )
         if transport in ("remote_push_ll", "remote_push_simple") and (
-            world_size not in (2, 3, 4, 6, 8, 10)
+            world_size not in (2, 3, 4, 6, 8, 9, 10)
             or not 0 <= rank < world_size
             or not stage_input
             or not device_slot_selection
@@ -424,7 +424,7 @@ class _OneshotLaunch(_PackedMath):
                 (8,)
                 if transport
                 in ("tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag")
-                else (2, 3, 4, 6, 8, 10)
+                else (2, 3, 4, 6, 8, 9, 10)
             )
             if (
                 world_size not in allowed_worlds
@@ -748,6 +748,8 @@ class _OneshotLaunch(_PackedMath):
         elif cutlass.const_expr(
             self._transport in ("remote_push_full", "remote_push_rsag")
         ):
+            _fence_acq_rel_sys()
+            cute.arch.sync_threads()
             slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
             local_base = Int64(slot_table[self._rank]) + plain_region_packs * Int64(16)
             if cutlass.const_expr(self._transport == "remote_push_full"):
@@ -799,6 +801,8 @@ class _OneshotLaunch(_PackedMath):
                         result[3],
                     )
                     reduce_index += stride
+                cute.arch.sync_threads()
+                _fence_acq_rel_sys()
                 if cutlass.const_expr(self._pdl):
                     cute.arch.griddepcontrol_launch_dependents()
             else:
@@ -910,11 +914,15 @@ class _OneshotLaunch(_PackedMath):
                         address, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                     )
                     gather_idx += stride64
+                cute.arch.sync_threads()
+                _fence_acq_rel_sys()
                 if cutlass.const_expr(self._pdl):
                     cute.arch.griddepcontrol_launch_dependents()
         elif cutlass.const_expr(
             self._transport in ("tp8_island2_oneshot", "tp8_island2_rsag")
         ):
+            _fence_acq_rel_sys()
+            cute.arch.sync_threads()
             # Two-island 4+4 ({0..3}, {4..7}) TP8 payload-ready AllReduce transports.
             # Raced alongside remote_push_* and tp8_topo224_rsag on world_size == 8;
             # two-stage BF16 intermediate rounding and fixed island-tree summation
@@ -1048,6 +1056,8 @@ class _OneshotLaunch(_PackedMath):
                         fin[3],
                     )
                     fin_idx += stride
+                cute.arch.sync_threads()
+                _fence_acq_rel_sys()
             else:
                 # tp8_island2_rsag: 3-hop topology-aware RS -> 1-to-1 cross-switch -> intra-island AG.
                 part4 = size_packs // Int32(4)
@@ -1232,7 +1242,11 @@ class _OneshotLaunch(_PackedMath):
                             addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                         )
                     index += stride
+                cute.arch.sync_threads()
+                _fence_acq_rel_sys()
         elif cutlass.const_expr(self._transport == "tp8_topo224_rsag"):
+            _fence_acq_rel_sys()
+            cute.arch.sync_threads()
             # True (2, 2, 4) PIX-island topology-aware TP8 Lamport RSAG:
             #   Switch A = {0, 1} (PIX), Switch B = {2, 3} (PIX), Switch C = {4, 5, 6, 7} (PIX).
             # Phase 1: 100% intra-PIX RS to per-switch quarter owners (0 cross-CPU hops).
@@ -1643,6 +1657,8 @@ class _OneshotLaunch(_PackedMath):
                             addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                         )
                     index += stride
+            cute.arch.sync_threads()
+            _fence_acq_rel_sys()
         elif cutlass.const_expr(
             self._transport in ("remote_push_ll", "remote_push_simple")
         ):
@@ -1733,7 +1749,7 @@ class _OneshotLaunch(_PackedMath):
                             )
                         ld_acquire_sys_global_v4_u32(address)
                 cute.arch.sync_threads()
-                _fence_acquire_sys()
+                _fence_acq_rel_sys()
 
             while index < size_packs:
                 accumulator = cute.make_rmem_tensor((self._pack_elems,), Float32)
@@ -1942,7 +1958,7 @@ class _OneshotLaunch(_PackedMath):
                     # The successful read and same-location acquire form one pattern.
                     ld_acquire_sys_global_v4_u32(local_poll_base + flag_offset)
                 cute.arch.sync_threads()
-                _fence_acquire_sys()
+                _fence_acq_rel_sys()
                 while index < size_packs:
                     local_words = retained_words
                     if size_packs > stride:
@@ -2301,6 +2317,8 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
         elif cutlass.const_expr(
             self._transport in ("remote_push_full", "remote_push_rsag")
         ):
+            _fence_acq_rel_sys()
+            cute.arch.sync_threads()
             slot_table = peer_ptrs + Int64(slot) * Int64(_MAX_RANKS)
             local_base = Int64(slot_table[self._rank]) + plain_region_packs * Int64(16)
             if cutlass.const_expr(self._transport == "remote_push_full"):
@@ -2349,6 +2367,8 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
                         result[3],
                     )
                     reduce_index += stride
+                cute.arch.sync_threads()
+                _fence_acq_rel_sys()
                 if cutlass.const_expr(self._pdl):
                     cute.arch.griddepcontrol_launch_dependents()
             else:
@@ -2450,6 +2470,8 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
                             address, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                         )
                     index += stride
+                cute.arch.sync_threads()
+                _fence_acq_rel_sys()
                 if cutlass.const_expr(self._pdl):
                     cute.arch.griddepcontrol_launch_dependents()
         elif cutlass.const_expr(
@@ -2542,7 +2564,7 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
                                 )
                             ld_acquire_sys_global_v4_u32(address)
                 cute.arch.sync_threads()
-                _fence_acquire_sys()
+                _fence_acq_rel_sys()
 
             while index < active_packs64:
                 accumulator = cute.make_rmem_tensor((self._pack_elems,), Float32)
@@ -2736,7 +2758,7 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
                         )
                     ld_acquire_sys_global_v4_u32(local_poll_base + flag_offset)
                 cute.arch.sync_threads()
-                _fence_acquire_sys()
+                _fence_acq_rel_sys()
                 while index < active_packs:
                     local_words = retained_words
                     if active_packs > stride:
@@ -2916,6 +2938,8 @@ class _FusedOneshotLaunch(_PackedMath):
         weight_dtype: str | None = None,
         output_dtype: str | None = None,
         zero_centered: bool = False,
+        round_before_weight: bool = False,
+        use_pdl: bool = False,
         reduction_dtype: str | None = None,
         input_addend: bool = False,
         group_size: int = 0,
@@ -2936,6 +2960,8 @@ class _FusedOneshotLaunch(_PackedMath):
                 f"unsupported reduction rounding dtype {reduction_dtype!r}"
             )
         self._zero_centered = bool(zero_centered)
+        self._round_before_weight = bool(round_before_weight)
+        self._pdl = bool(use_pdl)
         self._reduction_dtype = reduction_dtype
         self._group_size, self._group_id_limit = int(group_size), int(group_id_limit)
         self._group_ids_dtype = group_ids_dtype
@@ -3057,6 +3083,8 @@ class _FusedOneshotLaunch(_PackedMath):
     def _normalize(self, value: Float32, scale: Float32, inv_rms: Float32) -> Float32:
         if cutlass.const_expr(self._zero_centered):
             return (value * inv_rms) * (Float32(1.0) + scale)
+        if cutlass.const_expr(self._round_before_weight):
+            return (value * inv_rms).to(cutlass.BFloat16).to(Float32) * scale
         return value * (inv_rms * scale)
 
     @cute.jit
@@ -3103,6 +3131,7 @@ class _FusedOneshotLaunch(_PackedMath):
             block=[self._threads, 1, 1],
             cluster=(1, 1, 1),
             stream=stream,
+            use_pdl=self._pdl,
         )
 
     @cute.jit
@@ -3656,6 +3685,9 @@ class _FusedOneshotLaunch(_PackedMath):
         row_offset = Int64(row) * Int64(hidden_packs)
         total_packs = Int64(rows) * Int64(hidden_packs)
 
+        if cutlass.const_expr(self._pdl):
+            cute.arch.griddepcontrol_wait()
+
         input_base = Int64(input_ptr.toint())
         input_addend_base = Int64(input_addend_ptr.toint())
         group_weights_base = Int64(group_weights_ptr.toint())
@@ -4027,6 +4059,8 @@ class _FusedOneshotLaunch(_PackedMath):
                     self_signal + Int64(_GRAPH_ARRIVED_OFFSET),
                     Uint32(gdim),
                 )
+        if cutlass.const_expr(self._pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 # Release the dependent launch once this rank's outputs are written (or peer
@@ -4228,7 +4262,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 13, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 15, cache_key),
     )
 
     def run(
@@ -4398,7 +4432,7 @@ def _get_trimmed_oneshot_launcher_cached(
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_trimmed", 1, cache_key
+            "comm.pcie.oneshot_trimmed", 2, cache_key
         ),
     )
 
@@ -4620,6 +4654,8 @@ def _fused_oneshot_process_key(
     weight_dtype: str | None = None,
     output_dtype: str | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: str | None = None,
     input_addend: bool = False,
     group_size: int = 0,
@@ -4644,6 +4680,8 @@ def _fused_oneshot_process_key(
         weight_dtype or dtype_name,
         output_dtype or dtype_name,
         bool(zero_centered),
+        bool(round_before_weight),
+        bool(use_pdl),
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4669,6 +4707,8 @@ def is_fused_oneshot_launcher_prepared(
     weight_dtype: str | None = None,
     output_dtype: str | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: str | None = None,
     input_addend: bool = False,
     group_size: int = 0,
@@ -4695,6 +4735,8 @@ def is_fused_oneshot_launcher_prepared(
             weight_dtype,
             output_dtype,
             zero_centered,
+            round_before_weight,
+            use_pdl,
             reduction_dtype,
             input_addend,
             group_size,
@@ -4723,6 +4765,8 @@ def _get_fused_oneshot_launcher_cached(
     weight_dtype: str | None,
     output_dtype: str | None,
     zero_centered: bool,
+    round_before_weight: bool,
+    use_pdl: bool,
     reduction_dtype: str | None,
     input_addend: bool,
     group_size: int,
@@ -4747,6 +4791,8 @@ def _get_fused_oneshot_launcher_cached(
         weight_dtype,
         output_dtype,
         zero_centered,
+        round_before_weight,
+        use_pdl,
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4771,6 +4817,8 @@ def _get_fused_oneshot_launcher_cached(
         weight_dtype,
         output_dtype,
         zero_centered,
+        round_before_weight,
+        use_pdl,
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4793,6 +4841,8 @@ def _get_fused_oneshot_launcher_cached(
         weight_dtype or dtype_name,
         output_dtype or dtype_name,
         bool(zero_centered),
+        bool(round_before_weight),
+        bool(use_pdl),
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4825,7 +4875,7 @@ def _get_fused_oneshot_launcher_cached(
         _dummy(cutlass.Uint32, 4),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_fused_rmsnorm", 14, cache_key
+            "comm.pcie.oneshot_fused_rmsnorm", 15, cache_key
         ),
     )
 
@@ -4936,6 +4986,8 @@ def get_fused_oneshot_launcher(
     weight_dtype: str | None = None,
     output_dtype: str | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: str | None = None,
     input_addend: bool = False,
     group_size: int = 0,
@@ -4960,6 +5012,8 @@ def get_fused_oneshot_launcher(
         weight_dtype,
         output_dtype,
         bool(zero_centered),
+        bool(round_before_weight),
+        bool(use_pdl),
         reduction_dtype,
         bool(input_addend),
         int(group_size),
@@ -4985,6 +5039,8 @@ def _get_fused_oneshot_launcher_uncached(
     weight_dtype: str | None = None,
     output_dtype: str | None = None,
     zero_centered: bool = False,
+    round_before_weight: bool = False,
+    use_pdl: bool = False,
     reduction_dtype: str | None = None,
     input_addend: bool = False,
     group_size: int = 0,
@@ -5009,6 +5065,8 @@ def _get_fused_oneshot_launcher_uncached(
         weight_dtype,
         output_dtype,
         bool(zero_centered),
+        bool(round_before_weight),
+        bool(use_pdl),
         reduction_dtype,
         bool(input_addend),
         int(group_size),

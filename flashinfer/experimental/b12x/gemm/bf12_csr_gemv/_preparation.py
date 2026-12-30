@@ -38,9 +38,11 @@ from ._weight import (
     BF12_MAX_N,
     BF12_TILE_N,
     BF12CSRWeight,
+    MAX_SINGLE_LAUNCH_M,
     _MAX_INT32,
     _is_contiguous_symbolic,
     _stream_context_from_int,
+    effective_schedule,
     pack_exp_lut_u32,
 )
 
@@ -268,6 +270,37 @@ class _BF12CSRGemvExecutionState:
         )
 
 
+def _compile_query_and_config_payloads(
+    query: BF12CSRGemvQuery,
+    config: BF12CSRGemvConfig,
+) -> tuple[FrozenMapping, FrozenMapping]:
+    """Canonicalize ``max_rows`` to its 8-row tile ceiling and clamp effective schedule."""
+    capped_rows = min(query.max_rows, MAX_SINGLE_LAUNCH_M)
+    canonical_rows = min(MAX_SINGLE_LAUNCH_M, ((capped_rows + 7) // 8) * 8)
+    eff_wpn, eff_ng, eff_smt = effective_schedule(
+        canonical_rows,
+        query.in_features,
+        config.warps_per_n,
+        config.n_groups,
+        config.smem_m_tiles,
+    )
+    compile_query = FrozenMapping(
+        TUNING.encode_query(
+            replace(query, max_rows=canonical_rows, autotune_effort="default")
+        )
+    )
+    compile_config = FrozenMapping(
+        TUNING.encode_config(
+            BF12CSRGemvConfig(
+                warps_per_n=eff_wpn,
+                n_groups=eff_ng,
+                smem_m_tiles=eff_smt,
+            )
+        )
+    )
+    return compile_query, compile_config
+
+
 def plan(
     query: BF12CSRGemvQuery,
     *,
@@ -281,15 +314,17 @@ def plan(
     if invocation:
         raise ValueError("BF12 + CSR GEMV has no invocation metadata")
     TUNING.validate_query(query, None)
-    compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
 
     def compile_jobs(config, device):
         del device
+        compile_query, compile_config = _compile_query_and_config_payloads(
+            query, config
+        )
         return (
             CompileJob.create(
                 "b12x.gemm.bf12_csr_gemv._preparation:compile_gemv",
                 compile_query,
-                TUNING.encode_config(config),
+                compile_config,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -298,11 +333,14 @@ def plan(
         ordinal = _validate_cuda_ordinal(
             getattr(device, "ordinal", None), name="device.ordinal"
         )
+        compile_query, compile_config = _compile_query_and_config_payloads(
+            query, selection.config
+        )
         cuda_device = torch.device("cuda", ordinal)
         with torch.cuda.device(cuda_device):
             programs = compile_gemv(
                 compile_query,
-                TUNING.encode_config(selection.config),
+                compile_config,
                 ordinal,
             )
             load_programs(programs)

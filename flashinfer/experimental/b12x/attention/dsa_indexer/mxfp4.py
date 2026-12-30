@@ -1573,6 +1573,7 @@ class _PreparedFusedMXFP4:
     reset_launcher: object
     reset_args: tuple
     coop_required_sms: int = 0
+    reserve_sms: int = 0
 
     @property
     def __b12x_dependencies__(self):
@@ -1599,6 +1600,7 @@ class _PreparedFusedMXFP4:
                     device=self.scratch[-1].device,
                     stream=stream,
                     owner="DSAFusedIndexerKernel (MXFP4)",
+                    reserve_sms=self.reserve_sms,
                 )
             if self.reset_launcher is not None:
                 run_compiled(
@@ -1943,6 +1945,7 @@ def prepare_fused_mxfp4(
         reset_launcher,
         reset_args,
         coop_required_sms=coop_required_sms,
+        reserve_sms=int(reserve_sms),
     )
     prepared()
     return prepared

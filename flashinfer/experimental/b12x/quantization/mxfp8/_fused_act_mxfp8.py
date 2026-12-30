@@ -75,7 +75,7 @@ from b12x._lib.intrinsics.math import (
     fmin_f32,
 )
 from b12x._lib.intrinsics.memory import (
-    ld_global_v4_u32,
+    ld_global_cs_v4_u32,
     st_global_u16,
     st_global_u32,
     st_global_u64,
@@ -642,13 +642,13 @@ class FusedActMxfp8Kernel:
 
                 if active:
                     g_addr = gate_row_ptr + Int64(elem_base) * Int64(2)
-                    g0, g1, g2, g3 = ld_global_v4_u32(g_addr)
+                    g0, g1, g2, g3 = ld_global_cs_v4_u32(g_addr)
                     g_pair = (g0, g1, g2, g3)
 
                     y_vals = cute.make_rmem_tensor((8,), Float32)
                     if cutlass.const_expr(self.is_gated):
                         u_addr = up_row_ptr + Int64(elem_base) * Int64(2)
-                        u0, u1, u2, u3 = ld_global_v4_u32(u_addr)
+                        u0, u1, u2, u3 = ld_global_cs_v4_u32(u_addr)
                         u_pair = (u0, u1, u2, u3)
                         for i in cutlass.range_constexpr(4):
                             vg0, vg1 = _unpack_bf16x2_to_f32x2(g_pair[i])
@@ -1011,7 +1011,7 @@ def compile_fused_act_mxfp8(
             )
             compile_spec = KernelCompileSpec.from_key(
                 "quantization.fused_act_mxfp8",
-                3,
+                4,
                 spec_key,
                 labels=(
                     "intermediate_size",

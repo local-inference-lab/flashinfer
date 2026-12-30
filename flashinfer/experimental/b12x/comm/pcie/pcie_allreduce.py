@@ -133,7 +133,9 @@ DIRECT_WORLD_SIZES = tuple(
     for world_size in ONESHOT_WORLD_SIZES
     if world_size <= MAX_DIRECT_WORLD_SIZE
 )
-SUPPORTED_WORLD_SIZES = (*DIRECT_WORLD_SIZES, *HIERARCHICAL_WORLD_SIZES)
+SUPPORTED_WORLD_SIZES = tuple(
+    dict.fromkeys((*DIRECT_WORLD_SIZES, *HIERARCHICAL_WORLD_SIZES))
+)
 
 
 def _algorithm_for_world_size(world_size: int) -> str:
@@ -150,10 +152,10 @@ def _algorithm_for_world_size(world_size: int) -> str:
 class PCIeAllReduce:
     """Select a peer-safe all-reduce implementation from the world size.
 
-    Worlds through TP8 use all-peer transports. Single-channel TP10 auto
+    Worlds through TP8 use all-peer transports. Single-channel TP9 and TP10 auto
     preparation attempts coordinated all-peer provisioning and uses hierarchy
-    only when peer mappings are unavailable and rollback completes. Other TP10
-    declarations and TP9, TP12, and TP16 use hierarchical transports. Serialized
+    only when peer mappings are unavailable and rollback completes. Other TP9/TP10
+    declarations and TP12 and TP16 use hierarchical transports. Serialized
     BF16 declarations also admit single-rounding two-shot when every rank has
     at least 64 visible SMs and the output is an exact input alias or disjoint.
     """
@@ -218,7 +220,7 @@ class PCIeAllReduce:
                     f"got {algorithm_override!r}"
                 )
         qualify_direct = (
-            world_size == 10 and single_channel and algorithm_override == "auto"
+            world_size in (9, 10) and single_channel and algorithm_override == "auto"
         )
         if algorithm == "oneshot" or qualify_direct:
             try:
@@ -238,8 +240,9 @@ class PCIeAllReduce:
                 if not qualify_direct:
                     raise
                 logger.info(
-                    "TP10 peer mappings unavailable after coordinated rollback; "
-                    "using hierarchical all-reduce"
+                    "TP%d peer mappings unavailable after coordinated rollback; "
+                    "using hierarchical all-reduce",
+                    world_size,
                 )
             else:
                 algorithm = "oneshot"
@@ -905,6 +908,8 @@ class PCIeAllReduce:
         out: Optional[torch.Tensor] = None,
         residual_out: Optional[torch.Tensor] = None,
         zero_centered: bool = False,
+        round_before_weight: bool = False,
+        use_pdl: bool = False,
         reduction_dtype: torch.dtype | None = None,
         input_addend: torch.Tensor | None = None,
         group_weights: torch.Tensor | None = None,
@@ -925,6 +930,8 @@ class PCIeAllReduce:
             out=out,
             residual_out=residual_out,
             zero_centered=zero_centered,
+            round_before_weight=round_before_weight,
+            use_pdl=use_pdl,
             reduction_dtype=reduction_dtype,
             input_addend=input_addend,
             group_weights=group_weights,

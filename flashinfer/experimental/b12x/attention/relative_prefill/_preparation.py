@@ -9,7 +9,7 @@ import weakref
 
 import cutlass
 import torch
-from cutlass import Float32
+from cutlass import Float32, Int32
 from torch._subclasses.fake_tensor import FakeTensor
 
 from b12x._lib.compile_plan import (
@@ -45,7 +45,7 @@ from ._tuning import (
 
 _FORWARD_ID = "attention.relative_prefill.forward"
 _MERGE_ID = "attention.relative_prefill.merge"
-_COMPILE_VERSION = 9
+_COMPILE_VERSION = 11
 _FLOAT32_MAX = 3.4028234663852886e38
 _LOG2_E = 1.4426950408889634
 _FLOAT32_MAX_SM_SCALE = _FLOAT32_MAX / _LOG2_E
@@ -466,7 +466,6 @@ def _forward_kernel(query: RelativePrefillQuery, config: RelativePrefillConfig):
         bn_sub=config.bn_sub,
         num_stages=config.num_stages,
         split_kv=config.split_kv,
-        min_stages_per_split=config.min_stages_per_split,
         q_in_smem=config.q_in_smem,
     )
 
@@ -478,7 +477,32 @@ def _merge_kernel(query: RelativePrefillQuery, config: RelativePrefillConfig):
         num_q_heads=query.num_q_heads,
         q_tile_tokens=config.q_tile_tokens,
         stage_rows=config.stage_rows,
-        min_stages_per_split=config.min_stages_per_split,
+    )
+
+
+def _compile_query_payload(query: RelativePrefillQuery) -> FrozenMapping:
+    """Canonicalize runtime-only capacity and SM-count fields ignored by compilation."""
+    return FrozenMapping(
+        TUNING.encode_query(
+            replace(
+                query,
+                max_batch=1,
+                max_total_q=1,
+                sm_count=1,
+                autotune_effort="default",
+            )
+        )
+    )
+
+
+def _compile_config_payload(config: RelativePrefillConfig) -> FrozenMapping:
+    """Canonicalize runtime-only split knobs so compile jobs and caches deduplicate."""
+    return FrozenMapping(
+        replace(
+            config,
+            max_splits=2 if config.split_kv else 1,
+            min_stages_per_split=4,
+        ).to_dict()
     )
 
 
@@ -502,6 +526,7 @@ def compile_relative_prefill(query_payload, config_payload, ordinal):
             _forward_kernel(query, config),
             *fwd_args,
             Float32(1.0),
+            Int32(4),
             stream,
             compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
         )
@@ -512,6 +537,7 @@ def compile_relative_prefill(query_payload, config_payload, ordinal):
             programs["merge"] = b12x_compile(
                 _merge_kernel(query, config),
                 *merge_args,
+                Int32(4),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
                     _MERGE_ID, _COMPILE_VERSION, key
@@ -1207,6 +1233,7 @@ class PreparedRelativePrefill:
             )
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
+            min_stages = Int32(self.config.min_stages_per_split)
             run_compiled(
                 self.programs["forward"],
                 (
@@ -1217,6 +1244,7 @@ class PreparedRelativePrefill:
                         for name, _, dt, align in _FORWARD_OPERANDS
                     ),
                     Float32(scale),
+                    min_stages,
                     stream,
                 ),
             )
@@ -1232,6 +1260,7 @@ class PreparedRelativePrefill:
                             )
                             for name, _, dt, align in _MERGE_OPERANDS
                         ),
+                        min_stages,
                         stream,
                     ),
                 )
@@ -1264,14 +1293,14 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         window_left=_require_int("window_left", caps.window_left),
     )
     TUNING.validate_query(query, None)
-    compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
+    compile_query = _compile_query_payload(query)
 
     def compile_jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.attention.relative_prefill._preparation:compile_relative_prefill",
                 compile_query,
-                config.to_dict(),
+                _compile_config_payload(config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -1302,7 +1331,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             )
         dev = torch.device("cuda", detected.ordinal)
         programs = compile_relative_prefill(
-            compile_query, config.to_dict(), detected.ordinal
+            compile_query, _compile_config_payload(config), detected.ordinal
         )
         with torch.cuda.device(dev):
             load_programs(programs)

@@ -162,8 +162,8 @@ def test_tuning_contract_exposes_compile_bound_extend_knobs_and_bumped_versions(
     None
 ):
     assert _tuning.TUNING.query_schema_version == 24
-    assert _tuning.TUNING.config_schema_version == 23
-    assert _tuning.TUNING.candidate_contract_version == 10
+    assert _tuning.TUNING.config_schema_version == 24
+    assert _tuning.TUNING.candidate_contract_version == 12
     knobs_by_name = {knob.name: knob for knob in _tuning.TUNING.knobs}
     assert "extend_bf16_wide_tile" in knobs_by_name
     assert "extend_fp8_pv_repack" in knobs_by_name
@@ -743,7 +743,7 @@ def test_compile_keys_and_lowering_wire_extend_overrides(
     ) = captured_specs
     for _, spec in captured_specs:
         assert spec.kernel_id == "attention.paged.forward"
-        assert spec.version == 34
+        assert spec.version == 35
 
     assert (k_n16.traits.cta_tile_kv, k_n32.traits.cta_tile_kv) == (16, 32)
     assert spec_n16.hash_key != spec_n32.hash_key

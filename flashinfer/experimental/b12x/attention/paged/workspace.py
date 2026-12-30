@@ -8,6 +8,8 @@ from typing import Literal
 import torch
 from torch.profiler import record_function
 
+from b12x._lib.utils.device import cuda_device_context
+from ._scratch import _is_stream_capturing
 from .planner import (
     PagedPlan,
     _is_sm12x_capability,
@@ -789,7 +791,7 @@ class PagedAttentionWorkspace:
                     cu_seqlens_q=cu_seqlens_q,
                     active_total_q=active_total_q,
                 )
-            if self.use_cuda_graph and torch.cuda.is_current_stream_capturing():
+            if self.use_cuda_graph and _is_stream_capturing(self.device):
                 if self._plan is None:
                     raise RuntimeError(
                         "graph-mode paged workspace must be prepared before CUDA graph capture"
@@ -823,7 +825,7 @@ class PagedAttentionWorkspace:
                 return self
 
             if active_total_q is None:
-                if torch.cuda.is_current_stream_capturing():
+                if _is_stream_capturing(self.device):
                     raise RuntimeError(
                         "paged workspace prepare() requires active_total_q to be "
                         "supplied before CUDA graph capture; inferring it from a "
@@ -933,56 +935,59 @@ class PagedAttentionWorkspace:
         self._validate_decode_graph_replay_capacity(batch=batch)
         window_page_span = self._window_page_span_from_plan(self._plan)
 
-        if not self._plan.split_kv:
-            from .graph_replay import update_regular_decode_graph_chunk_metadata
+        with cuda_device_context(self.device):
+            if not self._plan.split_kv:
+                from .graph_replay import update_regular_decode_graph_chunk_metadata
 
-            update_regular_decode_graph_chunk_metadata(
-                cache_seqlens=self.cache_seqlens,
-                merge_indptr=self.merge_indptr,
-                o_indptr=self.o_indptr,
-                kv_chunk_size_ptr=self.kv_chunk_size_ptr,
-                kv_chunk_size=int(self._plan.kv_chunk_size),
-                kv_window_start_tokens=self.kv_window_start_tokens,
-                max_chunks_per_req=1,
-                page_size=self.page_size,
-                window_page_span=window_page_span,
-                window_left=int(self._plan.window_left),
-            )
-        elif self._use_regular_decode_graph_replay:
-            from .graph_replay import (
-                update_regular_decode_graph_chunk_metadata_from_lut,
-            )
+                update_regular_decode_graph_chunk_metadata(
+                    cache_seqlens=self.cache_seqlens,
+                    merge_indptr=self.merge_indptr,
+                    o_indptr=self.o_indptr,
+                    kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                    kv_chunk_size=int(self._plan.kv_chunk_size),
+                    kv_window_start_tokens=self.kv_window_start_tokens,
+                    max_chunks_per_req=1,
+                    page_size=self.page_size,
+                    window_page_span=window_page_span,
+                    window_left=int(self._plan.window_left),
+                )
+            elif self._use_regular_decode_graph_replay:
+                from .graph_replay import (
+                    update_regular_decode_graph_chunk_metadata_from_lut,
+                )
 
-            update_regular_decode_graph_chunk_metadata_from_lut(
-                cache_seqlens=self.cache_seqlens,
-                merge_indptr=self.merge_indptr,
-                o_indptr=self.o_indptr,
-                kv_chunk_size_ptr=self.kv_chunk_size_ptr,
-                kv_window_start_tokens=self.kv_window_start_tokens,
-                decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
-                page_size=self.page_size,
-                window_page_span=window_page_span,
-                window_left=int(self._plan.window_left),
-            )
-        else:
-            from .graph_replay import update_decode_graph_chunk_metadata
+                update_regular_decode_graph_chunk_metadata_from_lut(
+                    cache_seqlens=self.cache_seqlens,
+                    merge_indptr=self.merge_indptr,
+                    o_indptr=self.o_indptr,
+                    kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                    kv_window_start_tokens=self.kv_window_start_tokens,
+                    decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
+                    page_size=self.page_size,
+                    window_page_span=window_page_span,
+                    window_left=int(self._plan.window_left),
+                )
+            else:
+                from .graph_replay import update_decode_graph_chunk_metadata
 
-            update_decode_graph_chunk_metadata(
-                cache_seqlens=self.cache_seqlens,
-                request_indices=self.request_indices,
-                qo_tile_indices=self.qo_tile_indices,
-                kv_tile_indices=self.kv_tile_indices,
-                merge_indptr=self.merge_indptr,
-                o_indptr=self.o_indptr,
-                block_valid_mask=self.block_valid_mask,
-                kv_chunk_size_ptr=self.kv_chunk_size_ptr,
-                kv_window_start_tokens=self.kv_window_start_tokens,
-                decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
-                page_size=self.page_size,
-                window_page_span=window_page_span,
-                window_left=int(self._plan.window_left),
-                max_q_tiles_per_req=int(self._decode_graph_max_q_tiles_per_req or 1),
-            )
+                update_decode_graph_chunk_metadata(
+                    cache_seqlens=self.cache_seqlens,
+                    request_indices=self.request_indices,
+                    qo_tile_indices=self.qo_tile_indices,
+                    kv_tile_indices=self.kv_tile_indices,
+                    merge_indptr=self.merge_indptr,
+                    o_indptr=self.o_indptr,
+                    block_valid_mask=self.block_valid_mask,
+                    kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                    kv_window_start_tokens=self.kv_window_start_tokens,
+                    decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
+                    page_size=self.page_size,
+                    window_page_span=window_page_span,
+                    window_left=int(self._plan.window_left),
+                    max_q_tiles_per_req=int(
+                        self._decode_graph_max_q_tiles_per_req or 1
+                    ),
+                )
         return self
 
     def update_prefill_graph_replay_metadata(
@@ -1135,7 +1140,7 @@ class PagedAttentionWorkspace:
         max_cache_page_count: int | None = None,
         window_left: int = -1,
     ) -> PagedAttentionWorkspace:
-        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        if self.device.type == "cuda" and _is_stream_capturing(self.device):
             raise RuntimeError(
                 "prepare_decode_graph_replay_state must be called before "
                 "CUDA graph capture"
@@ -1526,17 +1531,18 @@ class PagedAttentionWorkspace:
             page_blocks = (
                 int(self.page_table.shape[1]) + _DECODE_BLOCK_PAGES - 1
             ) // _DECODE_BLOCK_PAGES
-            build_decode_graph_page_table_full_triton[(batch, page_blocks)](
-                req_to_token,
-                req_pool_indices,
-                self.page_table,
-                req_to_token.stride(0),
-                req_to_token.numel(),
-                self.page_table.stride(0),
-                PAGE_SIZE=self.page_size,
-                MAX_PAGES=int(self.page_table.shape[1]),
-                BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-            )
+            with cuda_device_context(self.device):
+                build_decode_graph_page_table_full_triton[(batch, page_blocks)](
+                    req_to_token,
+                    req_pool_indices,
+                    self.page_table,
+                    req_to_token.stride(0),
+                    req_to_token.numel(),
+                    self.page_table.stride(0),
+                    int(self.page_table.shape[1]),
+                    PAGE_SIZE=self.page_size,
+                    BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+                )
             update_regular_decode_graph_chunk_metadata(
                 cache_seqlens=self.cache_seqlens,
                 merge_indptr=self.merge_indptr,
@@ -1674,11 +1680,12 @@ class PagedAttentionWorkspace:
             # Updater insertion is centralized in paged_attention_forward so
             # every graph capture gets one updater without duplicating it in a
             # single workspace.run() call.
-            if not torch.cuda.is_current_stream_capturing():
-                with record_function(
-                    "paged_workspace.update_decode_graph_replay_metadata"
-                ):
-                    self.update_decode_graph_replay_metadata_from_runtime_cache_seqlens()
+            with cuda_device_context(self.device):
+                if not torch.cuda.is_current_stream_capturing():
+                    with record_function(
+                        "paged_workspace.update_decode_graph_replay_metadata"
+                    ):
+                        self.update_decode_graph_replay_metadata_from_runtime_cache_seqlens()
 
         binding = self.bind_paged_attention(
             q=q,

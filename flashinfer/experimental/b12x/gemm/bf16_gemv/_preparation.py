@@ -389,13 +389,47 @@ class _GemvExecutionState:
         return out
 
 
+def _canonical_prefill_max_rows(max_rows: int, out_features: int) -> int:
+    """Return a representative ``max_rows`` matching ``_prefill._select_tile_m``."""
+    rows = int(max_rows)
+    if 33 <= rows <= 48 and int(out_features) >= 8192:
+        return 48
+    return 1 if rows < 512 else 512
+
+
+def _compile_query_payload(query: GemvQuery, config: GemvConfig) -> dict[str, object]:
+    """Canonicalize compile-invariant query fields for ``CompileJob`` and ``@program_cache``."""
+    updates: dict[str, object] = {
+        "autotune_effort": "default",
+        "alpha": 1.0 if query.alpha == 1.0 else 2.0,
+    }
+    if config.backend in ("simt", "mixed_vector", "mma"):
+        updates.update(
+            max_rows=1,
+            source_contiguous=True,
+            source_aligned=True,
+            weight_contiguous=True,
+            weight_aligned=True,
+            output_contiguous=True,
+            output_aligned=True,
+        )
+    elif config.backend == "prefill":
+        updates["max_rows"] = (
+            1
+            if config.prefill_tile is not None
+            else _canonical_prefill_max_rows(query.max_rows, query.out_features)
+        )
+    elif config.backend == "tc":
+        updates["output_aligned"] = True
+    return TUNING.encode_query(replace(query, **updates))
+
+
 def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan:
     if not isinstance(query, GemvQuery):
         raise TypeError("projection plan requires GemvQuery")
     invocation = FrozenMapping(invocation)
     if invocation:
         raise ValueError("projection invocation semantics belong in GemvQuery")
-    compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
 
     def _compile_config(config, device):
         if config.backend == "prefill" and config.prefill_evict_b is None:
@@ -413,11 +447,12 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
     def compile_jobs(config, device):
         if config.backend == "torch":
             return ()
+        resolved_config = _compile_config(config, device)
         return (
             CompileJob.create(
                 "b12x.gemm.bf16_gemv._preparation:compile_gemv",
-                compile_query,
-                TUNING.encode_config(_compile_config(config, device)),
+                _compile_query_payload(query, resolved_config),
+                TUNING.encode_config(resolved_config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -460,9 +495,10 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
             return _GemvExecutionState(
                 query, torch.device("cuda", device.ordinal), _torch_projection
             )
+        resolved_config = _compile_config(selection.config, device)
         programs = compile_gemv(
-            compile_query,
-            TUNING.encode_config(_compile_config(selection.config, device)),
+            _compile_query_payload(query, resolved_config),
+            TUNING.encode_config(resolved_config),
             device.ordinal,
         )
         load_programs(programs)

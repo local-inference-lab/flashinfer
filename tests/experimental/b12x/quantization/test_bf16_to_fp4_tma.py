@@ -161,7 +161,7 @@ assert result["gpu_execution"]["scale_nonzero"] > 0
 assert len(seen_specs) == 1
 spec, dsl_opts = seen_specs[0]
 assert spec.kernel_id == "quantization.bf16_to_fp4_tma"
-assert spec.version == 4
+assert spec.version == 5
 assert isinstance(dsl_opts, OptLevel) and dsl_opts.value == 1
 
 obj_keys = sorted(path.stem for path in Path(sys.argv[1]).glob("*/*.o"))
@@ -263,7 +263,7 @@ assert len(obj_keys) == 2
 assert len(set(obj_keys)) == 2
 assert len(seen_specs) == 2
 assert {spec.kernel_id for spec in seen_specs} == {"quantization.bf16_to_fp4_tma"}
-assert {spec.version for spec in seen_specs} == {4}
+assert {spec.version for spec in seen_specs} == {5}
 assert len({spec.hash_key for spec in seen_specs}) == 2
 actual_facts = {
     tuple(tuple(item) for item in json.loads(spec.json_key)["facts"])

@@ -399,8 +399,9 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
             assert len(recorded) == 1
             k_args, launch_kw = recorded[0]
             expected_sm = max(1, sm_budget)
-            # Final argument to kernel(...) is sm_budget so device matches host.
-            assert k_args[-1] == expected_sm
+            # Final two arguments to kernel(...) are sm_budget and rp2_stride.
+            assert k_args[-2] == expected_sm
+            assert k_args[-1] is None
             if split_k_enabled:
                 if expected_sm == 188:
                     expected_split = 5
@@ -413,14 +414,15 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
             else:
                 assert launch_kw["grid"] == (1, 1, expected_sm * kernel.cta_budget)
 
-    # Verify kernel() device body forwards sm_budget into _choose_split_k.
+    # Verify kernel() device body forwards sm_budget and rp2_stride into _choose_split_k.
     kernel_src = textwrap.dedent(
         inspect.getsource(rhk5.P8H128NarrowFC1Kernel.kernel.__wrapped__)
     )
     tree = ast.parse(kernel_src)
     fn_def = tree.body[0]
     assert isinstance(fn_def, ast.FunctionDef)
-    assert fn_def.args.args[-1].arg == "sm_budget"
+    assert fn_def.args.args[-2].arg == "sm_budget"
+    assert fn_def.args.args[-1].arg == "rp2_stride"
     split_k_calls = [
         node
         for node in ast.walk(fn_def)
@@ -429,9 +431,11 @@ def test_route_hoist_k5_call_threads_sm_budget_to_kernel_and_grid_z(
         and node.func.attr == "_choose_split_k"
     ]
     assert len(split_k_calls) == 1
-    assert len(split_k_calls[0].args) == 5
+    assert len(split_k_calls[0].args) == 6
     assert isinstance(split_k_calls[0].args[4], ast.Name)
     assert split_k_calls[0].args[4].id == "sm_budget"
+    assert isinstance(split_k_calls[0].args[5], ast.Name)
+    assert split_k_calls[0].args[5].id == "rp2_stride"
 
 
 def test_grouped_m64_prologue_scales_input_and_route_grids_from_sm_budget(
@@ -827,6 +831,223 @@ def test_p8_native_kernel_uses_effective_cooperative_sms_on_both_launch_paths(
                 assert active_sm_calls == [(dev, None)]
                 assert checked_macs == [expected_mac]
                 assert compiled_macs == [expected_mac]
+
+
+def test_p8_native_cooperative_reserve_sms_capture_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P8 cooperative launches preserve reserve_sms in min_compute_sms without double -8 subtraction."""
+    from b12x._lib.utils import device as device_utils
+    from b12x.moe._shared.p8 import p8_native_kernel
+    from b12x.moe._shared.p8.options import P8RuntimeOptions
+    from b12x.moe._shared.p8.plan import P8ProgramSpec
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(
+            cls,
+            shape: tuple[int, ...],
+            *,
+            dtype: torch.dtype = torch.bfloat16,
+            device: torch.device = torch.device("cuda", 0),
+        ):
+            base = torch.empty(shape, dtype=dtype, device="meta")
+            obj = torch.Tensor._make_subclass(cls, base, require_grad=False)
+            obj._fake_device = device
+            return obj
+
+        @property
+        def device(self) -> torch.device:
+            return self._fake_device
+
+        def data_ptr(self) -> int:
+            return 4096
+
+        def zero_(self):
+            return self
+
+        def narrow(self, dim: int, start: int, length: int):
+            shape = list(self.shape)
+            shape[dim] = length
+            return _FakeCudaTensor(
+                tuple(shape), dtype=self.dtype, device=self._fake_device
+            )
+
+        def view(self, *args):
+            if len(args) == 1 and isinstance(args[0], torch.dtype):
+                elem_ratio = (
+                    self.element_size() / torch.empty((), dtype=args[0]).element_size()
+                )
+                shape = list(self.shape)
+                shape[-1] = int(round(shape[-1] * elem_ratio))
+                return _FakeCudaTensor(
+                    tuple(shape), dtype=args[0], device=self._fake_device
+                )
+            shape = args[0] if len(args) == 1 and isinstance(args[0], tuple) else args
+            return _FakeCudaTensor(shape, dtype=self.dtype, device=self._fake_device)
+
+        def reshape(self, *shape):
+            if len(shape) == 1 and isinstance(shape[0], tuple):
+                shape = shape[0]
+            if shape == (-1,):
+                return _FakeCudaTensor(
+                    (self.numel(),), dtype=self.dtype, device=self._fake_device
+                )
+            return _FakeCudaTensor(shape, dtype=self.dtype, device=self._fake_device)
+
+    dev = torch.device("cuda", 0)
+    monkeypatch.setattr(p8_native_kernel, "_gptr", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(p8_native_kernel, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(device_utils.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(device_utils.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(device_utils, "get_num_sm", lambda _d: 48)
+
+    compiled_calls: list[tuple[int, int]] = []
+
+    def _fake_compiled(*args, **_kwargs):
+        # args[-8] is max_active_clusters, args[-7] is reserve_sms
+        compiled_calls.append((int(args[-8]), int(args[-7])))
+
+    opts = P8RuntimeOptions(
+        compact_scale_storage=True,
+        compact_input_storage=True,
+    )
+    spec = P8ProgramSpec.from_options(
+        opts,
+        rate_set=("k2", "p25", "k3", "k4"),
+        experts=288,
+        hidden=4096,
+        intermediate=512,
+        topk=8,
+    )
+
+    def _make_runtime(*, ext_fc1: bool, mac_override: int | None):
+        rt = object.__new__(p8_native_kernel.P8NativeTPMoE)
+        rt.device = dev
+        rt.program_spec = spec
+        rt.experts = 288
+        rt.hidden = 4096
+        rt.intermediate = 512
+        rt.topk = 8
+        rt.full_coupled = True
+        rt.deterministic_output = True
+        rt.compact_input_storage = True
+        rt.scale_component = None
+        rt.p8_down_remainder = False
+        rt.p8_dx2_rowpack = True
+        rt.p8_input_rowpack = True
+        rt.fc1_broadcast_a = True
+        rt.rp2_skip_input_clear = True
+        rt.debug_capture = False
+        rt.mac_override = mac_override
+        rt.grid_policy = False
+        rt.prefill_chunk_tokens = 0
+        rt.expert_rate = _FakeCudaTensor((288,), dtype=torch.int32, device=dev)
+        rt.w13_expert_base_upload = _FakeCudaTensor(
+            (288,), dtype=torch.int64, device=dev
+        )
+        rt.w2_expert_base = _FakeCudaTensor((288,), dtype=torch.int64, device=dev)
+        rt.w13_dummy = 0
+        rt.w2_dummy = 0
+        rt.sentinel = _FakeCudaTensor((1,), dtype=torch.uint8, device=dev)
+        rt.w13_scale_mx = _FakeCudaTensor((1,), dtype=torch.uint8, device=dev)
+        rt.w2_scale_mx = _FakeCudaTensor((1,), dtype=torch.uint8, device=dev)
+        rt.w13_stream = _FakeCudaTensor((1,), dtype=torch.int32, device=dev)
+        rt.w13_sfb = _FakeCudaTensor((1,), dtype=torch.int32, device=dev)
+        rt.w2_stream = _FakeCudaTensor((1,), dtype=torch.int32, device=dev)
+        rt.w2_sfb = _FakeCudaTensor((1,), dtype=torch.int32, device=dev)
+        rt.ones = _FakeCudaTensor((1,), dtype=torch.float32, device=dev)
+        rt.zero_lut = _FakeCudaTensor((1,), dtype=torch.uint8, device=dev)
+        rt.scale_component_packed = _FakeCudaTensor(
+            (1,), dtype=torch.float16, device=dev
+        )
+        rt._compile = lambda _spec, materialized, *, small_m, expected_m: (
+            p8_native_kernel._CompiledArm(
+                compiled=_fake_compiled,
+                tile_m=32,
+                materialized=materialized,
+                mac=48,
+                fp16_route_output=True,
+                uses_cooperative_frontend=True,
+                external_materialized_fc1=ext_fc1,
+            )
+        )
+        rt._workspace = lambda _scratch, layout: _FakeCudaTensor(
+            (layout.nbytes,), dtype=torch.uint8, device=dev
+        )
+        rt._check_output = lambda out, _m: out
+        return rt
+
+    x = _FakeCudaTensor((32, 4096), dtype=torch.bfloat16, device=dev)
+    topk_ids = _FakeCudaTensor((32, 8), dtype=torch.int32, device=dev)
+    topk_weights = _FakeCudaTensor((32, 8), dtype=torch.float32, device=dev)
+    out = _FakeCudaTensor((32, 4096), dtype=torch.bfloat16, device=dev)
+    scratch = _FakeCudaTensor((1024,), dtype=torch.uint8, device=dev)
+
+    for ext_fc1 in (False, True):
+        # 1. Full effective width (44 CTAs + 4 reserved = 48 floor), kernel gets reserve_sms=-1.
+        rt = _make_runtime(ext_fc1=ext_fc1, mac_override=None)
+        for entry in ("forward", "run_routed_fc1_fc2"):
+            compiled_calls.clear()
+            with device_utils.track_capture_min_compute_sms() as tracker:
+                if entry == "forward":
+                    rt(
+                        x,
+                        topk_weights,
+                        topk_ids,
+                        out=out,
+                        scratch=scratch,
+                        reserve_sms=4,
+                    )
+                else:
+                    rt.run_routed_fc1_fc2(
+                        topk_weights,
+                        topk_ids,
+                        scratch=scratch,
+                        x=x,
+                        prepacked_input=False,
+                        reserve_sms=4,
+                    )
+            assert compiled_calls == [(44, -1)]
+            assert tracker["min_compute_sms"] == 48
+
+        # 2. Sub-full grid cap (16 CTAs + 4 reserved = 20 floor), kernel gets reserve_sms=-1.
+        rt_sub = _make_runtime(ext_fc1=ext_fc1, mac_override=16)
+        for entry in ("forward", "run_routed_fc1_fc2"):
+            compiled_calls.clear()
+            with device_utils.track_capture_min_compute_sms() as tracker:
+                if entry == "forward":
+                    rt_sub(
+                        x,
+                        topk_weights,
+                        topk_ids,
+                        out=out,
+                        scratch=scratch,
+                        reserve_sms=4,
+                    )
+                else:
+                    rt_sub.run_routed_fc1_fc2(
+                        topk_weights,
+                        topk_ids,
+                        scratch=scratch,
+                        x=x,
+                        prepacked_input=False,
+                        reserve_sms=4,
+                    )
+            assert compiled_calls == [(16, -1)]
+            assert tracker["min_compute_sms"] == 20
+
+    # 3. reserve_sms=0 preserves kernel_reserve_sms=0 and the -8 fallback on external_materialized_fc1.
+    rt_ext = _make_runtime(ext_fc1=True, mac_override=None)
+    compiled_calls.clear()
+    with device_utils.track_capture_min_compute_sms() as tracker:
+        rt_ext(x, topk_weights, topk_ids, out=out, scratch=scratch, reserve_sms=0)
+    assert compiled_calls == [(48, 0)]
+    assert tracker["min_compute_sms"] == 40
 
 
 def test_p8_route_hoist_splitk_and_m64_prologue_cuda_parity_and_graph() -> None:

@@ -121,6 +121,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <infiniband/verbs.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -425,6 +426,22 @@ static void set_err(roce_ctx_t* c, const char* what, int e) {
   snprintf(c->err, sizeof(c->err), "%s: %s", what, e ? strerror(e) : "failed");
 }
 
+static void set_rc_err(roce_ctx_t* c, const char* what, int rc, int saved_errno) {
+  int err = 0;
+  if (rc > 0) {
+    err = rc;
+  } else if (rc < -1 && rc != INT_MIN) {
+    err = -rc;
+  } else if (saved_errno > 0) {
+    err = saved_errno;
+  }
+  if (err > 0) {
+    set_err(c, what, err);
+  } else {
+    snprintf(c->err, sizeof(c->err), "%s failed (rc=%d)", what, rc);
+  }
+}
+
 int roce_abi_version(void) { return ROCE_ABI_VERSION; }
 
 int roce_layout(int world, uint64_t slot_bytes, uint64_t pipe_bytes, uint64_t varlen_bytes,
@@ -519,8 +536,10 @@ static int open_hca(roce_ctx_t* c, int h, const char* name, int gid_index) {
     return -1;
   }
   struct ibv_port_attr port;
-  if (ibv_query_port(hca->ctx, ROCE_PORT, &port) != 0) {
-    set_err(c, "ibv_query_port", errno);
+  errno = 0;
+  int port_rc = ibv_query_port(hca->ctx, ROCE_PORT, &port);
+  if (port_rc != 0) {
+    set_rc_err(c, "ibv_query_port", port_rc, errno);
     return -1;
   }
   if (port.state != IBV_PORT_ACTIVE) {
@@ -530,8 +549,10 @@ static int open_hca(roce_ctx_t* c, int h, const char* name, int gid_index) {
   hca->lid = port.lid;
   hca->mtu = port.active_mtu;
   hca->gid_index = gid_index;
-  if (ibv_query_gid(hca->ctx, ROCE_PORT, hca->gid_index, &hca->gid) != 0) {
-    set_err(c, "ibv_query_gid", errno);
+  errno = 0;
+  int gid_rc = ibv_query_gid(hca->ctx, ROCE_PORT, hca->gid_index, &hca->gid);
+  if (gid_rc != 0) {
+    set_rc_err(c, "ibv_query_gid", gid_rc, errno);
     return -1;
   }
   hca->pd = ibv_alloc_pd(hca->ctx);
@@ -669,6 +690,9 @@ roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n
 // Enable before exchanging blobs; startup allocation, never during replay.
 int roce_enable_ring_open(roce_ctx_t* c);
 int roce_enable_ring(roce_ctx_t* c) {
+  if (c == NULL) {
+    return -1;
+  }
   if ((c->world < 2 || c->world > ROCE_MAX_PEERS) || c->started || c->ring != NULL ||
       c->hairpin_pacing) {
     snprintf(c->err, sizeof(c->err),
@@ -688,6 +712,12 @@ int roce_enable_ring(roce_ctx_t* c) {
                                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (c->ring_mr[h] == NULL) {
       set_err(c, "register ring mailboxes", errno);
+      for (int j = 0; j < h; j++) {
+        ibv_dereg_mr(c->ring_mr[j]);
+        c->ring_mr[j] = NULL;
+      }
+      free(c->ring);
+      c->ring = NULL;
       return -1;
     }
   }
@@ -702,7 +732,7 @@ int roce_enable_ring_open(roce_ctx_t* c) {
 }
 
 int roce_local_blob(roce_ctx_t* c, void* out, uint64_t out_len) {
-  if (out_len < sizeof(roce_blob_t)) {
+  if (c == NULL || out == NULL || out_len < sizeof(roce_blob_t)) {
     return -1;
   }
   roce_blob_t blob;
@@ -781,6 +811,13 @@ static int connect_qp(roce_ctx_t* c, int h, int r, int p, int lane, const roce_b
 // entries for this rank are ignored).  Both ends must pass mirrored routes.
 int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int32_t* routes,
                  int n_rail) {
+  if (c == NULL) {
+    return -1;
+  }
+  if (blobs == NULL || routes == NULL) {
+    snprintf(c->err, sizeof(c->err), "peer blobs and routes must be non-NULL");
+    return -1;
+  }
   if (blobs_len < sizeof(roce_blob_t) * (uint64_t)c->world) {
     snprintf(c->err, sizeof(c->err), "peer blob buffer too small");
     return -1;
@@ -876,6 +913,13 @@ int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int
 // none).  Call after roce_connect and before roce_start.  Every rank must pass the plan derived
 // from the same topology: a chunk nobody forwards stops its receiver's kernel at its wait timeout.
 int roce_set_relay(roce_ctx_t* c, const int32_t* plan, int n) {
+  if (c == NULL) {
+    return -1;
+  }
+  if (plan == NULL) {
+    snprintf(c->err, sizeof(c->err), "all-gather relay plan must be non-NULL");
+    return -1;
+  }
   if (c->started || c->n_rail == 0 || c->ring != NULL || n != 2 * c->world) {
     snprintf(c->err, sizeof(c->err),
              "all-gather relay needs a connected mesh transport that has not started and a plan "
@@ -938,9 +982,10 @@ int roce_set_hairpin_peers(roce_ctx_t* c, const uint8_t* peers, int n) {
 
 static int drain_cq(roce_ctx_t* c, int h) {
   struct ibv_wc wc[32];
+  errno = 0;
   int n = ibv_poll_cq(c->hca[h].cq, 32, wc);
   if (n < 0) {
-    set_err(c, "ibv_poll_cq", errno);
+    set_rc_err(c, "ibv_poll_cq", n, errno);
     return -1;
   }
   for (int i = 0; i < n; i++) {
@@ -2459,9 +2504,19 @@ static void* proxy_main(void* arg) {
   return NULL;
 }
 
+void roce_stop(roce_ctx_t* c);
+
 int roce_start(roce_ctx_t* c) {
+  if (c == NULL) {
+    return -1;
+  }
   if (atomic_load(&c->running)) {
-    return 0;
+    if (!atomic_load(&c->failed)) {
+      return 0;
+    }
+    // proxy_main returned on error while running remained 1; join the exited
+    // thread before spawning a replacement.
+    roce_stop(c);
   }
   if (!c->started) {
     // A restart continues from the last posted sequence so ops that rang
@@ -2471,6 +2526,7 @@ int roce_start(roce_ctx_t* c) {
     c->started = 1;
   }
   atomic_store(&c->failed, 0);
+  c->err[0] = '\0';
   atomic_store(&c->running, 1);
   int rc = pthread_create(&c->thread, NULL, proxy_main, c);
   if (rc != 0) {
@@ -2482,16 +2538,22 @@ int roce_start(roce_ctx_t* c) {
 }
 
 void roce_stop(roce_ctx_t* c) {
+  if (c == NULL) {
+    return;
+  }
   if (atomic_exchange(&c->running, 0)) {
     pthread_join(c->thread, NULL);
   }
 }
 
-int roce_failed(roce_ctx_t* c) { return atomic_load(&c->failed); }
+int roce_failed(roce_ctx_t* c) { return c == NULL ? 0 : atomic_load(&c->failed); }
 
-const char* roce_error(roce_ctx_t* c) { return c->err; }
+const char* roce_error(roce_ctx_t* c) { return c == NULL ? "" : c->err; }
 
 uint64_t roce_stat(roce_ctx_t* c, int which) {
+  if (c == NULL) {
+    return 0;
+  }
   switch (which) {
     case 0:
       return c->ops_posted;
@@ -2515,8 +2577,8 @@ uint64_t roce_stat(roce_ctx_t* c, int which) {
 }
 
 uint64_t roce_hca_stat(roce_ctx_t* c, int hca, int which) {
-  if (hca < 0 || hca >= c->n_hca) {
-    return -1;
+  if (c == NULL || hca < 0 || hca >= c->n_hca) {
+    return (uint64_t)-1;
   }
   switch (which) {
     case 0:

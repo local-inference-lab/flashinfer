@@ -17,6 +17,7 @@ All execution is 100% allocation-free, host-sync-free, and CUDA-graph capturable
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import os
 
@@ -290,8 +291,6 @@ def compile_exl3_roofline_launches(
         raise RuntimeError(
             "EXL3 roofline launch planning requires an SM12x Blackwell device"
         )
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("EXL3 roofline launch planning cannot run during capture")
 
     cap_m = max(int(capacity_tokens), 1)
     H = int(hidden_size)
@@ -308,6 +307,10 @@ def compile_exl3_roofline_launches(
     lut_numel = LUT_E4M3_DIRECT_TABLE_ENTRIES
 
     with torch.cuda.device(ordinal):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "EXL3 roofline launch planning cannot run during capture"
+            )
         sms = int(get_active_sm_count(device))
         st = current_cuda_stream()
 
@@ -695,165 +698,232 @@ def run_exl3_roofline_moe(
     K = launches.top_k
     live_routes = m * K
 
-    stream = current_cuda_stream()
-    sms = launches.sms
-    if a.device.type == "cuda":
-        sms = min(sms, int(get_active_sm_count(a.device, stream=stream)))
-    y_rot = buffers.y_rot_bf16[:m]
-    flat_wts = topk_weights.reshape(-1)
+    device_ctx = (
+        torch.cuda.device(a.device) if a.device.type == "cuda" else nullcontext()
+    )
+    with device_ctx:
+        stream = current_cuda_stream()
+        sms = launches.sms
+        if a.device.type == "cuda":
+            sms = min(sms, int(get_active_sm_count(a.device, stream=stream)))
+        y_rot = buffers.y_rot_bf16[:m]
+        flat_wts = topk_weights.reshape(-1)
 
-    if output.dtype == torch.bfloat16:
-        out_kernel = launches.c_out_bf16
-        out_arg = output[:m].view(torch.uint32).reshape(-1)
-    elif output.dtype == torch.float32:
-        out_kernel = launches.c_out_f32
-        out_arg = output[:m]
-    else:
-        raise TypeError(f"EXL3 roofline output must be bf16 or f32, got {output.dtype}")
+        if output.dtype == torch.bfloat16:
+            out_kernel = launches.c_out_bf16
+            out_arg = output[:m].view(torch.uint32).reshape(-1)
+        elif output.dtype == torch.float32:
+            out_kernel = launches.c_out_f32
+            out_arg = output[:m]
+        else:
+            raise TypeError(
+                f"EXL3 roofline output must be bf16 or f32, got {output.dtype}"
+            )
 
-    if m == 1 and topk_ids.dtype == torch.int32 and route_expert_map is None:
-        a_u32 = buffers.x_rot_f16[:1].view(torch.uint32).reshape(-1)
-        flat_ids = topk_ids.reshape(-1)
-        launches.c_in_fp16(a, buffers.gate_suh, a_u32, buffers.a_scales[:1], 1, stream)
-        buffers.fc1_accum_f32[: live_routes * 2 * I].zero_()
-        k128_tiles = H // 128
-        i128_tiles = I // 128
-        base_ctas = K * i128_tiles
-        split_k = max(1, min(k128_tiles, sms // max(base_ctas, 1)))
-        launches.c_dec_fc1_m1(
-            a_u32,
-            buffers.w13_u32,
-            buffers.intermediate_u32,
-            buffers.fc1_accum_f32,
-            flat_ids,
-            buffers.block_expert_ids[:1],
-            buffers.packed_route_count,
-            buffers.direct_lut,
-            buffers.rot_f16,
-            buffers.rot_u16,
-            buffers.sign_patterns,
-            buffers.sign_table,
-            live_routes,
-            k128_tiles,
-            i128_tiles,
-            split_k,
-            buffers.packed_rot,
-            sms,
-            stream,
-        )
-        launches.c_dec_act(
-            buffers.fc1_accum_f32,
-            flat_ids,
-            buffers.rot_f16,
-            buffers.rot_u16,
-            buffers.sign_patterns,
-            buffers.sign_table,
-            buffers.intermediate_u32,
-            live_routes,
-            i128_tiles,
-            buffers.packed_rot,
-            stream,
-        )
-        # Reuse dead fc1_accum_f32[:H] as FP32 scatter accumulator for M=1:
-        # 3x higher accuracy (rel_l2=0.00177) and bit-repeatable BF16 output at zero latency cost!
-        y_rot_f32 = buffers.fc1_accum_f32[:H].view(1, H)
-        y_rot_f32.zero_()
-        launches.c_dec_fc2_m1(
-            buffers.intermediate_u32,
-            buffers.w2_u32,
-            y_rot_f32,
-            flat_ids,
-            buffers.block_expert_ids[:1],
-            buffers.packed_route_count,
-            flat_wts,
-            buffers.direct_lut,
-            live_routes,
-            i128_tiles,
-            H // 512,
-            sms,
-            stream,
-        )
-        out_f32_kernel = (
-            launches.c_out_f32_bf16
-            if output.dtype == torch.bfloat16
-            else launches.c_out_f32_f32
-        )
-        out_f32_kernel(y_rot_f32, buffers.down_svh, out_arg, 1, stream)
-        return output[:1]
+        if m == 1 and topk_ids.dtype == torch.int32 and route_expert_map is None:
+            a_u32 = buffers.x_rot_f16[:1].view(torch.uint32).reshape(-1)
+            flat_ids = topk_ids.reshape(-1)
+            launches.c_in_fp16(
+                a, buffers.gate_suh, a_u32, buffers.a_scales[:1], 1, stream
+            )
+            buffers.fc1_accum_f32[: live_routes * 2 * I].zero_()
+            k128_tiles = H // 128
+            i128_tiles = I // 128
+            base_ctas = K * i128_tiles
+            split_k = max(1, min(k128_tiles, sms // max(base_ctas, 1)))
+            launches.c_dec_fc1_m1(
+                a_u32,
+                buffers.w13_u32,
+                buffers.intermediate_u32,
+                buffers.fc1_accum_f32,
+                flat_ids,
+                buffers.block_expert_ids[:1],
+                buffers.packed_route_count,
+                buffers.direct_lut,
+                buffers.rot_f16,
+                buffers.rot_u16,
+                buffers.sign_patterns,
+                buffers.sign_table,
+                live_routes,
+                k128_tiles,
+                i128_tiles,
+                split_k,
+                buffers.packed_rot,
+                sms,
+                stream,
+            )
+            launches.c_dec_act(
+                buffers.fc1_accum_f32,
+                flat_ids,
+                buffers.rot_f16,
+                buffers.rot_u16,
+                buffers.sign_patterns,
+                buffers.sign_table,
+                buffers.intermediate_u32,
+                live_routes,
+                i128_tiles,
+                buffers.packed_rot,
+                stream,
+            )
+            # Reuse dead fc1_accum_f32[:H] as FP32 scatter accumulator for M=1:
+            # 3x higher accuracy (rel_l2=0.00177) and bit-repeatable BF16 output at zero latency cost!
+            y_rot_f32 = buffers.fc1_accum_f32[:H].view(1, H)
+            y_rot_f32.zero_()
+            launches.c_dec_fc2_m1(
+                buffers.intermediate_u32,
+                buffers.w2_u32,
+                y_rot_f32,
+                flat_ids,
+                buffers.block_expert_ids[:1],
+                buffers.packed_route_count,
+                flat_wts,
+                buffers.direct_lut,
+                live_routes,
+                i128_tiles,
+                H // 512,
+                sms,
+                stream,
+            )
+            out_f32_kernel = (
+                launches.c_out_f32_bf16
+                if output.dtype == torch.bfloat16
+                else launches.c_out_f32_f32
+            )
+            out_f32_kernel(y_rot_f32, buffers.down_svh, out_arg, 1, stream)
+            return output[:1]
 
-    if m <= _DECODE_MAX_M:
-        a_u32 = buffers.x_rot_f16[:m].view(torch.uint32).reshape(-1)
-        rpl = launches.select_route_pack(m, 8)
+        if m <= _DECODE_MAX_M:
+            a_u32 = buffers.x_rot_f16[:m].view(torch.uint32).reshape(-1)
+            rpl = launches.select_route_pack(m, 8)
+            pri = buffers.packed_route_indices[: rpl.max_packed_routes]
+            bei = buffers.block_expert_ids[: rpl.max_route_blocks]
+            launches.c_in_fp16(
+                a, buffers.gate_suh, a_u32, buffers.a_scales[:m], m, stream
+            )
+            pack_topk_routes_by_expert(
+                topk_ids,
+                8,
+                E,
+                expert_map=route_expert_map,
+                packed_route_indices=pri,
+                block_expert_ids=bei,
+                packed_route_count=buffers.packed_route_count,
+                expert_offsets=buffers.expert_offsets,
+                expert_counts=buffers.expert_counts,
+                launches=rpl,
+            )
+            y_rot.zero_()
+            launches.c_dec_fc1_fused(
+                a_u32,
+                buffers.w13_u32,
+                buffers.intermediate_u32,
+                buffers.fc1_accum_f32,
+                pri,
+                bei,
+                buffers.packed_route_count,
+                buffers.direct_lut,
+                buffers.rot_f16,
+                buffers.rot_u16,
+                buffers.sign_patterns,
+                buffers.sign_table,
+                live_routes,
+                H // 128,
+                I // 128,
+                1,
+                buffers.packed_rot,
+                sms,
+                stream,
+            )
+            launches.c_dec_fc2_pk(
+                buffers.intermediate_u32,
+                buffers.w2_u32,
+                y_rot,
+                pri,
+                bei,
+                buffers.packed_route_count,
+                flat_wts,
+                buffers.direct_lut,
+                live_routes,
+                I // 128,
+                H // 512,
+                sms,
+                stream,
+            )
+            out_kernel(y_rot, buffers.down_svh, out_arg, m, stream)
+            return output[:m]
+
+        # Prefill (M > 32): W2A8-MXFP8 for M >= 513 when prefill_mode == "mxfp8",
+        # lossless W2A16 Prefill16W otherwise.
+        rpl = launches.select_route_pack(m, 64)
         pri = buffers.packed_route_indices[: rpl.max_packed_routes]
         bei = buffers.block_expert_ids[: rpl.max_route_blocks]
+
+        if m >= _MXFP8_PREFILL_MIN_M and launches.prefill_mode == "mxfp8":
+            assert launches.c_in_mxfp8 is not None
+            assert launches.c_mx_fc1 is not None
+            assert launches.c_mx_fc2 is not None
+            # Alias packed_a (uint8 [m, H]) inside x_rot_f16 (float16 [cap_m, H]).
+            pa_u32 = buffers.x_rot_f16.view(torch.uint32).reshape(-1)[: m * (H // 4)]
+            asc = buffers.a_scales[:m]
+            asc_u32 = asc.view(torch.uint32).reshape(-1)
+            launches.c_in_mxfp8(a, buffers.gate_suh, pa_u32, asc, m, stream)
+            pack_topk_routes_by_expert(
+                topk_ids,
+                64,
+                E,
+                expert_map=route_expert_map,
+                packed_route_indices=pri,
+                block_expert_ids=bei,
+                packed_route_count=buffers.packed_route_count,
+                expert_offsets=buffers.expert_offsets,
+                expert_counts=buffers.expert_counts,
+                launches=rpl,
+            )
+            y_rot.zero_()
+            launches.c_mx_fc1(
+                pa_u32,
+                asc_u32,
+                buffers.w13_u32,
+                buffers.intermediate_u32,
+                pri,
+                bei,
+                buffers.packed_route_count,
+                buffers.direct_lut,
+                buffers.rot_f16,
+                buffers.rot_u16,
+                buffers.sign_patterns,
+                buffers.sign_table,
+                live_routes,
+                rpl.max_packed_routes,
+                H // 128,
+                I // 128,
+                buffers.packed_rot,
+                sms,
+                stream,
+            )
+            launches.c_mx_fc2(
+                buffers.intermediate_u32,
+                buffers.w2_u32,
+                y_rot,
+                pri,
+                bei,
+                buffers.packed_route_count,
+                flat_wts,
+                buffers.direct_lut,
+                live_routes,
+                rpl.max_packed_routes,
+                I // 128,
+                H // 256,
+                sms,
+                stream,
+            )
+            out_kernel(y_rot, buffers.down_svh, out_arg, m, stream)
+            return output[:m]
+
+        assert launches.c_pre_fc1 is not None
+        assert launches.c_pre_fc2 is not None
+        a_u32 = buffers.x_rot_f16[:m].view(torch.uint32).reshape(-1)
         launches.c_in_fp16(a, buffers.gate_suh, a_u32, buffers.a_scales[:m], m, stream)
-        pack_topk_routes_by_expert(
-            topk_ids,
-            8,
-            E,
-            expert_map=route_expert_map,
-            packed_route_indices=pri,
-            block_expert_ids=bei,
-            packed_route_count=buffers.packed_route_count,
-            expert_offsets=buffers.expert_offsets,
-            expert_counts=buffers.expert_counts,
-            launches=rpl,
-        )
-        y_rot.zero_()
-        launches.c_dec_fc1_fused(
-            a_u32,
-            buffers.w13_u32,
-            buffers.intermediate_u32,
-            buffers.fc1_accum_f32,
-            pri,
-            bei,
-            buffers.packed_route_count,
-            buffers.direct_lut,
-            buffers.rot_f16,
-            buffers.rot_u16,
-            buffers.sign_patterns,
-            buffers.sign_table,
-            live_routes,
-            H // 128,
-            I // 128,
-            1,
-            buffers.packed_rot,
-            sms,
-            stream,
-        )
-        launches.c_dec_fc2_pk(
-            buffers.intermediate_u32,
-            buffers.w2_u32,
-            y_rot,
-            pri,
-            bei,
-            buffers.packed_route_count,
-            flat_wts,
-            buffers.direct_lut,
-            live_routes,
-            I // 128,
-            H // 512,
-            sms,
-            stream,
-        )
-        out_kernel(y_rot, buffers.down_svh, out_arg, m, stream)
-        return output[:m]
-
-    # Prefill (M > 32): W2A8-MXFP8 for M >= 513 when prefill_mode == "mxfp8",
-    # lossless W2A16 Prefill16W otherwise.
-    rpl = launches.select_route_pack(m, 64)
-    pri = buffers.packed_route_indices[: rpl.max_packed_routes]
-    bei = buffers.block_expert_ids[: rpl.max_route_blocks]
-
-    if m >= _MXFP8_PREFILL_MIN_M and launches.prefill_mode == "mxfp8":
-        assert launches.c_in_mxfp8 is not None
-        assert launches.c_mx_fc1 is not None
-        assert launches.c_mx_fc2 is not None
-        # Alias packed_a (uint8 [m, H]) inside x_rot_f16 (float16 [cap_m, H]).
-        pa_u32 = buffers.x_rot_f16.view(torch.uint32).reshape(-1)[: m * (H // 4)]
-        asc = buffers.a_scales[:m]
-        asc_u32 = asc.view(torch.uint32).reshape(-1)
-        launches.c_in_mxfp8(a, buffers.gate_suh, pa_u32, asc, m, stream)
         pack_topk_routes_by_expert(
             topk_ids,
             64,
@@ -867,9 +937,8 @@ def run_exl3_roofline_moe(
             launches=rpl,
         )
         y_rot.zero_()
-        launches.c_mx_fc1(
-            pa_u32,
-            asc_u32,
+        launches.c_pre_fc1(
+            a_u32,
             buffers.w13_u32,
             buffers.intermediate_u32,
             pri,
@@ -881,14 +950,13 @@ def run_exl3_roofline_moe(
             buffers.sign_patterns,
             buffers.sign_table,
             live_routes,
-            rpl.max_packed_routes,
-            H // 128,
+            H // 64,
             I // 128,
             buffers.packed_rot,
             sms,
             stream,
         )
-        launches.c_mx_fc2(
+        launches.c_pre_fc2(
             buffers.intermediate_u32,
             buffers.w2_u32,
             y_rot,
@@ -898,68 +966,13 @@ def run_exl3_roofline_moe(
             flat_wts,
             buffers.direct_lut,
             live_routes,
-            rpl.max_packed_routes,
-            I // 128,
+            I // 64,
             H // 256,
             sms,
             stream,
         )
         out_kernel(y_rot, buffers.down_svh, out_arg, m, stream)
         return output[:m]
-
-    assert launches.c_pre_fc1 is not None
-    assert launches.c_pre_fc2 is not None
-    a_u32 = buffers.x_rot_f16[:m].view(torch.uint32).reshape(-1)
-    launches.c_in_fp16(a, buffers.gate_suh, a_u32, buffers.a_scales[:m], m, stream)
-    pack_topk_routes_by_expert(
-        topk_ids,
-        64,
-        E,
-        expert_map=route_expert_map,
-        packed_route_indices=pri,
-        block_expert_ids=bei,
-        packed_route_count=buffers.packed_route_count,
-        expert_offsets=buffers.expert_offsets,
-        expert_counts=buffers.expert_counts,
-        launches=rpl,
-    )
-    y_rot.zero_()
-    launches.c_pre_fc1(
-        a_u32,
-        buffers.w13_u32,
-        buffers.intermediate_u32,
-        pri,
-        bei,
-        buffers.packed_route_count,
-        buffers.direct_lut,
-        buffers.rot_f16,
-        buffers.rot_u16,
-        buffers.sign_patterns,
-        buffers.sign_table,
-        live_routes,
-        H // 64,
-        I // 128,
-        buffers.packed_rot,
-        sms,
-        stream,
-    )
-    launches.c_pre_fc2(
-        buffers.intermediate_u32,
-        buffers.w2_u32,
-        y_rot,
-        pri,
-        bei,
-        buffers.packed_route_count,
-        flat_wts,
-        buffers.direct_lut,
-        live_routes,
-        I // 64,
-        H // 256,
-        sms,
-        stream,
-    )
-    out_kernel(y_rot, buffers.down_svh, out_arg, m, stream)
-    return output[:m]
 
 
 __all__ = [

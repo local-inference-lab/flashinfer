@@ -359,9 +359,7 @@ def _load_and_transform_chunk(
     offset = cidx * Int32(_CHUNK)
     # `suh` is [hidden] from the reference op and [1, hidden] from the
     # small-M arm's plan; both are the same flat vector.
-    suh_flat = cute.make_tensor(
-        suh.iterator, cute.make_layout((hidden,), stride=(1,))
-    )
+    suh_flat = cute.make_tensor(suh.iterator, cute.make_layout((hidden,), stride=(1,)))
     for i in cutlass.range_constexpr(_CHUNK // _THREADS):
         j = tid + Int32(i * _THREADS)
         buf[j] = cutlass.Float32(cutlass.Float16(x[bidx, offset + j]))
@@ -439,7 +437,9 @@ class TrellisMxFusedBoundary:
         buf = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout(_CHUNK), byte_alignment=16
         )
-        _load_and_transform_chunk(buf, x, suh, self.hidden, Int32(bidx), Int32(cidx), tid)
+        _load_and_transform_chunk(
+            buf, x, suh, self.hidden, Int32(bidx), Int32(cidx), tid
+        )
         _quantize_k32_chunk(buf, payload, scales, bidx, Int32(cidx), tid)
 
     @cute.kernel
@@ -452,7 +452,9 @@ class TrellisMxFusedBoundary:
         buf = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout(_CHUNK), byte_alignment=16
         )
-        _load_and_transform_chunk(buf, x, suh, self.hidden, Int32(bidx), Int32(cidx), tid)
+        _load_and_transform_chunk(
+            buf, x, suh, self.hidden, Int32(bidx), Int32(cidx), tid
+        )
         for i in cutlass.range_constexpr(_CHUNK // _THREADS):
             j = tid + Int32(i * _THREADS)
             values[bidx, offset + j] = cutlass.Float16(buf[j])
@@ -538,10 +540,10 @@ class TrellisMxFusedOutputStage:
 # ---------------------------------------------------------------------------
 
 
-def _stream():
+def _stream(device: torch.device | int | str | None = None):
     from b12x._lib.utils.device import current_cuda_stream
 
-    return current_cuda_stream()
+    return current_cuda_stream(device)
 
 
 _LAUNCHERS: dict[tuple, object] = {}
@@ -748,17 +750,18 @@ def fused_input_boundary_quantized(
             out_scales=out_scales,
         )
     compiled = _compile_input(hidden, "e4m3", m, device)
-    payload = (
-        out_payload
-        if out_payload is not None
-        else torch.empty((m, hidden), dtype=torch.uint8, device=device)
-    )
-    scales = (
-        out_scales
-        if out_scales is not None
-        else torch.empty((m, hidden // 32), dtype=torch.uint8, device=device)
-    )
-    compiled(x_bf16, gate_up_suh, payload, scales, _stream())
+    with torch.cuda.device(device):
+        payload = (
+            out_payload
+            if out_payload is not None
+            else torch.empty((m, hidden), dtype=torch.uint8, device=device)
+        )
+        scales = (
+            out_scales
+            if out_scales is not None
+            else torch.empty((m, hidden // 32), dtype=torch.uint8, device=device)
+        )
+        compiled(x_bf16, gate_up_suh, payload, scales, _stream(device))
     return payload, scales
 
 
@@ -793,12 +796,13 @@ def fused_input_boundary_fp16(
             return out
         return result
     compiled = _compile_input(hidden, "fp16", m, device)
-    values = (
-        out
-        if out is not None
-        else torch.empty((m, hidden), dtype=torch.float16, device=device)
-    )
-    compiled(x_bf16, gate_up_suh, values, _stream())
+    with torch.cuda.device(device):
+        values = (
+            out
+            if out is not None
+            else torch.empty((m, hidden), dtype=torch.float16, device=device)
+        )
+        compiled(x_bf16, gate_up_suh, values, _stream(device))
     return values
 
 
@@ -869,15 +873,16 @@ def fused_output_stage(
             out.copy_(staged)
             return out
         return staged
-    reduced_in = reduced if reduced.is_contiguous() else reduced.contiguous()
-    svh_in = down_svh if down_svh.is_contiguous() else down_svh.contiguous()
-    compiled = _compile_output(
-        hidden, m, device, out_dtype, input_dtype=reduced_in.dtype
-    )
-    target = (
-        out
-        if out is not None
-        else torch.empty((m, hidden), dtype=out_dtype, device=device)
-    )
-    compiled(reduced_in, svh_in, target, _stream())
+    with torch.cuda.device(device):
+        reduced_in = reduced if reduced.is_contiguous() else reduced.contiguous()
+        svh_in = down_svh if down_svh.is_contiguous() else down_svh.contiguous()
+        compiled = _compile_output(
+            hidden, m, device, out_dtype, input_dtype=reduced_in.dtype
+        )
+        target = (
+            out
+            if out is not None
+            else torch.empty((m, hidden), dtype=out_dtype, device=device)
+        )
+        compiled(reduced_in, svh_in, target, _stream(device))
     return target

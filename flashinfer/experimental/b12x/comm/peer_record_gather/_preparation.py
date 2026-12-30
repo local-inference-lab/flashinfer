@@ -9,7 +9,13 @@ from torch.fx.experimental.symbolic_shapes import (
     statically_known_true,
 )
 
-from b12x._lib.compile_plan import attach_programs, load_programs
+from b12x._lib.compile_plan import (
+    DeferredTritonKernel,
+    attach_programs,
+    compile_only_launches_enabled,
+    load_programs,
+    planning,
+)
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
@@ -413,8 +419,21 @@ class _State:
         return out
 
 
+@dataclass(frozen=True)
+class _CompiledGather:
+    launcher: object
+    word_mode: int = 0
+    tile: int = 8
+
+
+def _compile_gather_program_payload(query: PeerRecordGatherQuery) -> FrozenMapping:
+    payload = TUNING.encode_query(query)
+    payload["rows"] = 1
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
-def compile_gather(payload, ordinal):
+def compile_gather_program(payload, ordinal):
     import triton
     from ._kernel import (
         _gather_records,
@@ -433,7 +452,7 @@ def compile_gather(payload, ordinal):
 
             total = q.rows * q.topk
             waves = int(get_active_sm_count(device))
-            grid = min(triton.cdiv(total, tile), 4 * waves)
+            grid = 4 * waves
             launcher = _gather_records_words.warmup(
                 torch.int64,
                 torch.int32,
@@ -450,7 +469,7 @@ def compile_gather(payload, ordinal):
                 grid=(grid,),
                 num_warps=4,
             )
-            return attach_programs(_State(q, device, launcher, 1, tile), launcher)
+            return attach_programs(_CompiledGather(launcher, 1, tile), launcher)
         if q.record_bytes % 4 == 0:
             words = q.record_bytes // 4
             chunk = _WORD_CHUNK
@@ -469,7 +488,7 @@ def compile_gather(payload, ordinal):
                 grid=(q.rows * q.topk, splits, 1),
                 num_warps=8,
             )
-            return attach_programs(_State(q, device, launcher, 2, chunk), launcher)
+            return attach_programs(_CompiledGather(launcher, 2, chunk), launcher)
         block = min(triton.next_power_of_2(q.record_bytes), _BYTE_CHUNK)
         splits = min(triton.cdiv(q.record_bytes, block), _MAX_GRID_Y)
         launcher = _gather_records.warmup(
@@ -486,7 +505,35 @@ def compile_gather(payload, ordinal):
             grid=(q.rows * q.topk, splits, 1),
             num_warps=4,
         )
-    return attach_programs(_State(q, device, launcher), launcher)
+    return attach_programs(_CompiledGather(launcher), launcher)
+
+
+def _load_compiled_if_ready(carrier, ordinal: int) -> None:
+    if planning() or compile_only_launches_enabled():
+        return
+    from triton.compiler.compiler import CompiledKernel
+
+    if isinstance(carrier, (CompiledKernel, DeferredTritonKernel)):
+        with torch.cuda.device(ordinal):
+            load_programs(carrier)
+
+
+@program_cache(scope="preparation")
+def compile_gather(payload, ordinal):
+    ordinal = _resolve_cuda_ordinal(ordinal)
+    q = PeerRecordGatherQuery(**dict(payload))
+    compiled = compile_gather_program(_compile_gather_program_payload(q), ordinal)
+    _load_compiled_if_ready(compiled.launcher, ordinal)
+    return attach_programs(
+        _State(
+            q,
+            torch.device("cuda", ordinal),
+            compiled.launcher,
+            compiled.word_mode,
+            compiled.tile,
+        ),
+        compiled.launcher,
+    )
 
 
 def plan(
@@ -504,10 +551,21 @@ def plan(
             raise ValueError(
                 f"detected CUDA ordinal {ordinal} does not match plan device {target_device}"
             )
-        state = compile_gather(TUNING.encode_query(query), ordinal)
+        compiled = compile_gather_program(
+            _compile_gather_program_payload(query), ordinal
+        )
         with torch.cuda.device(ordinal):
-            load_programs(state)
-        return state
+            load_programs(compiled)
+        return attach_programs(
+            _State(
+                query,
+                torch.device("cuda", ordinal),
+                compiled.launcher,
+                compiled.word_mode,
+                compiled.tile,
+            ),
+            compiled.launcher,
+        )
 
     return Plan(
         contract=TUNING,
@@ -516,8 +574,8 @@ def plan(
         _device=target_device,
         _compile_jobs=lambda config, detected: (
             CompileJob.create(
-                "b12x.comm.peer_record_gather._preparation:compile_gather",
-                TUNING.encode_query(query),
+                "b12x.comm.peer_record_gather._preparation:compile_gather_program",
+                _compile_gather_program_payload(query),
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),

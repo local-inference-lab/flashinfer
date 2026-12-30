@@ -138,23 +138,27 @@ def test_off_effort_prepares_heuristic_without_racing_or_cache(
 
 
 @pytest.mark.parametrize(
-    "identity, workers",
+    "identity, ram_gib, workers",
     [
-        (DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"), 4),
-        (DeviceIdentity("nvidia", (12, 1), 48, "GB10"), 4),
-        (DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090"), 8),
-        (None, 8),
+        (DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"), 16, 4),
+        (DeviceIdentity("nvidia", (12, 1), 48, "GB10"), 16, 4),
+        (DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"), 64, 14),
+        (DeviceIdentity("nvidia", (12, 1), 48, "GB10"), 64, 14),
+        (DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090"), 64, 8),
+        (None, 64, 8),
     ],
 )
 def test_compiler_default_limits_spark_memory_across_stages(
-    monkeypatch, identity, workers
+    monkeypatch, identity, ram_gib, workers
 ):
     from b12x.preparation import session as session_mod
 
     monkeypatch.delenv("B12X_COMPILE_WORKERS", raising=False)
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
     monkeypatch.setattr(session_mod, "_effective_cpu_count", lambda: 16)
-    monkeypatch.setattr(session_mod, "_available_host_memory_bytes", lambda: 64 << 30)
+    monkeypatch.setattr(
+        session_mod, "_available_host_memory_bytes", lambda: ram_gib << 30
+    )
     with PreparationSession(device=DetectedDevice(None, identity)) as engine:
         assert engine.compile_workers == workers
         engine.configure_compile_workers(2)
@@ -196,24 +200,82 @@ def test_discrete_compiler_default_scales_with_host_cpu_and_memory(
         assert engine.compile_workers == expected
 
 
-def test_spark_and_integrated_defaults_stay_conservative_on_large_hosts(monkeypatch):
+@pytest.mark.parametrize(
+    "cpus, ram_gib, expected",
+    [
+        (20, 110, 16),
+        (20, 40, 16),
+        (20, 32, 12),
+        (20, 24, 8),
+        (20, 20, 6),
+        (20, 18, 5),
+        (20, 16, 4),
+        (20, 8, 4),
+        (20, None, 4),
+        (16, 110, 14),
+        (12, 110, 10),
+        (8, 110, 6),
+        (6, 110, 4),
+        (4, 110, 4),
+        (2, 110, 2),
+        (2, 16, 2),
+        (128, 500, 16),
+    ],
+)
+def test_spark_and_integrated_defaults_scale_with_uma_and_keep_small_soc_cap(
+    monkeypatch, cpus, ram_gib, expected
+):
     from b12x.preparation import session as session_mod
 
     monkeypatch.delenv("B12X_COMPILE_WORKERS", raising=False)
-    monkeypatch.setattr(session_mod, "_effective_cpu_count", lambda: 128)
-    monkeypatch.setattr(session_mod, "_available_host_memory_bytes", lambda: 500 << 30)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.setattr(session_mod, "_effective_cpu_count", lambda: cpus)
+    monkeypatch.setattr(
+        session_mod,
+        "_available_host_memory_bytes",
+        lambda: None if ram_gib is None else ram_gib << 30,
+    )
     spark = DetectedDevice(None, DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"))
     with PreparationSession(device=spark) as engine:
-        assert engine.compile_workers == 4
+        assert engine.compile_workers == expected
 
     monkeypatch.setattr(session_mod, "_is_integrated_device", lambda device: True)
     integrated = DetectedDevice(
         0, DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA Integrated Test")
     )
-    assert session_mod._default_compile_workers(integrated) == 4
+    assert session_mod._default_compile_workers(integrated) == expected
     # Synthetic devices (identity=None) keep the 8-worker baseline even on integrated hosts.
     synthetic = DetectedDevice(0, None)
     assert session_mod._default_compile_workers(synthetic) == 8
+
+
+@pytest.mark.parametrize(
+    "local_world_size, cpus, ram_gib, expected",
+    [
+        ("2", 20, 110, 8),
+        ("2", 20, 32, 6),
+        ("2", 20, 16, 2),
+        ("4", 20, 16, 1),
+    ],
+)
+def test_spark_compiler_default_divides_uma_budget_across_local_world_size(
+    monkeypatch, local_world_size, cpus, ram_gib, expected
+):
+    from b12x.preparation import session as session_mod
+
+    monkeypatch.delenv("B12X_COMPILE_WORKERS", raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", local_world_size)
+    monkeypatch.setattr(session_mod, "_effective_cpu_count", lambda: cpus)
+    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpu_quota", lambda: None)
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpuset_count", lambda: cpus)
+    if hasattr(os, "sched_getaffinity"):
+        monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(cpus)))
+    monkeypatch.setattr(
+        session_mod, "_available_host_memory_bytes", lambda: ram_gib << 30
+    )
+    spark = DetectedDevice(None, DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"))
+    assert session_mod._default_compile_workers(spark) == expected
 
 
 @pytest.mark.parametrize(

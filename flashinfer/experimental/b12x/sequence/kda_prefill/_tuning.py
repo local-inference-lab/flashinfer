@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from b12x._lib.utils.l2 import (
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    resolve_l2_cache_bytes,
+)
 from b12x.preparation._efficiency import (
     capture_autotune_effort,
     powers_of_two,
@@ -73,25 +77,34 @@ class KdaPrefillConfig(PrefillConfig):
 
 _SM121_SMALL_STATE_BYTES_MAX = 1 << 20
 _SM121_SMALL_WINDOW_BYTES_BUDGET = 3 << 20
-_SM121_L2_STATE_BYTES_MAX = 4 << 20
+_SM121_L2_STATE_BYTES_MAX = DEFAULT_SM121_L2_CACHE_BYTES // 6
 _SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
 _SM121_MIN_TOKENS_PER_SEQ_MULTI_WAVE = 128
 _SM121_MIN_TOKENS_PER_SEQ_UNDERFILL = 1024
 _SM121_MIN_OVERLAP_WINDOWS = 8
 
 
+def _device_identity(device):
+    if device is None:
+        return None
+    return getattr(device, "identity", device)
+
+
+def _sm121_l2_state_bytes_max(device) -> int:
+    return max(1, resolve_l2_cache_bytes(device, compute_capability=(12, 1)) // 6)
+
+
 def _device_sm_count(device) -> int | None:
-    sm_count = getattr(device, "sm_count", None)
-    if sm_count is None:
-        identity = getattr(device, "identity", None)
-        sm_count = getattr(identity, "sm_count", None)
+    identity = _device_identity(device)
+    sm_count = getattr(identity, "sm_count", None)
     if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
         return None
     return sm_count
 
 
 def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
-    if getattr(device, "compute_capability", None) == (12, 1):
+    identity = _device_identity(device)
+    if getattr(identity, "compute_capability", None) == (12, 1):
         # Each sequence head holds a 128x128 FP32 recurrent state (64 KiB).
         # GB10 (SM121, 48 SMs, 24 MiB L2) spans three window-budget regimes:
         # 1. state <= 1 MiB (max_seqs * heads <= 16) with recurrence CTAs
@@ -101,12 +114,11 @@ def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
         #    pipeline fill/drain tails, overlaps prepare on the idle SMs, keeps
         #    both ring slots plus active inputs and state L2-resident, and cuts
         #    workspace scratch by ~3x without splitting single-window plans.
-        # 2. state <= 4 MiB (max_seqs * heads <= 64): two 9 MiB pipeline windows
-        #    fit alongside the recurrent state in L2 (total <= 22 MiB).
-        # 3. state > 4 MiB (max_seqs * heads > 64): recurrent state spills L2
-        #    across window boundaries; a 112 MiB window budget (~224 MiB
-        #    double-buffered scratch max) amortizes state DRAM traffic across
-        #    65-260 tiles on GB10's 273 GB/s LPDDR5X bus.
+        # 2. state <= L2/6 (4 MiB on 24 MiB GB10, max_seqs * heads <= 64): two
+        #    9 MiB pipeline windows fit alongside the recurrent state in L2.
+        # 3. state > L2/6: recurrent state spills L2 across window boundaries;
+        #    a 112 MiB window budget (~224 MiB double-buffered scratch max)
+        #    amortizes state DRAM traffic across 65-260 tiles on LPDDR5X.
         state_bytes = query.max_seqs * query.heads * query.head_dim * query.head_dim * 4
         sm_count = _device_sm_count(device)
         if (
@@ -122,7 +134,7 @@ def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
             )
         ):
             return _SM121_SMALL_WINDOW_BYTES_BUDGET
-        if state_bytes <= _SM121_L2_STATE_BYTES_MAX:
+        if state_bytes <= _sm121_l2_state_bytes_max(device):
             return SM121_WINDOW_BYTES_BUDGET
         return _SM121_LARGE_WINDOW_BYTES_BUDGET
     return WINDOW_BYTES_BUDGET
@@ -142,9 +154,10 @@ def _sm121_prefill_geometry(
 
     seq_heads = query.max_seqs * query.heads
     state_bytes = seq_heads * query.head_dim * query.head_dim * 4
-    if state_bytes > _SM121_L2_STATE_BYTES_MAX:
-        # Above 4 MiB recurrent state, SM121 uses the 112 MiB window budget
-        # where prepared tiles spill L2; stages=3 hides LPDDR5X latency.
+    if state_bytes > _sm121_l2_state_bytes_max(device):
+        # Above L2/6 recurrent state (4 MiB on 24 MiB GB10), SM121 uses the
+        # 112 MiB window budget where prepared tiles spill L2; stages=3 hides
+        # LPDDR5X latency.
         return 64, 3
 
     v64_ctas = 2 * seq_heads
@@ -203,9 +216,10 @@ def _default_config(query: KdaPrefillQuery, device) -> KdaPrefillConfig:
         query.max_seqs,
         window_bytes_budget=window_bytes_budget,
     )
-    compute_capability = getattr(device, "compute_capability", None)
+    identity = _device_identity(device)
+    compute_capability = getattr(identity, "compute_capability", None)
     if compute_capability == (12, 0):
-        v_split, stages = sm120_prefill_geometry(query, device, is_gdn=False)
+        v_split, stages = sm120_prefill_geometry(query, identity, is_gdn=False)
     elif compute_capability == (12, 1):
         v_split, stages = _sm121_prefill_geometry(
             query,

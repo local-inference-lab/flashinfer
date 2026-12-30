@@ -2,6 +2,7 @@
 #ifndef B12X_ROW_PLAN_H
 #define B12X_ROW_PLAN_H
 #include <fcntl.h>
+#include <limits.h>
 #include <time.h>
 #define PLE_BLOCK 4096u
 #define PLE_READ_MAX 65536u
@@ -143,8 +144,12 @@ static inline int ple_add_source(ple_plan_t* reader, int64_t shard, const char* 
             fd = -1;
             int error = register_files ? register_files(reader, owner) : 0;
             if (error < 0) {
+              close(reader->files[file].fd);
+              reader->files[file].fd = -1;
+              reader->file_count--;
+              int errnum = error == INT_MIN ? EIO : -error;
               snprintf(failure.message, sizeof(failure.message), "row file registration failed: %s",
-                       strerror(-error));
+                       strerror(errnum));
             }
           }
         } else if (reader->files[file].bytes != status.st_size) {

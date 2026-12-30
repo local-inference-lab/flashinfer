@@ -32,9 +32,13 @@ SINK_LAYOUTS = ("head", "row")
 STAGE_CHOICES = (2, 3, 4)
 SPLIT_WAVE_FACTORS = (1, 2, 3, 4)
 _DEFAULT_SPLIT_WAVE_FACTOR = 2
-_SM121_DEFAULT_SPLIT_WAVE_FACTORS = (1, 2)
+_DEFAULT_EFFORT_SPLIT_WAVE_FACTORS = (1, 2)
+MIN_TILES_PER_SPLIT_CHOICES = (1, 2, 4, 8, 16)
+_DEFAULT_EFFORT_MIN_TILES_PER_SPLIT = (2, 4, 8, 16)
+_MAX_MIN_TILES_PER_SPLIT = 1 << 20
 SMEM_HEADROOM_BYTES = 2048
 _SM121_CAPABILITY = (12, 1)
+_SM12X_CAPABILITIES = ((12, 0), (12, 1))
 MSA_BLOCK_TOKENS = 128
 _MAX_INT32 = 2**31 - 1
 _MAX_CUDA_GRID_YZ = 65535
@@ -97,6 +101,7 @@ class PagedNVFP4Config:
     split_kv: bool = False
     work_slots: int = 0
     partial_rows_capacity: int = 0
+    min_tiles_per_split: int = 0
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "PagedNVFP4Config":
@@ -160,7 +165,7 @@ def _eligible_split_wave_factors(
     if sm_count <= 0:
         return ()
     candidates = (
-        SPLIT_WAVE_FACTORS if _is_sm121(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
+        SPLIT_WAVE_FACTORS if _is_sm12x(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
     )
     seen: set[tuple[int, int]] = set()
     default_ok, default_slots, default_cap = resolve_split_kv_config(
@@ -184,6 +189,10 @@ def _eligible_split_wave_factors(
 
 def default_stage_rows(head_dim_qk: int, head_dim_vo: int) -> int:
     return 16 if max(head_dim_qk, head_dim_vo) >= 256 else 32
+
+
+def default_min_tiles_per_split(page_size: int, stage_rows: int) -> int:
+    return page_size // stage_rows
 
 
 def _stage_bytes(query: PagedNVFP4Query, stage_rows: int, num_stages: int) -> int:
@@ -312,6 +321,13 @@ def _is_sm121(device: DeviceIdentity | None) -> bool:
     return getattr(identity, "compute_capability", None) == _SM121_CAPABILITY
 
 
+def _is_sm12x(device: DeviceIdentity | None) -> bool:
+    if device is None:
+        return False
+    identity = getattr(device, "identity", device)
+    return getattr(identity, "compute_capability", None) in _SM12X_CAPABILITIES
+
+
 def _device_sm_count(device: DeviceIdentity | None) -> int:
     if device is None:
         return 0
@@ -360,6 +376,9 @@ def default_config(
         split_kv=split_kv,
         work_slots=work_slots,
         partial_rows_capacity=partial_rows_capacity,
+        min_tiles_per_split=(
+            default_min_tiles_per_split(query.page_size, stage_rows) if split_kv else 0
+        ),
     )
 
 
@@ -374,6 +393,7 @@ def validate_config(
     _require_bool("split_kv", config.split_kv)
     _require_int("work_slots", config.work_slots)
     _require_int("partial_rows_capacity", config.partial_rows_capacity)
+    _require_int("min_tiles_per_split", config.min_tiles_per_split)
     expected_stage_rows = default_stage_rows(query.head_dim_qk, query.head_dim_vo)
     if (
         config.stage_rows != expected_stage_rows
@@ -427,9 +447,23 @@ def validate_config(
             raise ValueError(
                 f"split-KV partial_rows_capacity={config.partial_rows_capacity} exceeds int32 kernel ABI"
             )
-    elif config.work_slots != 0 or config.partial_rows_capacity != 0:
+        if config.min_tiles_per_split < 1:
+            raise ValueError(
+                f"split-KV min_tiles_per_split={config.min_tiles_per_split} must be >= 1"
+            )
+        if config.min_tiles_per_split > _MAX_MIN_TILES_PER_SPLIT:
+            raise ValueError(
+                f"split-KV min_tiles_per_split={config.min_tiles_per_split} "
+                f"exceeds maximum {_MAX_MIN_TILES_PER_SPLIT}"
+            )
+    elif (
+        config.work_slots != 0
+        or config.partial_rows_capacity != 0
+        or config.min_tiles_per_split != 0
+    ):
         raise ValueError(
-            "non-split paged_nvfp4 config must set work_slots=0 and partial_rows_capacity=0"
+            "non-split paged_nvfp4 config must set work_slots=0, "
+            "partial_rows_capacity=0, and min_tiles_per_split=0"
         )
 
 
@@ -441,7 +475,7 @@ def _validate_query(query, device):
 def _parameters(query: PagedNVFP4Query, device):
     stage_rows = default_stage_rows(query.head_dim_qk, query.head_dim_vo)
     domain_wfs = (
-        SPLIT_WAVE_FACTORS if _is_sm121(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
+        SPLIT_WAVE_FACTORS if _is_sm12x(device) else (_DEFAULT_SPLIT_WAVE_FACTOR,)
     )
     eligible_wfs = _eligible_split_wave_factors(query, device)
     return ParameterSpace.create(
@@ -449,6 +483,7 @@ def _parameters(query: PagedNVFP4Query, device):
         values={
             "num_stages": STAGE_CHOICES,
             "split_wave_factor": (None, *domain_wfs),
+            "min_tiles_per_split": MIN_TILES_PER_SPLIT_CHOICES,
         },
         predicates=(
             lambda p: (
@@ -463,7 +498,11 @@ def _parameters(query: PagedNVFP4Query, device):
         efficiency_predicates=(
             lambda p: (
                 p["split_wave_factor"] is None
-                or p["split_wave_factor"] in _SM121_DEFAULT_SPLIT_WAVE_FACTORS
+                or p["split_wave_factor"] in _DEFAULT_EFFORT_SPLIT_WAVE_FACTORS
+            ),
+            lambda p: (
+                p["min_tiles_per_split"] is None
+                or p["min_tiles_per_split"] in _DEFAULT_EFFORT_MIN_TILES_PER_SPLIT
             ),
         ),
         autotune_effort=query.autotune_effort,
@@ -478,6 +517,12 @@ def _materialize(query: PagedNVFP4Query, device, choice):
     _require_int("num_stages", num_stages)
     default_wf = _DEFAULT_SPLIT_WAVE_FACTOR if split_kv else None
     split_wave_factor = choice.get("split_wave_factor", default_wf)
+    default_min_tiles = (
+        default_min_tiles_per_split(query.page_size, base.stage_rows)
+        if split_kv
+        else None
+    )
+    min_tiles_per_split = choice.get("min_tiles_per_split", default_min_tiles)
     if split_kv:
         if split_wave_factor is None:
             raise ValueError("split_kv=True requires an integer split_wave_factor")
@@ -486,9 +531,9 @@ def _materialize(query: PagedNVFP4Query, device, choice):
             raise ValueError(
                 f"split_wave_factor must be one of {SPLIT_WAVE_FACTORS}, got {split_wave_factor}"
             )
-        if not _is_sm121(device) and split_wave_factor != _DEFAULT_SPLIT_WAVE_FACTOR:
+        if not _is_sm12x(device) and split_wave_factor != _DEFAULT_SPLIT_WAVE_FACTOR:
             raise ValueError(
-                "non-default split_wave_factor is supported on SM121 devices only"
+                "non-default split_wave_factor is supported on SM120/SM121 devices only"
             )
         eligible, work_slots, partial_rows_capacity = resolve_split_kv_config(
             query, _device_sm_count(device), wave_factor=split_wave_factor
@@ -497,24 +542,36 @@ def _materialize(query: PagedNVFP4Query, device, choice):
             raise ValueError(
                 "split_kv is not eligible for this query, device, and split_wave_factor"
             )
+        if min_tiles_per_split is None:
+            raise ValueError("split_kv=True requires an integer min_tiles_per_split")
+        _require_int("min_tiles_per_split", min_tiles_per_split)
+        if min_tiles_per_split not in MIN_TILES_PER_SPLIT_CHOICES:
+            raise ValueError(
+                f"min_tiles_per_split must be one of {MIN_TILES_PER_SPLIT_CHOICES}, "
+                f"got {min_tiles_per_split}"
+            )
     else:
         if split_wave_factor is not None:
             raise ValueError("split_wave_factor must be None when split_kv=False")
+        if min_tiles_per_split is not None:
+            raise ValueError("min_tiles_per_split must be None when split_kv=False")
         work_slots = 0
         partial_rows_capacity = 0
+        min_tiles_per_split = 0
     return PagedNVFP4Config(
         stage_rows=base.stage_rows,
         num_stages=num_stages,
         split_kv=split_kv,
         work_slots=work_slots,
         partial_rows_capacity=partial_rows_capacity,
+        min_tiles_per_split=min_tiles_per_split,
     )
 
 
 TUNING = TuningContract(
     component_id="attention.paged_nvfp4",
     query_schema_version=5,
-    config_schema_version=3,
+    config_schema_version=4,
     query_fields=frozenset(f.name for f in fields(PagedNVFP4Query)),
     config_fields=frozenset(f.name for f in fields(PagedNVFP4Config)),
     encode_query=asdict,
@@ -527,8 +584,15 @@ TUNING = TuningContract(
         Knob(name="num_stages", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
         Knob(name="split_wave_factor", values=None, binding=ParameterBinding.RUNTIME),
+        Knob(
+            name="min_tiles_per_split",
+            values=None,
+            binding=ParameterBinding.RUNTIME,
+            when=FrozenMapping({"split_kv": True}),
+            otherwise=None,
+        ),
     ),
-    candidate_contract_version=4,
+    candidate_contract_version=6,
     parameters=_parameters,
     materialize=_materialize,
 )

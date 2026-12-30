@@ -1,6 +1,6 @@
 """Compile and retain a fused or separate hyperconnection gate invocation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -10,6 +10,16 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._tuning import Config, Query, TUNING, projection_query, projection_config
+
+
+_ROW_CAPACITY_INVARIANT_IMPLEMENTATIONS = frozenset({"fused", "simt", "mma", "torch"})
+
+
+def _compile_query_payload(query: Query, config: Config) -> FrozenMapping:
+    payload = TUNING.encode_query(replace(query, autotune_effort="default"))
+    if config.implementation in _ROW_CAPACITY_INVARIANT_IMPLEMENTATIONS:
+        payload["max_rows"] = 1
+    return FrozenMapping(payload)
 
 
 def _gate_pdl_key(query_payload, config_payload, ordinal):
@@ -39,7 +49,7 @@ def compile_gate(query_payload, config_payload, ordinal):
                     torch.bfloat16,
                     torch.bfloat16,
                     torch.bfloat16,
-                    q.max_rows,
+                    1,
                     H=q.hidden_size,
                     S=q.streams,
                     R=q.rank,
@@ -49,7 +59,7 @@ def compile_gate(query_payload, config_payload, ordinal):
                     num_warps=c.num_warps,
                     num_stages=c.num_stages,
                     grid=(
-                        triton.cdiv(q.max_rows, c.tile_m),
+                        1,
                         triton.cdiv(q.hidden_size, c.tile_h),
                     ),
                 )
@@ -69,7 +79,7 @@ def compile_gate(query_payload, config_payload, ordinal):
                 STREAMS=q.streams,
                 BLOCK_H=c.gate_block,
                 num_warps=4,
-                grid=(q.max_rows, triton.cdiv(q.hidden_size, c.gate_block)),
+                grid=(1, triton.cdiv(q.hidden_size, c.gate_block)),
             ),
         }
 
@@ -178,8 +188,8 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
         target = torch.device("cuda", device.ordinal)
         with torch.cuda.device(target):
             programs = compile_gate(
-                TUNING.encode_query(query),
-                TUNING.encode_config(selection.config),
+                _compile_query_payload(query, selection.config),
+                FrozenMapping(TUNING.encode_config(selection.config)),
                 device.ordinal,
             )
             load_programs(programs)
@@ -197,8 +207,8 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.gemm.hyperconnection_gate._preparation:compile_gate",
-                TUNING.encode_query(query),
-                TUNING.encode_config(config),
+                _compile_query_payload(query, config),
+                FrozenMapping(TUNING.encode_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),

@@ -191,19 +191,46 @@ def _simulate_kernel_multi_rank(
     # Track monotonic barrier epochs and chunk counts across every chunk iteration.
     epochs_per_rank = [0] * world_size
     chunk_sizes: list[int] = []
+    full_chunk_sp = shard_capacity // local_page_bytes
+    half_slot_bytes = (shard_capacity >> 5) << 4
+    if active_sp > 0 and active_sp <= full_chunk_sp:
+        effective_chunk_sp = active_sp
+        ping_pong = False
+        sub_slot_stride = 0
+    elif (
+        active_sp > 0
+        and shard_capacity >= 2 * local_page_bytes
+        and chunk_sp * local_page_bytes <= half_slot_bytes
+    ):
+        effective_chunk_sp = chunk_sp
+        ping_pong = True
+        sub_slot_stride = half_slot_bytes
+    else:
+        effective_chunk_sp = chunk_sp
+        ping_pong = False
+        sub_slot_stride = 0
+
+    if active_sp > 0 and ping_pong:
+        # Single pre-loop entry block_pair_barrier for ping-pong staging.
+        for r in range(world_size):
+            epochs_per_rank[r] += 1
+        assert len(set(epochs_per_rank)) == 1
 
     base = 0
+    sub_slot = 0
     while base < active_sp:
-        cur_sp = min(chunk_sp, active_sp - base)
+        cur_sp = min(effective_chunk_sp, active_sp - base)
         chunk_sizes.append(cur_sp)
         sp_base = s0 + base
         chunk_vec16 = cur_sp * local_page_vec16
         vec_idx = torch.arange(chunk_vec16, dtype=torch.int64)
+        slot_byte_off = sub_slot * sub_slot_stride
 
-        # Entry block_pair_barrier (slot = epoch % 2).
-        for r in range(world_size):
-            epochs_per_rank[r] += 1
-        assert len(set(epochs_per_rank)) == 1
+        if not ping_pong:
+            # Entry block_pair_barrier per chunk for single-slot fallback.
+            for r in range(world_size):
+                epochs_per_rank[r] += 1
+            assert len(set(epochs_per_rank)) == 1
 
         # Phase 1: each rank reads cache[page_table[0, sp]], pushes packed bytes
         # to every remote peer's staging slot, and uninterleaves own rank into dst.
@@ -226,12 +253,12 @@ def _simulate_kernel_multi_rank(
                     packed[sp_off].copy_(page)
             flat_packed = packed.reshape(-1)
             nbytes = int(flat_packed.numel())
-            assert nbytes <= shard_capacity
+            assert nbytes <= (sub_slot_stride if ping_pong else shard_capacity)
 
             for step in range(1, world_size):
                 peer = (r + step) % world_size
                 remote_slot = r if r < peer else (r - 1)
-                off = remote_slot * shard_capacity
+                off = remote_slot * shard_capacity + slot_byte_off
                 staging_slabs[peer][off : off + nbytes].copy_(flat_packed)
 
             if planar_index:
@@ -266,7 +293,7 @@ def _simulate_kernel_multi_rank(
             for step in range(1, world_size):
                 peer = (r + step) % world_size
                 local_slot = peer if peer < r else (peer - 1)
-                off = local_slot * shard_capacity
+                off = local_slot * shard_capacity + slot_byte_off
                 if planar_index:
                     dst_vec16_view = dst_u8[:total_dst_bytes].view(-1, 16)
                     peer_dst_idx = _planar_index_dst_vec16(
@@ -290,9 +317,15 @@ def _simulate_kernel_multi_rank(
                     )
                     dst_view[sp_base : sp_base + cur_sp, :, peer, :].copy_(received)
 
+        if ping_pong:
+            sub_slot ^= 1
         base += cur_sp
 
-    return {"epochs_per_rank": epochs_per_rank, "chunk_sizes": chunk_sizes}
+    return {
+        "epochs_per_rank": epochs_per_rank,
+        "chunk_sizes": chunk_sizes,
+        "ping_pong": ping_pong,
+    }
 
 
 def test_lazy_api_exports_dcp_kv_reconstruct():
@@ -531,9 +564,12 @@ def test_dcp_kv_reconstruct_multi_rank_bit_exact_all_geometries(
             assert stats["epochs_per_rank"] == [0] * dcp_degree
         else:
             assert sum(stats["chunk_sizes"]) == active
-            assert (
-                stats["epochs_per_rank"] == [2 * len(stats["chunk_sizes"])] * dcp_degree
+            expected_epochs = (
+                1 + len(stats["chunk_sizes"])
+                if stats["ping_pong"]
+                else 2 * len(stats["chunk_sizes"])
             )
+            assert stats["epochs_per_rank"] == [expected_epochs] * dcp_degree
 
         for r in range(dcp_degree):
             assert torch.equal(rank_dsts[r], expected)
@@ -597,7 +633,7 @@ def test_tp4_dcp2_subgroups_are_independent_and_bit_exact():
             local_page_bytes=local_page_bytes,
             group_bytes=group_bytes,
         )
-        assert stats["chunk_sizes"] == [4, 2]
+        assert stats["chunk_sizes"] == [2, 2, 2]
         assert stats["epochs_per_rank"] == [4, 4]
         expected = dcp_kv_reconstruct_reference(
             caches,
@@ -1183,11 +1219,11 @@ def test_dcp_kv_reconstruct_capture_guards_and_close_lifecycle(monkeypatch):
         ]
     assert ch._capture_stream is None
 
-    # 5. Unprepared planar_index=True fails closed during capture even when AoS was prepared.
+    # 5. Unprepared planar_index=1 fails closed during capture even when AoS was prepared.
     p_cache = _FakeCudaBuf((2, 64 * 68), torch.uint8, 0x10000)
     p_dst = _FakeCudaBuf((8, 64 * 68), torch.uint8, 0x30000)
     with ch.capture():
-        with pytest.raises(RuntimeError, match="planar_index=True"):
+        with pytest.raises(RuntimeError, match="planar_index=1"):
             ch.reconstruct(
                 p_cache,
                 pt,
@@ -1208,16 +1244,16 @@ def test_dcp_kv_reconstruct_capture_guards_and_close_lifecycle(monkeypatch):
 
 
 def test_planar_index_cache_key_separation(monkeypatch):
-    """Verify _get_compiled_dcp_kv_reconstruct separates planar_index=False vs True in cache and compile_spec."""
+    """Verify _get_compiled_dcp_kv_reconstruct separates planar_index=0/1/2 in cache and compile_spec."""
     from b12x.comm.pcie import _dcp_kv_reconstruct_cute as cute_mod
 
-    recorded_specs: list[tuple[bool, object]] = []
+    recorded_specs: list[tuple[int, object]] = []
 
     def fake_b12x_compile(launch, *args, compile_spec=None, **kwargs):
-        recorded_specs.append((launch._planar_index, compile_spec))
+        recorded_specs.append((launch._planar_mode, compile_spec))
 
         def raw(*_a, **_kw):
-            return launch._planar_index
+            return launch._planar_mode
 
         return raw
 
@@ -1232,32 +1268,44 @@ def test_planar_index_cache_key_separation(monkeypatch):
         fn_planar = _get_compiled_dcp_kv_reconstruct(
             world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=True
         )
+        fn_fp8_128 = _get_compiled_dcp_kv_reconstruct(
+            world_size=9, rank=1, threads=256, bounds_i64=False, planar_index=2
+        )
         # Repeated lookups hit @program_cache without recompiling.
         assert (
             _get_compiled_dcp_kv_reconstruct(
-                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=False
+                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=0
             )
             is fn_aos
         )
         assert (
             _get_compiled_dcp_kv_reconstruct(
-                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=True
+                world_size=3, rank=1, threads=256, bounds_i64=False, planar_index=1
             )
             is fn_planar
+        )
+        assert (
+            _get_compiled_dcp_kv_reconstruct(
+                world_size=9, rank=1, threads=256, bounds_i64=False, planar_index=2
+            )
+            is fn_fp8_128
         )
     finally:
         _get_compiled_dcp_kv_reconstruct.cache_clear()
 
     assert fn_aos is not fn_planar
-    assert len(recorded_specs) == 2
-    assert recorded_specs[0][0] is False
-    assert recorded_specs[1][0] is True
+    assert fn_planar is not fn_fp8_128
+    assert len(recorded_specs) == 3
+    assert recorded_specs[0][0] == 0
+    assert recorded_specs[1][0] == 1
+    assert recorded_specs[2][0] == 2
     spec_aos = recorded_specs[0][1]
     spec_planar = recorded_specs[1][1]
-    assert spec_aos.hash_key != spec_planar.hash_key
-    assert spec_aos.json_key != spec_planar.json_key
-    assert '"planar_index",false' in spec_aos.json_key
-    assert '"planar_index",true' in spec_planar.json_key
+    spec_fp8_128 = recorded_specs[2][1]
+    assert len({spec_aos.hash_key, spec_planar.hash_key, spec_fp8_128.hash_key}) == 3
+    assert '"planar_index",0' in spec_aos.json_key
+    assert '"planar_index",1' in spec_planar.json_key
+    assert '"planar_index",2' in spec_fp8_128.json_key
 
 
 @pytest.mark.parametrize("world_size", (2, 3, 4))
@@ -1608,9 +1656,12 @@ def test_planar_index_mxfp4_multi_rank_bit_exact_oracle(
             assert stats["epochs_per_rank"] == [0] * dcp_degree
         else:
             assert sum(stats["chunk_sizes"]) == active
-            assert (
-                stats["epochs_per_rank"] == [2 * len(stats["chunk_sizes"])] * dcp_degree
+            expected_epochs = (
+                1 + len(stats["chunk_sizes"])
+                if stats["ping_pong"]
+                else 2 * len(stats["chunk_sizes"])
             )
+            assert stats["epochs_per_rank"] == [expected_epochs] * dcp_degree
 
     # Negative regression check: AoS (planar_index=False) scrambles planar MXFP4 index pages.
     aos_out = dcp_kv_reconstruct_reference(
@@ -1994,3 +2045,85 @@ def test_reconstruct_world_size_gt4_uses_runtime_loop_and_alignment_validation()
                 group_bytes=8 * 68,
                 planar_index=planar,
             )
+
+
+def test_planar_index_2_fp8_128_tp9_reference_and_validation():
+    """Verify planar_index=2 (64-record 8448-byte FP8 index pages) at world_size=9."""
+    assert 9 in SUPPORTED_WORLD_SIZES
+    world_size = 9
+    local_page_bytes = 64 * 132
+    group_bytes = 132
+
+    caches = [
+        torch.zeros((2, local_page_bytes), dtype=torch.uint8) for _ in range(world_size)
+    ]
+    for r in range(world_size):
+        page_data = torch.arange(64 * 128, dtype=torch.int64).reshape(64, 128)
+        caches[r][0, : 64 * 128] = (
+            ((page_data + r * 7) % 251).to(torch.uint8).reshape(-1)
+        )
+        scale_data = torch.arange(64 * 4, dtype=torch.int64).reshape(64, 4)
+        caches[r][0, 64 * 128 :] = (
+            ((scale_data + r * 13) % 241).to(torch.uint8).reshape(-1)
+        )
+    page_tables = [torch.tensor([[0]], dtype=torch.int32) for _ in range(world_size)]
+
+    with pytest.raises(ValueError, match="planar_index=2"):
+        dcp_kv_reconstruct_reference(
+            caches,
+            page_tables,
+            start_sp=0,
+            end_sp=1,
+            max_superpages=1,
+            local_page_bytes=64 * 68,
+            group_bytes=8 * 68,
+            planar_index=2,
+        )
+
+    out = dcp_kv_reconstruct_reference(
+        caches,
+        page_tables,
+        start_sp=0,
+        end_sp=1,
+        max_superpages=1,
+        local_page_bytes=local_page_bytes,
+        group_bytes=group_bytes,
+        planar_index=2,
+    )
+    assert out.shape == (world_size, local_page_bytes)
+    for rec in range(64):
+        for r in range(world_size):
+            g_rec = rec * world_size + r
+            out_p, out_r = divmod(g_rec, 64)
+            expected_data = caches[r][0, rec * 128 : (rec + 1) * 128]
+            actual_data = out[out_p, out_r * 128 : (out_r + 1) * 128]
+            assert torch.equal(actual_data, expected_data)
+            expected_scale = caches[r][0, 64 * 128 + rec * 4 : 64 * 128 + (rec + 1) * 4]
+            actual_scale = out[out_p, 64 * 128 + out_r * 4 : 64 * 128 + (out_r + 1) * 4]
+            assert torch.equal(actual_scale, expected_scale)
+
+    # Out-of-range and wrong-type planar_index values fail closed across all entry points.
+    from b12x.comm.pcie._dcp_kv_reconstruct_cute import _DCPKVReconstructLaunch
+    from b12x.comm.pcie.pcie_dcp_kv_reconstruct import PCIeDCPKVReconstruct
+
+    for bad in (-1, 3):
+        with pytest.raises(ValueError, match="planar_index must be in"):
+            _DCPKVReconstructLaunch(world_size=9, rank=0, planar_index=bad)
+        with pytest.raises(ValueError, match="planar_index must be in"):
+            dcp_kv_reconstruct_reference(
+                caches,
+                page_tables,
+                start_sp=0,
+                end_sp=1,
+                max_superpages=1,
+                local_page_bytes=local_page_bytes,
+                group_bytes=group_bytes,
+                planar_index=bad,
+            )
+        ch = object.__new__(PCIeDCPKVReconstruct)
+        ch._closed = False
+        ch.device = torch.device("cpu")
+        with pytest.raises(ValueError, match="planar_index must be in"):
+            ch.prepare_kernel(planar_index=bad)
+    with pytest.raises(TypeError, match="planar_index must be a bool or int"):
+        _DCPKVReconstructLaunch(world_size=9, rank=0, planar_index="2")  # type: ignore[arg-type]

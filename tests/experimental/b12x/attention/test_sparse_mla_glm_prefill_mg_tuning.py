@@ -457,10 +457,12 @@ def test_scratch_requirements_and_compile_job_pdl_key_for_use_prefill_mg(
     assert mem_ext_mg < mem_ext_s2 < mem_dec
 
     # CompileJob args distinguish use_prefill_mg and remain pickle-safe.
-    (job_dec,) = decl_dec._compile_jobs(cfg_dec, detected)
+    grid_dec, merge_dec = decl_dec._compile_jobs(cfg_dec, detected)
     (job_mg,) = decl_dec._compile_jobs(cfg_mg, detected)
-    assert job_dec != job_mg
-    assert job_dec.args[-1] is False
+    assert grid_dec != job_mg
+    assert merge_dec != job_mg
+    assert grid_dec.args[-1] is False
+    assert merge_dec.args[-1] is False
     assert job_mg.args[-1] is True
     assert pickle.loads(pickle.dumps(job_mg)) == job_mg
 

@@ -108,8 +108,20 @@ def _choices(q: ShortConvQuery, device=SM121) -> set[ShortConvConfig]:
         {"mode": "prefill", "max_tokens": 64, "max_speculative_tokens": 3},
         {"mode": "prefill", "max_tokens": 128, "max_speculative_tokens": 3},
         {"mode": "prefill", "max_tokens": 512, "max_speculative_tokens": 3},
+        {
+            "mode": "prefill",
+            "max_tokens": 256,
+            "max_speculative_tokens": 0,
+            "channels": 9_000_000,
+        },
         {"mode": "mixed", "max_tokens": 32, "max_speculative_tokens": 3},
         {"mode": "mixed", "max_tokens": 256, "max_speculative_tokens": 3},
+        {
+            "mode": "mixed",
+            "max_tokens": 256,
+            "max_speculative_tokens": 3,
+            "channels": 9_000_000,
+        },
     ],
 )
 def test_nested_search_levels_and_default_membership(device, changes):
@@ -163,7 +175,12 @@ def test_speculative_decode_default_keeps_cute32_and_audit_reaches_full_space():
     audit_set = _choices(replace(q, autotune_effort="audit"))
 
     assert default_set == {
-        ShortConvConfig(backend="cute", block_c=32, token_block=1, num_warps=0)
+        ShortConvConfig(
+            backend="cute", block_c=32, token_block=1, num_warps=0, evict_state=False
+        ),
+        ShortConvConfig(
+            backend="cute", block_c=32, token_block=1, num_warps=0, evict_state=True
+        ),
     }
     assert {cfg.block_c for cfg in audit_set if cfg.backend == "cute"} == {
         32,
@@ -171,8 +188,13 @@ def test_speculative_decode_default_keeps_cute32_and_audit_reaches_full_space():
         128,
         256,
     }
+    assert {cfg.evict_state for cfg in audit_set if cfg.backend == "cute"} == {
+        False,
+        True,
+    }
+    assert len([cfg for cfg in audit_set if cfg.backend == "cute"]) == 8
     assert len([cfg for cfg in audit_set if cfg.backend == "triton"]) == 16
-    assert len(audit_set) == 20
+    assert len(audit_set) == 24
 
 
 def test_cute_smem_and_grid_limits_prune_only_infeasible_block_c():
@@ -207,7 +229,7 @@ def test_prefill_and_mixed_race_tiled_token_blocks_and_respect_sm_count():
 
     assert {cfg.token_block for cfg in mid_default} == {1, 16, 32}
     assert {cfg.token_block for cfg in mid_audit} == {1, 4, 8, 16, 32, 64}
-    assert len(mid_audit) == 85
+    assert len(mid_audit) == 76
     # block_c=256, token_block=16 launches 40 * 8 = 320 >= 4 * 48 CTAs.
     assert (
         ShortConvConfig(backend="triton", block_c=256, token_block=16, num_warps=8)
@@ -224,23 +246,29 @@ def test_prefill_and_mixed_race_tiled_token_blocks_and_respect_sm_count():
     assert {cfg.token_block for cfg in long_default} == {16, 32}
     assert len(long_default) == 4
 
-    # 64 * 256 = 16384 > 8192 and per-thread spilling configs (> 64 elems/thread)
-    # are rejected even in audit and explicit override.
+    # 64 * 256 = 16384 > 8192 and per-thread spilling configs (> 32 elems/thread,
+    # such as 64 elems/thread which spills 528..944 B stack on SM120/SM121) are
+    # rejected even in audit and explicit override.
     for bad in (
         ShortConvConfig(backend="triton", block_c=256, token_block=64, num_warps=8),
         ShortConvConfig(backend="triton", block_c=128, token_block=64, num_warps=1),
+        ShortConvConfig(backend="triton", block_c=128, token_block=64, num_warps=4),
         ShortConvConfig(backend="triton", block_c=256, token_block=32, num_warps=2),
+        ShortConvConfig(backend="triton", block_c=256, token_block=32, num_warps=4),
     ):
         assert bad not in mid_audit
         with pytest.raises(ValueError, match="element footprint"):
             TUNING.validate_config(mid, bad, SM121)
 
-    # Boundary 64 elems/thread (8192 / 128 threads) stays legal in audit.
-    boundary_ok = ShortConvConfig(
-        backend="triton", block_c=128, token_block=64, num_warps=4
-    )
-    assert boundary_ok in mid_audit
-    TUNING.validate_config(mid, boundary_ok, SM121)
+    # Boundary 32 elems/thread (e.g. 8192 / 256 threads or 4096 / 128 threads)
+    # stays legal in audit and compiles without register spills.
+    for boundary_ok in (
+        ShortConvConfig(backend="triton", block_c=128, token_block=64, num_warps=8),
+        ShortConvConfig(backend="triton", block_c=256, token_block=32, num_warps=8),
+        ShortConvConfig(backend="triton", block_c=128, token_block=32, num_warps=4),
+    ):
+        assert boundary_ok in mid_audit
+        TUNING.validate_config(mid, boundary_ok, SM121)
 
 
 def test_non_spec_decode_races_compact_triton_space_with_sm_fill_guard():
@@ -300,6 +328,7 @@ def test_canonical_str_validation_rejects_enum_subclasses():
                     "block_c": 128,
                     "token_block": 1,
                     "num_warps": 4,
+                    "evict_state": False,
                 }
             )
         )
@@ -565,3 +594,99 @@ def test_simulated_cpu_only_torch_raises_no_cuda_init(monkeypatch):
         backend="triton", block_c=128, token_block=1, num_warps=4
     )
     assert len(tuple(TUNING.choices(q, None))) == 4
+
+
+def test_tiled_short_conv_max_ept_boundary_sm120_ptx_zero_spills():
+    import re
+    import shutil
+    import tempfile
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from b12x.sequence import _short_conv as sc
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    triton_bin = Path(triton.__file__).resolve().parent / "backends/nvidia/bin"
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    candidates = [
+        shutil.which("ptxas-blackwell"),
+        str(triton_bin / "ptxas-blackwell"),
+        str(triton_bin / "ptxas"),
+        str(Path(cuda_home) / "bin/ptxas") if cuda_home else None,
+        shutil.which("ptxas"),
+        "/usr/local/cuda/bin/ptxas",
+    ]
+    ptxas = None
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen or not os.access(candidate, os.X_OK):
+            continue
+        seen.add(candidate)
+        try:
+            ver = subprocess.run(
+                [candidate, "--version"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        m_ver = re.search(r"release\s+(\d+)\.(\d+)", ver.stdout + "\n" + ver.stderr)
+        if m_ver and (int(m_ver.group(1)), int(m_ver.group(2))) >= (12, 8):
+            ptxas = candidate
+            break
+    if ptxas is None:
+        pytest.skip("Blackwell-capable ptxas (>= 12.8) not available")
+    sig = {
+        "input_ptr": "*bf16",
+        "gathered_state_ptr": "*bf16",
+        "conv_weight_ptr": "*bf16",
+        "query_start_loc_ptr": "*i32",
+        "request_ids_ptr": "*i32",
+        "state_slot_ids_ptr": "*i64",
+        "num_tokens_ptr": "*i32",
+        "out_ptr": "*bf16",
+        "max_tokens": "i32",
+    }
+    attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 4, 5, 7)}
+    for block_c, block_t, num_warps in ((128, 64, 8), (256, 32, 8), (128, 32, 4)):
+        compiled = triton_compile(
+            ASTSource(
+                fn=sc._short_conv_tiled_kernel,
+                signature=sig,
+                constexprs={
+                    "CHANNELS": 10240,
+                    "STATE_LENGTH": 3,
+                    "KERNEL_SIZE": 4,
+                    "DILATION": 1,
+                    "BLOCK_C": block_c,
+                    "INPUT_ROW_STRIDE": 10240,
+                    "BLOCK_T": block_t,
+                    "conv_bias_ptr": None,
+                    "ROUND_CONV": True,
+                },
+                attrs=attrs,
+            ),
+            target=GPUTarget("cuda", 120, 32),
+            options={"num_warps": num_warps},
+        )
+        ptx = compiled.asm["ptx"]
+        assert "ld.local" not in ptx and "st.local" not in ptx
+        with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as tf:
+            tf.write(ptx)
+            tf.flush()
+            res = subprocess.run(
+                [ptxas, "-v", "-arch=sm_120a", tf.name, "-o", "/dev/null"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        assert res.returncode == 0, res.stderr
+        match = re.search(
+            r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+            res.stderr,
+        )
+        assert match is not None, res.stderr
+        assert tuple(int(g) for g in match.groups()) == (0, 0, 0), res.stderr

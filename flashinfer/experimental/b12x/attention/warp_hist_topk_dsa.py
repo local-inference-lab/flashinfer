@@ -48,7 +48,7 @@ from b12x._lib.intrinsics.atomics import (
 from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
@@ -65,7 +65,7 @@ _WS_EQ_CAP = 16384  # 16384 * 8B = 128 KiB/row in L2-resident workspace
 _MAX_SPLITS = 64
 _MAX_INT32 = 0x7FFFFFFF
 _MAX_SEQ_LEN = _MAX_INT32 - _THREADS
-_COMPILE_VERSION = 1
+_COMPILE_VERSION = 2
 
 _DTYPES = {
     torch.float32: Float32,
@@ -78,6 +78,74 @@ _DTYPES = {
 # =============================================================================
 # PTX Intrinsics (IEEE-754 Bit Casts & GPU-Scope Acq-Rel Global Atomics)
 # =============================================================================
+
+
+@dsl_user_op
+def _ld_global_cs_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_f16_as_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h; ld.global.cs.b16 h, [$1]; cvt.f32.f16 $0, h; }",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_bf16_as_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h; ld.global.cs.b16 h, [$1]; cvt.f32.bf16 $0, h; }",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _load_score_cs_f32(
+    scores: cute.Tensor,
+    offset: Int64,
+    score_dtype: cutlass.Constexpr[str],
+) -> Float32:
+    """Stream-load a dead Pass-2 score element as Float32 using ``ld.global.cs``."""
+    addr = get_ptr_as_int64(scores, offset)
+    if cutlass.const_expr(score_dtype == "float32"):
+        return _ld_global_cs_f32(addr)
+    if cutlass.const_expr(score_dtype == "float16"):
+        return _ld_global_cs_f16_as_f32(addr)
+    if cutlass.const_expr(score_dtype == "bfloat16"):
+        return _ld_global_cs_bf16_as_f32(addr)
+    raise ValueError(f"unsupported score_dtype: {score_dtype!r}")
 
 
 @dsl_user_op
@@ -990,7 +1058,9 @@ class WarpHistTopkDsaSingleKernel:
         elif total_valid <= Int32(self.topk):
             for idx in cutlass.range(tid, seq_len, Int32(_THREADS), unroll=1):
                 valid, _ = _score_to_valid_and_key32(
-                    Float32(scores[row_score_base + Int64(idx)])
+                    _load_score_cs_f32(
+                        scores, row_score_base + Int64(idx), self.score_dtype
+                    )
                 )
                 if valid != Int32(0):
                     pos = atomic_add_shared_i32(sel_cnt_smem, Int32(1))
@@ -1001,7 +1071,9 @@ class WarpHistTopkDsaSingleKernel:
             # Fast buffered path: collect > b0 into sel_idx and == b0 into SMEM eq_idx/eq_key.
             for idx in cutlass.range(tid, seq_len, Int32(_THREADS), unroll=1):
                 valid, k32 = _score_to_valid_and_key32(
-                    Float32(scores[row_score_base + Int64(idx)])
+                    _load_score_cs_f32(
+                        scores, row_score_base + Int64(idx), self.score_dtype
+                    )
                 )
                 if valid != Int32(0):
                     d0 = Int32((k32 >> Uint32(21)) & Uint32(0x7FF))
@@ -1359,7 +1431,9 @@ class SplitFilterAndGatherKernel:
         if total_valid > Int32(0) and total_valid <= Int32(self.topk):
             for idx in cutlass.range(start + tid, end, Int32(_THREADS), unroll=1):
                 valid, _ = _score_to_valid_and_key32(
-                    Float32(scores[row_score_base + Int64(idx)])
+                    _load_score_cs_f32(
+                        scores, row_score_base + Int64(idx), self.score_dtype
+                    )
                 )
                 if valid != Int32(0):
                     pos = atomic_add_global_i32(gt_cnt_addr, Int32(1))
@@ -1367,7 +1441,9 @@ class SplitFilterAndGatherKernel:
         elif total_valid > Int32(self.topk) and eq0 <= Int32(_WS_EQ_CAP):
             for idx in cutlass.range(start + tid, end, Int32(_THREADS), unroll=1):
                 valid, k32 = _score_to_valid_and_key32(
-                    Float32(scores[row_score_base + Int64(idx)])
+                    _load_score_cs_f32(
+                        scores, row_score_base + Int64(idx), self.score_dtype
+                    )
                 )
                 if valid != Int32(0):
                     d0 = Int32((k32 >> Uint32(21)) & Uint32(0x7FF))
@@ -2313,11 +2389,12 @@ def _launch_warp_hist_topk_dsa(
         )
 
     if outputs is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "outputs must be preallocated when calling fused_radix_topk_page_gather "
-                "during CUDA stream capture"
-            )
+        with cuda_device_context(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "outputs must be preallocated when calling fused_radix_topk_page_gather "
+                    "during CUDA stream capture"
+                )
         outputs = allocate_warp_hist_topk_outputs(
             batch_size,
             topk,
@@ -2448,11 +2525,12 @@ def _launch_warp_hist_topk_dsa(
         return outputs
 
     if workspace is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "workspace must be preallocated when calling split-mode "
-                "fused_radix_topk_page_gather during CUDA stream capture"
-            )
+        with cuda_device_context(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "workspace must be preallocated when calling split-mode "
+                    "fused_radix_topk_page_gather during CUDA stream capture"
+                )
         workspace = allocate_warp_hist_topk_workspace(batch_size, topk, device=device)
     else:
         if not isinstance(workspace, WarpHistTopkWorkspace):

@@ -54,7 +54,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
@@ -1151,7 +1155,6 @@ def _compiled_wire_mxfp8_rsag(
     release_dependents: bool,
     device_index: int,
 ) -> Callable:
-    del device_index  # part of the process-local @program_cache key
     launch = _WireMxfp8RSAGLaunch(
         world_size=world_size,
         rank=rank,
@@ -1214,22 +1217,23 @@ def _compiled_wire_mxfp8_rsag(
             for _ in range(17)
         ),
     )
-    return b12x_compile(
-        launch,
-        *dummy_ptrs,
-        Float32(1e-6),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int32(0),
-        Int32(1),
-        current_cuda_stream(),
-        compile_spec=spec,
-    )
+    with cuda_device_context(device_index):
+        return b12x_compile(
+            launch,
+            *dummy_ptrs,
+            Float32(1e-6),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int32(0),
+            Int32(1),
+            current_cuda_stream(),
+            compile_spec=spec,
+        )
 
 
 def get_wire_mxfp8_rsag_launcher(
@@ -1302,32 +1306,27 @@ def launch_wire_mxfp8_rsag(
     release_dependents: bool = False,
     device=None,
     stream: cuda.CUstream | None = None,
+    launcher: Callable | None = None,
 ) -> None:
     """Launch the compiled single-shot fused PCIe RS + RMSNorm + MXFP8 AG kernel."""
     if len(staging_ptrs) != 8 or len(signal_ptrs) != 8:
         raise ValueError("staging_ptrs and signal_ptrs must each have length 8")
-    launcher = get_wire_mxfp8_rsag_launcher(
-        world_size=world_size,
-        rank=rank,
-        rs_wire=rs_wire,
-        row_elems=row_elems,
-        has_residual=has_residual,
-        write_residual_out=write_residual_out,
-        write_scale_rows=write_scale_rows,
-        write_scale_mma=write_scale_mma,
-        zero_centered=zero_centered,
-        threads=threads,
-        pairwise=pairwise,
-        release_dependents=release_dependents,
-        device=device,
-    )
-    cuda_stream = current_cuda_stream() if stream is None else stream
-    require_min_compute_sms(
-        int(grid_x),
-        device=device,
-        stream=cuda_stream,
-        owner="PCIe wire_mxfp8_rsag",
-    )
+    if launcher is None:
+        launcher = get_wire_mxfp8_rsag_launcher(
+            world_size=world_size,
+            rank=rank,
+            rs_wire=rs_wire,
+            row_elems=row_elems,
+            has_residual=has_residual,
+            write_residual_out=write_residual_out,
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
+            zero_centered=zero_centered,
+            threads=threads,
+            pairwise=pairwise,
+            release_dependents=release_dependents,
+            device=device,
+        )
     ptrs = [
         make_ptr(cutlass.Uint8, int(inp_ptr), cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(
@@ -1365,17 +1364,25 @@ def launch_wire_mxfp8_rsag(
             for p in (*staging_ptrs, *signal_ptrs)
         ),
     ]
-    launcher(
-        *ptrs,
-        Float32(eps),
-        Int64(rs_shard_bytes),
-        Int64(rs_sf_offset),
-        Int64(rs_sf_shard_bytes),
-        Int64(ag_offset),
-        Int64(ag_shard_bytes),
-        Int64(ag_sf_offset),
-        Int64(ag_sf_shard_bytes),
-        Int32(shard_rows),
-        Int32(grid_x),
-        cuda_stream,
-    )
+    with cuda_device_context(device):
+        cuda_stream = current_cuda_stream() if stream is None else stream
+        require_min_compute_sms(
+            int(grid_x),
+            device=device,
+            stream=cuda_stream,
+            owner="PCIe wire_mxfp8_rsag",
+        )
+        launcher(
+            *ptrs,
+            Float32(eps),
+            Int64(rs_shard_bytes),
+            Int64(rs_sf_offset),
+            Int64(rs_sf_shard_bytes),
+            Int64(ag_offset),
+            Int64(ag_shard_bytes),
+            Int64(ag_sf_offset),
+            Int64(ag_sf_shard_bytes),
+            Int32(shard_rows),
+            Int32(grid_x),
+            cuda_stream,
+        )

@@ -78,7 +78,7 @@ def test_speculative_decode_rejects_grid_x_overflow_max_seqs():
 def test_cute_compile_key_covers_all_alignments_and_ignores_max_state_slots(
     monkeypatch,
 ):
-    assert prep._CUTE_SPEC_VERSION == 4
+    assert prep._CUTE_SPEC_VERSION == 6
 
     base_align = tuple(4 if name in prep.SCALAR_COUNTS else 16 for name in OPERANDS)
     x_idx = OPERANDS.index("x")
@@ -130,10 +130,14 @@ def test_cute_compile_key_covers_all_alignments_and_ignores_max_state_slots(
 
     monkeypatch.setattr(prep, "b12x_compile", _fake_compile)
     cfg = ShortConvConfig(backend="cute", block_c=32, token_block=1, num_warps=0)
+    cfg_evict = ShortConvConfig(
+        backend="cute", block_c=32, token_block=1, num_warps=0, evict_state=True
+    )
     compile_fn = prep.compile_pipeline.__wrapped__
 
     for query in (q_base, q_x2, q_out2, q_slots):
         compile_fn(prep._compile_query_payload(query), cfg.to_dict(), 0)
+    compile_fn(prep._compile_query_payload(q_base), cfg_evict.to_dict(), 0)
 
     keys = [spec.hash_key for spec in captured]
     json_keys = [spec.json_key for spec in captured]
@@ -141,7 +145,9 @@ def test_cute_compile_key_covers_all_alignments_and_ignores_max_state_slots(
     assert len(set(json_keys[:3])) == 3
     assert keys[3] == keys[0]
     assert json_keys[3] == json_keys[0]
-    assert all(spec.version == 4 for spec in captured)
+    assert keys[4] != keys[0]
+    assert json_keys[4] != json_keys[0]
+    assert all(spec.version == 6 for spec in captured)
 
 
 def test_plan_materialize_scopes_cuda_device_and_rejects_missing_ordinal(monkeypatch):

@@ -1899,6 +1899,34 @@ def _prepared_dsmem_context_key(
     )
 
 
+def _compile_query_payload(
+    query: FusedRouterTopKQuery, config: FusedRouterTopKConfig
+) -> FrozenMapping:
+    """Canonicalize query fields ignored by ``FusedRouterTopKKernel`` compilation.
+
+    Non-DSMEM kernels depend on ``max_rows`` only through
+    ``max_m_tiles = (max_rows + 7) // 8``, so declarations sharing an 8-row
+    tile bucket share one compiled binary at the bucket ceiling. DSMEM kernels
+    size shared-memory ``reduced[max_rows * 16]`` and ``multi_cta_final`` from
+    exact ``max_rows``, so they retain ``query.max_rows``.
+    """
+    canonical_rows = (
+        query.max_rows
+        if config.use_dsmem
+        else min(FUSED_ROUTER_TOPK_MAX_ROWS, ((query.max_rows + 7) // 8) * 8)
+    )
+    return FrozenMapping(
+        TUNING.encode_query(
+            replace(
+                query,
+                max_rows=canonical_rows,
+                autotune_effort="default",
+                dsmem_allowed=True,
+            )
+        )
+    )
+
+
 @program_cache(scope="preparation", context_key=_prepared_dsmem_context_key)
 def _compile_prepared_fused_router_topk(
     query_payload,
@@ -1998,6 +2026,14 @@ class PreparedFusedRouterTopK:
         routed_scaling_factor: float = 1.0,
         stream=None,
     ) -> None:
+        if (
+            isinstance(x, torch.Tensor)
+            and x.ndim == 2
+            and int(x.shape[0]) > self.query.max_rows
+        ):
+            raise ValueError(
+                f"FusedRouterTopK prepared for max_rows={self.query.max_rows}, got {int(x.shape[0])}"
+            )
         self.runner(
             x,
             weight,
@@ -2202,17 +2238,14 @@ def plan_fused_router_topk(
     if invocation:
         raise ValueError("FusedRouterTopK has no invocation metadata")
     TUNING.validate_query(query, None)
-    compile_query = TUNING.encode_query(
-        replace(query, autotune_effort="default", dsmem_allowed=True)
-    )
 
     def compile_jobs(config: FusedRouterTopKConfig, device):
         del device
         return (
             CompileJob.create(
                 "b12x.moe._fused_router_topk:_compile_prepared_fused_router_topk",
-                compile_query,
-                TUNING.encode_config(config),
+                _compile_query_payload(query, config),
+                FrozenMapping(TUNING.encode_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -2234,8 +2267,8 @@ def plan_fused_router_topk(
 
     def materialize(selection, device):
         programs = _compile_prepared_fused_router_topk(
-            compile_query,
-            TUNING.encode_config(selection.config),
+            _compile_query_payload(query, selection.config),
+            FrozenMapping(TUNING.encode_config(selection.config)),
             device.ordinal,
         )
         load_programs(programs)

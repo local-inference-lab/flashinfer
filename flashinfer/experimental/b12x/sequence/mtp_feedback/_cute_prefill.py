@@ -30,6 +30,7 @@ from b12x._lib.utils.device import current_cuda_stream
 
 from ._cute_prefill_config import (
     TMA_ALIGNMENT_BYTES,
+    select_prefill_tile_config as _select_tile_config,
     supports_prefill,
     tensors_support_prefill,
 )
@@ -41,8 +42,19 @@ _DEFAULT_TILE_N = 16
 _DEFAULT_STAGES = 3
 _BUFFER_ALIGN_BYTES = 1_024
 _CACHE_LOCK = RLock()
-_KERNEL_CACHE: Dict[Tuple[int, int, int, int, int, bool], object] = {}
+_KERNEL_CACHE: Dict[
+    Tuple[int, int, int, int, int, int, int, int, int, int, bool], "_CompiledEntry"
+] = {}
 register_program_cache(_KERNEL_CACHE, lock=_CACHE_LOCK)
+
+
+class _CompiledEntry:
+    """Cached compiled CuTe executable shared across capacities with one tile config."""
+
+    def __init__(self, raw: object) -> None:
+        self.raw = raw
+        self.warmed = False
+        attach_programs(self, raw)
 
 
 @dsl_user_op
@@ -535,55 +547,227 @@ class MTPPrefillBf16GemmKernel:
             load_pipeline.producer_tail(producer_state)
 
 
-def _cache_key(
-    rows: int,
+def _exec_cache_key(
+    tile_config: tuple[int, int, int, int, int, int],
     output_columns: int,
     reduction_width: int,
     *,
     device: torch.device,
     streams: int,
     add_token_path: bool,
-) -> tuple[int, int, int, int, int, bool]:
+) -> tuple[int, int, int, int, int, int, int, int, int, int, bool]:
     device_index = device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
+    tile_m, tile_n, stages, warp_m, warp_n, swizzle_group_m = tile_config
     return (
         int(device_index),
-        int(rows),
+        int(tile_m),
+        int(tile_n),
+        int(stages),
+        int(warp_m),
+        int(warp_n),
+        int(swizzle_group_m),
         int(output_columns),
         int(reduction_width),
-        int(streams),
+        int(streams) if add_token_path else 1,
         bool(add_token_path),
     )
 
 
-def _select_tile_config(
-    rows: int, output_columns: int
-) -> tuple[int, int, int, int, int, int]:
-    """Select (tile_m, tile_n, stages, warp_m, warp_n, swizzle_group_m)."""
-    if rows >= 1024 and rows % 128 == 0 and output_columns % 128 == 0:
-        return (128, 128, 3, 4, 2, 4)
-    if rows >= 256 and rows % 128 == 0 and output_columns % 64 == 0:
-        return (128, 64, 3, 4, 2, 4)
-    if rows >= 64 and rows % 64 == 0 and output_columns % 64 == 0:
-        return (64, 64, 3, 2, 2, 4)
-    tile_m = next(
-        (candidate for candidate in (128, 64, 32, 16) if rows % candidate == 0),
-        None,
-    )
-    if tile_m is None:
+def _validate_launch_geometry(
+    rows: int,
+    output_columns: int,
+    reduction_width: int,
+    streams: int,
+    add_token_path: bool,
+    tile_config: tuple[int, int, int, int, int, int],
+) -> None:
+    tile_m, tile_n, _stages, _warp_m, _warp_n, _swizzle_group_m = tile_config
+    if rows <= 0 or rows % tile_m:
+        raise ValueError(f"rows={rows} must be divisible by {tile_m}")
+    if output_columns <= 0 or output_columns % tile_n:
         raise ValueError(
-            f"MTP CuTe rows must be a multiple of 16 and at least 16, got {rows}"
+            f"output_columns={output_columns} must be divisible by {tile_n}"
         )
-    swizzle_group_m = 4 if rows >= 1024 else 1
-    return (
-        tile_m,
-        _DEFAULT_TILE_N,
-        _DEFAULT_STAGES,
-        tile_m // 16,
-        1,
-        swizzle_group_m,
-    )
+    if reduction_width <= 0 or reduction_width % _TILE_K:
+        raise ValueError(
+            f"reduction_width={reduction_width} must be divisible by {_TILE_K}"
+        )
+    if add_token_path and (streams <= 0 or rows % streams):
+        raise ValueError(f"rows={rows} must be divisible by streams={streams}")
+
+
+class _MtpPrefillLauncher:
+    """Capacity-validated launcher bound to a tile-shared CuTe executable."""
+
+    def __init__(
+        self,
+        entry: _CompiledEntry,
+        *,
+        rows: int,
+        output_columns: int,
+        reduction_width: int,
+        target_device: torch.device,
+        streams: int,
+        add_token_path: bool,
+        tile_config: tuple[int, int, int, int, int, int],
+    ) -> None:
+        self._entry = entry
+        self.rows = int(rows)
+        self.output_columns = int(output_columns)
+        self.reduction_width = int(reduction_width)
+        self.target_device = target_device
+        self.streams = int(streams)
+        self.add_token_path = bool(add_token_path)
+        self._tile_config = tile_config
+        attach_programs(self, entry.raw)
+
+    @property
+    def __b12x_warmed__(self) -> bool:
+        return self._entry.warmed
+
+    @__b12x_warmed__.setter
+    def __b12x_warmed__(self, value: bool) -> None:
+        self._entry.warmed = bool(value)
+
+    def for_rows(self, rows: int) -> "_MtpPrefillLauncher":
+        """Bind this compiled executable to another capacity sharing its tile config."""
+        target_rows = int(rows)
+        if target_rows == self.rows:
+            return self
+        tile_config = _select_tile_config(target_rows, self.output_columns)
+        if tile_config != self._tile_config:
+            raise ValueError(
+                f"rows={target_rows} selects tile_config={tile_config}, "
+                f"incompatible with compiled tile_config={self._tile_config}"
+            )
+        _validate_launch_geometry(
+            target_rows,
+            self.output_columns,
+            self.reduction_width,
+            self.streams,
+            self.add_token_path,
+            tile_config,
+        )
+        return _MtpPrefillLauncher(
+            self._entry,
+            rows=target_rows,
+            output_columns=self.output_columns,
+            reduction_width=self.reduction_width,
+            target_device=self.target_device,
+            streams=self.streams,
+            add_token_path=self.add_token_path,
+            tile_config=tile_config,
+        )
+
+    def _validate_runtime_tensor(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"{name} must be a torch.Tensor, got {type(tensor).__name__}"
+            )
+        runtime = _cutlass_runtime_tensor(tensor)
+        if runtime.layout != torch.strided:
+            raise ValueError(f"{name} must have strided layout, got {runtime.layout}")
+        if runtime.dtype != torch.bfloat16:
+            raise TypeError(
+                f"{name} must have dtype torch.bfloat16, got {runtime.dtype}"
+            )
+        if runtime.device != self.target_device:
+            raise ValueError(
+                f"{name} must be on {self.target_device}, got {runtime.device}"
+            )
+        if not runtime.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+        if runtime.numel() and int(runtime.data_ptr()) % TMA_ALIGNMENT_BYTES != 0:
+            raise ValueError(
+                f"{name} must be {TMA_ALIGNMENT_BYTES}-byte aligned for TMA"
+            )
+        return runtime
+
+    def __call__(
+        self,
+        inputs: torch.Tensor,
+        weight: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        token_path: torch.Tensor | None = None,
+        live_rows: int | None = None,
+    ) -> None:
+        if self.add_token_path and token_path is None:
+            raise ValueError("token_path is required for the broadcast-add epilogue")
+        token_argument = output if token_path is None else token_path
+        if live_rows is None:
+            live = self.rows
+        else:
+            if isinstance(live_rows, bool) or not isinstance(live_rows, int):
+                raise TypeError(
+                    "live_rows must be an integer or None, got "
+                    f"{type(live_rows).__name__}"
+                )
+            live = live_rows
+        if live < 0 or live > self.rows:
+            raise ValueError(f"live_rows must be in [0, {self.rows}], got {live}")
+        runtime_inputs = self._validate_runtime_tensor("inputs", inputs)
+        runtime_weight = self._validate_runtime_tensor("weight", weight)
+        runtime_token = self._validate_runtime_tensor("token_path", token_argument)
+        runtime_output = self._validate_runtime_tensor("output", output)
+        if tuple(runtime_inputs.shape) != (self.rows, self.reduction_width):
+            raise ValueError(
+                f"inputs must have shape {(self.rows, self.reduction_width)}, got "
+                f"{tuple(runtime_inputs.shape)}"
+            )
+        if tuple(runtime_weight.shape) != (self.output_columns, self.reduction_width):
+            raise ValueError(
+                f"weight must have shape {(self.output_columns, self.reduction_width)}, got "
+                f"{tuple(runtime_weight.shape)}"
+            )
+        required_output_elems = live * self.output_columns
+        if int(runtime_output.numel()) < required_output_elems:
+            raise ValueError(
+                f"output has {int(runtime_output.numel())} elements, "
+                f"requires at least {required_output_elems}"
+            )
+        if self.add_token_path:
+            required_token_elems = (
+                (live + self.streams - 1) // self.streams
+            ) * self.output_columns
+            if int(runtime_token.numel()) < required_token_elems:
+                raise ValueError(
+                    f"token_path has {int(runtime_token.numel())} elements, "
+                    f"requires at least {required_token_elems}"
+                )
+        read_only_operands: list[tuple[str, torch.Tensor]] = [
+            ("inputs", runtime_inputs),
+            ("weight", runtime_weight),
+        ]
+        if self.add_token_path:
+            read_only_operands.append(("token_path", runtime_token))
+        for operand_name, operand in read_only_operands:
+            if _overlaps_real(runtime_output, operand):
+                raise ValueError(
+                    f"mutable buffer output must not overlap read-only "
+                    f"tensor {operand_name}"
+                )
+        if live == 0:
+            return
+        with torch.cuda.device(self.target_device):
+            capturing = torch.cuda.is_current_stream_capturing()
+            if capturing and not self._entry.warmed:
+                raise RuntimeError(
+                    "MTP CuTe prefill kernels must be warm-run before CUDA graph "
+                    "capture"
+                )
+            self._entry.raw(
+                runtime_inputs,
+                runtime_weight,
+                runtime_token.view(-1),
+                runtime_output.view(-1),
+                Int32(live),
+                current_cuda_stream(),
+            )
+        if not capturing:
+            self._entry.warmed = True
 
 
 def compile_mtp_prefill_bf16_gemm(
@@ -595,196 +779,92 @@ def compile_mtp_prefill_bf16_gemm(
     streams: int,
     add_token_path: bool,
 ):
-    """Compile one capacity-shaped projection into caller-owned output."""
-    cache_key = _cache_key(
-        rows,
+    """Compile one capacity-validated projection sharing cubins across equal tile configs."""
+    tile_config = _select_tile_config(rows, output_columns)
+    _validate_launch_geometry(
+        rows, output_columns, reduction_width, streams, add_token_path, tile_config
+    )
+    exec_key = _exec_cache_key(
+        tile_config,
         output_columns,
         reduction_width,
         device=device,
         streams=streams,
         add_token_path=add_token_path,
     )
+    target_device = torch.device("cuda", exec_key[0])
     with _CACHE_LOCK:
-        cached = _KERNEL_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-        tile_m, tile_n, stages, warp_m, warp_n, swizzle_group_m = _select_tile_config(
-            rows, output_columns
-        )
-        kernel = MTPPrefillBf16GemmKernel(
-            rows=rows,
-            output_columns=output_columns,
-            reduction_width=reduction_width,
-            streams=streams,
-            add_token_path=add_token_path,
-            tile_m=tile_m,
-            tile_n=tile_n,
-            stages=stages,
-            warp_m=warp_m,
-            warp_n=warp_n,
-            swizzle_group_m=swizzle_group_m,
-        )
-        token_rows = rows // streams if add_token_path else 1
-        inputs_fake = cute.runtime.make_fake_compact_tensor(
-            cutlass.BFloat16,
-            (rows, reduction_width),
-            stride_order=(1, 0),
-            assumed_align=16,
-        )
-        weight_fake = cute.runtime.make_fake_compact_tensor(
-            cutlass.BFloat16,
-            (output_columns, reduction_width),
-            stride_order=(1, 0),
-            assumed_align=16,
-        )
-        token_path_fake = cute.runtime.make_fake_compact_tensor(
-            cutlass.BFloat16,
-            (token_rows * output_columns,),
-            assumed_align=16,
-        )
-        output_fake = cute.runtime.make_fake_compact_tensor(
-            cutlass.BFloat16,
-            (rows * output_columns,),
-            assumed_align=16,
-        )
-        raise_if_kernel_resolution_frozen(
-            "cute.compile",
-            target=kernel,
-            cache_key=cache_key,
-        )
-        with torch.cuda.device(device):
-            raw = b12x_compile(
-                kernel,
-                inputs_fake,
-                weight_fake,
-                token_path_fake,
-                output_fake,
-                Int32(rows),
-                current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key(
-                    "sequence.mtp_feedback.prefill_bf16_gemm",
-                    6,
-                    cache_key[1:],
-                ),
+        entry = _KERNEL_CACHE.get(exec_key)
+        if entry is None:
+            tile_m, tile_n, stages, warp_m, warp_n, swizzle_group_m = tile_config
+            kernel = MTPPrefillBf16GemmKernel(
+                rows=rows,
+                output_columns=output_columns,
+                reduction_width=reduction_width,
+                streams=streams,
+                add_token_path=add_token_path,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                stages=stages,
+                warp_m=warp_m,
+                warp_n=warp_n,
+                swizzle_group_m=swizzle_group_m,
             )
-
-        target_device = torch.device("cuda", cache_key[0])
-
-        def _validate_runtime_tensor(name: str, tensor: torch.Tensor) -> torch.Tensor:
-            if not isinstance(tensor, torch.Tensor):
-                raise TypeError(
-                    f"{name} must be a torch.Tensor, got {type(tensor).__name__}"
-                )
-            runtime = _cutlass_runtime_tensor(tensor)
-            if runtime.layout != torch.strided:
-                raise ValueError(
-                    f"{name} must have strided layout, got {runtime.layout}"
-                )
-            if runtime.dtype != torch.bfloat16:
-                raise TypeError(
-                    f"{name} must have dtype torch.bfloat16, got {runtime.dtype}"
-                )
-            if runtime.device != target_device:
-                raise ValueError(
-                    f"{name} must be on {target_device}, got {runtime.device}"
-                )
-            if not runtime.is_contiguous():
-                raise ValueError(f"{name} must be contiguous")
-            if runtime.numel() and int(runtime.data_ptr()) % TMA_ALIGNMENT_BYTES != 0:
-                raise ValueError(
-                    f"{name} must be {TMA_ALIGNMENT_BYTES}-byte aligned for TMA"
-                )
-            return runtime
-
-        def launch(
-            inputs: torch.Tensor,
-            weight: torch.Tensor,
-            output: torch.Tensor,
-            *,
-            token_path: torch.Tensor | None = None,
-            live_rows: int | None = None,
-        ) -> None:
-            if add_token_path and token_path is None:
-                raise ValueError(
-                    "token_path is required for the broadcast-add epilogue"
-                )
-            token_argument = output if token_path is None else token_path
-            if live_rows is None:
-                live = rows
-            else:
-                if isinstance(live_rows, bool) or not isinstance(live_rows, int):
-                    raise TypeError(
-                        "live_rows must be an integer or None, got "
-                        f"{type(live_rows).__name__}"
-                    )
-                live = live_rows
-            if live < 0 or live > rows:
-                raise ValueError(f"live_rows must be in [0, {rows}], got {live}")
-            runtime_inputs = _validate_runtime_tensor("inputs", inputs)
-            runtime_weight = _validate_runtime_tensor("weight", weight)
-            runtime_token = _validate_runtime_tensor("token_path", token_argument)
-            runtime_output = _validate_runtime_tensor("output", output)
-            if tuple(runtime_inputs.shape) != (rows, reduction_width):
-                raise ValueError(
-                    f"inputs must have shape {(rows, reduction_width)}, got "
-                    f"{tuple(runtime_inputs.shape)}"
-                )
-            if tuple(runtime_weight.shape) != (output_columns, reduction_width):
-                raise ValueError(
-                    f"weight must have shape {(output_columns, reduction_width)}, got "
-                    f"{tuple(runtime_weight.shape)}"
-                )
-            required_output_elems = live * output_columns
-            if int(runtime_output.numel()) < required_output_elems:
-                raise ValueError(
-                    f"output has {int(runtime_output.numel())} elements, "
-                    f"requires at least {required_output_elems}"
-                )
-            if add_token_path:
-                required_token_elems = (
-                    (live + streams - 1) // streams
-                ) * output_columns
-                if int(runtime_token.numel()) < required_token_elems:
-                    raise ValueError(
-                        f"token_path has {int(runtime_token.numel())} elements, "
-                        f"requires at least {required_token_elems}"
-                    )
-            read_only_operands: list[tuple[str, torch.Tensor]] = [
-                ("inputs", runtime_inputs),
-                ("weight", runtime_weight),
-            ]
-            if add_token_path:
-                read_only_operands.append(("token_path", runtime_token))
-            for operand_name, operand in read_only_operands:
-                if _overlaps_real(runtime_output, operand):
-                    raise ValueError(
-                        f"mutable buffer output must not overlap read-only "
-                        f"tensor {operand_name}"
-                    )
-            if live == 0:
-                return
-            with torch.cuda.device(target_device):
-                capturing = torch.cuda.is_current_stream_capturing()
-                if capturing and not launch.__b12x_warmed__:
-                    raise RuntimeError(
-                        "MTP CuTe prefill kernels must be warm-run before CUDA graph "
-                        "capture"
-                    )
-                raw(
-                    runtime_inputs,
-                    runtime_weight,
-                    runtime_token.view(-1),
-                    runtime_output.view(-1),
-                    Int32(live),
+            inputs_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.BFloat16,
+                (cute.sym_int(divisibility=tile_m), reduction_width),
+                stride_order=(1, 0),
+                assumed_align=16,
+            )
+            weight_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.BFloat16,
+                (output_columns, reduction_width),
+                stride_order=(1, 0),
+                assumed_align=16,
+            )
+            token_path_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.BFloat16,
+                (cute.sym_int(),),
+                assumed_align=16,
+            )
+            output_fake = cute.runtime.make_fake_compact_tensor(
+                cutlass.BFloat16,
+                (cute.sym_int(),),
+                assumed_align=16,
+            )
+            raise_if_kernel_resolution_frozen(
+                "cute.compile",
+                target=kernel,
+                cache_key=exec_key,
+            )
+            with torch.cuda.device(device):
+                raw = b12x_compile(
+                    kernel,
+                    inputs_fake,
+                    weight_fake,
+                    token_path_fake,
+                    output_fake,
+                    Int32(tile_m),
                     current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key(
+                        "sequence.mtp_feedback.prefill_bf16_gemm",
+                        7,
+                        exec_key[1:],
+                    ),
                 )
-            if not capturing:
-                launch.__b12x_warmed__ = True
+            entry = _CompiledEntry(raw)
+            _KERNEL_CACHE[exec_key] = entry
 
-        attach_programs(launch, raw)
-        launch.__b12x_warmed__ = False
-        _KERNEL_CACHE[cache_key] = launch
-        return launch
+    return _MtpPrefillLauncher(
+        entry,
+        rows=rows,
+        output_columns=output_columns,
+        reduction_width=reduction_width,
+        target_device=target_device,
+        streams=streams,
+        add_token_path=add_token_path,
+        tile_config=tile_config,
+    )
 
 
 def compile_mtp_prefill_capacity(
@@ -838,8 +918,12 @@ def get_cached_mtp_prefill_bf16_gemm(
     add_token_path: bool,
 ):
     """Return an already compiled specialization without triggering JIT."""
-    cache_key = _cache_key(
-        rows,
+    tile_config = _select_tile_config(rows, output_columns)
+    _validate_launch_geometry(
+        rows, output_columns, reduction_width, streams, add_token_path, tile_config
+    )
+    exec_key = _exec_cache_key(
+        tile_config,
         output_columns,
         reduction_width,
         device=device,
@@ -847,7 +931,19 @@ def get_cached_mtp_prefill_bf16_gemm(
         add_token_path=add_token_path,
     )
     with _CACHE_LOCK:
-        return _KERNEL_CACHE.get(cache_key)
+        entry = _KERNEL_CACHE.get(exec_key)
+    if entry is None:
+        return None
+    return _MtpPrefillLauncher(
+        entry,
+        rows=rows,
+        output_columns=output_columns,
+        reduction_width=reduction_width,
+        target_device=torch.device("cuda", exec_key[0]),
+        streams=streams,
+        add_token_path=add_token_path,
+        tile_config=tile_config,
+    )
 
 
 def is_mtp_prefill_bf16_gemm_warmed(
@@ -860,8 +956,9 @@ def is_mtp_prefill_bf16_gemm_warmed(
     add_token_path: bool,
 ) -> bool:
     """Return whether the cached callable has launched outside graph capture."""
-    cache_key = _cache_key(
-        rows,
+    tile_config = _select_tile_config(rows, output_columns)
+    exec_key = _exec_cache_key(
+        tile_config,
         output_columns,
         reduction_width,
         device=device,
@@ -869,8 +966,8 @@ def is_mtp_prefill_bf16_gemm_warmed(
         add_token_path=add_token_path,
     )
     with _CACHE_LOCK:
-        cached = _KERNEL_CACHE.get(cache_key)
-        return cached is not None and cached.__b12x_warmed__
+        cached = _KERNEL_CACHE.get(exec_key)
+        return cached is not None and cached.warmed
 
 
 __all__ = [

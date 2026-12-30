@@ -2,8 +2,10 @@
 
 Every ``torch.library.custom_op`` function in the package must be callable from
 a compiled graph without Dynamo ever seeing a Python object: its parameters are
-tensors, optional tensors, tensor lists, ints, floats, bools, strings, or
-``torch.dtype``. Plans are referenced through their integer handle. No b12x type
+tensors, optional tensors, tensor lists, ints, floats, ``torch.types.Number``
+scalars (PyTorch's ``Scalar`` schema type, required for unbacked ``SymFloat``
+arguments), bools, strings, or ``torch.dtype``. Plans are referenced through
+their integer handle. No b12x type
 is registered as a torch opaque type.
 """
 
@@ -27,6 +29,8 @@ ALLOWED = {
     "int | None",
     "float",
     "float | None",
+    "torch.types.Number",
+    "torch.types.Number | None",
     "bool",
     "bool | None",
     "str",
@@ -90,6 +94,28 @@ def op_boundary_violations(root=PACKAGE):
 def test_custom_ops_take_only_tensors_and_primitives():
     violations = op_boundary_violations()
     assert not violations, "\n".join(violations)
+
+
+def test_op_boundary_allows_torch_number_and_rejects_objects(tmp_path):
+    pkg = tmp_path / "b12x"
+    pkg.mkdir()
+    (pkg / "good.py").write_text(
+        "import torch\n"
+        "@torch.library.custom_op('b12x_test::good', mutates_args=('out',))\n"
+        "def _good(out: torch.Tensor, scale: torch.types.Number, opt: torch.types.Number | None = None) -> None:\n"
+        "    pass\n"
+    )
+    assert op_boundary_violations(pkg) == []
+
+    (pkg / "bad.py").write_text(
+        "import torch\n"
+        "@torch.library.custom_op('b12x_test::bad', mutates_args=('out',))\n"
+        "def _bad(out: torch.Tensor, plan: object) -> None:\n"
+        "    pass\n"
+    )
+    violations = op_boundary_violations(pkg)
+    assert len(violations) == 1
+    assert "_bad(plan: object)" in violations[0]
 
 
 if __name__ == "__main__":

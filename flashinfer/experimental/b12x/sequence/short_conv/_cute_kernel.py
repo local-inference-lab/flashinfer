@@ -17,6 +17,8 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_cs_v2_u32,
+    st_global_cs_v4_u32,
     st_global_u16,
     st_global_v2_u32,
     st_global_v4_u32,
@@ -218,6 +220,65 @@ def _ld_global_nc_u8(base_ptr: Int64, *, loc=None, ip=None) -> Int32:
     )
 
 
+@dsl_user_op
+def _ld_global_cs_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32]:
+    """Load 64 bits (2 x uint32) from global memory with streaming (.cs / evict-first) hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint16:
+    """Load 16 bits from global memory with streaming (.cs / evict-first) hint."""
+    return Uint16(
+        llvm.inline_asm(
+            T.i16(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.u16 $0, [$1];",
+            "=h,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_cs_u16(base_ptr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
+    """Store the low 16 bits of a u32 to global memory with streaming (.cs / evict-first) hint."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b16 t; cvt.u16.u32 t, $1; st.global.cs.u16 [$0], t; }",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 class SpeculativeDecodeShortConvKernel:
     """Coalesced speculative-decode depthwise short convolution (one thread per channel).
 
@@ -255,6 +316,7 @@ class SpeculativeDecodeShortConvKernel:
         w_align16: bool,
         qsl_align8: bool,
         block_c: int = 32,
+        evict_state: bool = False,
     ):
         assert block_c % 32 == 0
         assert int(state_capacity) >= int(state_length) + int(max_speculative)
@@ -267,18 +329,18 @@ class SpeculativeDecodeShortConvKernel:
         self.max_speculative = int(max_speculative)
         self.max_q_len = int(min(max_tokens, max_speculative + 1))
         self.input_row_stride = int(input_row_stride)
-        self.max_seqs = int(max_seqs)
-        self.max_tokens = int(max_tokens)
+        self.single_seq = int(max_seqs) == 1
         self.round_before_silu = bool(round_before_silu)
         self.weight_is_fp32 = bool(weight_is_fp32)
         self.has_bias = bool(has_bias)
         self.bias_is_fp32 = bool(bias_is_fp32)
         self.qsl_align8 = bool(qsl_align8)
         self.block_c = int(block_c)
+        self.evict_state = bool(evict_state)
         self.num_threads = int(block_c)
         self.channel_blocks = (self.channels + self.block_c - 1) // self.block_c
         self.exact_channels = (self.channels % self.block_c) == 0
-        self.spec_prefetch_x = self.max_seqs == 1 and self.max_q_len > 1
+        self.spec_prefetch_x = self.single_seq and self.max_q_len > 1
         self.direct_cap4 = (
             self.state_capacity == 4
             and self.state_length == 3
@@ -322,6 +384,8 @@ class SpeculativeDecodeShortConvKernel:
         state_ptr: cute.Pointer,
         out_ptr: cute.Pointer,
         bias_ptr: cute.Pointer,
+        max_seqs: Int32,
+        max_tokens: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -336,8 +400,9 @@ class SpeculativeDecodeShortConvKernel:
             state_ptr,
             out_ptr,
             bias_ptr,
+            max_tokens,
         ).launch(
-            grid=(self.channel_blocks, self.max_seqs, 1),
+            grid=(self.channel_blocks, max_seqs, 1),
             block=(self.num_threads, 1, 1),
             stream=stream,
         )
@@ -356,6 +421,7 @@ class SpeculativeDecodeShortConvKernel:
         state_ptr: cute.Pointer,
         out_ptr: cute.Pointer,
         bias_ptr: cute.Pointer,
+        max_tokens: Int32,
     ):
         c_block, request, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -382,10 +448,10 @@ class SpeculativeDecodeShortConvKernel:
         fresh_i = _ld_global_nc_u8(_ptr_to_i64(fresh_ptr) + Int64(request))
         accepted = _ld_global_nc_i32(_ptr_to_i64(acc_ptr) + Int64(request) * Int64(4))
         qsl_addr = _ptr_to_i64(qsl_ptr)
-        if const_expr(self.max_seqs == 1 and self.qsl_align8):
+        if const_expr(self.single_seq and self.qsl_align8):
             query_start, query_end = _ld_global_nc_v2_i32(qsl_addr)
             num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
-        elif const_expr(self.max_seqs == 1):
+        elif const_expr(self.single_seq):
             query_start = _ld_global_nc_i32(qsl_addr)
             query_end = _ld_global_nc_i32(qsl_addr + Int64(4))
             num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
@@ -394,7 +460,7 @@ class SpeculativeDecodeShortConvKernel:
             query_end = _ld_global_nc_i32(
                 qsl_addr + Int64(request + Int32(1)) * Int64(4)
             )
-            num_tokens = Int32(self.max_tokens)
+            num_tokens = max_tokens
             if request == Int32(0):
                 num_tokens = _ld_global_nc_i32(_ptr_to_i64(num_tokens_ptr))
 
@@ -468,11 +534,13 @@ class SpeculativeDecodeShortConvKernel:
                 st_lo = Uint32(0)
                 st_hi = Uint32(0)
                 if live and (not fresh) and (const_expr(self.exact_channels) or c_ok):
-                    st_lo, st_hi = ld_global_v2_u32(
-                        state_base_addr
-                        + (slot * Int64(self.stride_state_slot) + Int64(ch) * Int64(4))
-                        * Int64(2)
-                    )
+                    state_addr = state_base_addr + (
+                        slot * Int64(self.stride_state_slot) + Int64(ch) * Int64(4)
+                    ) * Int64(2)
+                    if const_expr(self.evict_state):
+                        st_lo, st_hi = _ld_global_cs_v2_u32(state_addr)
+                    else:
+                        st_lo, st_hi = ld_global_v2_u32(state_addr)
                 s0 = st_lo & Uint32(0xFFFF)
                 s1 = st_lo >> Uint32(16)
                 s2 = st_hi & Uint32(0xFFFF)
@@ -497,7 +565,11 @@ class SpeculativeDecodeShortConvKernel:
                     for pos in cutlass.range_constexpr(self.state_length):
                         hval = Uint32(0)
                         if const_expr(self.exact_channels) or c_ok:
-                            hval = Uint32(ld_global_u16(h_base + Int64(pos * 2)))
+                            h_addr = h_base + Int64(pos * 2)
+                            if const_expr(self.evict_state):
+                                hval = Uint32(_ld_global_cs_u16(h_addr))
+                            else:
+                                hval = Uint32(ld_global_u16(h_addr))
                         hist[pos] = hval
                 else:
                     for pos in cutlass.range_constexpr(self.state_length):
@@ -572,16 +644,15 @@ class SpeculativeDecodeShortConvKernel:
                         n1 = hist[2]
                         n2 = query[0]
                         n3 = query[1] if const_expr(1 < self.max_q_len) else Uint32(0)
-                        st_global_v2_u32(
-                            state_base_addr
-                            + (
-                                slot * Int64(self.stride_state_slot)
-                                + Int64(ch) * Int64(4)
-                            )
-                            * Int64(2),
-                            (n0 & Uint32(0xFFFF)) | (n1 << Uint32(16)),
-                            (n2 & Uint32(0xFFFF)) | (n3 << Uint32(16)),
-                        )
+                        state_addr = state_base_addr + (
+                            slot * Int64(self.stride_state_slot) + Int64(ch) * Int64(4)
+                        ) * Int64(2)
+                        w0 = (n0 & Uint32(0xFFFF)) | (n1 << Uint32(16))
+                        w1 = (n2 & Uint32(0xFFFF)) | (n3 << Uint32(16))
+                        if const_expr(self.evict_state):
+                            st_global_cs_v2_u32(state_addr, w0, w1)
+                        else:
+                            st_global_v2_u32(state_addr, w0, w1)
                 elif const_expr(self.state_vec16_ok) and (
                     const_expr(self.exact_channels) or full_block
                 ):
@@ -620,13 +691,11 @@ class SpeculativeDecodeShortConvKernel:
                         if v_idx < Int32(n_vec16):
                             off_b = v_idx * Int32(16)
                             r0, r1, r2, r3 = ld_shared_v4_u32(s_state_addr + off_b)
-                            st_global_v4_u32(
-                                state_base_addr + slot_byte_base + Int64(off_b),
-                                r0,
-                                r1,
-                                r2,
-                                r3,
-                            )
+                            dst_addr = state_base_addr + slot_byte_base + Int64(off_b)
+                            if const_expr(self.evict_state):
+                                st_global_cs_v4_u32(dst_addr, r0, r1, r2, r3)
+                            else:
+                                st_global_v4_u32(dst_addr, r0, r1, r2, r3)
                 else:
                     if const_expr(self.exact_channels) or c_ok:
                         ch_base = (
@@ -638,20 +707,25 @@ class SpeculativeDecodeShortConvKernel:
                                 sval = hist[pos + 1]
                             else:
                                 sval = query[pos + 1 - self.state_length]
-                            st_global_u16(
-                                state_base_addr + ch_base + Int64(pos * 2), sval
-                            )
+                            dst_addr = state_base_addr + ch_base + Int64(pos * 2)
+                            if const_expr(self.evict_state):
+                                _st_global_cs_u16(dst_addr, sval)
+                            else:
+                                st_global_u16(dst_addr, sval)
                         for cand in cutlass.range_constexpr(self.max_speculative):
                             if const_expr(cand + 1 < self.max_q_len):
                                 scval = query[cand + 1]
                             else:
                                 scval = Uint32(0)
-                            st_global_u16(
+                            dst_addr = (
                                 state_base_addr
                                 + ch_base
-                                + Int64((self.state_length + cand) * 2),
-                                scval,
+                                + Int64((self.state_length + cand) * 2)
                             )
+                            if const_expr(self.evict_state):
+                                _st_global_cs_u16(dst_addr, scval)
+                            else:
+                                st_global_u16(dst_addr, scval)
 
             # Widen history and query once, compute depthwise conv + SiLU, store outputs.
             hist_f = cute.make_rmem_tensor(
@@ -718,9 +792,9 @@ class SpeculativeDecodeShortConvKernel:
                         )
 
         # Request 0 zeroes any padded output rows beyond num_tokens.
-        if request == Int32(0) and num_tokens < Int32(self.max_tokens):
+        if request == Int32(0) and num_tokens < max_tokens:
             tok = num_tokens
-            while tok < Int32(self.max_tokens):
+            while tok < max_tokens:
                 if const_expr(self.exact_channels) or c_ok:
                     st_global_u16(
                         out_base_addr

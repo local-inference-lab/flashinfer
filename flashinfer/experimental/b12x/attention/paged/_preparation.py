@@ -11,11 +11,14 @@ from __future__ import annotations
 from b12x._lib.program_cache import program_cache
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
+import threading
+import weakref
 
 import torch
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compile_plan import load_programs, program_keys
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import (
     DetectedDevice,
     DeviceIdentity,
@@ -44,7 +47,7 @@ from ._scratch import (
     variant_key,
     plan_paged_attention_scratch,
 )
-from ._tuning import GqaConfig, GqaQuery, TUNING
+from ._tuning import GqaConfig, GqaQuery, TUNING, _regular_decode_graph_runtime_ctas
 from .planner import (
     _extend_supports_split_kv,
     plan_extend_graph_capacity,
@@ -69,12 +72,13 @@ _OPERANDS = (
 )
 
 
-def _capturing() -> bool:
+def _capturing(device: torch.device | int | str | None = None) -> bool:
     """Report stream capture without assuming a usable CUDA context."""
     if not torch.cuda.is_available():
         return False
     try:
-        return bool(torch.cuda.is_current_stream_capturing())
+        with cuda_device_context(device):
+            return bool(torch.cuda.is_current_stream_capturing())
     except RuntimeError:
         return False
 
@@ -82,6 +86,110 @@ def _capturing() -> bool:
 def _alignment(tensor) -> int:
     pointer = int(tensor.data_ptr())
     return min(16, pointer & -pointer) if pointer else 16
+
+
+def _tensor_layout_key(tensor: torch.Tensor) -> tuple[object, ...]:
+    """Capture address, storage identity, and layout baked into TMA descriptors."""
+    get_storage = getattr(tensor, "untyped_storage", None)
+    storage = get_storage() if get_storage is not None else None
+    storage_id = getattr(storage, "_cdata", None)
+    return (
+        int(tensor.data_ptr()),
+        storage_id,
+        tuple(tensor.shape),
+        tensor.stride(),
+        tensor.dtype,
+        tensor.device,
+    )
+
+
+def _optional_conversion_key(
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
+    attention_sink_bias: torch.Tensor | None,
+) -> tuple[object, object, object]:
+    """Canonical key matching the exact optional conversion buffers allocated by materialize_paged_resources."""
+    descale_keys = tuple(
+        (int(v.shape[0]), v.dtype, v.device)
+        if (
+            v is not None
+            and v.ndim == 2
+            and int(v.shape[1]) == 1
+            and int(v.shape[0]) > 1
+            and int(v.stride(0)) != 1
+        )
+        else None
+        for v in (k_descale, v_descale)
+    )
+    if attention_sink_bias is None:
+        sink_key: object = "empty"
+    elif (
+        attention_sink_bias.dtype != torch.float32
+        or not attention_sink_bias.is_contiguous()
+    ):
+        sink_key = (
+            "convert",
+            tuple(int(dim) for dim in attention_sink_bias.shape),
+            attention_sink_bias.device,
+        )
+    else:
+        sink_key = None
+    return (descale_keys[0], descale_keys[1], sink_key)
+
+
+def _evict_paged_resource(
+    state_ref: weakref.ReferenceType[_PagedState],
+    entry_key: tuple[object, ...],
+    expected_id: int,
+) -> None:
+    state = state_ref()
+    if state is None:
+        return
+    with state._resources_lock:
+        if id(state.resources.get(entry_key)) == expected_id:
+            state.resources.pop(entry_key, None)
+
+
+def _attach_storage_eviction(
+    state: _PagedState,
+    entry_key: tuple[object, ...],
+    resources: object,
+    *tensors: torch.Tensor,
+) -> None:
+    state_ref = weakref.ref(state)
+    expected_id = id(resources)
+    seen_storages: set[int] = set()
+    for tensor in tensors:
+        get_storage = getattr(tensor, "untyped_storage", None)
+        storage = get_storage() if get_storage is not None else None
+        if storage is not None:
+            storage_key_id = getattr(storage, "_cdata", id(storage))
+            if storage_key_id in seen_storages:
+                continue
+            seen_storages.add(storage_key_id)
+            try:
+                finalizer = weakref.finalize(
+                    storage,
+                    _evict_paged_resource,
+                    state_ref,
+                    entry_key,
+                    expected_id,
+                )
+                finalizer.atexit = False
+                continue
+            except TypeError:
+                pass
+        try:
+            finalizer = weakref.finalize(
+                tensor,
+                _evict_paged_resource,
+                state_ref,
+                entry_key,
+                expected_id,
+            )
+            finalizer.atexit = False
+        except TypeError:
+            continue
 
 
 def invocation_from_descriptors(
@@ -303,13 +411,15 @@ def _memory(caps, config, device, *, owner=None):
                     torch.Tensor,
                 )
             )
-        for resources in state.resources.values():
+        with state._resources_lock:
+            entries = tuple(state.resources.values())
+        for resources in entries:
             tensors.extend(resources["plane_tma_descs"])
             tensors.extend(resources["optional_buffers"].values())
         resident = _owned_tensor_nbytes(tensors)
         # A state whose KV pool has not attached yet still creates that pool's
         # resources on its first bind, so keep reserving them.
-        persistent = resident + (0 if state.resources else pool_nbytes)
+        persistent = resident + (0 if entries else pool_nbytes)
     return MemoryRequirements(
         scratch=paged_attention_scratch_specs(selected),
         persistent=(
@@ -384,6 +494,9 @@ class _PagedState:
     metadata: object
     controls: FrozenMapping
     resources: dict = field(default_factory=dict)
+    _resources_lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False
+    )
 
     @property
     def __b12x_dependencies__(self):
@@ -402,26 +515,32 @@ class _PagedState:
             if _preparing:
                 # Representative tuning tensors do not become serving bindings.
                 self.scratch_plan._q2k_indices_data_ptr = previous_indices
-        key = variant_key(binding)
+        with paged_controls(self.controls):
+            key = variant_key(binding)
         if key not in self.programs:
             raise ValueError(
                 "paged binding requests an undeclared native specialization"
             )
-        storage_key = (key, binding.k_cache.data_ptr(), binding.v_cache.data_ptr())
-        optional_layouts = tuple(
-            None if value is None else (tuple(value.shape), value.stride(), value.dtype)
-            for value in (
-                binding.k_descale,
-                binding.v_descale,
-                binding.attention_sink_bias,
-            )
+        optional_key = _optional_conversion_key(
+            binding.k_descale,
+            binding.v_descale,
+            binding.attention_sink_bias,
         )
-        constant_key = (key, None, None, optional_layouts)
-        resources = self.resources.get(constant_key, self.resources.get(storage_key))
+        storage_key = (
+            key,
+            _tensor_layout_key(binding.k_cache),
+            _tensor_layout_key(binding.v_cache),
+            optional_key,
+        )
+        constant_key = (key, None, None, optional_key)
+        with self._resources_lock:
+            resources = self.resources.get(
+                constant_key, self.resources.get(storage_key)
+            )
         if resources is None:
             # Materialize outside capture, including any address-dependent TMA
             # descriptors or mutable scale/sink conversion destinations.
-            if not _preparing and _capturing():
+            if not _preparing and _capturing(binding.k_cache.device):
                 raise ValueError(
                     "a paged KV pool's resources cannot be created during CUDA "
                     "graph capture"
@@ -440,14 +559,21 @@ class _PagedState:
             constants_only = all(value is None for value in descriptors) and all(
                 value.numel() == 0 for value in conversions
             )
-            self.resources[constant_key if constants_only else storage_key] = resources
+            cache_key = constant_key if constants_only else storage_key
+            with self._resources_lock:
+                self.resources[cache_key] = resources
+            if not constants_only:
+                _attach_storage_eviction(
+                    self, cache_key, resources, binding.k_cache, binding.v_cache
+                )
         install_paged_resources(binding, resources)
         return binding
 
     def run(self, binding):
         if binding.scratch._owner_scratch_plan is not self.scratch_plan:
             raise ValueError("paged binding belongs to a different prepared plan")
-        key = variant_key(binding)
+        with paged_controls(self.controls):
+            key = variant_key(binding)
         try:
             launchers = self.programs[key]
         except KeyError:
@@ -540,6 +666,28 @@ def _install_graph_replay_state(
     )
 
 
+def _compile_config(
+    caps: B12XPagedAttentionScratchCaps,
+    query: GqaQuery,
+    config: GqaConfig,
+) -> GqaConfig:
+    """Canonicalize runtime-only decode residency fields before compilation."""
+    if caps.msa_block_sparse or not _regular_decode_graph_runtime_ctas(query):
+        return config
+    split_kv = config.max_partial_rows > 0
+    direct_work = query.batch_size * config.query_tiles_per_request
+    return replace(
+        config,
+        graph_ctas_per_sm=1,
+        architecture_max_chunks_per_request=1,
+        max_chunks_per_request=1,
+        max_work_items=direct_work,
+        max_partial_rows=query.batch_size if split_kv else 0,
+        worst_page_count=1,
+        base_chunk_pages_runs=((config.max_effective_kv_pages, 1),),
+    )
+
+
 def plan(
     caps: B12XPagedAttentionScratchCaps,
     *,
@@ -582,7 +730,7 @@ def plan(
             CompileJob.create(
                 "b12x.attention.paged._preparation:compile_paged",
                 payload,
-                TUNING.config_payload(config),
+                TUNING.config_payload(_compile_config(caps, query, config)),
                 invocation,
                 CompileJob.DEVICE_ORDINAL,
                 asdict(device.identity),
@@ -595,7 +743,7 @@ def plan(
     def materialize(selection, device):
         programs = compile_paged(
             payload,
-            TUNING.config_payload(selection.config),
+            TUNING.config_payload(_compile_config(caps, query, selection.config)),
             invocation,
             device.ordinal,
             asdict(device.identity),

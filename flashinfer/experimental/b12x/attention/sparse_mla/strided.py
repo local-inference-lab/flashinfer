@@ -481,6 +481,23 @@ class _StridedState:
                 raise
 
 
+def _compile_caps(caps: Caps) -> Caps:
+    """Canonicalize compile-inert strided sparse-MLA device and cache-pool coordinates."""
+    return Caps(
+        device="cpu",
+        num_q_heads=int(caps.num_q_heads),
+        tp_size=int(caps.tp_size),
+        max_q_rows=int(caps.max_q_rows),
+        num_cache_blocks=1,
+        max_physical_records=BLOCK_SIZE,
+        block_size=int(caps.block_size),
+        topk=int(caps.topk),
+        kv_dtype=caps.kv_dtype,
+        use_cuda_graph=False,
+        budget=caps.budget,
+    )
+
+
 def plan(
     caps: Caps,
     *,
@@ -527,13 +544,14 @@ def plan(
         ),
     )
     layout = _materialize_layout(caps)
+    compile_caps = _compile_caps(caps)
 
     def materialize(selection, device):
         del selection
         ordinal = None if device is None else device.ordinal
         compiled = None
         if ordinal is not None:
-            compiled = compile_strided_sparse_mla(caps, ordinal)
+            compiled = compile_strided_sparse_mla(compile_caps, ordinal)
             load_programs(compiled)
         return _StridedState(layout, _compiled=compiled)
 
@@ -545,7 +563,7 @@ def plan(
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.attention.sparse_mla.strided:compile_strided_sparse_mla",
-                caps,
+                compile_caps,
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),

@@ -163,14 +163,40 @@ def test_bf16_prefill_l2_size_and_auto_evict_b_thresholds():
             is True
         )
 
+    # Device-reported L2 sizes override capability fallbacks and scale monotonically.
+    for l2_mib, expected_thresh_mib in (
+        (24, 12),
+        (32, 16),
+        (48, 24),
+        (64, 32),
+        (96, 32),
+        (128, 32),
+    ):
+        sm120_dev = DetectedDevice(0, SM120_188, l2_cache_size=l2_mib << 20)
+        assert bf16_prefill_l2_size_bytes(sm120_dev) == l2_mib << 20
+        below_n = (expected_thresh_mib - 2) * 128  # * 4096 * 2 == (thresh - 2) MiB
+        at_n = expected_thresh_mib * 128  # * 4096 * 2 == thresh MiB
+        assert (
+            bf16_prefill_default_evict_b(
+                below_n, 4096, prefill_tile=tile, device=sm120_dev
+            )
+            is False
+        )
+        assert (
+            bf16_prefill_default_evict_b(
+                at_n, 4096, prefill_tile=tile, device=sm120_dev
+            )
+            is True
+        )
+
 
 def test_bf16_prefill_l2_size_consistent_before_and_after_arch_cache(monkeypatch):
-    """Ordinal lookups resolve identically before and after _DEVICE_ARCH_KEYS is populated."""
-    from b12x._lib import compiler
+    """Ordinal lookups resolve device-reported L2 capacity consistently before and after caching."""
+    from b12x._lib.utils import l2 as l2_utils
 
-    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+    monkeypatch.setattr(l2_utils, "_CUDA_L2_CACHE", {})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    # Non-SM121 GPU with a 64 MiB L2 must consistently resolve to 96 MiB before and after caching.
+    # Non-SM121 GPU with a 64 MiB L2 resolves to 64 MiB consistently.
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -178,13 +204,25 @@ def test_bf16_prefill_l2_size_consistent_before_and_after_arch_cache(monkeypatch
             major=12, minor=0, multi_processor_count=84, L2_cache_size=64 << 20
         ),
     )
-    assert bf16_prefill_l2_size_bytes(0) == 96 << 20
-    assert 0 in compiler._DEVICE_ARCH_KEYS
-    assert bf16_prefill_l2_size_bytes(0) == 96 << 20
-    assert bf16_prefill_l2_size_bytes(torch.device("cuda", 0)) == 96 << 20
+    assert bf16_prefill_l2_size_bytes(0) == 64 << 20
+    assert bf16_prefill_l2_size_bytes(0) == 64 << 20
+    assert bf16_prefill_l2_size_bytes(torch.device("cuda", 0)) == 64 << 20
+    # Unspecified device=None remains 96 MiB even when CUDA is available.
+    assert bf16_prefill_l2_size_bytes(None) == 96 << 20
 
-    # SM121 GPU resolves consistently to 24 MiB before and after caching.
-    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
+    # Non-SM121 GPU with 128 MiB L2 resolves to 128 MiB.
+    monkeypatch.setattr(l2_utils, "_CUDA_L2_CACHE", {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx: SimpleNamespace(
+            major=12, minor=0, multi_processor_count=188, L2_cache_size=128 << 20
+        ),
+    )
+    assert bf16_prefill_l2_size_bytes(0) == 128 << 20
+
+    # SM121 GPU resolves consistently to 24 MiB.
+    monkeypatch.setattr(l2_utils, "_CUDA_L2_CACHE", {})
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -226,16 +264,19 @@ def test_offline_compile_jobs_resolve_prefill_evict_b_without_cuda_queries(monke
     assert jobs_sm121_auto == jobs_sm121_true
     assert jobs_sm120_auto == jobs_sm120_false
 
-    # Offline compile worker with populated _DEVICE_ARCH_KEYS resolves SM121 without CUDA driver.
+    # Offline compile worker with populated _DEVICE_ARCH_KEYS resolves SM121 without CUDA driver,
+    # both when torch.cuda.is_available() is False and when True on a CUDA host.
     monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", 0)
     monkeypatch.setitem(compiler._DEVICE_ARCH_KEYS, 0, ("cuda", (12, 1), 48))
-    assert bf16_prefill_l2_size_bytes(0) == 24 << 20
-    assert (
-        bf16_prefill_default_evict_b(
-            2048, 5120, prefill_tile=(64, 64, 128, 4, 2), device=0
+    for cuda_avail in (False, True):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda _v=cuda_avail: _v)
+        assert bf16_prefill_l2_size_bytes(0) == 24 << 20
+        assert (
+            bf16_prefill_default_evict_b(
+                2048, 5120, prefill_tile=(64, 64, 128, 4, 2), device=0
+            )
+            is True
         )
-        is True
-    )
 
 
 def test_prefill_evict_b_validation_and_l2_transition_band_choices():

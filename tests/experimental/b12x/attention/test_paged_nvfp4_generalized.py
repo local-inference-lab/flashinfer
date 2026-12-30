@@ -378,7 +378,11 @@ def test_nvfp4_qk512_strided_binding_cpu(width, dvo):
         mod = pre
         query = pre.PagedNVFP4Query(**args, kv_format="nvfp4_4o6kv")
         cfg = pre.PagedNVFP4Config(
-            stage_rows=16, split_kv=True, work_slots=16, partial_rows_capacity=256
+            stage_rows=16,
+            split_kv=True,
+            work_slots=16,
+            partial_rows_capacity=256,
+            min_tiles_per_split=8,
         )
         state = pre.PreparedPagedNVFP4(query, cfg, device, {}, None, None)
     mod.TUNING.validate_query(query, None)
@@ -1428,6 +1432,7 @@ def test_paged_nvfp4_prefill_generalized_gpu(
         split_kv=force_split_kv,
         work_slots=32 if force_split_kv else 0,
         partial_rows_capacity=512 if force_split_kv else 0,
+        min_tiles_per_split=(page_size // stage_rows) if force_split_kv else 0,
     )
     caps = paged_nvfp4.Caps(
         device=device,
@@ -1712,6 +1717,7 @@ def test_paged_nvfp4_generalized_cuda_graph_replay_gpu():
         split_kv=True,
         work_slots=32,
         partial_rows_capacity=512,
+        min_tiles_per_split=page_size // 16,
     )
     pre_decl = _prepare(paged_nvfp4.plan(pre_caps, override=pre_override), device)
     pre_scratch = _alloc_scratch(pre_decl, device)

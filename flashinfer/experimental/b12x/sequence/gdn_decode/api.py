@@ -16,7 +16,7 @@ from ._impl import (
     run_kda,
 )
 from ._preparation import plan, invocation_from_tensors
-from ._tuning import GdnConfig, GdnQuery, KdaFusedVerifyQuery
+from ._tuning import GdnConfig, GdnQuery, KdaFusedVerifyConfig, KdaFusedVerifyQuery
 from ._commit import KdaCommitBinding, bind_kda_commit, run_kda_commit
 from ._kernels import _gdn_decode_op as gdn_decode_out
 
@@ -39,6 +39,7 @@ def plan_kda_fused_verify(
     decay_mode: str = "kda",
     round_normalized: bool = False,
     record_width: int | None = None,
+    override: KdaFusedVerifyConfig | None = None,
 ):
     """Declare a first-class PreparationSession Plan for fused KDA or scalar-GDN verification.
 
@@ -59,6 +60,7 @@ def plan_kda_fused_verify(
         decay_mode=decay_mode,
         round_normalized=round_normalized,
         record_width=record_width,
+        override=override,
     )
 
 
@@ -126,6 +128,7 @@ __all__ = [
     "GdnQuery",
     "KdaBinding",
     "KdaCommitBinding",
+    "KdaFusedVerifyConfig",
     "KdaFusedVerifyQuery",
     "Plan",
     "bind",

@@ -15,7 +15,11 @@ from b12x.comm.pcie.pcie_dcp_kv_gather import (
     NVFP4_LATENT_RECORD_BYTES,
     PCIeDCPKVGather,
     as_compressed_mla_kv_view,
+    compact_dcp_l20_delta_gpu,
+    compact_dcp_physical_keys_gpu,
+    kv_gather_dedup_reference,
     kv_gather_reference,
+    warmup_dcp_dedup_compact_triton,
 )
 
 
@@ -354,6 +358,400 @@ def test_pcie_dcp_kv_gather_multigpu_eager_and_interleaved_graph_replay():
     port = _free_port()
     mp.spawn(
         _dcp_kv_gather_gpu_worker,
+        args=(world_size, port),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+def _materialize_mla_view(
+    mla_kv_view: torch.Tensor,
+    scratch_indices: torch.Tensor,
+    *,
+    indexed_page_size: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rec_bytes = int(mla_kv_view.shape[1]) // indexed_page_size
+    paged = mla_kv_view.contiguous().view(
+        int(mla_kv_view.shape[0]), indexed_page_size, rec_bytes
+    )
+    rows, topk = (int(v) for v in scratch_indices.shape)
+    out = torch.zeros((rows, topk, rec_bytes), dtype=torch.uint8)
+    idx = scratch_indices.to(torch.int64)
+    valid = idx >= 0
+    if bool(valid.any()):
+        v = idx[valid]
+        out[valid] = paged[v // indexed_page_size, v % indexed_page_size]
+    return out, valid
+
+
+def _build_replicated_page_table_fixture(
+    *,
+    world_size: int,
+    num_requests: int,
+    shared_pages: int,
+    private_pages: int,
+    local_page_records: int,
+    record_bytes: int = NVFP4_LATENT_RECORD_BYTES,
+    seed: int = 2027,
+) -> tuple[torch.Tensor, list[torch.Tensor], int]:
+    """Create a replicated superpage page_table and per-rank local caches for dedup gather."""
+    page_width = shared_pages + private_pages
+    total_pages = shared_pages + num_requests * private_pages + 4
+    pt = torch.full((num_requests, page_width), -1, dtype=torch.int32)
+    for req in range(num_requests):
+        for p in range(shared_pages):
+            pt[req, p] = p
+        for p in range(private_pages):
+            pt[req, shared_pages + p] = shared_pages + req * private_pages + p
+    gen = torch.Generator().manual_seed(seed)
+    caches = [
+        torch.randint(
+            1,
+            255,
+            (total_pages, local_page_records, record_bytes),
+            generator=gen,
+            dtype=torch.uint8,
+        )
+        for _ in range(world_size)
+    ]
+    return pt, caches, total_pages
+
+
+def _dcp_kv_gather_dedup_gpu_worker(rank: int, world_size: int, port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    channel = None
+    try:
+        topk = 512
+        max_rows = 16
+        rec_bytes = NVFP4_LATENT_RECORD_BYTES
+        group_records = 16
+        local_page_records = 128
+        channel = PCIeDCPKVGather.from_exchange_group(
+            exchange_group=dist.group.WORLD,
+            device=device,
+            max_rows=max_rows,
+            topk=topk,
+            record_bytes=rec_bytes,
+        )
+        # Pre-compile all dedup kernel variants exercised below.
+        channel.prepare_dedup_kernel(
+            dst_offset_from_device=False, wait_flag_from_device=False
+        )
+        channel.prepare_dedup_kernel(
+            dst_offset_from_device=True,
+            dst_offset_is_i64=False,
+            wait_flag_from_device=False,
+        )
+        channel.prepare_dedup_kernel(
+            dst_offset_from_device=True,
+            dst_offset_is_i64=True,
+            wait_flag_from_device=True,
+        )
+
+        rows = 8
+        num_requests = 4
+        shared_pages = 2
+        private_pages = 1
+        pt_cpu, rank_caches_cpu, num_pages = _build_replicated_page_table_fixture(
+            world_size=world_size,
+            num_requests=num_requests,
+            shared_pages=shared_pages,
+            private_pages=private_pages,
+            local_page_records=local_page_records,
+            record_bytes=rec_bytes,
+            seed=7001,
+        )
+        pt_cpu[1, shared_pages] = -1  # unallocated page -> deterministic zero record
+        rank_pts_cpu = [pt_cpu for _ in range(world_size)]
+        cache_dev = rank_caches_cpu[rank].to(device)
+        pt_dev = pt_cpu.to(device)
+
+        gen = torch.Generator().manual_seed(7002)
+        shared_recs = shared_pages * world_size * local_page_records
+        priv_recs = private_pages * world_size * local_page_records
+        shared_sel = torch.randperm(shared_recs, generator=gen, dtype=torch.int32)[:384]
+        gi_cpu = torch.empty((rows, topk), dtype=torch.int32)
+        for r in range(rows):
+            priv_sel = shared_recs + torch.randint(
+                0, priv_recs, (topk - 384,), generator=gen, dtype=torch.int32
+            )
+            gi_cpu[r, :384] = shared_sel
+            gi_cpu[r, 384:] = priv_sel
+        gi_cpu[0, :] = -1  # all-invalid row
+        # Row 1: skewed ownership (all owned by rank 0).
+        gi_cpu[1, :] = torch.randint(
+            0,
+            shared_recs // (group_records * world_size),
+            (topk,),
+            generator=gen,
+            dtype=torch.int32,
+        ) * (group_records * world_size) + torch.randint(
+            0, group_records, (topk,), generator=gen, dtype=torch.int32
+        )
+        gi_cpu[2, 0] = shared_recs + priv_recs + 256  # OOB local_page -> zero record
+        req_cpu = torch.tensor(
+            [0, 1, 2, 3, 0, 1, -1, num_requests + 1], dtype=torch.int32
+        )
+        gi_dev = gi_cpu.to(device)
+        req_dev = req_cpu.to(device)
+
+        ref_kv_full, ref_idx_full = kv_gather_reference(
+            gi_cpu,
+            rank_caches_cpu,
+            rank_pts_cpu,
+            group_records=group_records,
+            local_page_records=local_page_records,
+            record_bytes=rec_bytes,
+            request_ids=req_cpu,
+        )
+        ref_mla = as_compressed_mla_kv_view(ref_kv_full, indexed_page_size=64)
+        ref_mat, ref_valid = _materialize_mla_view(ref_mla, ref_idx_full)
+
+        # 1. Eager parity for both sort_free=False (Triton+CUB) and sort_free=True (CuTe hash).
+        for sort_free in (False, True):
+            comp = compact_dcp_physical_keys_gpu(
+                gi_dev,
+                pt_dev,
+                world_size=world_size,
+                group_records=group_records,
+                local_page_records=local_page_records,
+                request_ids=req_dev,
+                num_pages=num_pages,
+                sort_free=sort_free,
+            )
+            slot = channel.next_slot
+            channel.scratch_view(rows, slot=slot).fill_(0xCC)
+            sentinel = torch.full((rows * topk, rec_bytes), 0xCC, dtype=torch.uint8)
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            gathered_kv = channel.gather_dedup(
+                comp.unique_keys,
+                comp.rank_offsets,
+                comp.unique_count,
+                cache_dev,
+                rows=rows,
+            )
+            torch.cuda.synchronize(device)
+            assert channel.last_slot == slot
+
+            ref_dedup_slab = kv_gather_dedup_reference(
+                comp.unique_keys.cpu(),
+                comp.rank_offsets.cpu(),
+                comp.unique_count.cpu(),
+                rank_caches_cpu,
+                total_slots=rows * topk,
+                dst_slot_offset=0,
+                record_bytes=rec_bytes,
+                initial_buffer=sentinel,
+            )
+            assert torch.equal(gathered_kv.cpu().view(-1, rec_bytes), ref_dedup_slab)
+
+            mla_view = as_compressed_mla_kv_view(gathered_kv, indexed_page_size=64)
+            got_mat, got_valid = _materialize_mla_view(
+                mla_view.cpu(), comp.scratch_indices.cpu()
+            )
+            assert torch.equal(got_valid, ref_valid)
+            assert torch.equal(got_mat[got_valid], ref_mat[ref_valid])
+
+        # 2. Contiguous 2-slot L20 carry delta + device int32/int64 dst_slot_offset & device wait flag.
+        slot_cap = max_rows * topk
+        base_cap = rows * topk // 2
+        delta_cap = rows * topk // 2
+        base_off = slot_cap
+        delta_off = slot_cap + base_cap
+
+        gi_l20_cpu = gi_cpu.clone()
+        gi_l20_cpu[:, 128:] = gi_l20_cpu[:, :128].repeat(1, 3)
+        gi_l20_dev = gi_l20_cpu.to(device)
+        gi_l24_cpu = gi_l20_cpu.clone()
+        gi_l24_cpu[2:, :32] = shared_recs + torch.randint(
+            0, priv_recs, (rows - 2, 32), generator=gen, dtype=torch.int32
+        )
+        gi_l24_dev = gi_l24_cpu.to(device)
+
+        base_comp = compact_dcp_physical_keys_gpu(
+            gi_l20_dev,
+            pt_dev,
+            world_size=world_size,
+            group_records=group_records,
+            local_page_records=local_page_records,
+            request_ids=req_dev,
+            num_pages=num_pages,
+            max_unique=base_cap,
+            slot_offset=base_off,
+            sort_free=False,
+        )
+        assert not bool(base_comp.overflow.item())
+        base_off_i64 = torch.tensor([base_off], dtype=torch.int64, device=device)
+        wait_on = torch.tensor([1], dtype=torch.int32, device=device)
+        channel.contiguous_slab_view().fill_(0xAA)
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        slab_after_base = channel.gather_dedup(
+            base_comp.unique_keys,
+            base_comp.rank_offsets,
+            base_comp.unique_count,
+            cache_dev,
+            dst_slot_offset=base_off_i64,
+            wait_for_prior_consumer=wait_on,
+            contiguous_slab=True,
+        )
+        carry_valid = (~base_comp.overflow).contiguous()
+        delta_comp = compact_dcp_l20_delta_gpu(
+            gi_l24_dev,
+            pt_dev,
+            base_comp.unique_keys,
+            base_comp.unique_count,
+            carry_valid,
+            world_size=world_size,
+            group_records=group_records,
+            local_page_records=local_page_records,
+            base_offset=base_off,
+            delta_offset=delta_off,
+            delta_cap=delta_cap,
+            fallback_offset=0,
+            slot_capacity=slot_cap,
+            request_ids=req_dev,
+            num_pages=num_pages,
+        )
+        assert bool(delta_comp.used_carry.item()) is True
+        slab_after_delta = channel.gather_dedup(
+            delta_comp.active_unique_keys,
+            delta_comp.active_rank_offsets,
+            delta_comp.active_unique_count,
+            cache_dev,
+            dst_slot_offset=delta_comp.active_dst_offset,
+            wait_for_prior_consumer=True,
+            contiguous_slab=True,
+        )
+        torch.cuda.synchronize(device)
+        assert slab_after_delta.data_ptr() == slab_after_base.data_ptr()
+
+        ref_l24_full, ref_l24_idx = kv_gather_reference(
+            gi_l24_cpu,
+            rank_caches_cpu,
+            rank_pts_cpu,
+            group_records=group_records,
+            local_page_records=local_page_records,
+            record_bytes=rec_bytes,
+            request_ids=req_cpu,
+        )
+        ref_l24_mat, ref_l24_valid = _materialize_mla_view(
+            as_compressed_mla_kv_view(ref_l24_full, indexed_page_size=64), ref_l24_idx
+        )
+        got_l24_mat, got_l24_valid = _materialize_mla_view(
+            channel.mla_contiguous_slab_view(indexed_page_size=64).cpu(),
+            delta_comp.scratch_indices.cpu(),
+        )
+        assert torch.equal(got_l24_valid, ref_l24_valid)
+        assert torch.equal(got_l24_mat[got_l24_valid], ref_l24_mat[ref_l24_valid])
+
+        # 3. CUDA graph capture & replay of sort-free compaction + gather_dedup with
+        #    delayed consumer on rank 0 interleaved with eager calls.
+        warmup_dcp_dedup_compact_triton(
+            device,
+            rows=rows,
+            topk=topk,
+            world_size=world_size,
+            group_records=group_records,
+            local_page_records=local_page_records,
+            num_pages=num_pages,
+            has_request_ids=True,
+            sort_free=True,
+        )
+        gi_graph_dev = gi_cpu.clone().to(device)
+        scratch_graph_dev = torch.empty((rows, topk), dtype=torch.int32, device=device)
+        consumed_graph = torch.empty(
+            (rows, topk, rec_bytes), dtype=torch.uint8, device=device
+        )
+        comm_stream = torch.cuda.Stream(device=device)
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        with channel.capture(stream=comm_stream):
+            with torch.cuda.graph(graph, stream=comm_stream):
+                g_comp = compact_dcp_physical_keys_gpu(
+                    gi_graph_dev,
+                    pt_dev,
+                    world_size=world_size,
+                    group_records=group_records,
+                    local_page_records=local_page_records,
+                    request_ids=req_dev,
+                    num_pages=num_pages,
+                    scratch_indices_out=scratch_graph_dev,
+                    sort_free=True,
+                )
+                g_kv = channel.gather_dedup(
+                    g_comp.unique_keys,
+                    g_comp.rank_offsets,
+                    g_comp.unique_count,
+                    cache_dev,
+                    rows=rows,
+                )
+                if rank == 0:
+                    torch.cuda._sleep(10_000_000)
+                consumed_graph.copy_(g_kv)
+
+        for gi_replay_cpu, expected_mat, expected_valid in (
+            (gi_cpu, ref_mat, ref_valid),
+            (gi_l24_cpu, ref_l24_mat, ref_l24_valid),
+        ):
+            gi_graph_dev.copy_(gi_replay_cpu)
+            consumed_graph.zero_()
+            graph.replay()
+            graph_kv_snap = consumed_graph.clone()
+            graph_idx_snap = scratch_graph_dev.clone()
+
+            # Interleaved eager call immediately after graph replay.
+            e_comp = compact_dcp_physical_keys_gpu(
+                gi_dev,
+                pt_dev,
+                world_size=world_size,
+                group_records=group_records,
+                local_page_records=local_page_records,
+                request_ids=req_dev,
+                num_pages=num_pages,
+                sort_free=True,
+            )
+            e_kv = channel.gather_dedup(
+                e_comp.unique_keys,
+                e_comp.rank_offsets,
+                e_comp.unique_count,
+                cache_dev,
+                rows=rows,
+            )
+            e_kv_snap = e_kv.clone()
+            torch.cuda.synchronize(device)
+
+            got_g_mat, got_g_valid = _materialize_mla_view(
+                as_compressed_mla_kv_view(graph_kv_snap.cpu(), indexed_page_size=64),
+                graph_idx_snap.cpu(),
+            )
+            assert torch.equal(got_g_valid, expected_valid)
+            assert torch.equal(got_g_mat[got_g_valid], expected_mat[expected_valid])
+
+            got_e_mat, got_e_valid = _materialize_mla_view(
+                as_compressed_mla_kv_view(e_kv_snap.cpu(), indexed_page_size=64),
+                e_comp.scratch_indices.cpu(),
+            )
+            assert torch.equal(got_e_valid, ref_valid)
+            assert torch.equal(got_e_mat[got_e_valid], ref_mat[ref_valid])
+    finally:
+        if channel is not None:
+            channel.close()
+        dist.destroy_process_group()
+
+
+def test_pcie_dcp_kv_gather_dedup_multigpu_eager_and_graph_replay():
+    """Run multi-GPU PCIeDCPKVGather.gather_dedup parity & graph replay verification."""
+    world_size = min(torch.cuda.device_count(), 3)
+    port = _free_port()
+    mp.spawn(
+        _dcp_kv_gather_dedup_gpu_worker,
         args=(world_size, port),
         nprocs=world_size,
         join=True,

@@ -6,7 +6,18 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass.cutlass_dsl import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import (
+    BFloat16,
+    Float32,
+    Int32,
+    Int64,
+    T,
+    Uint8,
+    Uint32,
+    Uint64,
+    dsl_user_op,
+)
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
@@ -24,9 +35,7 @@ from b12x._lib.intrinsics.conversion import (
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
-    ld_global_nc_v2_u32,
-    ld_global_nc_v4_u32,
-    ld_global_v4_u32,
+    ld_global_cs_v4_u32,
     st_global_u32,
     st_global_u64,
     st_global_v2_u32,
@@ -47,6 +56,28 @@ _SWIGLU_DEFAULT_THREADS = 128
 _GRID_CTAS_PER_SM = 4
 _WARP_SUBGROUP_WIDTH = 4
 SUPPORTS_SWIGLU_QUANT_MTAIL_127 = True
+
+
+@dsl_user_op
+def _ld_global_cs_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32]:
+    """Load 64 bits (2 x uint32) from global memory with streaming (.cs / evict-first) hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
 
 
 def swiglu_mxfp8_rows_quant_launch_options(planned_rows: int) -> tuple[int, int]:
@@ -163,7 +194,7 @@ class _MXFP8RowsQuantLaunch:
                     if (k0 + Int32(8) <= source_k) and (
                         (row_addr & Int64(15)) == Int64(0)
                     ):
-                        w0, w1, w2, w3 = ld_global_nc_v4_u32(row_addr)
+                        w0, w1, w2, w3 = ld_global_cs_v4_u32(row_addr)
                         if cutlass.const_expr(self._source_type is cutlass.BFloat16):
                             values[0] = u32_as_f32(w0 << Uint32(16))
                             values[1] = u32_as_f32(w0 & Uint32(0xFFFF0000))
@@ -300,7 +331,7 @@ class _MXFP8RowsQuantLaunch:
                         if (k0 + Int32(4) <= source_k) and (
                             (row_addr & Int64(7)) == Int64(0)
                         ):
-                            w0, w1 = ld_global_nc_v2_u32(row_addr)
+                            w0, w1 = _ld_global_cs_v2_u32(row_addr)
                             if cutlass.const_expr(
                                 self._source_type is cutlass.BFloat16
                             ):
@@ -559,7 +590,7 @@ def _get_compiled_mxfp8_rows_quant(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.mxfp8_quant_cute",
-                6,
+                7,
                 cache_key,
             ),
         )
@@ -908,8 +939,8 @@ class _SwiGLUMXFP8RowsQuantLaunch:
                                 + Int64(row) * Int64(self._width * 4)
                                 + Int64(k0) * Int64(2)
                             )
-                            g_words = ld_global_v4_u32(row_bytes)
-                            u_words = ld_global_v4_u32(
+                            g_words = ld_global_cs_v4_u32(row_bytes)
+                            u_words = ld_global_cs_v4_u32(
                                 row_bytes + Int64(self._width * 2)
                             )
                             for word in cutlass.range_constexpr(4):
@@ -1136,7 +1167,7 @@ def _get_compiled_swiglu_mxfp8_rows_quant(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.swiglu_mxfp8_quant_cute",
-                5,
+                6,
                 cache_key,
             ),
         )
@@ -1376,7 +1407,7 @@ class _QuantizePackFFNShardLaunch:
                     + Int64(k0) * Int64(2)
                 )
                 if (row_addr & Int64(15)) == Int64(0):
-                    w0, w1, w2, w3 = ld_global_nc_v4_u32(row_addr)
+                    w0, w1, w2, w3 = ld_global_cs_v4_u32(row_addr)
                     values[0] = u32_as_f32(w0 << Uint32(16))
                     values[1] = u32_as_f32(w0 & Uint32(0xFFFF0000))
                     values[2] = u32_as_f32(w1 << Uint32(16))
@@ -1511,7 +1542,7 @@ def _get_compiled_quantize_pack_ffn_shard(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.quantize_pack_ffn_shard_cute",
-                2,
+                3,
                 cache_key,
             ),
         )

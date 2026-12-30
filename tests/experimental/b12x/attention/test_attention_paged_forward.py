@@ -1629,6 +1629,7 @@ def test_paged_extend_split_kv_graph_replay_matches_reference(
         sinks[1, 4] = float("-inf")
         extra["attention_sink_bias"] = sinks
 
+    graph_ctas_per_sm: int | None = None
     capacity = paged.extend_graph_capacity(
         device=device,
         q_dtype=q_dtype,
@@ -1643,6 +1644,39 @@ def test_paged_extend_split_kv_graph_replay_matches_reference(
         max_cache_page_count=max_pages,
         window_left=window_left,
     )
+    if not capacity.split_kv:
+        # On smaller SM counts (e.g. 48-SM GB10), unsplit Q tiles for
+        # (hq=24, hkv=4, dim=256, max_total_q=256) already saturate a 2-CTA/SM
+        # wave (26 Q-tile work items >= 24 wave slots), so default planning
+        # declines split-KV. Request the minimal residency that opens a split wave.
+        from b12x._lib.utils.device import get_active_sm_count
+
+        active_sms = max(int(get_active_sm_count(device)), 1)
+        gqa_group_size = hq // hkv
+        total_num_qo_tiles = (
+            (max_total_q * gqa_group_size + capacity.cta_tile_q - 1)
+            // capacity.cta_tile_q
+            + max_batch
+            - 1
+        )
+        graph_ctas_per_sm = (
+            (total_num_qo_tiles + 1) * hkv + active_sms - 1
+        ) // active_sms
+        capacity = paged.extend_graph_capacity(
+            device=device,
+            q_dtype=q_dtype,
+            kv_dtype=kv_dtype,
+            num_q_heads=hq,
+            num_kv_heads=hkv,
+            head_dim_qk=dim,
+            head_dim_vo=dim,
+            page_size=page_size,
+            batch=max_batch,
+            total_q_capacity=max_total_q,
+            max_cache_page_count=max_pages,
+            window_left=window_left,
+            graph_ctas_per_sm=graph_ctas_per_sm,
+        )
     assert capacity.split_kv is True
     assert capacity.max_partial_rows >= max_total_q
 
@@ -1675,13 +1709,13 @@ def test_paged_extend_split_kv_graph_replay_matches_reference(
         cu_seqlens_q=cu_seqlens_q,
         **extra,
     )
-    plan = paged.plan(
-        caps,
-        invocation=dict(
-            paged.invocation_from_tensors(caps, **arguments),
-            window_left=window_left,
-        ),
+    invocation = dict(
+        paged.invocation_from_tensors(caps, **arguments),
+        window_left=window_left,
     )
+    if graph_ctas_per_sm is not None:
+        invocation["graph_ctas_per_sm"] = graph_ctas_per_sm
+    plan = paged.plan(caps, invocation=invocation)
 
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
@@ -1826,3 +1860,52 @@ def test_paged_extend_split_kv_graph_replay_matches_reference(
             if ref_out.float().norm().item() > 1e-4:
                 assert _cosine_similarity(actual, ref_out) >= 0.999
         graph.reset()
+
+
+@pytest.mark.cpu_only
+def test_paged_extend_graph_capacity_split_kv_sm_threshold_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default extend split-KV requires wave_work_items > total_num_qo_tiles."""
+    from b12x.attention.paged import planner as paged_planner
+
+    device = torch.device("cuda", 0)
+    common = dict(
+        device=device,
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        num_q_heads=24,
+        num_kv_heads=4,
+        head_dim_qk=256,
+        head_dim_vo=256,
+        page_size=64,
+        batch=3,
+        total_q_capacity=256,
+        max_cache_page_count=96,
+        window_left=-1,
+    )
+
+    # 26 Q-tile work items (cta_tile_q=64): at 48 SMs and default residency 2,
+    # wave_work_items=(48*2)//4=24 <= 26 so default planning stays unsplit.
+    monkeypatch.setattr(paged_planner, "_resolve_active_sm_count", lambda _dev: 48)
+    cap_48_default = paged_planner.plan_extend_graph_capacity(**common)
+    assert cap_48_default.cta_tile_q == 64
+    assert cap_48_default.split_kv is False
+    assert cap_48_default.max_partial_rows == 0
+    assert cap_48_default.max_work_items == 26
+
+    # Explicit graph_ctas_per_sm=3 raises wave_work_items=(48*3)//4=36 > 26.
+    cap_48_r3 = paged_planner.plan_extend_graph_capacity(**common, graph_ctas_per_sm=3)
+    assert cap_48_r3.split_kv is True
+    assert cap_48_r3.max_partial_rows >= 256
+    assert cap_48_r3.max_work_items == 36
+
+    # At 54 SMs (and 170-SM SM120), default residency 2 gives wave_work_items > 26.
+    for sm_count, expected_wave in ((54, 27), (170, 85)):
+        monkeypatch.setattr(
+            paged_planner, "_resolve_active_sm_count", lambda _dev, s=sm_count: s
+        )
+        cap = paged_planner.plan_extend_graph_capacity(**common)
+        assert cap.split_kv is True
+        assert cap.max_partial_rows >= 256
+        assert cap.max_work_items == expected_wave

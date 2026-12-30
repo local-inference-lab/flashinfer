@@ -23,6 +23,10 @@ import threading
 
 import torch
 
+from b12x._lib.utils.l2 import (
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    resolve_l2_cache_bytes,
+)
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
@@ -62,9 +66,10 @@ from ._ops import (
     _validate_fake_plan,
 )
 from ._tuning import (
-    _SM121_L2_STATE_BYTES_MAX,
     KdaPrefillConfig,
     KdaPrefillQuery,
+    _device_identity,
+    _sm121_l2_state_bytes_max,
     _validate_integer_fields,
     tiles_capacity,
 )
@@ -77,7 +82,7 @@ __b12x_source_dependencies__ = (
 
 _SEGMENT_V_SPLIT_CHOICES = (16, 32, 64, 128)
 _SEGMENT_WINDOW_CANDIDATES = (32, 40, 64)
-_SM121_L2_CAPACITY_BYTES = 24 << 20
+_SM121_L2_CAPACITY_BYTES = DEFAULT_SM121_L2_CACHE_BYTES
 _PARAMETER_FIELDS = frozenset(("a_log_dtype", "dt_bias_dtype", "state_indices_dtype"))
 
 _SEGMENT_INPUTS = (
@@ -104,26 +109,29 @@ def _base_segment_window(query: KdaPrefillQuery) -> int:
 def _default_segment_window(query: KdaPrefillQuery, device) -> int:
     total = tiles_capacity(query.max_tokens, query.max_seqs)
     base_window = _base_segment_window(query)
-    if device is not None and device.compute_capability == (12, 1):
+    identity = _device_identity(device)
+    if getattr(identity, "compute_capability", None) == (12, 1):
         # Segment prefill allocates a linear workspace across all tiles so
         # segment_finalize can reuse prepared records, so widening window_tiles
-        # to the full segment adds no scratch memory. On SM121 (24 MiB L2),
-        # once either the FP32 recurrent state exceeds 4 MiB or one 32-tile
-        # window already exceeds 24 MiB L2, multi-window streaming cannot keep
+        # to the full segment adds no scratch memory. On SM121, once either
+        # the FP32 recurrent state exceeds L2/6 (4 MiB on 24 MiB GB10) or one
+        # 32-tile window exceeds device L2, multi-window streaming cannot keep
         # prepared tiles and state L2-resident and adds cross-window state
         # traffic plus side-stream event overhead.
+        l2_capacity_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
         state_bytes = query.max_seqs * query.heads * query.head_dim * query.head_dim * 4
         base_window_bytes = base_window * query.heads * WORKSPACE_RECORD_BYTES
         if (
-            state_bytes > _SM121_L2_STATE_BYTES_MAX
-            or base_window_bytes > _SM121_L2_CAPACITY_BYTES
+            state_bytes > _sm121_l2_state_bytes_max(device)
+            or base_window_bytes > l2_capacity_bytes
         ):
             return total
     return base_window
 
 
 def _segment_default_v_split(device) -> int:
-    if device is not None and device.compute_capability == (12, 1):
+    identity = _device_identity(device)
+    if getattr(identity, "compute_capability", None) == (12, 1):
         # With stages=2 and a dedicated value staging buffer
         # (reuse_value_buffer=False), v_split=32 fits 3 CTAs/SM in SM121 99 KiB
         # shared memory and launches 4*max_seqs*heads CTAs instead of

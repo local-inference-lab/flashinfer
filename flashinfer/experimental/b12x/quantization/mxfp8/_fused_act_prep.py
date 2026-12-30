@@ -85,6 +85,13 @@ FUSED_ACT_TUNING = make_fixed_contract(
 )
 
 
+def _compile_query_payload(query: FusedActMxfp8Query) -> FrozenMapping:
+    """Canonicalize ``max_m`` so capacity buckets share one compiled bundle."""
+    payload = FUSED_ACT_TUNING.encode_query(query)
+    payload["max_m"] = FUSED_ACT_MXFP8_MAX_M
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_fused_act_plan(payload, ordinal):
     q = FusedActMxfp8Query(**dict(payload))
@@ -123,6 +130,10 @@ class PreparedFusedActMxfp8:
         min_amax: float = 0.0,
     ) -> None:
         q = self.query
+        if isinstance(x, torch.Tensor) and x.ndim == 2 and int(x.shape[0]) > q.max_m:
+            raise ValueError(
+                f"runtime m={int(x.shape[0])} exceeds compiled max_m={q.max_m}"
+            )
         launch_fused_act_mxfp8(
             x=x,
             q_out=q_out,
@@ -138,7 +149,7 @@ class PreparedFusedActMxfp8:
             min_amax=min_amax,
             fast_math=q.fast_math,
             use_pdl=q.use_pdl,
-            max_m=q.max_m,
+            max_m=None,
             compiled=self.bundle,
         )
 
@@ -219,19 +230,19 @@ def plan_fused_act(caps: FusedActCaps, *, invocation=None, override=None) -> Pla
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
 
+    compile_payload = _compile_query_payload(query)
+
     def jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.quantization.mxfp8._fused_act_prep:compile_fused_act_plan",
-                FUSED_ACT_TUNING.encode_query(query),
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, detected):
-        bundle = compile_fused_act_plan(
-            FUSED_ACT_TUNING.encode_query(query), detected.ordinal
-        )
+        bundle = compile_fused_act_plan(compile_payload, detected.ordinal)
         load_programs(bundle)
         cuda_device = torch.device("cuda", detected.ordinal)
         return attach_programs(

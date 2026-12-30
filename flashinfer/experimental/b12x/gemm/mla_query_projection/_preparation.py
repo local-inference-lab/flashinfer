@@ -11,11 +11,19 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._tuning import ProjectionQuery, TUNING
 
 
+def _compile_query_payload(query: ProjectionQuery) -> FrozenMapping:
+    payload = TUNING.encode_query(query)
+    if query.weight_format == "bf16":
+        payload["max_rows"] = 16 if query.max_rows <= 16 else 32
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_bf16(query_payload, device_ordinal):
     from . import _bf16
 
-    query = ProjectionQuery(**query_payload)
+    query = ProjectionQuery(**dict(query_payload))
+    block_m = 16 if query.max_rows <= 16 else 32
     output_fp8 = query.output_dtype == "float8_e4m3fn"
     with torch.cuda.device(device_ordinal):
         return _bf16._mla_query_projection_bf16_kernel.warmup(
@@ -24,8 +32,8 @@ def compile_bf16(query_payload, device_ordinal):
             torch.bfloat16,
             torch.float32 if output_fp8 else torch.bfloat16,
             torch.float8_e4m3fn if output_fp8 else torch.bfloat16,
-            query.max_rows,
-            query.max_rows * 192,
+            block_m,
+            block_m * 192,
             192,
             192 * 512,
             512,
@@ -37,7 +45,7 @@ def compile_bf16(query_payload, device_ordinal):
             NOPE_DIM=192,
             LATENT_DIM=512,
             ROPE_DIM=64,
-            BLOCK_M=16 if query.max_rows <= 16 else 32,
+            BLOCK_M=block_m,
             BLOCK_N=32,
             BLOCK_K=64,
             num_warps=4,
@@ -140,7 +148,7 @@ def plan(query: ProjectionQuery, *, invocation=FrozenMapping(), override=None) -
         )
         return (
             CompileJob.create(
-                factory, TUNING.encode_query(query), CompileJob.DEVICE_ORDINAL
+                factory, _compile_query_payload(query), CompileJob.DEVICE_ORDINAL
             ),
         )
 
@@ -151,7 +159,7 @@ def plan(query: ProjectionQuery, *, invocation=FrozenMapping(), override=None) -
         target = torch.device("cuda", device.ordinal)
         compiler = compile_bf16 if query.weight_format == "bf16" else compile_mxfp8
         with torch.cuda.device(target):
-            compiled = compiler(TUNING.encode_query(query), device.ordinal)
+            compiled = compiler(_compile_query_payload(query), device.ordinal)
             load_programs(compiled)
         return _ProjectionExecutionState(query, target, compiled)
 

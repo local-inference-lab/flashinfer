@@ -8,6 +8,7 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.device_constants import copy_to_device_constant
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import (
     MemoryRequirements,
     PersistentMemory,
@@ -69,6 +70,8 @@ def validate_query(query):
     call = query.call
     if call.get("rank_major_out", False):
         raise ValueError("selected gather does not support rank_major_out")
+    if call.get("gather_twohop", False):
+        raise ValueError("selected gather does not support gather_twohop")
     shape = call["shape"]
     if (
         len(shape) != 3
@@ -169,17 +172,18 @@ class SelectedGatherState:
         # Selected barrier kernels retire device epochs even in eager warmup.
         # Enter the same bank sequence as ordinary captured DCP operations.
         bank = runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
-        self.launcher(
-            source.data_ptr(),
-            output.data_ptr(),
-            self.selector.data_ptr(),
-            runtime._staging_ptrs[bank],
-            runtime._signal_ptrs,
-            source.shape[0],
-            runtime._slot_bytes if bank == 0 else -runtime._slot_bytes,
-            runtime._exchange_offset,
-            runtime._exchange_counter_offset,
-        )
+        with cuda_device_context(getattr(runtime, "device", None)):
+            self.launcher(
+                source.data_ptr(),
+                output.data_ptr(),
+                self.selector.data_ptr(),
+                runtime._staging_ptrs[bank],
+                runtime._signal_ptrs,
+                source.shape[0],
+                runtime._slot_bytes if bank == 0 else -runtime._slot_bytes,
+                runtime._exchange_offset,
+                runtime._exchange_counter_offset,
+            )
         if needs_graph_slot:
             runtime._graph_base_slot = bank
             runtime._device_slot_selection = True
@@ -230,7 +234,8 @@ def plan(query, *, runtime, invocation, override):
     )
 
     def materialize(selection, device):
-        launcher = load_programs(compile_selected_gather(*args))
+        with cuda_device_context(getattr(runtime, "device", None)):
+            launcher = load_programs(compile_selected_gather(*args))
         if c["gather_transport"] in ("selected_phased_barrier", "selected_phased_push"):
             from ._launch_geometry import validate_cluster_residency
 
@@ -308,17 +313,20 @@ class VarlenGatherState:
         runtime = self.runtime
         if out.shape[1] != self.query.call["capacity"]:
             raise ValueError("variable gather row capacity differs from its plan")
-        runtime._check_stream()
-        needs_graph_slot = not runtime._device_slot_selection
-        bank = runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
-        with runtime._concurrent_residency_scope():
-            self.launcher(
-                out.data_ptr(),
-                counts.data_ptr(),
-                runtime._staging_ptrs[bank],
-                runtime._signal_ptrs,
-                runtime._slot_bytes if bank == 0 else -runtime._slot_bytes,
+        with cuda_device_context(getattr(runtime, "device", None)):
+            runtime._check_stream()
+            needs_graph_slot = not runtime._device_slot_selection
+            bank = (
+                runtime._next_slot & 1 if needs_graph_slot else runtime._graph_base_slot
             )
+            with runtime._concurrent_residency_scope():
+                self.launcher(
+                    out.data_ptr(),
+                    counts.data_ptr(),
+                    runtime._staging_ptrs[bank],
+                    runtime._signal_ptrs,
+                    runtime._slot_bytes if bank == 0 else -runtime._slot_bytes,
+                )
         if needs_graph_slot:
             runtime._graph_base_slot = bank
             runtime._device_slot_selection = True
@@ -338,6 +346,12 @@ def varlen_plan(query, *, runtime, invocation, override):
         query.call["capacity"],
         query.call["bank_bytes"],
     )
+
+    def materialize(selection, device):
+        with cuda_device_context(getattr(runtime, "device", None)):
+            launcher = load_programs(compile_varlen_ring(*args))
+        return VarlenGatherState(query, runtime, launcher)
+
     return Plan(
         contract=TUNING,
         query=query,
@@ -357,8 +371,6 @@ def varlen_plan(query, *, runtime, invocation, override):
                 ),
             )
         ),
-        _materialize=lambda selection, device: VarlenGatherState(
-            query, runtime, load_programs(compile_varlen_ring(*args))
-        ),
+        _materialize=materialize,
         _device=runtime.device,
     )

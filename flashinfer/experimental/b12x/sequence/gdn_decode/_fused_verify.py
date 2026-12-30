@@ -2406,6 +2406,9 @@ def _fused_verify_context_key(
     round_normalized=False,
     record_width=0,
     cluster_supported=None,
+    tuned_block_v=None,
+    rows_per_thread=None,
+    use_pdl=None,
 ):
     del (
         query_payload,
@@ -2416,6 +2419,9 @@ def _fused_verify_context_key(
         norm_dtype_name,
         round_normalized,
         record_width,
+        tuned_block_v,
+        rows_per_thread,
+        use_pdl,
     )
     if decay_mode != "scalar_gdn":
         return ()
@@ -2444,6 +2450,9 @@ def _compile_fused_verify(
     round_normalized: bool = False,
     record_width: int = 0,
     cluster_supported: bool | None = None,
+    tuned_block_v: int | None = None,
+    rows_per_thread: int | None = None,
+    use_pdl: bool | None = None,
 ):
     """Importable compile factory for ``plan_kda_fused_verify`` (runs in CompilePool)."""
     from b12x._lib.compile_plan import attach_programs
@@ -2494,10 +2503,24 @@ def _compile_fused_verify(
                 if cluster_supported is None
                 else bool(cluster_supported)
             )
-            eff_block_v = _parallel_scalar_gdn_block_v(
-                query, active_sms, cluster_supported=eff_cluster_supported
+            fell_back_to_single_cta = False
+            if tuned_block_v is None:
+                eff_block_v = _parallel_scalar_gdn_block_v(
+                    query, active_sms, cluster_supported=eff_cluster_supported
+                )
+            else:
+                eff_block_v = int(tuned_block_v)
+                if eff_block_v < 128 and (
+                    not eff_cluster_supported or active_sms < (128 // eff_block_v)
+                ):
+                    eff_block_v = 128
+                    fell_back_to_single_cta = True
+            sm_supports_pdl = get_sm_version(ordinal) >= 90
+            eff_use_pdl = (
+                sm_supports_pdl
+                if use_pdl is None
+                else (bool(use_pdl) and sm_supports_pdl)
             )
-            use_pdl = get_sm_version(ordinal) >= 90
             qk_types = (
                 BFloat16,
                 weight_type,
@@ -2519,7 +2542,7 @@ def _compile_fused_verify(
                 query.state_index_columns,
                 eff_record_width,
                 int(eff_block_v),
-                bool(use_pdl),
+                bool(eff_use_pdl),
                 query.null_state_index,
                 query.gate_activation,
                 bool(round_normalized),
@@ -2539,7 +2562,7 @@ def _compile_fused_verify(
                     tuple(int(s) for s in conv_strides),
                     weight_type,
                     record_width=eff_record_width,
-                    use_pdl=use_pdl,
+                    use_pdl=eff_use_pdl,
                 )
                 launch_qk = b12x_compile(
                     qk_kernel,
@@ -2554,9 +2577,12 @@ def _compile_fused_verify(
                         base_key,
                     ),
                 )
-                v_rows_per_thread = _parallel_scalar_gdn_rows_per_thread(
-                    int(eff_block_v)
-                )
+                if fell_back_to_single_cta or rows_per_thread is None:
+                    v_rows_per_thread = _parallel_scalar_gdn_rows_per_thread(
+                        int(eff_block_v)
+                    )
+                else:
+                    v_rows_per_thread = int(rows_per_thread)
                 v_kernel = _ScalarGdnVRecurrenceNormPdl(
                     query,
                     cq,
@@ -2566,7 +2592,7 @@ def _compile_fused_verify(
                     norm_type,
                     round_normalized=bool(round_normalized),
                     record_width=eff_record_width,
-                    use_pdl=use_pdl,
+                    use_pdl=eff_use_pdl,
                     rows_per_thread=v_rows_per_thread,
                 )
                 launch_v = b12x_compile(
@@ -2587,13 +2613,16 @@ def _compile_fused_verify(
                 qk=launch_qk, v=launch_v, block_v=int(eff_block_v)
             )
             return attach_programs(launches, launch_qk, launch_v)
+        eff_scalar_block_v = (
+            int(block_v) if tuned_block_v is None else int(tuned_block_v)
+        )
         key = (
             "scalar_gdn",
             query.key_heads,
             query.value_heads,
             query.state_index_columns,
             eff_record_width,
-            int(block_v),
+            int(eff_scalar_block_v),
             query.null_state_index,
             query.gate_activation,
             bool(round_normalized),
@@ -2610,7 +2639,7 @@ def _compile_fused_verify(
             kernel = _ScalarGdnFusedVerify(
                 query,
                 cq,
-                int(block_v),
+                int(eff_scalar_block_v),
                 tuple(int(s) for s in conv_strides),
                 weight_type,
                 norm_type,
@@ -2631,6 +2660,7 @@ def _compile_fused_verify(
                 ),
             )
         return attach_programs(launch, launch)
+    eff_kda_block_v = int(block_v) if tuned_block_v is None else int(tuned_block_v)
     vtypes = (
         BFloat16,
         weight_type,
@@ -2657,7 +2687,7 @@ def _compile_fused_verify(
     key = (
         query.value_heads,
         query.state_index_columns,
-        int(block_v),
+        int(eff_kda_block_v),
         query.null_state_index,
         cq.max_speculative_tokens,
         cq.input_row_stride,
@@ -2673,7 +2703,7 @@ def _compile_fused_verify(
         kernel = _FusedVerify(
             query,
             cq,
-            int(block_v),
+            int(eff_kda_block_v),
             tuple(int(s) for s in conv_strides),
             weight_type,
             norm_type,
@@ -2695,7 +2725,7 @@ def _compile_fused_verify(
     return attach_programs(launch, launch)
 
 
-from ._tuning import KdaFusedVerifyQuery
+from ._tuning import FUSED_VERIFY_TUNING, KdaFusedVerifyConfig, KdaFusedVerifyQuery
 
 
 @dataclass(frozen=True)
@@ -2703,22 +2733,11 @@ class _PreparedKdaFusedVerifyState:
     query: KdaFusedVerifyQuery
     launch: object
     device: torch.device
-
-
-_KDA_FUSED_VERIFY_CONTRACT = None
+    config: KdaFusedVerifyConfig | None = None
 
 
 def _kda_fused_verify_contract():
-    global _KDA_FUSED_VERIFY_CONTRACT
-    if _KDA_FUSED_VERIFY_CONTRACT is None:
-        from b12x.preparation import make_fixed_contract
-
-        _KDA_FUSED_VERIFY_CONTRACT = make_fixed_contract(
-            component_id="sequence.kda_fused_verify",
-            query_type=KdaFusedVerifyQuery,
-            backend="cutedsl",
-        )
-    return _KDA_FUSED_VERIFY_CONTRACT
+    return FUSED_VERIFY_TUNING
 
 
 def _query_is_kda(query) -> bool:
@@ -2740,6 +2759,7 @@ def plan_kda_fused_verify(
     decay_mode: str = "kda",
     round_normalized: bool = False,
     record_width: int | None = None,
+    override: KdaFusedVerifyConfig | None = None,
 ):
     """Declare a first-class PreparationSession Plan for fused KDA or scalar-GDN verification.
 
@@ -2863,7 +2883,16 @@ def plan_kda_fused_verify(
             return None
         return _parallel_scalar_gdn_cluster_supported(detected_device.ordinal)
 
-    def compile_jobs(_config, detected_device):
+    def _config_kwargs(config) -> dict[str, object]:
+        if isinstance(config, KdaFusedVerifyConfig):
+            return {
+                "tuned_block_v": config.block_v,
+                "rows_per_thread": config.rows_per_thread,
+                "use_pdl": config.use_pdl,
+            }
+        return {}
+
+    def compile_jobs(config, detected_device):
         return (
             CompileJob.create(
                 "b12x.sequence.gdn_decode._fused_verify:_compile_fused_verify",
@@ -2878,6 +2907,7 @@ def plan_kda_fused_verify(
                 round_normalized=bool(round_normalized),
                 record_width=eff_record_width,
                 cluster_supported=_resolve_cluster_supported(detected_device),
+                **_config_kwargs(config),
             ),
         )
 
@@ -2905,7 +2935,8 @@ def plan_kda_fused_verify(
             )
         return MemoryRequirements()
 
-    def materialize(_selection, detected_device):
+    def materialize(selection, detected_device):
+        config = getattr(selection, "config", None)
         launch = _compile_fused_verify(
             query_dict,
             cq_dict,
@@ -2918,12 +2949,38 @@ def plan_kda_fused_verify(
             round_normalized=bool(round_normalized),
             record_width=eff_record_width,
             cluster_supported=_resolve_cluster_supported(detected_device),
+            **_config_kwargs(config),
         )
         load_programs(launch)
+        effective_config: KdaFusedVerifyConfig | None = None
+        if isinstance(config, KdaFusedVerifyConfig):
+            if (
+                decay_mode == "scalar_gdn"
+                and _use_parallel_scalar_gdn(query)
+                and isinstance(launch, _ScalarGdnParallelLaunches)
+            ):
+                eff_block_v = int(launch.block_v)
+                eff_rpt = (
+                    _parallel_scalar_gdn_rows_per_thread(eff_block_v)
+                    if eff_block_v != config.block_v
+                    else config.rows_per_thread
+                )
+                eff_pdl = (
+                    bool(config.use_pdl)
+                    and get_sm_version(detected_device.ordinal) >= 90
+                )
+                effective_config = KdaFusedVerifyConfig(
+                    block_v=eff_block_v,
+                    rows_per_thread=eff_rpt,
+                    use_pdl=eff_pdl,
+                )
+            else:
+                effective_config = config
         state = _PreparedKdaFusedVerifyState(
             query=fused_query,
             launch=launch,
             device=torch.device("cuda", detected_device.ordinal),
+            config=effective_config,
         )
         return attach_programs(state, launch)
 
@@ -2931,6 +2988,7 @@ def plan_kda_fused_verify(
         contract=contract,
         query=fused_query,
         device=device,
+        override=override,
         dependencies=tuple(dependencies),
         compile_jobs=compile_jobs,
         memory_requirements=memory_requirements,
@@ -2952,9 +3010,16 @@ def _prepare_scalar_gdn(
     from b12x.sequence.short_conv._tuning import ShortConvQuery
 
     if plan is not None:
-        prepared_fused = require_prepared(
-            plan, "sequence.kda_fused_verify", binding.output.device
-        )
+        if isinstance(plan, _PreparedKdaFusedVerifyState):
+            if plan.device != binding.output.device:
+                raise ValueError(
+                    f"prepared fused verify state device {plan.device} differs from {binding.output.device}"
+                )
+            prepared_fused = plan
+        else:
+            prepared_fused = require_prepared(
+                plan, "sequence.kda_fused_verify", binding.output.device
+            )
         if prepared_fused.query.decay_mode != "scalar_gdn":
             raise ValueError("prepared fused verify plan is not scalar_gdn")
         query = GdnQuery(**dict(prepared_fused.query.query_payload))
@@ -2964,6 +3029,7 @@ def _prepare_scalar_gdn(
         record_width = prepared_fused.query.record_width
         launch = prepared_fused.launch
     else:
+        prepared_fused = None
         query = getattr(binding, "query", None)
         if query is None:
             query = require_prepared(binding.plan, "attention.gdn").query
@@ -2992,6 +3058,8 @@ def _prepare_scalar_gdn(
                 query, active_sms, cluster_supported=cluster_supported
             )
         )
+    elif prepared_fused is not None and prepared_fused.config is not None:
+        eff_block_v = int(prepared_fused.config.block_v)
     else:
         eff_block_v = int(block_v)
     tiles = 128 // int(eff_block_v)
@@ -3656,9 +3724,18 @@ def prepare(
     )
 
     if plan is not None:
-        prepared_fused = require_prepared(
-            plan, "sequence.kda_fused_verify", binding.output.device
-        )
+        if isinstance(plan, _PreparedKdaFusedVerifyState):
+            if plan.device != binding.output.device:
+                raise ValueError(
+                    f"prepared fused verify state device {plan.device} differs from {binding.output.device}"
+                )
+            prepared_fused = plan
+        else:
+            prepared_fused = require_prepared(
+                plan, "sequence.kda_fused_verify", binding.output.device
+            )
+        if prepared_fused.query.decay_mode != "kda":
+            raise ValueError("prepared fused verify plan is not kda")
         expected_weight = str(conv.conv_weight.dtype).removeprefix("torch.")
         expected_norm = str(binding.norm_weight.dtype).removeprefix("torch.")
         if (
@@ -3670,6 +3747,17 @@ def prepare(
             raise ValueError(
                 "prepared fused KDA verify plan differs from binding geometry or dtypes"
             )
+        if (
+            prepared_fused.config is not None
+            and isinstance(binding.output, torch.Tensor)
+            and binding.output.device.type == "cuda"
+        ):
+            tuned_tiles = 128 // int(prepared_fused.config.block_v)
+            active_sms = get_active_sm_count(binding.output.device)
+            if active_sms < tuned_tiles:
+                raise ValueError(
+                    f"fused KDA verify requires active SM count ({active_sms}) >= cluster size ({tuned_tiles})"
+                )
         launch = prepared_fused.launch
     else:
         with torch.cuda.device(binding.output.device):

@@ -27,6 +27,11 @@ from ._efficiency import AutotuneEffort, autotune_effort
 from ._measurement import capture_benchmark_call
 from ._measurement import _l2_flush_fn as l2_flush_fn
 from ._progress import PreparationDisplay
+from .artifacts import (
+    CuTeArtifactCache,
+    cute_artifact_compatibility_key,
+    extract_cute_program_keys,
+)
 from .device import DetectedDevice, detect_device
 from .session import (
     CollectiveBarrierTimeout,
@@ -79,6 +84,7 @@ from .types import (
     plan_memory_requirements,
     plan_variants,
     require_prepared,
+    validate_fake_plan_handle,
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -115,6 +121,7 @@ __all__ = [
     "CompileJob",
     "CompiledCuTeProgram",
     "CompositePlan",
+    "CuTeArtifactCache",
     "DeferredCuTeKernel",
     "DeferredTritonKernel",
     "DetectedDevice",
@@ -153,9 +160,11 @@ __all__ = [
     "current_plan",
     "current_prepared_state",
     "custom_plan",
+    "cute_artifact_compatibility_key",
     "declaration_key",
     "detect_device",
     "expand_requests",
+    "extract_cute_program_keys",
     "get_active_sm_count",
     "get_num_sm",
     "is_composite_plan",
@@ -176,5 +185,6 @@ __all__ = [
     "scratch_buffer_spec",
     "scratch_tensor",
     "unregister_worker_initializer",
+    "validate_fake_plan_handle",
     "worker_initializers",
 ]

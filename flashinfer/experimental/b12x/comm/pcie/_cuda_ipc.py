@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
-import torch  # noqa: F401
+import torch
 
 
 cudaError_t = ctypes.c_int
@@ -44,6 +45,7 @@ class CudaRTError(RuntimeError):
 class CudaRTLibrary:
     _FUNCTIONS = [
         _Function("cudaGetErrorString", ctypes.c_char_p, [cudaError_t]),
+        _Function("cudaGetDevice", cudaError_t, [ctypes.POINTER(ctypes.c_int)]),
         _Function("cudaSetDevice", cudaError_t, [ctypes.c_int]),
         _Function(
             "cudaMalloc",
@@ -111,6 +113,11 @@ class CudaRTLibrary:
             return ptr
         return ctypes.c_void_p(int(ptr))
 
+    def cudaGetDevice(self) -> int:
+        device = ctypes.c_int()
+        self._check(self.funcs["cudaGetDevice"](ctypes.byref(device)), "cudaGetDevice")
+        return int(device.value)
+
     def cudaSetDevice(self, device: int) -> None:
         self._check(self.funcs["cudaSetDevice"](device), "cudaSetDevice")
 
@@ -173,3 +180,36 @@ class CudaRTLibrary:
             self.funcs["cudaIpcCloseMemHandle"](self._void_p(ptr)),
             "cudaIpcCloseMemHandle",
         )
+
+
+@contextmanager
+def cuda_runtime_device(device: torch.device, ipc: object) -> Iterator[None]:
+    """Select ``device`` on ``ipc`` and restore the caller's active CUDA device."""
+    if device.type != "cuda" or device.index is None:
+        yield
+        return
+    previous_device: int | None = None
+    if hasattr(type(ipc), "cudaGetDevice"):
+        try:
+            previous_device = int(ipc.cudaGetDevice())
+        except Exception:
+            previous_device = None
+    if previous_device is None:
+        try:
+            previous_device = int(torch.cuda.current_device())
+        except Exception:
+            previous_device = None
+    ipc.cudaSetDevice(device.index)
+    exc_active = False
+    try:
+        yield
+    except BaseException:
+        exc_active = True
+        raise
+    finally:
+        if previous_device is not None and previous_device != device.index:
+            if exc_active:
+                with suppress(Exception):
+                    ipc.cudaSetDevice(previous_device)
+            else:
+                ipc.cudaSetDevice(previous_device)

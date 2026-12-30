@@ -184,7 +184,7 @@ def compile_bf16_to_fp4_tma(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "quantization.bf16_to_fp4_tma",
-                4,
+                5,
                 spec_key,
                 labels=("M", "K", "mac"),
             ),

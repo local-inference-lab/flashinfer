@@ -24,7 +24,7 @@ Three RS wire modes are supported:
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -32,7 +32,9 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
-from ._cuda_ipc import CudaRTLibrary
+from b12x.preparation.types import Plan, require_prepared
+
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
 from ._wire_mxfp8_cute import (
     MAX_SMEM_ROW_ELEMS,
     SUPPORTED_RS_WIRES,
@@ -47,7 +49,6 @@ from .pcie_oneshot import (
     _OwnedSharedBuffer,
     _align_up,
     _coordinated_close_channels,
-    _cuda_device_index,
     _device_guard,
     _finish_collective_runtime_setup,
     _is_current_stream_capturing,
@@ -515,8 +516,13 @@ class PCIeWireMxfp8RSAG:
 
             def _preallocate() -> CudaRTLibrary:
                 ipc = CudaRTLibrary()
-                with _device_guard(device_obj):
-                    ipc.cudaSetDevice(_cuda_device_index(device_obj))
+                with (
+                    _device_guard(device_obj),
+                    cuda_runtime_device(device_obj, ipc)
+                    if hasattr(ipc, "cudaSetDevice")
+                    else nullcontext(),
+                ):
+                    pass
                 return ipc
 
             if exchange_group is None:
@@ -550,10 +556,13 @@ class PCIeWireMxfp8RSAG:
                     self._layout.slab_bytes,
                 ),
             )
-        with torch.inference_mode(False), _device_guard(device_obj):
-            if device_obj.type == "cuda":
-                assert self._ipc is not None
-                self._ipc.cudaSetDevice(_cuda_device_index(device_obj))
+        with (
+            torch.inference_mode(False),
+            _device_guard(device_obj),
+            cuda_runtime_device(device_obj, self._ipc)
+            if self._ipc is not None and hasattr(self._ipc, "cudaSetDevice")
+            else nullcontext(),
+        ):
             shared = PCIeOneshotAllReduce._allocate_shared_buffer(
                 exchange_group,
                 layout.slab_bytes,
@@ -589,9 +598,230 @@ class PCIeWireMxfp8RSAG:
                 detach_shared_ownership=detach_shared_ownership,
             )
 
+    @classmethod
+    def from_exchange_group(
+        cls,
+        *,
+        exchange_group: ProcessGroup,
+        device: torch.device | int | str,
+        max_rows: int,
+        row_elems: int,
+        rs_wire: str = "bf16",
+        pairwise: bool = False,
+        threads: int = _DEFAULT_THREADS,
+        grid_x: Optional[int] = None,
+    ) -> "PCIeWireMxfp8RSAG":
+        """Construct a ``PCIeWireMxfp8RSAG`` channel bound to ``exchange_group``."""
+        rank = int(dist.get_rank(exchange_group))
+        world_size = int(dist.get_world_size(exchange_group))
+        return cls(
+            rank=rank,
+            world_size=world_size,
+            max_rows=max_rows,
+            row_elems=row_elems,
+            rs_wire=rs_wire,
+            exchange_group=exchange_group,
+            device=device,
+            pairwise=pairwise,
+            threads=threads,
+            grid_x=grid_x,
+        )
+
     @property
     def layout(self) -> _WireMxfp8Layout:
         return self._layout
+
+    @property
+    def slab_bytes(self) -> int:
+        return int(self._layout.slab_bytes)
+
+    def _resolve_blocks(self, shard_rows: int, grid_x: Optional[int] = None) -> int:
+        effective_grid_x = getattr(self, "_grid_x", None) if grid_x is None else grid_x
+        if self.device.type == "cuda":
+            capacity = _pcie_resident_block_capacity(
+                self.device,
+                max_blocks=_MAX_BLOCKS,
+                owner="PCIe wire-mxfp8 RSAG",
+            )
+        else:
+            capacity = _MAX_BLOCKS
+        requested_blocks = (
+            capacity if effective_grid_x is None else int(effective_grid_x)
+        )
+        if requested_blocks <= 0 or requested_blocks > _MAX_BLOCKS:
+            raise ValueError(
+                f"grid_x must be in [1, {_MAX_BLOCKS}], got {requested_blocks}"
+            )
+        rows_per_cta = (shard_rows + requested_blocks - 1) // requested_blocks
+        blocks = (shard_rows + rows_per_cta - 1) // rows_per_cta
+        if blocks > capacity:
+            raise ValueError(
+                f"PCIe wire-mxfp8 RSAG resolved grid_x={blocks} (from requested "
+                f"grid_x={requested_blocks}) exceeds resident SM capacity {capacity} "
+                f"(max_blocks={_MAX_BLOCKS})"
+            )
+        return blocks
+
+    def plan(
+        self,
+        inp: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        residual: Optional[torch.Tensor] = None,
+        out_values: Optional[torch.Tensor] = None,
+        out_scale_rows: Optional[torch.Tensor] = None,
+        out_scale_mma: Optional[torch.Tensor] = None,
+        residual_out: Optional[torch.Tensor] = None,
+        write_scale_rows: bool = True,
+        write_scale_mma: bool = True,
+        zero_centered: bool = False,
+        grid_x: Optional[int] = None,
+        release_dependents: bool = False,
+        invocation=None,
+        override=None,
+    ) -> Plan:
+        """Declare a PreparationSession plan for this runtime's wire-MXFP8 RSAG call."""
+        from ._owner_preparation import plan as owner_plan
+        from ._owner_preparation import query_from_runtime as owner_query_from_runtime
+
+        query = owner_query_from_runtime(
+            self,
+            surface="WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag",
+            call={
+                "inp": inp,
+                "norm_weight": norm_weight,
+                "residual": residual,
+                "out_values": out_values,
+                "out_scale_rows": out_scale_rows,
+                "out_scale_mma": out_scale_mma,
+                "residual_out": residual_out,
+                "write_scale_rows": bool(write_scale_rows),
+                "write_scale_mma": bool(write_scale_mma),
+                "zero_centered": bool(zero_centered),
+                "grid_x": grid_x,
+                "release_dependents": bool(release_dependents),
+            },
+        )
+        return owner_plan(
+            query,
+            runtime=self,
+            invocation={} if invocation is None else invocation,
+            override=override,
+        )
+
+    def _validate_prepared_state(
+        self,
+        state,
+        *,
+        rows: int,
+        has_residual: bool,
+        write_residual_out: bool,
+        write_scale_rows: bool,
+        write_scale_mma: bool,
+        zero_centered: bool,
+        release_dependents: bool,
+        blocks: int,
+    ) -> None:
+        state.require_runtime(self)
+        call = state.query.call
+        if state.query.surface != "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag":
+            raise ValueError(
+                f"expected WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag plan, got {state.query.surface!r}"
+            )
+        if int(call["rows"]) != int(rows):
+            raise ValueError(
+                f"runtime rows ({rows}) differs from prepared rows ({call['rows']})"
+            )
+        if int(call["row_elems"]) != int(self.row_elems):
+            raise ValueError(
+                f"runtime row_elems ({self.row_elems}) differs from prepared ({call['row_elems']})"
+            )
+        if str(call["rs_wire"]) != str(self.rs_wire):
+            raise ValueError(
+                f"runtime rs_wire ({self.rs_wire!r}) differs from prepared ({call['rs_wire']!r})"
+            )
+        for name, actual_val in (
+            ("has_residual", bool(has_residual)),
+            ("write_residual_out", bool(write_residual_out)),
+            ("write_scale_rows", bool(write_scale_rows)),
+            ("write_scale_mma", bool(write_scale_mma)),
+            ("zero_centered", bool(zero_centered)),
+            ("release_dependents", bool(release_dependents)),
+        ):
+            if bool(call[name]) != actual_val:
+                raise ValueError(
+                    f"prepared {name}={bool(call[name])} differs from runtime {actual_val}"
+                )
+        if int(call["blocks"]) != int(blocks):
+            raise ValueError(
+                f"resolved grid_x ({blocks}) differs from prepared blocks ({call['blocks']})"
+            )
+
+    @contextmanager
+    def _capture_prepared(self, state):
+        state.require_runtime(self)
+        if self._capture_context_depth > 0:
+            yield self
+            return
+        with self.capture():
+            yield self
+
+    def _run_prepared(
+        self,
+        state,
+        inp: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        eps: float = 1e-6,
+        residual: Optional[torch.Tensor] = None,
+        out_values: Optional[torch.Tensor] = None,
+        out_scale_rows: Optional[torch.Tensor] = None,
+        out_scale_mma: Optional[torch.Tensor] = None,
+        residual_out: Optional[torch.Tensor] = None,
+    ) -> tuple[
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
+        call = state.query.call
+        rows = int(inp.shape[0])
+        blocks = int(call["blocks"])
+        write_scale_rows = bool(call["write_scale_rows"])
+        write_scale_mma = bool(call["write_scale_mma"])
+        if out_values is None:
+            raise ValueError("prepared plan requires preallocated out_values")
+        if write_scale_rows and out_scale_rows is None:
+            raise ValueError("prepared plan requires preallocated out_scale_rows")
+        if write_scale_mma and out_scale_mma is None:
+            raise ValueError("prepared plan requires preallocated out_scale_mma")
+        self._validate_prepared_state(
+            state,
+            rows=rows,
+            has_residual=residual is not None,
+            write_residual_out=residual_out is not None,
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
+            zero_centered=bool(call["zero_centered"]),
+            release_dependents=bool(call["release_dependents"]),
+            blocks=blocks,
+        )
+        return self.rs_rmsnorm_mxfp8_ag(
+            inp,
+            norm_weight,
+            eps=eps,
+            residual=residual,
+            out_values=out_values,
+            out_scale_rows=out_scale_rows,
+            out_scale_mma=out_scale_mma,
+            residual_out=residual_out,
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
+            zero_centered=bool(call["zero_centered"]),
+            grid_x=blocks,
+            release_dependents=bool(call["release_dependents"]),
+            launcher=state.launcher(),
+        )
 
     def wire_bytes_summary(self, rows: int) -> dict[str, float | int | str]:
         """Return exact per-rank wire bytes vs unfused BF16 RSAG for ``rows``."""
@@ -675,6 +905,8 @@ class PCIeWireMxfp8RSAG:
         zero_centered: bool = False,
         grid_x: Optional[int] = None,
         release_dependents: bool = False,
+        plan: Plan | None = None,
+        launcher=None,
     ) -> tuple[
         torch.Tensor,
         Optional[torch.Tensor],
@@ -690,6 +922,8 @@ class PCIeWireMxfp8RSAG:
 
         Returns ``(out_values, out_scale_rows, out_scale_mma, residual_out)``.
         """
+        if plan is not None and launcher is not None:
+            raise ValueError("cannot pass both plan and launcher")
         if self._closed:
             raise RuntimeError("PCIeWireMxfp8RSAG is closed")
         self._require_device_and_alignment(inp, name="inp", align_bytes=16)
@@ -872,29 +1106,31 @@ class PCIeWireMxfp8RSAG:
             for name_b, tensor_b in writable_outputs[idx + 1 :]:
                 _require_disjoint(tensor_a, tensor_b, source_name=name_b)
 
-        capacity = _pcie_resident_block_capacity(
-            self.device,
-            max_blocks=_MAX_BLOCKS,
-            owner="PCIe wire-mxfp8 RSAG",
-        )
-        effective_grid_x = getattr(self, "_grid_x", None) if grid_x is None else grid_x
-        requested_blocks = (
-            capacity if effective_grid_x is None else int(effective_grid_x)
-        )
-        if requested_blocks <= 0 or requested_blocks > _MAX_BLOCKS:
-            raise ValueError(
-                f"grid_x must be in [1, {_MAX_BLOCKS}], got {requested_blocks}"
+        state = None
+        effective_grid_x = grid_x
+        if plan is not None:
+            state = require_prepared(plan, "comm.pcie", self.device)
+            state.require_runtime(self)
+            if state.query.surface != "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag":
+                raise ValueError(
+                    f"expected WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag plan, got {state.query.surface!r}"
+                )
+            if effective_grid_x is None:
+                effective_grid_x = int(state.query.call["blocks"])
+        blocks = self._resolve_blocks(shard_rows, grid_x=effective_grid_x)
+        if state is not None:
+            self._validate_prepared_state(
+                state,
+                rows=rows,
+                has_residual=has_residual,
+                write_residual_out=write_residual_out,
+                write_scale_rows=write_scale_rows,
+                write_scale_mma=write_scale_mma,
+                zero_centered=zero_centered,
+                release_dependents=release_dependents,
+                blocks=blocks,
             )
-        # Preserve the kernel's contiguous row slices, but do not launch
-        # trailing empty CTAs that would still rendezvous twice with every peer.
-        rows_per_cta = (shard_rows + requested_blocks - 1) // requested_blocks
-        blocks = (shard_rows + rows_per_cta - 1) // rows_per_cta
-        if blocks > capacity:
-            raise ValueError(
-                f"PCIe wire-mxfp8 RSAG resolved grid_x={blocks} (from requested "
-                f"grid_x={requested_blocks}) exceeds resident SM capacity {capacity} "
-                f"(max_blocks={_MAX_BLOCKS})"
-            )
+            launcher = state.launcher()
         # Non-null fallback pointer for disabled optional outputs/inputs.
         dummy_ptr = int(out_values.data_ptr())
         with _device_guard(self.device):
@@ -939,6 +1175,7 @@ class PCIeWireMxfp8RSAG:
                 pairwise=self.pairwise,
                 release_dependents=release_dependents,
                 device=self.device,
+                launcher=launcher,
             )
         return out_values, out_scale_rows, out_scale_mma, residual_out
 
@@ -958,17 +1195,28 @@ class PCIeWireMxfp8RSAG:
         failures: list[tuple[str, Exception]] = []
         closed = self._closed_import_indices()
         if self._ipc is not None:
-            for buffer_index, shared in enumerate(self._owned_buffers):
-                for remote_index, ptr in enumerate(shared.remote_ptrs):
-                    key = (buffer_index, remote_index)
-                    if key in closed:
-                        continue
-                    try:
-                        self._ipc.cudaIpcCloseMemHandle(ptr)
-                    except Exception as exc:
-                        failures.append((f"CUDA IPC import {ptr}", exc))
-                    else:
-                        closed.add(key)
+            has_open_imports = any(
+                (buffer_index, remote_index) not in closed
+                for buffer_index, shared in enumerate(self._owned_buffers)
+                for remote_index, _ in enumerate(shared.remote_ptrs)
+            )
+            if has_open_imports:
+                with (
+                    cuda_runtime_device(self.device, self._ipc)
+                    if hasattr(self._ipc, "cudaSetDevice")
+                    else nullcontext()
+                ):
+                    for buffer_index, shared in enumerate(self._owned_buffers):
+                        for remote_index, ptr in enumerate(shared.remote_ptrs):
+                            key = (buffer_index, remote_index)
+                            if key in closed:
+                                continue
+                            try:
+                                self._ipc.cudaIpcCloseMemHandle(ptr)
+                            except Exception as exc:
+                                failures.append((f"CUDA IPC import {ptr}", exc))
+                            else:
+                                closed.add(key)
         elif any(shared.remote_ptrs for shared in self._owned_buffers):
             failures.append(
                 (
@@ -991,12 +1239,23 @@ class PCIeWireMxfp8RSAG:
         failures: list[tuple[str, Exception]] = []
         remaining: list[_OwnedSharedBuffer] = []
         if self._ipc is not None:
-            for shared in self._owned_buffers:
-                try:
-                    self._ipc.cudaFree(shared.local_ptr)
-                except Exception as exc:
-                    remaining.append(shared)
-                    failures.append((f"CUDA IPC export {shared.local_ptr}", exc))
+            if self._owned_buffers:
+                with (
+                    cuda_runtime_device(self.device, self._ipc)
+                    if hasattr(self._ipc, "cudaSetDevice")
+                    else nullcontext()
+                ):
+                    for shared in self._owned_buffers:
+                        try:
+                            self._ipc.cudaFree(shared.local_ptr)
+                        except Exception as exc:
+                            remaining.append(shared)
+                            failures.append(
+                                (f"CUDA IPC export {shared.local_ptr}", exc)
+                            )
+                    self._owned_buffers = remaining
+            else:
+                self._owned_buffers = remaining
         elif self._owned_buffers:
             remaining = list(self._owned_buffers)
             failures.append(
@@ -1005,7 +1264,9 @@ class PCIeWireMxfp8RSAG:
                     RuntimeError("CUDA runtime is unavailable for export free"),
                 )
             )
-        self._owned_buffers = remaining
+            self._owned_buffers = remaining
+        else:
+            self._owned_buffers = remaining
         if not remaining:
             self._ipc_exports_freed = True
             self._signal_ptrs = ()

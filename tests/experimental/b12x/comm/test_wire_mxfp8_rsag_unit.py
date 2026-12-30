@@ -499,7 +499,6 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
         "_run_collective_preallocation_setup",
         lambda *, owner, exchange_group, setup: setup(),
     )
-    monkeypatch.setattr(pwm, "_cuda_device_index", lambda dev: 0)
     rt_cuda_path = pwm.PCIeWireMxfp8RSAG(
         rank=0,
         world_size=2,

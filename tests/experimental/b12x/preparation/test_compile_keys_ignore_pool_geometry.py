@@ -368,7 +368,7 @@ POOL_FREE_FAMILIES = {
     ),
     "attention.mla_compress": (
         "max_states is declared from max_num_seqs (vllm/models/deepseek_v4_1/"
-        "compressor.py), not from a pool; the compile key does include it"
+        "compressor.py), not from a pool; the compile key is independent of max_states"
     ),
     "attention.compressed_sparse_mla": (
         "declared only by the DeepSeek v4.1 integration, outside the Qwen and GLM "

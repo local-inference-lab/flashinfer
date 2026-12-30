@@ -1806,7 +1806,10 @@ def _compile_a4_kernels(
     num_experts: int = 0,
     min_blocks_per_mp: int = 1,
     fused_topk_sum: bool = False,
+    ordinal: int | None = None,
 ):
+    from contextlib import nullcontext
+
     from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
     from b12x._lib.utils.device import current_cuda_stream
 
@@ -1833,71 +1836,81 @@ def _compile_a4_kernels(
         int(min_blocks_per_mp),
     )
     quant_key = (int(hidden_size), int(terms))
-    stream = current_cuda_stream()
-    quant = b12x_compile(
-        A4PackedQuantize(size_k=hidden_size, terms=terms),
-        _fake(cutlass.BFloat16),
-        _fake(cutlass.Float32, 4),
-        _fake(cutlass.Uint32),
-        _fake(cutlass.Uint32, 4),
-        _fake(cutlass.Uint32),
-        _fake(cutlass.Uint32, 4),
-        Int32(1),
-        stream,
-        compile_spec=KernelCompileSpec.from_key(
-            "moe.w4a16.a4_prefill.quant", 3, quant_key
-        ),
+    device_ctx = (
+        torch.cuda.device(int(ordinal)) if ordinal is not None else nullcontext()
     )
-    gemms = []
-    for phase in ("fc1", "fc2"):
-        phase_fused = bool(fused_topk_sum) and phase == "fc2"
-        phase_activation = str(activation) if phase == "fc1" else "silu"
-        phase_key = (*key, phase_activation) if phase == "fc1" else (*key, phase_fused)
-        gemms.append(
-            b12x_compile(
-                A4PackedPrefillGemm(
-                    phase=phase,
-                    hidden_size=hidden_size,
-                    intermediate_size=intermediate_size,
-                    top_k=topk,
-                    fast_math=fast_math,
-                    terms=terms,
-                    warps=warps,
-                    activation=phase_activation,
-                    swiglu_limit=swiglu_limit,
-                    swiglu_clamp_after_silu=swiglu_clamp_after_silu,
-                    block_m=block_m,
-                    csf_inline_scales=csf_inline_scales,
-                    num_experts=num_experts,
-                    min_blocks_per_mp=min_blocks_per_mp,
-                    fused_topk_sum=phase_fused,
-                ),
-                _fake(cutlass.Uint32),
-                _fake(cutlass.Uint32, 4),
-                _fake(cutlass.Uint32),
-                _fake(cutlass.Uint32, 4),
-                _fake(cutlass.Int32),
-                _fake(cutlass.Uint8),
-                _fake(cutlass.Float32, 4),
-                _fake(cutlass.Float32, 4),
-                _fake(cutlass.Float32, 4),
-                _fake(cutlass.Int32, 4),
-                _fake(cutlass.Int32, 4),
-                _fake(cutlass.Int32, 4),
-                _fake(cutlass.Uint32),
-                _fake(cutlass.Uint32, 4),
-                _fake(cutlass.Uint32),
-                _fake(cutlass.Uint32, 4),
-                _fake(cutlass.BFloat16, 4 if phase_fused else 16),
-                Int32(1),
-                Int32(1),
-                Int32(1),
-                stream,
-                compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 11, phase_key
-                ),
-            )
+    with device_ctx:
+        stream = (
+            current_cuda_stream(int(ordinal))
+            if ordinal is not None
+            else current_cuda_stream()
         )
+        quant = b12x_compile(
+            A4PackedQuantize(size_k=hidden_size, terms=terms),
+            _fake(cutlass.BFloat16),
+            _fake(cutlass.Float32, 4),
+            _fake(cutlass.Uint32),
+            _fake(cutlass.Uint32, 4),
+            _fake(cutlass.Uint32),
+            _fake(cutlass.Uint32, 4),
+            Int32(1),
+            stream,
+            compile_spec=KernelCompileSpec.from_key(
+                "moe.w4a16.a4_prefill.quant", 3, quant_key
+            ),
+        )
+        gemms = []
+        for phase in ("fc1", "fc2"):
+            phase_fused = bool(fused_topk_sum) and phase == "fc2"
+            phase_activation = str(activation) if phase == "fc1" else "silu"
+            phase_key = (
+                (*key, phase_activation) if phase == "fc1" else (*key, phase_fused)
+            )
+            gemms.append(
+                b12x_compile(
+                    A4PackedPrefillGemm(
+                        phase=phase,
+                        hidden_size=hidden_size,
+                        intermediate_size=intermediate_size,
+                        top_k=topk,
+                        fast_math=fast_math,
+                        terms=terms,
+                        warps=warps,
+                        activation=phase_activation,
+                        swiglu_limit=swiglu_limit,
+                        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                        block_m=block_m,
+                        csf_inline_scales=csf_inline_scales,
+                        num_experts=num_experts,
+                        min_blocks_per_mp=min_blocks_per_mp,
+                        fused_topk_sum=phase_fused,
+                    ),
+                    _fake(cutlass.Uint32),
+                    _fake(cutlass.Uint32, 4),
+                    _fake(cutlass.Uint32),
+                    _fake(cutlass.Uint32, 4),
+                    _fake(cutlass.Int32),
+                    _fake(cutlass.Uint8),
+                    _fake(cutlass.Float32, 4),
+                    _fake(cutlass.Float32, 4),
+                    _fake(cutlass.Float32, 4),
+                    _fake(cutlass.Int32, 4),
+                    _fake(cutlass.Int32, 4),
+                    _fake(cutlass.Int32, 4),
+                    _fake(cutlass.Uint32),
+                    _fake(cutlass.Uint32, 4),
+                    _fake(cutlass.Uint32),
+                    _fake(cutlass.Uint32, 4),
+                    _fake(cutlass.BFloat16, 4 if phase_fused else 16),
+                    Int32(1),
+                    Int32(1),
+                    Int32(1),
+                    stream,
+                    compile_spec=KernelCompileSpec.from_key(
+                        f"moe.w4a16.a4_prefill.{phase}", 11, phase_key
+                    ),
+                )
+            )
     return quant, gemms[0], gemms[1]
 
 
@@ -1976,45 +1989,47 @@ def compile_w4a16_a4_prefill(
         if resolved_min_blocks < 1:
             raise ValueError("min_blocks_per_mp must be >= 1")
 
-    quant, fc1, fc2 = _compile_a4_kernels(
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        topk=topk,
-        fast_math=fast_math,
-        terms=terms,
-        warps=warps,
-        activation=activation,
-        swiglu_limit=swiglu_limit,
-        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
-        block_m=resolved_block_m,
-        csf_inline_scales=csf_inline_scales,
-        num_experts=num_experts,
-        min_blocks_per_mp=resolved_min_blocks,
-        fused_topk_sum=fused_topk_sum,
-    )
-    topk_sum = (
-        {}
-        if fused_topk_sum
-        else {
-            ids_dtype: compile_w4a16_topk_sum(
-                m=tokens,
-                topk=topk,
-                hidden_size=hidden_size,
-                element_dtype="bf16",
-                apply_topk_weights=True,
-                route_ids_dtype=ids_dtype,
-                discard_input=True,
-            )
-            for ids_dtype in (torch.int32, torch.int64)
-        }
-    )
-    route_pack = compile_w4a16_route_pack_launches(
-        tokens=tokens,
-        topk=topk,
-        block_size=resolved_block_m,
-        num_experts=num_experts,
-        ordinal=ordinal,
-    )
+    with torch.cuda.device(int(ordinal)):
+        quant, fc1, fc2 = _compile_a4_kernels(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            topk=topk,
+            fast_math=fast_math,
+            terms=terms,
+            warps=warps,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            block_m=resolved_block_m,
+            csf_inline_scales=csf_inline_scales,
+            num_experts=num_experts,
+            min_blocks_per_mp=resolved_min_blocks,
+            fused_topk_sum=fused_topk_sum,
+            ordinal=int(ordinal),
+        )
+        topk_sum = (
+            {}
+            if fused_topk_sum
+            else {
+                ids_dtype: compile_w4a16_topk_sum(
+                    m=tokens,
+                    topk=topk,
+                    hidden_size=hidden_size,
+                    element_dtype="bf16",
+                    apply_topk_weights=True,
+                    route_ids_dtype=ids_dtype,
+                    discard_input=True,
+                )
+                for ids_dtype in (torch.int32, torch.int64)
+            }
+        )
+        route_pack = compile_w4a16_route_pack_launches(
+            tokens=tokens,
+            topk=topk,
+            block_size=resolved_block_m,
+            num_experts=num_experts,
+            ordinal=ordinal,
+        )
     return W4A16A4PrefillLaunches(
         tokens=int(tokens),
         hidden_size=int(hidden_size),
@@ -2208,23 +2223,24 @@ def run_w4a16_a4_quant(
         or tensors_overlap(a1_gscale, x_sf)
     ):
         raise ValueError("run_w4a16_a4_quant buffers must not overlap in storage")
-    stream = current_cuda_stream()
-    a1 = a1_gscale.view(-1)
-    u32 = cutlass.Uint32
-    launches.quant(
-        make_ptr(
-            cutlass.BFloat16, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-        ),
-        make_ptr(
-            cutlass.Float32, a1.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-        ),
-        make_ptr(u32, x_q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(u32, x_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(u32, x_q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(u32, x_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-        Int32(rows),
-        stream,
-    )
+    with torch.cuda.device(a.device):
+        stream = current_cuda_stream(a.device)
+        a1 = a1_gscale.view(-1)
+        u32 = cutlass.Uint32
+        launches.quant(
+            make_ptr(
+                cutlass.BFloat16, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                cutlass.Float32, a1.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(u32, x_q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(u32, x_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(u32, x_q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(u32, x_sf.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            Int32(rows),
+            stream,
+        )
 
 
 def run_w4a16_a4_prefill(
@@ -2307,114 +2323,120 @@ def run_w4a16_a4_prefill(
         if launches.fused_topk_sum
         else intermediate_cache13.view(-1).narrow(0, 0, routes * launches.hidden_size)
     )
-    pack_topk_routes_by_expert(
-        topk_ids,
-        launches.block_m,
-        launches.num_experts,
-        packed_route_indices=pir,
-        block_expert_ids=beid,
-        packed_route_count=prc,
-        expert_offsets=offsets,
-        expert_counts=counts,
-        launches=launches.route_pack,
-    )
+    from contextlib import nullcontext
 
-    def ptr(dtype, tensor, align=16):
-        return make_ptr(
-            dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+    device_ctx = (
+        torch.cuda.device(a.device) if a.device.type == "cuda" else nullcontext()
+    )
+    with device_ctx:
+        pack_topk_routes_by_expert(
+            topk_ids,
+            launches.block_m,
+            launches.num_experts,
+            packed_route_indices=pir,
+            block_expert_ids=beid,
+            packed_route_count=prc,
+            expert_offsets=offsets,
+            expert_counts=counts,
+            launches=launches.route_pack,
         )
 
-    stream = current_cuda_stream()
-    a1 = a1_gscale.view(-1)
-    a2 = a2_gscale.view(-1)
-    gs_stride = Int32(0 if a2.numel() == 1 else 1)
-    w13 = prepared.w13.view(torch.int32)
-    w2 = prepared.w2.view(torch.int32)
-    s13 = prepared.w13_scale.view(torch.uint8)
-    s2 = prepared.w2_scale.view(torch.uint8)
-    u32 = cutlass.Uint32
-    if use_prequant:
-        x_q = prequant_x_q
-        x_sf = prequant_x_sf
-        x_q2 = x_q
-        x_sf2 = x_sf
-    else:
-        launches.quant(
-            ptr(cutlass.BFloat16, a),
-            ptr(cutlass.Float32, a1, 4),
+        def ptr(dtype, tensor, align=16):
+            return make_ptr(
+                dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+            )
+
+        stream = current_cuda_stream(a.device if a.device.type == "cuda" else None)
+        a1 = a1_gscale.view(-1)
+        a2 = a2_gscale.view(-1)
+        gs_stride = Int32(0 if a2.numel() == 1 else 1)
+        w13 = prepared.w13.view(torch.int32)
+        w2 = prepared.w2.view(torch.int32)
+        s13 = prepared.w13_scale.view(torch.uint8)
+        s2 = prepared.w2_scale.view(torch.uint8)
+        u32 = cutlass.Uint32
+        if use_prequant:
+            x_q = prequant_x_q
+            x_sf = prequant_x_sf
+            x_q2 = x_q
+            x_sf2 = x_sf
+        else:
+            launches.quant(
+                ptr(cutlass.BFloat16, a),
+                ptr(cutlass.Float32, a1, 4),
+                ptr(u32, x_q),
+                ptr(u32, x_sf, 4),
+                ptr(u32, x_q2),
+                ptr(u32, x_sf2, 4),
+                Int32(tokens),
+                stream,
+            )
+        launches.fc1(
             ptr(u32, x_q),
             ptr(u32, x_sf, 4),
             ptr(u32, x_q2),
             ptr(u32, x_sf2, 4),
-            Int32(tokens),
+            ptr(cutlass.Int32, w13),
+            ptr(cutlass.Uint8, s13),
+            ptr(cutlass.Float32, prepared.w13_global_scale, 4),
+            ptr(cutlass.Float32, a1, 4),
+            ptr(cutlass.Float32, a2, 4),
+            ptr(cutlass.Int32, pir, 4),
+            ptr(cutlass.Int32, beid, 4),
+            ptr(cutlass.Int32, prc, 4),
+            ptr(u32, act_q),
+            ptr(u32, act_sf, 4),
+            ptr(u32, act_q2),
+            ptr(u32, act_sf2, 4),
+            ptr(cutlass.BFloat16, act_q),
+            Int32(routes),
+            gs_stride,
+            Int32(launches.grid),
             stream,
         )
-    launches.fc1(
-        ptr(u32, x_q),
-        ptr(u32, x_sf, 4),
-        ptr(u32, x_q2),
-        ptr(u32, x_sf2, 4),
-        ptr(cutlass.Int32, w13),
-        ptr(cutlass.Uint8, s13),
-        ptr(cutlass.Float32, prepared.w13_global_scale, 4),
-        ptr(cutlass.Float32, a1, 4),
-        ptr(cutlass.Float32, a2, 4),
-        ptr(cutlass.Int32, pir, 4),
-        ptr(cutlass.Int32, beid, 4),
-        ptr(cutlass.Int32, prc, 4),
-        ptr(u32, act_q),
-        ptr(u32, act_sf, 4),
-        ptr(u32, act_q2),
-        ptr(u32, act_sf2, 4),
-        ptr(cutlass.BFloat16, act_q),
-        Int32(routes),
-        gs_stride,
-        Int32(launches.grid),
-        stream,
-    )
-    if launches.fused_topk_sum:
-        fc2_epilogue_scale = topk_weights.view(-1)
-        y.zero_()
-    else:
-        fc2_epilogue_scale = a2
-    launches.fc2(
-        ptr(u32, act_q),
-        ptr(u32, act_sf, 4),
-        ptr(u32, act_q2),
-        ptr(u32, act_sf2, 4),
-        ptr(cutlass.Int32, w2),
-        ptr(cutlass.Uint8, s2),
-        ptr(cutlass.Float32, prepared.w2_global_scale, 4),
-        ptr(cutlass.Float32, a2, 4),
-        ptr(cutlass.Float32, fc2_epilogue_scale, 4),
-        ptr(cutlass.Int32, pir, 4),
-        ptr(cutlass.Int32, beid, 4),
-        ptr(cutlass.Int32, prc, 4),
-        ptr(u32, act_q),
-        ptr(u32, act_sf, 4),
-        ptr(u32, act_q2),
-        ptr(u32, act_sf2, 4),
-        ptr(cutlass.BFloat16, y, 4 if launches.fused_topk_sum else 16),
-        Int32(routes),
-        gs_stride,
-        Int32(launches.grid),
-        stream,
-    )
-    if not launches.fused_topk_sum:
-        _w4a16_topk_sum_launch_flat(
-            y,
-            output.view(-1),
-            tokens,
-            launches.topk,
-            launches.hidden_size,
-            "bf16",
-            torch.cuda.current_stream().cuda_stream,
-            topk_weights=topk_weights.view(-1),
-            route_expert_ids=topk_ids.view(-1),
-            num_experts=launches.num_experts,
-            launcher=launches.topk_sum[topk_ids.dtype],
-            allow_discard_input=True,
+        if launches.fused_topk_sum:
+            fc2_epilogue_scale = topk_weights.view(-1)
+            y.zero_()
+        else:
+            fc2_epilogue_scale = a2
+        launches.fc2(
+            ptr(u32, act_q),
+            ptr(u32, act_sf, 4),
+            ptr(u32, act_q2),
+            ptr(u32, act_sf2, 4),
+            ptr(cutlass.Int32, w2),
+            ptr(cutlass.Uint8, s2),
+            ptr(cutlass.Float32, prepared.w2_global_scale, 4),
+            ptr(cutlass.Float32, a2, 4),
+            ptr(cutlass.Float32, fc2_epilogue_scale, 4),
+            ptr(cutlass.Int32, pir, 4),
+            ptr(cutlass.Int32, beid, 4),
+            ptr(cutlass.Int32, prc, 4),
+            ptr(u32, act_q),
+            ptr(u32, act_sf, 4),
+            ptr(u32, act_q2),
+            ptr(u32, act_sf2, 4),
+            ptr(cutlass.BFloat16, y, 4 if launches.fused_topk_sum else 16),
+            Int32(routes),
+            gs_stride,
+            Int32(launches.grid),
+            stream,
         )
+        if not launches.fused_topk_sum:
+            _w4a16_topk_sum_launch_flat(
+                y,
+                output.view(-1),
+                tokens,
+                launches.topk,
+                launches.hidden_size,
+                "bf16",
+                torch.cuda.current_stream(a.device).cuda_stream,
+                topk_weights=topk_weights.view(-1),
+                route_expert_ids=topk_ids.view(-1),
+                num_experts=launches.num_experts,
+                launcher=launches.topk_sum[topk_ids.dtype],
+                allow_discard_input=True,
+            )
     return output
 
 

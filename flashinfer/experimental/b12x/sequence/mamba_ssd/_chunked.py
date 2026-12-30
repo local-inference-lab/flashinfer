@@ -54,14 +54,11 @@ class _Chunked(_Scan):
     def __init__(self, q, config, *, use_pdl: bool = False):
         super().__init__(q)
         assert self.d in (64, 128) and self.n in (64, 128)
-        self.chunks = chunk_capacity(q)
         self.prepare_threads = config.prepare_warps * 32
         self.prepare_column_warps = config.prepare_warps // 4
         self.carry_elements = config.carry_elements
         self.output_rows = config.output_rows
         self.output_threads = self.output_rows * 8
-        self.partial_elements = self.chunks * self.h * self.d * self.n
-        self.cb_offset = self.partial_elements + self.chunks * self.h * 2 * CHUNK
         self.use_pdl = bool(use_pdl)
 
     @cute.jit
@@ -120,6 +117,9 @@ class _Chunked(_Scan):
         ss: Int64,
         stream: cuda.CUstream,
     ):
+        chunks = token_capacity // Int32(CHUNK) + seq_capacity
+        partial_elements = Int64(chunks) * Int64(self.h * self.d * self.n)
+        cb_offset = partial_elements + Int64(chunks) * Int64(self.h * 2 * CHUNK)
         self.prepare(
             x,
             dt,
@@ -137,8 +137,9 @@ class _Chunked(_Scan):
             xs,
             bs,
             dts,
+            partial_elements,
         ).launch(
-            grid=(self.chunks, self.h, 1),
+            grid=(chunks, self.h, 1),
             block=(self.prepare_threads, 1, 1),
             stream=stream,
         )
@@ -154,6 +155,7 @@ class _Chunked(_Scan):
             token_capacity,
             slot_capacity,
             ss,
+            partial_elements,
         ).launch(
             grid=(seq_capacity, self.h, self.d * self.n // (256 * self.carry_elements)),
             block=(256, 1, 1),
@@ -173,8 +175,9 @@ class _Chunked(_Scan):
             slot_capacity,
             bs,
             cs,
+            cb_offset,
         ).launch(
-            grid=(self.chunks, self.g, 1),
+            grid=(chunks, self.g, 1),
             block=(512, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -194,8 +197,10 @@ class _Chunked(_Scan):
             slot_capacity,
             xs,
             cs,
+            partial_elements,
+            cb_offset,
         ).launch(
-            grid=(self.chunks, self.h, CHUNK // self.output_rows),
+            grid=(chunks, self.h, CHUNK // self.output_rows),
             block=(self.output_threads, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -220,6 +225,7 @@ class _Chunked(_Scan):
         xs: Int64,
         bs: Int64,
         dts: Int64,
+        partial_elements: Int64,
     ):
         chunk, head, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -291,7 +297,7 @@ class _Chunked(_Scan):
                 cute.arch.sync_threads()
                 base = (Int64(chunk) * self.h + Int64(head)) * (
                     2 * CHUNK
-                ) + self.partial_elements
+                ) + partial_elements
                 if tid < CHUNK:
                     # Compute warp prefix offsets and chunk total in identical left-to-right
                     # FP32 order so prefix is monotone and total == prefix[last_live] == prefix[127],
@@ -482,6 +488,7 @@ class _Chunked(_Scan):
         token_capacity: Int32,
         slot_capacity: Int64,
         ss: Int64,
+        partial_elements: Int64,
     ):
         seq, head, block = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -603,9 +610,7 @@ class _Chunked(_Scan):
                                 upd_cur[j, k] = work[pos0 + Int64(j * 1024 + k)]
                     idx0 = Int64(first) * self.h + Int64(head)
                     decay_cur = cute.math.exp(
-                        work[
-                            self.partial_elements + idx0 * (2 * CHUNK) + 2 * CHUNK - 1
-                        ],
+                        work[partial_elements + idx0 * (2 * CHUNK) + 2 * CHUNK - 1],
                         fastmath=True,
                     )
                     for i in range(count):
@@ -636,7 +641,7 @@ class _Chunked(_Scan):
                                         ]
                             decay_nxt = cute.math.exp(
                                 work[
-                                    self.partial_elements
+                                    partial_elements
                                     + idx_nxt * (2 * CHUNK)
                                     + 2 * CHUNK
                                     - 1
@@ -718,9 +723,7 @@ class _Chunked(_Scan):
                     index = Int64(first + i) * self.h + Int64(head)
                     pos = self.partial_index(first + i, head, element)
                     decay = cute.math.exp(
-                        work[
-                            self.partial_elements + index * (2 * CHUNK) + 2 * CHUNK - 1
-                        ],
+                        work[partial_elements + index * (2 * CHUNK) + 2 * CHUNK - 1],
                         fastmath=True,
                     )
                     update = cute.make_rmem_tensor((self.carry_elements,), Float32)
@@ -751,6 +754,7 @@ class _Chunked(_Scan):
         slot_capacity: Int64,
         bs: Int64,
         cs: Int64,
+        cb_offset: Int64,
     ):
         chunk, group, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -851,8 +855,7 @@ class _Chunked(_Scan):
                 cute.arch.sync_threads()
 
                 base = (
-                    self.cb_offset
-                    + (Int64(chunk) * self.g + Int64(group)) * CHUNK * CHUNK
+                    cb_offset + (Int64(chunk) * self.g + Int64(group)) * CHUNK * CHUNK
                 )
                 row_tile_end = (query_warp + Int32(1)) * Int32(16)
                 for j in cutlass.range_constexpr(CHUNK // 16):
@@ -910,6 +913,8 @@ class _Chunked(_Scan):
         slot_capacity: Int64,
         xs: Int64,
         cs: Int64,
+        partial_elements: Int64,
+        cb_offset: Int64,
     ):
         chunk, head, half = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -1019,7 +1024,7 @@ class _Chunked(_Scan):
             work_aligned_16 = (work_base & Int64(15)) == Int64(0)
 
             index = Int64(chunk) * self.h + Int64(head)
-            fbase = self.partial_elements + index * (2 * CHUNK)
+            fbase = partial_elements + index * (2 * CHUNK)
             if tid < CHUNK:
                 factors[tid], factors[CHUNK + tid] = (
                     work[fbase + Int64(tid)],
@@ -1118,7 +1123,7 @@ class _Chunked(_Scan):
                 acc[j, 3] *= decay1
 
             # Vectorized lower-triangular work[cb] load + score high/low staging.
-            cb = self.cb_offset + (Int64(chunk) * self.g + Int64(group)) * CHUNK * CHUNK
+            cb = cb_offset + (Int64(chunk) * self.g + Int64(group)) * CHUNK * CHUNK
             cb_vecs: cutlass.Constexpr = (self.output_rows * CHUNK) // 4
             for i in cutlass.range_constexpr(cb_vecs // self.output_threads):
                 vidx = tid + Int32(i * self.output_threads)
@@ -1319,9 +1324,10 @@ def _mamba_pdl_context_key(geometry, config_payload, ordinal):
 
 @program_cache(context_key=_mamba_pdl_context_key)
 def compile_chunked(geometry, config_payload, ordinal):
-    from ._tuning import MambaQuery, MambaConfig
+    from ._tuning import MambaConfig, MambaQuery, canonical_compile_payload
 
-    q = MambaQuery(**dict(geometry))
+    canonical = canonical_compile_payload(dict(geometry))
+    q = MambaQuery(**canonical)
     use_pdl = sm120_consumer_pdl_enabled(
         ordinal, env_var="B12X_MAMBA_SSD_PDL", default=True
     )
@@ -1344,7 +1350,7 @@ def compile_chunked(geometry, config_payload, ordinal):
         Float32,
     )
     entry = _Chunked(q, MambaConfig(**dict(config_payload)), use_pdl=use_pdl)
-    key = (geometry, config_payload, use_pdl)
+    key = (tuple(sorted(canonical.items())), config_payload, use_pdl)
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=key)
     pointers = tuple(
         make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=max(1, t.width // 8))
@@ -1360,7 +1366,7 @@ def compile_chunked(geometry, config_payload, ordinal):
             *[Int64(1) for _ in range(5)],
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.mamba_ssd.chunked", 4, key
+                "sequence.mamba_ssd.chunked", 5, key
             ),
         )
     return attach_programs(Program(raw, types), raw)

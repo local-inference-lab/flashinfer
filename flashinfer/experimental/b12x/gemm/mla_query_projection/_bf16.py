@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from b12x._lib.utils.device import is_cuda_stream_capturing, record_stream_tensors
 from b12x.preparation import Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 
@@ -23,7 +24,7 @@ _BLOCK_N = 32
 _BLOCK_K = 64
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["m"])
 def _mla_query_projection_bf16_kernel(
     q_nope_ptr,
     weight_ptr,
@@ -228,6 +229,7 @@ def _run_prepared(
     ):
         raise ValueError("MLA query plan differs from its prepared specialization")
     target = _torch_stream(stream, q_nope.device) if stream is not None else None
+    caller_capturing = target is not None and is_cuda_stream_capturing(q_nope.device)
     context = (
         torch.cuda.stream(target)
         if target is not None
@@ -258,11 +260,12 @@ def _run_prepared(
             _BLOCK_N,
             _BLOCK_K,
         )
-        if target is not None:
-            for tensor in (q_nope, weight, q_pe, out):
-                tensor.record_stream(target)
-            if output_fp8 and q_scale is not None:
-                q_scale.record_stream(target)
+        record_stream_tensors(
+            (q_nope, weight, q_pe, out, q_scale if output_fp8 else None),
+            target,
+            device=q_nope.device,
+            caller_capturing=caller_capturing,
+        )
     return out
 
 
@@ -310,15 +313,23 @@ def run(
         )
         return out
     target = _torch_stream(stream, q_nope.device)
+    caller_capturing = is_cuda_stream_capturing(q_nope.device)
     with torch.cuda.stream(target):
         torch.ops.b12x.mla_query_projection_bf16(
             q_nope, weight, q_pe, q_scale, out, plan.handle
         )
-        tensors = [q_nope, weight, q_pe, out]
-        if out.dtype == torch.float8_e4m3fn and q_scale is not None:
-            tensors.append(q_scale)
-        for tensor in tensors:
-            tensor.record_stream(target)
+        record_stream_tensors(
+            (
+                q_nope,
+                weight,
+                q_pe,
+                out,
+                q_scale if out.dtype == torch.float8_e4m3fn else None,
+            ),
+            target,
+            device=q_nope.device,
+            caller_capturing=caller_capturing,
+        )
     return out
 
 

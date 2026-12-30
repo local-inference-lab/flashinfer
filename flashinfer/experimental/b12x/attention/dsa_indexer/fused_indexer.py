@@ -6255,6 +6255,7 @@ def require_fused_indexer_min_compute_sms(
     device: torch.device | int | str | None = None,
     stream: object | None = None,
     owner: str = "DSAFusedIndexerKernel",
+    reserve_sms: int = 0,
 ) -> int:
     """Enforce active SM co-residency and record ``min_compute_sms`` for cooperative fused indexer."""
     blocks_per_sm = max(1, int(coop_resident_blocks))
@@ -6265,6 +6266,7 @@ def require_fused_indexer_min_compute_sms(
         device=device,
         stream=stream,
         owner=owner,
+        reserve_sms=reserve_sms,
     )
     return required_sms
 
@@ -6412,6 +6414,7 @@ def run_fused_paged_indexer(
                 device=dev,
                 stream=launch_stream,
                 owner="DSAFusedIndexerKernel",
+                reserve_sms=reserve_sms,
             )
         _launch_fused(None, args, (), (), launcher=launcher)
         return out_i, out_v
@@ -6444,6 +6447,7 @@ def run_fused_paged_indexer(
             device=dev,
             stream=launch_stream,
             owner="DSAFusedIndexerKernel",
+            reserve_sms=reserve_sms,
         )
     key_tensors = [
         ("q", q_bytes),

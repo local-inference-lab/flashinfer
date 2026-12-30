@@ -934,7 +934,7 @@ def test_plan_p8_execution_none_config_fallback_uses_device_identity() -> None:
     from types import SimpleNamespace
 
     from b12x.moe import fused_moe as moe
-    from b12x.moe._shared.p8.plan import P8ProgramSpec, launch_spec
+    from b12x.moe._shared.p8.plan import P8ProgramSpec, compile_launch_spec
     from b12x.moe.fused_moe.trellismx_p8 import (
         TrellisMxP8Backend,
         TrellisMxP8Contract,
@@ -1067,10 +1067,10 @@ def test_plan_p8_execution_none_config_fallback_uses_device_identity() -> None:
     expected_base_cfg = P8_TUNING.default_config(direct_plan.query, None)
     assert expected_sm121_cfg.fc1_warps == 8
     assert expected_base_cfg.fc1_warps == 4
-    assert job_sm121.args[0] == launch_spec(direct_spec, expected_sm121_cfg)
-    assert job_sm120.args[0] == launch_spec(direct_spec, expected_base_cfg)
+    assert job_sm121.args[0] == compile_launch_spec(direct_spec, expected_sm121_cfg)
+    assert job_sm120.args[0] == compile_launch_spec(direct_spec, expected_base_cfg)
     assert job_bare == job_none
-    assert job_none.args[0] == launch_spec(direct_spec, expected_base_cfg)
+    assert job_none.args[0] == compile_launch_spec(direct_spec, expected_base_cfg)
 
     # 2. Grouped M<=256 high-density arm: SM121 resolves grouped_tile_m=64 and sizes scratch accordingly.
     grouped_bundle, grouped_spec = _make_descriptor_bundle(
@@ -1101,8 +1101,8 @@ def test_plan_p8_execution_none_config_fallback_uses_device_identity() -> None:
     g_expected_base = P8_TUNING.default_config(grouped_plan.query, None)
     assert g_expected_sm121.grouped_tile_m == 64
     assert g_expected_base.grouped_tile_m == 0
-    assert gjob_sm121.args[0] == launch_spec(grouped_spec, g_expected_sm121)
-    assert gjob_sm120.args[0] == launch_spec(grouped_spec, g_expected_base)
+    assert gjob_sm121.args[0] == compile_launch_spec(grouped_spec, g_expected_sm121)
+    assert gjob_sm120.args[0] == compile_launch_spec(grouped_spec, g_expected_base)
     assert (
         gmem_sm121.scratch
         == plan_memory_requirements(grouped_plan, g_expected_sm121, sm121_dev).scratch

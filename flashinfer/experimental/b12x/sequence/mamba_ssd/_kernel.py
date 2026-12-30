@@ -1036,9 +1036,10 @@ class Program:
 
 @program_cache
 def compile_scan(geometry, ordinal):
-    from ._tuning import MambaQuery
+    from ._tuning import MambaQuery, canonical_compile_payload
 
-    q = MambaQuery(**dict(geometry))
+    canonical = canonical_compile_payload(dict(geometry))
+    q = MambaQuery(**canonical)
     types = (
         BFloat16,
         getattr(cutlass, "BFloat16" if q.dt_dtype == "bfloat16" else "Float32"),
@@ -1057,7 +1058,7 @@ def compile_scan(geometry, ordinal):
         BFloat16,
     )
     entry = _Scan(q)
-    key = (geometry,)
+    key = (tuple(sorted(canonical.items())),)
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=key)
     pointers = tuple(
         make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=max(1, t.width // 8))
@@ -1072,7 +1073,7 @@ def compile_scan(geometry, ordinal):
             Int64(1),
             *[Int64(1) for _ in range(5)],
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("sequence.mamba_ssd", 3, key),
+            compile_spec=KernelCompileSpec.from_key("sequence.mamba_ssd", 4, key),
         )
     return attach_programs(Program(raw, types), raw)
 

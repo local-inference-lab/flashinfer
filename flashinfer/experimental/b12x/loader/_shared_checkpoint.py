@@ -8,9 +8,11 @@ from concurrent.futures import Future
 import os
 from pathlib import Path
 import socket
+import stat
 from threading import Thread
 import time
 
+from ._checkpoint import _clear_nonblock, _close_fds
 from ._shared_read_plan import Copy, plan_reads
 
 
@@ -230,12 +232,26 @@ class SharedReadGroup:
         source_index = {identity: index for index, identity in enumerate(sources)}
         for identity in sources:
             if identity not in self.files:
-                fd = os.open(identity[0], os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+                flags = (
+                    os.O_RDONLY
+                    | os.O_DIRECT
+                    | os.O_CLOEXEC
+                    | getattr(os, "O_NONBLOCK", 0)
+                )
+                fd = os.open(identity[0], flags)
                 try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise ValueError(
+                            f"shared checkpoint path must be a regular file: {identity[0]}"
+                        )
+                    _clear_nonblock(fd)
                     if self._identity(fd) != identity:
                         raise RuntimeError("shared checkpoint source identity changed")
                 except BaseException:
-                    os.close(fd)
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                     raise
                 self.files[identity] = fd
         copies = []
@@ -403,6 +419,8 @@ class SharedReadGroup:
         if self.executor is not None:
             self.native.owner_close(self.executor)
             self.executor = None
-        for fd in self.files.values():
-            os.close(fd)
+        files = list(self.files.values())
         self.files.clear()
+        first_error = _close_fds(files)
+        if first_error is not None:
+            raise first_error

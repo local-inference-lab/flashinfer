@@ -8,9 +8,10 @@ from ._impl import (
     Binding,
     Caps,
     _run_ratio1 as run_ratio1,
-    _run_ratio2 as run_ratio2,
+    _run_ratio2_no_commit as run_ratio2_no_commit,
     bind,
     run,
+    run_ratio2,
     supports_strided_vg,
 )
 from ._preparation import make_plan as plan
@@ -34,6 +35,7 @@ __all__ = [
     "run",
     "run_ratio1",
     "run_ratio2",
+    "run_ratio2_no_commit",
     "reference",
     "is_supported",
     "supports_strided_vg",

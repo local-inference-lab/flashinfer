@@ -13,6 +13,11 @@ from b12x.preparation._efficiency import (
 from typing import Mapping
 
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
+from b12x._lib.utils.l2 import (
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    l2_working_set_threshold_bytes,
+    resolve_l2_cache_bytes,
+)
 from b12x.preparation import (
     DeviceIdentity,
     FrozenMapping,
@@ -98,20 +103,33 @@ class DenseMlaQuery:
 @dataclass(frozen=True, kw_only=True)
 class DenseMlaConfig:
     max_splits: int
+    split_kv: bool | None = None
 
     def __post_init__(self) -> None:
         ms = _require_exact_int("max_splits", self.max_splits)
         if not 1 <= ms <= _MAX_GRID_YZ:
             raise ValueError(f"dense MLA max_splits must be in [1, {_MAX_GRID_YZ}]")
+        if self.split_kv is None:
+            split_kv = ms > 1
+        else:
+            split_kv = _require_exact_bool("split_kv", self.split_kv)
+            if split_kv != (ms > 1):
+                raise ValueError(
+                    f"dense MLA split_kv={split_kv} is inconsistent with max_splits={ms}"
+                )
+        object.__setattr__(self, "split_kv", split_kv)
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "DenseMlaConfig":
-        if set(payload) != {"max_splits"}:
-            raise ValueError("dense MLA configs require exactly max_splits")
+        if set(payload) != {"split_kv", "max_splits"}:
+            raise ValueError("dense MLA configs require split_kv and max_splits")
+        split_kv = payload["split_kv"]
         value = payload["max_splits"]
+        if type(split_kv) is not bool:
+            raise TypeError("dense MLA split_kv must be a boolean")
         if not isinstance(value, int) or isinstance(value, bool):
             raise TypeError("dense MLA max_splits must be an integer")
-        return cls(max_splits=value)
+        return cls(split_kv=split_kv, max_splits=value)
 
 
 def _query_tile(query: DenseMlaQuery) -> int:
@@ -127,13 +145,13 @@ def _query_tile(query: DenseMlaQuery) -> int:
     return 2
 
 
-_SM121_L2_OVERFLOW_BYTES = 16 * 1024 * 1024
-_SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES = 20 * 1024 * 1024
-_SM121_L2_SMALL_GRID_OVERFLOW_BYTES = 8 * 1024 * 1024
-_SM121_L2_SPLIT_BYTES = 12 * 1024 * 1024
-_SM121_L2_VERIFY_UNALIGNED_SPLIT_BYTES = 6 * 1024 * 1024
-_SM121_L2_EXTEND_SPLIT_BYTES = 9 * 1024 * 1024
-_SM121_L2_SMALL_GRID_SPLIT_BYTES = 3 * 1024 * 1024
+_SM121_L2_OVERFLOW_BYTES = l2_working_set_threshold_bytes(DEFAULT_SM121_L2_CACHE_BYTES)
+_SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES = (DEFAULT_SM121_L2_CACHE_BYTES * 5) // 6
+_SM121_L2_SMALL_GRID_OVERFLOW_BYTES = DEFAULT_SM121_L2_CACHE_BYTES // 3
+_SM121_L2_SPLIT_BYTES = DEFAULT_SM121_L2_CACHE_BYTES // 2
+_SM121_L2_VERIFY_UNALIGNED_SPLIT_BYTES = DEFAULT_SM121_L2_CACHE_BYTES // 4
+_SM121_L2_EXTEND_SPLIT_BYTES = (DEFAULT_SM121_L2_CACHE_BYTES * 3) // 8
+_SM121_L2_SMALL_GRID_SPLIT_BYTES = DEFAULT_SM121_L2_CACHE_BYTES // 8
 _SM121_L2_MEDIUM_GRID_BOOST_CAP = 12
 _SM121_L2_TARGET_WAVES = 8
 _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ = 64
@@ -142,6 +160,12 @@ _SM121_MAX_L2_SPLITS = 24
 _SM121_WAVE_ALIGN_MIN_REQ_KV_BYTES = 1 * 1024 * 1024
 _SM121_WAVE_ALIGN_DEEP_REQ_KV_BYTES = 2 * 1024 * 1024
 _SM121_WAVE_ALIGN_MAX_FACTOR = 6
+
+
+def _device_identity(device: DeviceIdentity | object | None):
+    if device is None:
+        return None
+    return getattr(device, "identity", device)
 
 
 def _partial_scratch_bytes(query: DenseMlaQuery, num_splits: int) -> int:
@@ -220,14 +244,23 @@ def _sm121_l2_min_splits(
     Default partial-output scratch is capped at 512 MiB, and caller budgets and
     cache chunk counts always clamp the returned split count.
     """
-    sm_count = getattr(device, "sm_count", 0)
+    identity = _device_identity(device)
+    sm_count = getattr(identity, "sm_count", 0)
     if (
-        getattr(device, "compute_capability", None) != (12, 1)
+        getattr(identity, "compute_capability", None) != (12, 1)
         or not isinstance(sm_count, int)
         or isinstance(sm_count, bool)
         or sm_count <= 0
     ):
         return 1
+    l2_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
+    l2_overflow_bytes = l2_working_set_threshold_bytes(l2_bytes)
+    l2_wave_aligned_overflow_bytes = (l2_bytes * 5) // 6
+    l2_small_grid_overflow_bytes = l2_bytes // 3
+    l2_split_bytes = max(1, l2_bytes // 2)
+    l2_verify_unaligned_split_bytes = max(1, l2_bytes // 4)
+    l2_extend_split_bytes = max(1, (l2_bytes * 3) // 8)
+    l2_small_grid_split_bytes = max(1, l2_bytes // 8)
     kv_elem_bytes = 1 if query.kv_dtype == "float8_e4m3fn" else 2
     query_tile = _query_tile(query)
     query_tiles = (max(query.query_rows, 1) + query_tile - 1) // query_tile
@@ -253,17 +286,15 @@ def _sm121_l2_min_splits(
             query.max_batch >= 2
             and avg_q_per_req <= _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ
         ):
-            if active_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
+            if active_kv_bytes <= l2_overflow_bytes:
                 return 1
             l2_splits = (
-                active_kv_bytes + _SM121_L2_EXTEND_SPLIT_BYTES - 1
-            ) // _SM121_L2_EXTEND_SPLIT_BYTES
+                active_kv_bytes + l2_extend_split_bytes - 1
+            ) // l2_extend_split_bytes
         elif query_tile <= 2 or avg_q_per_req <= _SM121_L2_EXTEND_BATCH_MAX_Q_PER_REQ:
-            if req_kv_bytes <= _SM121_L2_OVERFLOW_BYTES:
+            if req_kv_bytes <= l2_overflow_bytes:
                 return 1
-            l2_splits = (
-                req_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
-            ) // _SM121_L2_SPLIT_BYTES
+            l2_splits = (req_kv_bytes + l2_split_bytes - 1) // l2_split_bytes
         else:
             return 1
     else:
@@ -273,36 +304,31 @@ def _sm121_l2_min_splits(
             independent_tiles % sm_count == 0 or sm_count % independent_tiles == 0
         )
         if wave_aligned:
-            if (
-                query.max_batch < 2
-                or active_kv_bytes <= _SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES
-            ):
+            if query.max_batch < 2 or active_kv_bytes <= l2_wave_aligned_overflow_bytes:
                 return 1
-            l2_splits = (
-                active_kv_bytes + _SM121_L2_SPLIT_BYTES - 1
-            ) // _SM121_L2_SPLIT_BYTES
-        elif active_kv_bytes > _SM121_L2_OVERFLOW_BYTES:
-            # Skip borderline 16-20 MiB splits when 2-split partial merge
+            l2_splits = (active_kv_bytes + l2_split_bytes - 1) // l2_split_bytes
+        elif active_kv_bytes > l2_overflow_bytes:
+            # Skip borderline 2/3..5/6 L2 splits when 2-split partial merge
             # traffic exceeds 75% of the active KV working set.
             if (
-                active_kv_bytes <= _SM121_L2_WAVE_ALIGNED_OVERFLOW_BYTES
+                active_kv_bytes <= l2_wave_aligned_overflow_bytes
                 and bytes_per_split * 8 > active_kv_bytes * 3
             ):
                 return 1
             split_bytes = (
-                _SM121_L2_VERIFY_UNALIGNED_SPLIT_BYTES
+                l2_verify_unaligned_split_bytes
                 if query.mode == "verify" and independent_tiles <= 3 * sm_count
-                else _SM121_L2_SPLIT_BYTES
+                else l2_split_bytes
             )
             base_l2_splits = (active_kv_bytes + split_bytes - 1) // split_bytes
             if independent_tiles < sm_count:
                 l2_splits = (
-                    active_kv_bytes + _SM121_L2_SMALL_GRID_SPLIT_BYTES - 1
-                ) // _SM121_L2_SMALL_GRID_SPLIT_BYTES
+                    active_kv_bytes + l2_small_grid_split_bytes - 1
+                ) // l2_small_grid_split_bytes
             elif independent_tiles < 2 * sm_count:
                 small_grid_splits = (
-                    active_kv_bytes + _SM121_L2_SMALL_GRID_SPLIT_BYTES - 1
-                ) // _SM121_L2_SMALL_GRID_SPLIT_BYTES
+                    active_kv_bytes + l2_small_grid_split_bytes - 1
+                ) // l2_small_grid_split_bytes
                 l2_splits = max(
                     base_l2_splits,
                     min(small_grid_splits, _SM121_L2_MEDIUM_GRID_BOOST_CAP),
@@ -322,7 +348,7 @@ def _sm121_l2_min_splits(
             else:
                 l2_splits = 1
                 if (
-                    active_kv_bytes > _SM121_L2_SMALL_GRID_OVERFLOW_BYTES
+                    active_kv_bytes > l2_small_grid_overflow_bytes
                     and independent_tiles < 2 * sm_count
                 ):
                     l2_splits = (_SM121_L2_TARGET_WAVES * sm_count) // independent_tiles
@@ -373,12 +399,13 @@ def _default_config(
             - 1
             + (0 if query.causal else query.query_rows),
         )
+    identity = _device_identity(device)
     splits = choose_num_splits(
         max_cache_tokens=max_attended_tokens,
         max_total_q=query.query_rows,
         num_q_heads=query.num_q_heads,
         query_tile=_query_tile(query),
-        sm_count=1 if device is None else device.sm_count,
+        sm_count=1 if identity is None else identity.sm_count,
         budget=Budget(
             max_splits=query.max_splits, max_partial_rows=query.max_partial_rows
         ),
@@ -508,27 +535,65 @@ def _validate_config(
 
 def _tuning_parameters(query: DenseMlaQuery, device: DeviceIdentity | None):
     capacity = _split_capacity(query)
-    splits = set(powers_of_two(capacity))
-    divisor = 1
-    while divisor <= capacity:
-        quotient = (capacity + divisor - 1) // divisor
-        splits.add(quotient)
-        if quotient == 1:
-            break
-        divisor = (capacity - 1) // (quotient - 1) + 1
-    splits.add(_default_config(query, device).max_splits)
+    default_splits = _default_config(query, device).max_splits
+    identity = _device_identity(device)
+    if getattr(identity, "compute_capability", None) == (12, 1):
+        # On 48-SM SM121, the ~2*sqrt(capacity) ceiling-quotient domain emits
+        # 64..90 splits up to 2048 (>42x SM oversubscription), inflating
+        # autotune races and peak partial-output scratch. Restrict default
+        # effort to powers of two plus 48-SM wave-aligned multiples of 3 up to
+        # 2*sm_count (keeping default_splits and leaving full [1..capacity]
+        # reachable via effort="audit" or explicit override).
+        sm_count = max(1, int(getattr(identity, "sm_count", 48)))
+        cap = min(capacity, max(2 * sm_count, default_splits))
+        splits = set(powers_of_two(cap))
+        for mult in (1, 2, 3, 4, 5, 6, 8, 12, 16, 32):
+            rung = 3 * mult
+            if rung <= cap:
+                splits.add(rung)
+        splits.add(default_splits)
+    else:
+        splits = set(powers_of_two(capacity))
+        divisor = 1
+        while divisor <= capacity:
+            quotient = (capacity + divisor - 1) // divisor
+            splits.add(quotient)
+            if quotient == 1:
+                break
+            divisor = (capacity - 1) // (quotient - 1) + 1
+        splits.add(default_splits)
+    if capacity <= 1:
+        split_kv_values: tuple[bool, ...] = (False,)
+        max_splits_values: object = (1,)
+    else:
+        split_kv_values = (False, True)
+        max_splits_values = range(2, capacity + 1)
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"max_splits": range(1, capacity + 1)},
+        values={
+            "split_kv": split_kv_values,
+            "max_splits": max_splits_values,
+        },
         autotune_effort=query.autotune_effort,
         efficiency_predicates=(lambda p: p["max_splits"] in splits,),
+    )
+
+
+def _materialize_tuning(
+    _query: DenseMlaQuery,
+    _device: DeviceIdentity | None,
+    choice: FrozenMapping,
+) -> DenseMlaConfig:
+    return DenseMlaConfig(
+        split_kv=bool(choice["split_kv"]),
+        max_splits=int(choice["max_splits"]),
     )
 
 
 TUNING = TuningContract(
     component_id="attention.mla",
     query_schema_version=24,
-    config_schema_version=23,
+    config_schema_version=24,
     query_fields=frozenset(
         {
             "mode",
@@ -554,16 +619,26 @@ TUNING = TuningContract(
             "autotune_effort",
         }
     ),
-    config_fields=frozenset({"max_splits"}),
+    config_fields=frozenset({"split_kv", "max_splits"}),
     encode_query=DenseMlaQuery.to_dict,
     encode_config=asdict,
     decode_config=DenseMlaConfig.from_config,
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    knobs=(Knob(name="max_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=5,
+    knobs=(
+        Knob(name="split_kv", values=None, binding=ParameterBinding.COMPILE),
+        Knob(
+            name="max_splits",
+            values=None,
+            binding=ParameterBinding.RUNTIME,
+            when=FrozenMapping({"split_kv": True}),
+            otherwise=1,
+        ),
+    ),
+    candidate_contract_version=7,
     parameters=_tuning_parameters,
+    materialize=_materialize_tuning,
 )
 
 

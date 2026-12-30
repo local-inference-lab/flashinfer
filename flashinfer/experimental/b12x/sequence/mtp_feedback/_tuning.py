@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from b12x.preparation import (
     DeviceIdentity,
     FrozenMapping,
     Knob,
     ParameterBinding,
+    ParameterSpace,
     TuningContract,
 )
+from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
 from ._cute_prefill_config import MAX_MTP_TOKENS, is_qwen_projection_contract
+
+_VALID_AUTOTUNE_EFFORTS = frozenset(effort.value for effort in AutotuneEffort)
 
 
 def _require_int_field(name: str, value: object) -> int:
@@ -27,9 +31,12 @@ class MtpFeedbackQuery:
     hidden_size: int
     streams: int
     input_alignments: tuple[int, ...] = (16, 16, 16, 16)
+    autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
         object.__setattr__(self, "input_alignments", tuple(self.input_alignments))
+        if isinstance(self.autotune_effort, AutotuneEffort):
+            object.__setattr__(self, "autotune_effort", self.autotune_effort.value)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -99,6 +106,14 @@ def _validate_query(query: MtpFeedbackQuery, _device: DeviceIdentity | None) -> 
         for value in query.input_alignments
     ):
         raise ValueError("MTP requires four BF16 input-alignment coordinates")
+    if (
+        type(query.autotune_effort) is not str
+        or query.autotune_effort not in _VALID_AUTOTUNE_EFFORTS
+    ):
+        raise ValueError(
+            "MTP feedback autotune_effort must be one of "
+            f"{sorted(_VALID_AUTOTUNE_EFFORTS)}, got {query.autotune_effort!r}"
+        )
 
 
 def _validate_config(
@@ -127,16 +142,38 @@ def _validate_config(
         raise ValueError("norm_num_warps must be one of 1, 2, 4, or 8")
 
 
-def _tuning_parameters(query: MtpFeedbackQuery, device):
-    del device
+def _tuning_parameters(query: MtpFeedbackQuery, device) -> ParameterSpace:
+    _validate_query(query, device)
     h = 1 << (query.hidden_size - 1).bit_length()
     s = 1 << (query.streams - 1).bit_length()
-    return {"norm_block_h": (h, 2 * h), "norm_block_s": (s, 2 * s)}
+    default = _default_config(query, device)
+    warps_values = (default.norm_num_warps,) + tuple(
+        w for w in (8, 4, 2, 1) if w != default.norm_num_warps
+    )
+
+    def _is_default_efficient(choice) -> bool:
+        return (
+            choice["norm_block_h"] == h
+            and choice["norm_block_s"] == s
+            and choice["norm_num_warps"] in (4, 8)
+        )
+
+    return ParameterSpace.create(
+        TUNING.knobs,
+        values={
+            "backend": ("cutedsl",),
+            "norm_block_h": (h, 2 * h),
+            "norm_block_s": (s, 2 * s),
+            "norm_num_warps": warps_values,
+        },
+        efficiency_predicates=(_is_default_efficient,),
+        autotune_effort=AutotuneEffort(query.autotune_effort),
+    )
 
 
 TUNING = TuningContract(
     component_id="sequence.mtp_feedback",
-    query_schema_version=22,
+    query_schema_version=23,
     config_schema_version=22,
     query_fields=frozenset(MtpFeedbackQuery.__dataclass_fields__),
     config_fields=frozenset(MtpFeedbackConfig.__dataclass_fields__),
@@ -154,7 +191,7 @@ TUNING = TuningContract(
             name="norm_num_warps", values=(1, 2, 4, 8), binding=ParameterBinding.COMPILE
         ),
     ),
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     parameters=_tuning_parameters,
 )
 

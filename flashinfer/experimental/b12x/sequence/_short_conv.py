@@ -94,7 +94,7 @@ def _decode_short_conv_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["state_capacity", "max_seqs", "max_tokens"])
 def _speculative_decode_short_conv_kernel(
     input_ptr,
     conv_weight_ptr,
@@ -108,7 +108,7 @@ def _speculative_decode_short_conv_kernel(
     out_ptr,
     CHANNELS: tl.constexpr,
     STATE_LENGTH: tl.constexpr,
-    STATE_CAPACITY: tl.constexpr,
+    state_capacity: tl.int32,
     stride_state_slot: tl.constexpr,
     stride_state_channel: tl.constexpr,
     stride_state_position: tl.constexpr,
@@ -116,8 +116,8 @@ def _speculative_decode_short_conv_kernel(
     KERNEL_SIZE: tl.constexpr,
     DILATION: tl.constexpr,
     INPUT_ROW_STRIDE: tl.constexpr,
-    MAX_SEQS: tl.constexpr,
-    MAX_TOKENS: tl.constexpr,
+    max_seqs: tl.int32,
+    max_tokens: tl.int32,
     BLOCK_C: tl.constexpr,
     conv_bias_ptr=None,
     ROUND_CONV: tl.constexpr = True,
@@ -126,14 +126,14 @@ def _speculative_decode_short_conv_kernel(
     ``_prepare_history``, ``_short_conv`` and ``_update_state`` perform, with identical arithmetic.
 
     Each program owns one request's channels, so it reads that request's history before
-    rewriting it in place. Program ``MAX_SEQS`` zeroes the rows past the packed tokens.
+    rewriting it in place. Program ``max_seqs`` zeroes the rows past the packed tokens.
     """
     request = tl.program_id(0)
     channels = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     channel_mask = channels < CHANNELS
-    if request == MAX_SEQS:
+    if request == max_seqs:
         num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
-        for token in range(num_tokens, MAX_TOKENS):
+        for token in range(num_tokens, max_tokens):
             tl.store(
                 out_ptr + token.to(tl.int64) * CHANNELS + channels.to(tl.int64),
                 tl.zeros((BLOCK_C,), tl.bfloat16),
@@ -180,7 +180,7 @@ def _speculative_decode_short_conv_kernel(
                     & channel_mask
                     & ~fresh
                     & (source_position >= 0)
-                    & (source_position < STATE_CAPACITY),
+                    & (source_position < state_capacity),
                     other=0.0,
                 ),
             )
@@ -260,7 +260,6 @@ def _request_ids_kernel(
     num_seqs_ptr,
     num_tokens_ptr,
     request_ids_ptr,
-    MAX_TOKENS: tl.constexpr,
 ):
     token = tl.program_id(0)
     num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
@@ -278,7 +277,7 @@ def _request_ids_kernel(
     tl.store(request_ids_ptr + token, request)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["state_capacity"])
 def _prepare_history_kernel(
     conv_state_ptr,
     state_slot_ids_ptr,
@@ -289,7 +288,7 @@ def _prepare_history_kernel(
     gathered_state_ptr,
     CHANNELS: tl.constexpr,
     STATE_LENGTH: tl.constexpr,
-    STATE_CAPACITY: tl.constexpr,
+    state_capacity: tl.int32,
     stride_state_slot: tl.constexpr,
     stride_state_channel: tl.constexpr,
     stride_state_position: tl.constexpr,
@@ -341,7 +340,7 @@ def _prepare_history_kernel(
             & channel_mask
             & ~fresh
             & (source_position >= 0)
-            & (source_position < STATE_CAPACITY),
+            & (source_position < state_capacity),
             other=0.0,
         )
         gathered_offsets = (
@@ -455,7 +454,7 @@ def _short_conv_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_tokens"])
 def _short_conv_tiled_kernel(
     input_ptr,
     gathered_state_ptr,
@@ -472,7 +471,7 @@ def _short_conv_tiled_kernel(
     BLOCK_C: tl.constexpr,
     INPUT_ROW_STRIDE: tl.constexpr,
     BLOCK_T: tl.constexpr,
-    MAX_TOKENS: tl.constexpr,
+    max_tokens: tl.int32,
     conv_bias_ptr=None,
     ROUND_CONV: tl.constexpr = True,
 ):
@@ -563,7 +562,7 @@ def _short_conv_tiled_kernel(
     tl.store(
         out_ptr + output_rows[:, None] + channels[None, :],
         tl.where(live[:, None], activated, 0.0),
-        mask=(tokens < MAX_TOKENS)[:, None] & channel_mask[None, :],
+        mask=(tokens < max_tokens)[:, None] & channel_mask[None, :],
     )
 
 
@@ -578,7 +577,6 @@ def _update_state_kernel(
     conv_state_ptr,
     CHANNELS: tl.constexpr,
     STATE_LENGTH: tl.constexpr,
-    STATE_CAPACITY: tl.constexpr,
     stride_state_slot: tl.constexpr,
     stride_state_channel: tl.constexpr,
     stride_state_position: tl.constexpr,

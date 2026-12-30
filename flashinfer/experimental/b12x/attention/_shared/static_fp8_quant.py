@@ -9,19 +9,19 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float32, Int32, Int64
+from cutlass import Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.runtime import from_dlpack
 
 from b12x._lib.compile_plan import compile_only_launches_enabled
-from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
-from b12x._lib.compiler import key_field, run_compiled
+from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
 from b12x._lib.intrinsics.math import div_rn_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
-    ld_global_v2_u32,
     st_global_u32,
 )
 
@@ -35,8 +35,29 @@ _THREADS = 128
 _VALUES_PER_THREAD = 4
 _MAX_QUANT_NUMEL = (1 << 31) - (_THREADS * _VALUES_PER_THREAD)
 _LOCK = RLock()
-_CACHE: dict[tuple[int, int], object] = {}
+_CACHE: dict[tuple[int], object] = {}
 register_program_cache(_CACHE, lock=_LOCK)
+
+
+@dsl_user_op
+def _ld_global_cs_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32]:
+    """Streaming 64-bit global load (evict-first) for read-once BF16 source rows."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    v0 = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    v1 = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    return Uint32(v0), Uint32(v1)
 
 
 def _byte_base_pointer(tensor: torch.Tensor) -> torch.Tensor:
@@ -57,9 +78,6 @@ def _to_cute(tensor: torch.Tensor, dtype, *, align: int):
 
 
 class _StaticFp8QuantKernel:
-    def __init__(self, max_numel: int):
-        self.max_numel = int(max_numel)
-
     @cute.jit
     def __call__(
         self,
@@ -67,11 +85,13 @@ class _StaticFp8QuantKernel:
         output_bytes: cute.Tensor,
         scale: cute.Tensor,
         active_numel: Int32,
+        max_numel: Int32,
         stream: cuda.CUstream,
     ):
-        grid = (self.max_numel + _THREADS * _VALUES_PER_THREAD - 1) // (
-            _THREADS * _VALUES_PER_THREAD
-        )
+        grid = (
+            (Int64(max_numel) + Int64(_THREADS * _VALUES_PER_THREAD - 1))
+            // Int64(_THREADS * _VALUES_PER_THREAD)
+        ).to(Int32)
         self.kernel(source_bytes, output_bytes, scale, active_numel).launch(
             grid=(grid, 1, 1),
             block=(_THREADS, 1, 1),
@@ -93,7 +113,7 @@ class _StaticFp8QuantKernel:
         if element < active_numel:
             scale_val = Float32(scale[0])
             inverse_scale = div_rn_f32(Float32(1.0), scale_val)
-            lo, hi = ld_global_v2_u32(
+            lo, hi = _ld_global_cs_v2_u32(
                 get_ptr_as_int64(source_bytes, element.to(Int64) * Int64(2))
             )
             finite_inv = (
@@ -184,19 +204,26 @@ def _launch_args(binding: Binding) -> tuple[object, ...]:
         _to_cute(output_bytes, cutlass.Uint8, align=16),
         _to_cute(binding.scale.reshape(1), cutlass.Float32, align=4),
         Int32(binding.source.numel()),
+        Int32(binding.max_numel),
         stream,
     )
 
 
 def _launch(binding: Binding):
-    entry = _StaticFp8QuantKernel(binding.max_numel)
+    entry = _StaticFp8QuantKernel()
     args = _launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.static_fp8_query_quant",
-        5,
-        key_field("max_numel", binding.max_numel),
+        7,
     )
     return entry, args, spec
+
+
+def _cache_key(binding: Binding) -> tuple[int]:
+    index = binding.source.device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    return (int(index),)
 
 
 def _signature(binding: Binding) -> tuple[int, int]:
@@ -207,15 +234,15 @@ def _signature(binding: Binding) -> tuple[int, int]:
 
 
 def compile(*, binding: Binding) -> None:
-    signature = _signature(binding)
+    cache_key = _cache_key(binding)
     with _LOCK:
-        compiled = _CACHE.get(signature)
+        compiled = _CACHE.get(cache_key)
     if compiled is None:
         with torch.cuda.device(binding.source.device):
             entry, args, spec = _launch(binding)
             compiled = compile_cute(entry, *args, compile_spec=spec)
         with _LOCK:
-            _CACHE[signature] = compiled
+            _CACHE[cache_key] = compiled
 
 
 def _check_storage_capacity(name: str, tensor: torch.Tensor) -> None:
@@ -334,16 +361,17 @@ def resolve_static_fp8_quant_launcher(*, binding: Binding) -> StaticFp8QuantLaun
     """Resolve the exact native quantizer and retain it for prepared execution."""
     compile(binding=binding)
     signature = _signature(binding)
+    cache_key = _cache_key(binding)
     with _LOCK:
-        compiled = _CACHE[signature]
+        compiled = _CACHE[cache_key]
     return StaticFp8QuantLauncher(signature, compiled)
 
 
 def run(*, binding: Binding) -> torch.Tensor:
     """Run a launcher resolved during preparation; never compile at execution."""
-    signature = _signature(binding)
+    cache_key = _cache_key(binding)
     with _LOCK:
-        compiled = _CACHE.get(signature)
+        compiled = _CACHE.get(cache_key)
     if compiled is None:
         raise RuntimeError(
             "static FP8 quantizer is not prepared; prepare its execution before run"

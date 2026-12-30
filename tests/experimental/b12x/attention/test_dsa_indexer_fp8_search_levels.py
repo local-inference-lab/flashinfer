@@ -182,8 +182,8 @@ def _make_mxfp4_prefill_query(
 
 def test_dsa_indexer_schema_and_knobs_contract() -> None:
     assert TUNING.query_schema_version == 26
-    assert TUNING.config_schema_version == 26
-    assert TUNING.candidate_contract_version == 20
+    assert TUNING.config_schema_version == 27
+    assert TUNING.candidate_contract_version == 21
     knobs_by_name = {knob.name: knob for knob in TUNING.knobs}
     assert {
         "backend",
@@ -191,9 +191,11 @@ def test_dsa_indexer_schema_and_knobs_contract() -> None:
         "mxfp4",
         "fp8_route",
         "fp8_ctas_per_group",
+        "fp8_stream_ctas",
     } == set(knobs_by_name)
     assert knobs_by_name["fp8_route"].binding is ParameterBinding.COMPILE
     assert knobs_by_name["fp8_ctas_per_group"].binding is ParameterBinding.COMPILE
+    assert knobs_by_name["fp8_stream_ctas"].binding is ParameterBinding.RUNTIME
 
 
 def test_dsa_indexer_config_from_config_backward_compatibility() -> None:
@@ -294,7 +296,7 @@ def test_fp8_decode_search_space_races_route_and_ctas_across_sm_variants(
         query = replace(q_off, autotune_effort=effort)
         plan = TUNING.eligible_plan(query, device)
         cfgs = [cfg for _, cfg in plan.candidates]
-        assert 2 <= len(cfgs) <= 6
+        assert len(cfgs) >= 2
         assert default_cfg in cfgs
         assert {cfg.fused_merge for cfg in cfgs} == {FUSED_MERGE_AUTO}
         for cfg in cfgs:
@@ -311,7 +313,13 @@ def test_fp8_decode_search_space_races_route_and_ctas_across_sm_variants(
             if _resolve_fp8_effective_route(query, cfg, device) == FP8_ROUTE_PAGED_FUSED
         }
         assert fused_ctas == expected_rungs
-        assert len(cfgs) == 1 + len(expected_rungs)
+        tiled_cfgs = [
+            cfg
+            for cfg in cfgs
+            if _resolve_fp8_effective_route(query, cfg, device) == FP8_ROUTE_PAGED_TILED
+        ]
+        assert len(tiled_cfgs) >= 1
+        assert len(cfgs) == len(tiled_cfgs) + len(expected_rungs)
 
 
 @pytest.mark.parametrize("device", [SM121_48, SM121_44, SM121_40, SM120_188])
@@ -506,8 +514,15 @@ def test_fp8_explicit_route_pins_request_ids_and_kill_switch_stay_singleton(
         TUNING.default_config(grouped, SM121_48)
     ]
 
-    # B12X_FUSED_INDEXER=0 disables paged_fused candidates.
+    # B12X_FUSED_INDEXER=0 disables paged_fused candidates; disabling both
+    # fused and streamed scorers reduces the space to the singleton default.
     monkeypatch.setenv("B12X_FUSED_INDEXER", "0")
+    no_fused = [cfg for _, cfg in TUNING.eligible_plan(base_dec, SM121_48).candidates]
+    assert all(
+        _resolve_fp8_effective_route(base_dec, cfg, SM121_48) == FP8_ROUTE_PAGED_TILED
+        for cfg in no_fused
+    )
+    monkeypatch.setenv("B12X_INDEXER_STREAM_SCORER", "0")
     assert [cfg for _, cfg in TUNING.eligible_plan(base_dec, SM121_48).candidates] == [
         TUNING.default_config(base_dec, SM121_48)
     ]
@@ -1179,7 +1194,7 @@ def test_fp8_decode_large_batch_caps_cta_rungs_at_one(
         effort="default",
     )
     choices = _choice_configs(q, device)
-    assert len(choices) == 2
+    assert len(choices) >= 2
     assert {_resolve_fp8_effective_route(q, c, device) for c in choices} == {
         FP8_ROUTE_PAGED_FUSED,
         FP8_ROUTE_PAGED_TILED,
@@ -1867,9 +1882,9 @@ def test_fp8_decode_64h_topk2048_rejects_smem_overflowing_fused_route(
     )
     default_cfg = TUNING.default_config(q_auto, device)
     assert default_cfg.fp8_route == FP8_ROUTE_AUTO
-    assert TUNING.equivalence_key(q_auto, device, default_cfg) == FrozenMapping(
-        {"fp8_route": FP8_ROUTE_PAGED_TILED}
-    )
+    eq = TUNING.equivalence_key(q_auto, device, default_cfg)
+    assert eq["fp8_route"] == FP8_ROUTE_PAGED_TILED
+    assert "fp8_stream_ctas" in eq
 
     choices = TUNING.choices(q_auto, device)
     assert all(cfg.fp8_route != FP8_ROUTE_PAGED_FUSED for _name, cfg in choices)

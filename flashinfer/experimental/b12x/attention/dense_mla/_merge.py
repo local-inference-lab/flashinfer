@@ -10,21 +10,44 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64
+from cutlass import Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import (
     elem_offset_2d_i64,
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_f32,
-    ld_global_v2_u32,
-    ld_global_v4_f32,
     st_global_f32,
     st_global_v2_u32,
+    u32_as_f32,
 )
 
 from ._math import exp2_approx, log2_approx
 from .planner import _MAX_GRID_YZ, _require_exact_bool, _require_exact_int
+
+
+@dsl_user_op
+def _ld_global_cs_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32]:
+    """Load 64 bits (2 x uint32) from global memory with streaming (.cs / evict-first) hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    v0 = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    v1 = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    return Uint32(v0), Uint32(v1)
 
 
 class DenseMlaMergeKernel:
@@ -194,19 +217,19 @@ class DenseMlaMergeKernel:
                 if weight != Float32(0.0):
                     partial_offset = (
                         (Int64(query) * Int64(partial_output.shape[1]) + Int64(head))
-                        * Int64(self.num_splits)
+                        * Int64(partial_output.shape[2])
                         + Int64(split)
                     ) * Int64(self.value_dim) + Int64(dimension)
                     if cutlass.const_expr(self.partial_fp32):
-                        value0, value1, value2, value3 = ld_global_v4_f32(
+                        u0, u1, u2, u3 = ld_global_cs_v4_u32(
                             get_ptr_as_int64(partial_output, partial_offset)
                         )
-                        accumulator[0] += value0 * weight
-                        accumulator[1] += value1 * weight
-                        accumulator[2] += value2 * weight
-                        accumulator[3] += value3 * weight
+                        accumulator[0] += u32_as_f32(u0) * weight
+                        accumulator[1] += u32_as_f32(u1) * weight
+                        accumulator[2] += u32_as_f32(u2) * weight
+                        accumulator[3] += u32_as_f32(u3) * weight
                     else:
-                        packed0, packed1 = ld_global_v2_u32(
+                        packed0, packed1 = _ld_global_cs_v2_u32(
                             get_ptr_as_int64(partial_output, partial_offset)
                         )
                         value0, value1 = bfloat2_to_float2_scaled(

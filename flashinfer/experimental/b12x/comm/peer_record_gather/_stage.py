@@ -7,12 +7,19 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x.preparation import Knob, MemoryRequirements, Plan, TuningContract
+from b12x.preparation import (
+    FrozenMapping,
+    Knob,
+    MemoryRequirements,
+    Plan,
+    TuningContract,
+)
 
 from ._preparation import (
     _as_word_view,
     _check_alias_contract,
     _check_autograd_contract,
+    _load_compiled_if_ready,
     _need,
     _resolve_cuda_ordinal,
     _validate_plan_device,
@@ -205,10 +212,33 @@ class _State:
         return out
 
 
-@program_cache(scope="preparation")
-def compile_stage(payload, tile, ordinal):
+def _stage_layout(q: InterleavedStageQuery, tile: int) -> tuple:
     import triton
 
+    words = q.record_bytes // 4
+    return (
+        q.rows,
+        q.topk,
+        q.world_size,
+        q.page_size,
+        q.table_columns,
+        q.peer_pages,
+        q.capacity,
+        words,
+        tile,
+        triton.next_power_of_2(words),
+    )
+
+
+def _compile_stage_program_payload(query: InterleavedStageQuery) -> FrozenMapping:
+    payload = TUNING.encode_query(query)
+    payload["rows"] = 1
+    payload["capacity"] = query.topk
+    return FrozenMapping(payload)
+
+
+@program_cache(scope="preparation")
+def compile_stage_program(payload, tile, ordinal):
     from ._kernel import _stage_interleaved
 
     if type(tile) is not int or tile not in (4, 8, 16):
@@ -220,20 +250,8 @@ def compile_stage(payload, tile, ordinal):
     with torch.cuda.device(ordinal):
         device = torch.device("cuda", ordinal)
         waves = int(get_active_sm_count(device))
-        grid = min(triton.cdiv(q.capacity, tile), 4 * waves)
-        words = q.record_bytes // 4
-        layout = (
-            q.rows,
-            q.topk,
-            q.world_size,
-            q.page_size,
-            q.table_columns,
-            q.peer_pages,
-            q.capacity,
-            words,
-            tile,
-            triton.next_power_of_2(words),
-        )
+        grid = 4 * waves
+        layout = _stage_layout(q, tile)
         launch = _stage_interleaved.warmup(
             torch.int64,
             torch.int32,
@@ -247,7 +265,27 @@ def compile_stage(payload, tile, ordinal):
             grid=(grid,),
             num_warps=4,
         )
-    return attach_programs(_State(q, device, launch, layout, tile), launch)
+    return launch
+
+
+@program_cache(scope="preparation")
+def compile_stage(payload, tile, ordinal):
+    if type(tile) is not int or tile not in (4, 8, 16):
+        raise ValueError("invalid interleaved staging block geometry")
+    ordinal = _resolve_cuda_ordinal(ordinal)
+    q = InterleavedStageQuery(**dict(payload))
+    launch = compile_stage_program(_compile_stage_program_payload(q), tile, ordinal)
+    _load_compiled_if_ready(launch, ordinal)
+    return attach_programs(
+        _State(
+            q,
+            torch.device("cuda", ordinal),
+            launch,
+            _stage_layout(q, tile),
+            tile,
+        ),
+        launch,
+    )
 
 
 def plan_interleaved_stage(query, *, device, override=None):
@@ -261,14 +299,24 @@ def plan_interleaved_stage(query, *, device, override=None):
             raise ValueError(
                 f"detected CUDA ordinal {ordinal} does not match plan device {target_device}"
             )
-        state = compile_stage(
-            TUNING.encode_query(query),
-            selection.config.records_per_block,
+        tile = selection.config.records_per_block
+        launch = compile_stage_program(
+            _compile_stage_program_payload(query),
+            tile,
             ordinal,
         )
         with torch.cuda.device(ordinal):
-            load_programs(state)
-        return state
+            load_programs(launch)
+        return attach_programs(
+            _State(
+                query,
+                torch.device("cuda", ordinal),
+                launch,
+                _stage_layout(query, tile),
+                tile,
+            ),
+            launch,
+        )
 
     return Plan(
         contract=TUNING,
@@ -277,8 +325,8 @@ def plan_interleaved_stage(query, *, device, override=None):
         _device=target_device,
         _compile_jobs=lambda config, detected: (
             CompileJob.create(
-                "b12x.comm.peer_record_gather._stage:compile_stage",
-                TUNING.encode_query(query),
+                "b12x.comm.peer_record_gather._stage:compile_stage_program",
+                _compile_stage_program_payload(query),
                 config.records_per_block,
                 CompileJob.DEVICE_ORDINAL,
             ),

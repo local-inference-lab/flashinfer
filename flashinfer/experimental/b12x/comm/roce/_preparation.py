@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import torch
@@ -284,6 +285,7 @@ def plan(
     runtime,
     invocation: FrozenMapping = FrozenMapping(),
     override=None,
+    resource_scope=None,
 ) -> Plan:
     from .roce_oneshot import RoceOneshotAllReduce
 
@@ -314,7 +316,13 @@ def plan(
         programs = compile_roce(payload, device.ordinal)
         load_programs(programs)
         gather = programs["gather"]
-        runtime._prepare_resources(_dtypes(query), padded_gather=True)
+        scope = (
+            resource_scope
+            if resource_scope is not None
+            else getattr(runtime, "_resource_scope", None)
+        )
+        with nullcontext() if scope is None else scope():
+            runtime._prepare_resources(_dtypes(query), padded_gather=True)
         return _PreparedRoce(
             runtime,
             {

@@ -114,12 +114,22 @@ def _nvfp4_tc_gemv_evict_ck128_applicable(
     tile_n: int,
     split_k: int,
     mma_warps: int,
+    *,
+    device=None,
 ) -> bool:
     """Return True when ``evict_ck128`` changes NVFP4/MXFP4 TC-GEMV codegen."""
+    min_bytes = (
+        12 << 20
+        if (
+            device is not None
+            and getattr(device, "compute_capability", None) == (12, 1)
+        )
+        else (16 << 20)
+    )
     if (
         query.recipe not in ("nvfp4", "mxfp4")
         or tile_n not in (64, 128)
-        or (query.out_features * query.padded_in_features // 2) < (16 << 20)
+        or (query.out_features * query.padded_in_features // 2) < min_bytes
     ):
         return False
     from ._nvfp4_tc_gemv import effective_nvfp4_tc_gemv_chunk_k
@@ -2248,7 +2258,7 @@ def _tuning_parameters(query, device):
                             return False
                     if parameters["tc_gemv_evict_ck128"] is not None:
                         if not _nvfp4_tc_gemv_evict_ck128_applicable(
-                            query, tile_n, sk, warps
+                            query, tile_n, sk, warps, device=device
                         ):
                             return False
                     return True
@@ -2481,20 +2491,21 @@ def _tuning_parameters(query, device):
             ):
                 return True
             if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
-                # On SM120 decode (M <= 16), Q-RoPE-eligible short-K wide MXFP8
-                # projections (1024 <= K <= 1536, N >= 3072, identity input,
-                # e.g. DSA index_q K=1280/1536 N=4096 and MLA q_b K=1024/1280/1536
-                # N=12288..32768) rely on a16_backend="tc_gemv" so
-                # prepare_tc_gemv_rope can fuse Q-RoPE into the epilogue. TMA A16
-                # (a16_backend="auto", DenseGemmKernel in mode="a16") is incompatible
-                # with both prepare_tc_gemv_rope and prepare_dense_rope, so
-                # letting it win standalone micro-races forces an extra Q-RoPE kernel
-                # launch per layer. Non-Q-RoPE shapes (K < 1024 such as TP=4 shared
-                # down-projections K=576/640 N=5120, N < 3072, or SwiGLU inputs)
-                # retain TMA A16 so lower-CTA DenseGemmKernel remains selectable.
+                # On SM120 and SM121 decode (M <= 16), Q-RoPE-eligible short-K
+                # wide MXFP8 projections (1024 <= K <= 1536, N >= 3072, identity
+                # input, e.g. DSA index_q K=1280/1536 N=4096 and MLA q_b
+                # K=1024/1280/1536 N=12288..32768) rely on a16_backend="tc_gemv"
+                # so prepare_tc_gemv_rope can fuse Q-RoPE into the epilogue. TMA
+                # A16 (a16_backend="auto", DenseGemmKernel in mode="a16") is
+                # incompatible with both prepare_tc_gemv_rope and
+                # prepare_dense_rope, so letting it win standalone micro-races
+                # forces an extra Q-RoPE kernel launch per layer. Non-Q-RoPE
+                # shapes (K < 1024 such as TP=4 shared down-projections
+                # K=576/640 N=5120, N < 3072, or SwiGLU inputs) retain TMA A16
+                # so lower-CTA DenseGemmKernel remains selectable.
                 if (
                     device is not None
-                    and device.compute_capability == (12, 0)
+                    and device.compute_capability in ((12, 0), (12, 1))
                     and query.num_tokens <= 16
                     and 1024 <= query.padded_in_features <= 1536
                     and query.out_features >= 3072
@@ -2760,11 +2771,11 @@ def _tuning_parameters(query, device):
     )
     evict_ck128_possible = nvfp4_tc_gemv and (
         any(
-            _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4)
+            _nvfp4_tc_gemv_evict_ck128_applicable(query, 64, sk, 4, device=device)
             for sk in tc_legal_64
         )
         or any(
-            _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8)
+            _nvfp4_tc_gemv_evict_ck128_applicable(query, 128, sk, 8, device=device)
             for sk in tc_legal_128
         )
     )
@@ -3153,7 +3164,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=90,
+    candidate_contract_version=91,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

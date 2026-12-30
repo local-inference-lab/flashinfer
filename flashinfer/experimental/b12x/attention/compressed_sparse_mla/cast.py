@@ -105,15 +105,19 @@ def _compile_cast(input_dtype, output_dtype, device):
     return attach_programs(_CastProgram(raw, types), raw)
 
 
+def _compile_query_payload(query: Query) -> FrozenMapping:
+    payload = dict(TUNING.encode_query(query))
+    # _compile_cast specializes only on (input_dtype, output_dtype); max_elements
+    # is enforced on _State.query at launch time.
+    payload["max_elements"] = 1
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_cast(payload, ordinal):
     query = Query(**dict(payload))
-    compiled = _compile_cast(
+    return _compile_cast(
         getattr(torch, query.input_dtype), getattr(torch, query.output_dtype), ordinal
-    )
-    return attach_programs(
-        _State(query, torch.device("cuda", ordinal), compiled.raw, compiled.types),
-        compiled.raw,
     )
 
 
@@ -160,20 +164,29 @@ class _State:
 def plan(query: Query, *, device, invocation=FrozenMapping(), override=None):
     if invocation:
         raise ValueError("cast invocation is fully described by Query")
+    compile_payload = _compile_query_payload(query)
 
     def jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.attention.compressed_sparse_mla.cast:compile_cast",
-                TUNING.encode_query(query),
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, detected):
-        state = compile_cast(TUNING.encode_query(query), detected.ordinal)
-        load_programs(state)
-        return state
+        compiled = compile_cast(compile_payload, detected.ordinal)
+        load_programs(compiled)
+        return attach_programs(
+            _State(
+                query,
+                torch.device("cuda", detected.ordinal),
+                compiled.raw,
+                compiled.types,
+            ),
+            compiled.raw,
+        )
 
     return Plan(
         contract=TUNING,

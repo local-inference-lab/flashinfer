@@ -101,7 +101,7 @@ class MappedHostAllocation:
                     device=device,
                     nbytes=nbytes,
                 )
-            except Exception:
+            except BaseException:
                 cudart.cudaFreeHost(pointer)
                 self._host_pointer = 0
                 self._closed = True
@@ -112,10 +112,14 @@ class MappedHostAllocation:
 
         if self._closed:
             return
+        if self._host_pointer == 0:
+            self._closed = True
+            return
         torch.cuda.synchronize(self.device)
-        _check_cuda(cudart.cudaFreeHost(self._host_pointer)[0], "cudaFreeHost")
-        self._host_pointer = 0
-        self._closed = True
+        with torch.cuda.device(self.device):
+            _check_cuda(cudart.cudaFreeHost(self._host_pointer)[0], "cudaFreeHost")
+            self._host_pointer = 0
+            self._closed = True
 
     def __del__(self) -> None:
         if (
@@ -153,6 +157,21 @@ class DiskRowCache:
     ) -> None:
         from b12x.loader._native import load
 
+        self._closed = True
+        self._teardown_complete = True
+        self._lock = threading.RLock()
+        self._transaction_thread: int | None = None
+        self._transaction_stream: torch.cuda.Stream | None = None
+        self._cache_done = None
+        self._cache_used = False
+        self._gds = None
+        self._native = None
+        self._reader = None
+        self._weight_allocation = None
+        self._scale_allocation = None
+        self._sources: set[tuple[bool, int]] = set()
+        self._frozen = False
+
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("disk row staging requires CUDA")
@@ -172,93 +191,107 @@ class DiskRowCache:
         self._backend = os.environ.get("B12X_DISK_BACKEND", "io_uring")
         if self._backend not in ("io_uring", "gds"):
             raise ValueError("B12X_DISK_BACKEND must be io_uring or gds")
-        self._gds = None
-        self._native = None
-        self._reader = None
-        if self._backend == "io_uring":
-            self._native = load()
-            self._reader = self._native.ple_reader(
-                self.shard_rows,
-                self.table_rows,
-                self.shard_start,
-                self.shard_end,
-                self.weight_row_bytes,
-                self.scale_row_bytes,
-                self.max_lookups,
-                queue_depth,
-            )
         self.shard_count = (self.table_rows + self.shard_rows - 1) // self.shard_rows
-        self.ids_host = torch.empty(
-            (self.max_lookups,), dtype=torch.int64, device="cpu", pin_memory=True
-        )
-        self._ids_buffer = memoryview(self.ids_host.numpy())
-        self._weight_allocation = self._scale_allocation = None
         self.weight_host = self.scale_host = None
         self._weight_buffer = self._scale_buffer = None
-        if self._backend == "gds":
-            from ._gds import GdsRows
-
-            self._gds = GdsRows(self, queue_depth)
-            self.weight, self.scale = self._gds.weight, self._gds.scale
-        else:
-            self._weight_allocation = MappedHostAllocation(
-                (self.max_lookups, self.weight_row_bytes), torch.uint8, device
-            )
-            self.weight = self._weight_allocation.device_view
-            self.weight_host = self._weight_allocation.host_view
-            self._weight_buffer = memoryview(self.weight_host.numpy())
-            self._scale_allocation = None
-            self.scale = None
-            self.scale_host = None
-            self._scale_buffer = None
-            if self.scale_row_bytes:
-                self._scale_allocation = MappedHostAllocation(
-                    (self.max_lookups, self.scale_row_bytes), torch.uint8, device
-                )
-                self.scale = self._scale_allocation.device_view
-                self.scale_host = self._scale_allocation.host_view
-                self._scale_buffer = memoryview(self.scale_host.numpy())
-        self._sources: set[tuple[bool, int]] = set()
-        self._frozen = False
-        self._lock = threading.RLock()
-        self._transaction_thread: int | None = None
-        self._transaction_stream: torch.cuda.Stream | None = None
-        self._ids_ready = torch.cuda.Event()
-        self._cache_done = torch.cuda.Event()
-        self._cache_used = False
+        self.weight = self.scale = None
         self._closed = False
+        self._teardown_complete = False
+        try:
+            if self._backend == "io_uring":
+                self._native = load()
+                self._reader = self._native.ple_reader(
+                    self.shard_rows,
+                    self.table_rows,
+                    self.shard_start,
+                    self.shard_end,
+                    self.weight_row_bytes,
+                    self.scale_row_bytes,
+                    self.max_lookups,
+                    queue_depth,
+                )
+            self.ids_host = torch.empty(
+                (self.max_lookups,), dtype=torch.int64, device="cpu", pin_memory=True
+            )
+            self._ids_buffer = memoryview(self.ids_host.numpy())
+            if self._backend == "gds":
+                from ._gds import GdsRows
+
+                self._gds = GdsRows(self, queue_depth)
+                self.weight, self.scale = self._gds.weight, self._gds.scale
+            else:
+                self._weight_allocation = MappedHostAllocation(
+                    (self.max_lookups, self.weight_row_bytes), torch.uint8, device
+                )
+                self.weight = self._weight_allocation.device_view
+                self.weight_host = self._weight_allocation.host_view
+                self._weight_buffer = memoryview(self.weight_host.numpy())
+                if self.scale_row_bytes:
+                    self._scale_allocation = MappedHostAllocation(
+                        (self.max_lookups, self.scale_row_bytes), torch.uint8, device
+                    )
+                    self.scale = self._scale_allocation.device_view
+                    self.scale_host = self._scale_allocation.host_view
+                    self._scale_buffer = memoryview(self.scale_host.numpy())
+            self._ids_ready = torch.cuda.Event()
+            self._cache_done = torch.cuda.Event()
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as cleanup_exc:
+                exc.add_note(f"rollback close failed: {cleanup_exc!r}")
+            raise
 
     def _require_open(self):
         if self._closed:
             raise RuntimeError("disk row cache is closed")
 
     def __del__(self):
-        if not getattr(self, "_closed", True):
+        if not getattr(self, "_teardown_complete", getattr(self, "_closed", True)):
             with suppress(Exception):
                 self.close()
 
     def close(self):
         with self._lock:
-            if self._closed:
+            if getattr(self, "_teardown_complete", self._closed):
                 return
-            if self._transaction_thread is not None:
+            if getattr(self, "_transaction_thread", None) is not None:
                 raise RuntimeError("cannot close a disk row cache during a transaction")
-            if self._cache_used:
+            self._closed = True
+            if getattr(self, "_cache_used", False):
                 with torch.cuda.device(self.device):
                     self._cache_done.synchronize()
-            if self._gds is not None:
-                self._gds.close()
-            for allocation in (self._scale_allocation, self._weight_allocation):
-                if allocation is not None:
-                    allocation.close()
+                self._cache_used = False
+            primary: BaseException | None = None
+            for attr in ("_gds", "_scale_allocation", "_weight_allocation"):
+                resource = getattr(self, attr, None)
+                if resource is None:
+                    continue
+                try:
+                    resource.close()
+                except BaseException as exc:
+                    if primary is None:
+                        primary = exc
+                    else:
+                        primary.add_note(f"secondary {attr}.close() failed: {exc!r}")
+                else:
+                    setattr(self, attr, None)
+                    if attr == "_gds":
+                        self.weight = self.scale = None
+                    elif attr == "_scale_allocation":
+                        self.scale = self.scale_host = self._scale_buffer = None
+                    elif attr == "_weight_allocation":
+                        self.weight = self.weight_host = self._weight_buffer = None
             self._reader = self._native = None
-            self._closed = True
+            if primary is not None:
+                raise primary
+            self._teardown_complete = True
 
     def add_shard(
         self, shard_index: int, path: str, offset: int, *, scale: bool = False
     ) -> None:
-        self._require_open()
         with self._lock:
+            self._require_open()
             if self._frozen:
                 raise RuntimeError("cannot change disk shards after binding")
             shard_index = operator.index(shard_index)
@@ -287,8 +320,10 @@ class DiskRowCache:
             self._sources.add(key)
 
     def require_complete(self) -> None:
-        self._require_open()
         with self._lock:
+            self._require_open()
+            if self.shard_start >= self.shard_end:
+                return
             first = self.shard_start // self.shard_rows
             last = (self.shard_end + self.shard_rows - 1) // self.shard_rows
             for shard in range(first, last):
@@ -313,6 +348,7 @@ class DiskRowCache:
                     "disk table preparation must run outside CUDA graph capture"
                 )
             with self._lock:
+                self._require_open()
                 if self._transaction_thread is not None:
                     raise RuntimeError("disk row transactions cannot be nested")
                 stream = torch.cuda.current_stream(self.device)
@@ -367,8 +403,8 @@ class DiskRowCache:
             )
 
     def stats(self) -> dict[str, int | float]:
-        self._require_open()
         with self._lock:
+            self._require_open()
             result = dict(
                 self._gds.native.stats(self._gds.reader)
                 if self._gds is not None

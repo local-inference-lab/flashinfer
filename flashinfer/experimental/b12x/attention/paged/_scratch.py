@@ -44,6 +44,7 @@ from b12x._lib.scratch_layout import (
     materialize_scratch_view,
     shape_numel,
 )
+from b12x._lib.utils.device import cuda_device_context
 
 
 def _paged_lse_storage_shape(total_q: int, num_q_heads: int) -> tuple[int, int]:
@@ -66,6 +67,12 @@ def _canonical_device(device: torch.device | str) -> torch.device:
     if device.type == "cuda" and device.index is None:
         return torch.device("cuda", torch.cuda.current_device())
     return device
+
+
+def _is_stream_capturing(device: torch.device | int | str | None) -> bool:
+    """Query CUDA stream capture state under ``device`` when CUDA is available."""
+    with cuda_device_context(device):
+        return bool(torch.cuda.is_current_stream_capturing())
 
 
 def _page_table_width_for_scratch(caps: "B12XPagedAttentionScratchCaps") -> int:
@@ -707,7 +714,7 @@ class B12XPagedAttentionScratch:
                     self._update_prefill_graph_replay_metadata_from_runtime()
                 return self
 
-            if self.use_cuda_graph and torch.cuda.is_current_stream_capturing():
+            if self.use_cuda_graph and _is_stream_capturing(self.device):
                 if self._plan is None:
                     raise RuntimeError(
                         "graph-mode paged scratch must be prepared before "
@@ -749,7 +756,7 @@ class B12XPagedAttentionScratch:
                 return self
 
             if active_total_q is None:
-                if torch.cuda.is_current_stream_capturing():
+                if _is_stream_capturing(self.device):
                     raise RuntimeError(
                         "paged attention scratch prepare() requires active_total_q "
                         "to be supplied before CUDA graph capture; inferring it from "
@@ -1291,97 +1298,98 @@ class B12XPagedAttentionScratch:
                 batch=int(self.cache_seqlens.shape[0])
             )
         window_page_span = self._window_page_span_from_plan(self._plan)
-        if not self._plan.split_kv:
-            if int(self._plan.window_left) < 0:
-                return self
-            from b12x.attention.paged.graph_replay import (
-                update_decode_graph_window_start_tokens,
-            )
-
-            update_decode_graph_window_start_tokens(
-                _prepared=self._prepared_metadata_launchers,
-                cache_seqlens=self.cache_seqlens,
-                kv_window_start_tokens=self.kv_window_start_tokens,
-                page_size=self.page_size,
-                window_left=int(self._plan.window_left),
-            )
-        elif getattr(self._plan, "msa_block_sparse", False):
-            from b12x.attention.paged.graph_replay import (
-                update_msa_decode_graph_chunk_metadata,
-            )
-
-            update_msa_decode_graph_chunk_metadata(
-                _prepared=self._prepared_metadata_launchers,
-                cache_seqlens=self.cache_seqlens,
-                request_indices=self.request_indices,
-                qo_tile_indices=self.qo_tile_indices,
-                kv_tile_indices=self.kv_tile_indices,
-                merge_indptr=self.merge_indptr,
-                o_indptr=self.o_indptr,
-                block_valid_mask=self.block_valid_mask,
-                kv_chunk_size_ptr=self.kv_chunk_size_ptr,
-                kv_window_start_tokens=self.kv_window_start_tokens,
-                kv_chunk_size=int(self._plan.kv_chunk_size),
-                page_size=self.page_size,
-            )
-            batch = int(self.cache_seqlens.shape[0])
-            if int(self.cu_seqlens_q.shape[0]) < batch + 1:
-                raise RuntimeError(
-                    "decode graph cu_seqlens_q is smaller than the graph batch"
+        with cuda_device_context(self.device):
+            if not self._plan.split_kv:
+                if int(self._plan.window_left) < 0:
+                    return self
+                from b12x.attention.paged.graph_replay import (
+                    update_decode_graph_window_start_tokens,
                 )
-            self.total_num_rows_ptr[:1].copy_(self.cu_seqlens_q[batch : batch + 1])
-        elif self._use_regular_decode_graph_replay:
-            from b12x.attention.paged.graph_replay import (
-                update_regular_decode_graph_chunk_metadata_from_lut,
-            )
 
-            update_regular_decode_graph_chunk_metadata_from_lut(
-                _prepared=self._prepared_metadata_launchers,
-                cache_seqlens=self.cache_seqlens,
-                merge_indptr=self.merge_indptr,
-                o_indptr=self.o_indptr,
-                kv_chunk_size_ptr=self.kv_chunk_size_ptr,
-                kv_window_start_tokens=self.kv_window_start_tokens,
-                decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
-                page_size=self.page_size,
-                window_page_span=window_page_span,
-                window_left=int(self._plan.window_left),
-            )
-        else:
-            from b12x.attention.paged.graph_replay import (
-                update_decode_graph_chunk_metadata,
-            )
+                update_decode_graph_window_start_tokens(
+                    _prepared=self._prepared_metadata_launchers,
+                    cache_seqlens=self.cache_seqlens,
+                    kv_window_start_tokens=self.kv_window_start_tokens,
+                    page_size=self.page_size,
+                    window_left=int(self._plan.window_left),
+                )
+            elif getattr(self._plan, "msa_block_sparse", False):
+                from b12x.attention.paged.graph_replay import (
+                    update_msa_decode_graph_chunk_metadata,
+                )
 
-            max_q_tiles_per_req = max(
-                (int(self._plan.gqa_group_size) + int(self._plan.cta_tile_q) - 1)
-                // int(self._plan.cta_tile_q),
-                1,
-            )
-            update_decode_graph_chunk_metadata(
-                _prepared=self._prepared_metadata_launchers,
-                cache_seqlens=self.cache_seqlens,
-                request_indices=self.request_indices,
-                qo_tile_indices=self.qo_tile_indices,
-                kv_tile_indices=self.kv_tile_indices,
-                merge_indptr=self.merge_indptr,
-                o_indptr=self.o_indptr,
-                block_valid_mask=self.block_valid_mask,
-                kv_chunk_size_ptr=self.kv_chunk_size_ptr,
-                kv_window_start_tokens=self.kv_window_start_tokens,
-                decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
-                page_size=self.page_size,
-                window_page_span=window_page_span,
-                window_left=int(self._plan.window_left),
-                # Multi-qtile decode needs one work item for every
-                # (query tile, KV chunk) pair.  The prepared device LUT is
-                # already clamped to this fixed work capacity.
-                max_q_tiles_per_req=max_q_tiles_per_req,
-            )
-        if (
-            not getattr(self._plan, "msa_block_sparse", False)
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            self.total_num_rows_ptr[0] = int(self._plan.total_q)
+                update_msa_decode_graph_chunk_metadata(
+                    _prepared=self._prepared_metadata_launchers,
+                    cache_seqlens=self.cache_seqlens,
+                    request_indices=self.request_indices,
+                    qo_tile_indices=self.qo_tile_indices,
+                    kv_tile_indices=self.kv_tile_indices,
+                    merge_indptr=self.merge_indptr,
+                    o_indptr=self.o_indptr,
+                    block_valid_mask=self.block_valid_mask,
+                    kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                    kv_window_start_tokens=self.kv_window_start_tokens,
+                    kv_chunk_size=int(self._plan.kv_chunk_size),
+                    page_size=self.page_size,
+                )
+                batch = int(self.cache_seqlens.shape[0])
+                if int(self.cu_seqlens_q.shape[0]) < batch + 1:
+                    raise RuntimeError(
+                        "decode graph cu_seqlens_q is smaller than the graph batch"
+                    )
+                self.total_num_rows_ptr[:1].copy_(self.cu_seqlens_q[batch : batch + 1])
+            elif self._use_regular_decode_graph_replay:
+                from b12x.attention.paged.graph_replay import (
+                    update_regular_decode_graph_chunk_metadata_from_lut,
+                )
+
+                update_regular_decode_graph_chunk_metadata_from_lut(
+                    _prepared=self._prepared_metadata_launchers,
+                    cache_seqlens=self.cache_seqlens,
+                    merge_indptr=self.merge_indptr,
+                    o_indptr=self.o_indptr,
+                    kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                    kv_window_start_tokens=self.kv_window_start_tokens,
+                    decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
+                    page_size=self.page_size,
+                    window_page_span=window_page_span,
+                    window_left=int(self._plan.window_left),
+                )
+            else:
+                from b12x.attention.paged.graph_replay import (
+                    update_decode_graph_chunk_metadata,
+                )
+
+                max_q_tiles_per_req = max(
+                    (int(self._plan.gqa_group_size) + int(self._plan.cta_tile_q) - 1)
+                    // int(self._plan.cta_tile_q),
+                    1,
+                )
+                update_decode_graph_chunk_metadata(
+                    _prepared=self._prepared_metadata_launchers,
+                    cache_seqlens=self.cache_seqlens,
+                    request_indices=self.request_indices,
+                    qo_tile_indices=self.qo_tile_indices,
+                    kv_tile_indices=self.kv_tile_indices,
+                    merge_indptr=self.merge_indptr,
+                    o_indptr=self.o_indptr,
+                    block_valid_mask=self.block_valid_mask,
+                    kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+                    kv_window_start_tokens=self.kv_window_start_tokens,
+                    decode_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
+                    page_size=self.page_size,
+                    window_page_span=window_page_span,
+                    window_left=int(self._plan.window_left),
+                    # Multi-qtile decode needs one work item for every
+                    # (query tile, KV chunk) pair.  The prepared device LUT is
+                    # already clamped to this fixed work capacity.
+                    max_q_tiles_per_req=max_q_tiles_per_req,
+                )
+            if (
+                not getattr(self._plan, "msa_block_sparse", False)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                self.total_num_rows_ptr[0] = int(self._plan.total_q)
         return self
 
     def _validate_static_shapes(
@@ -2123,7 +2131,7 @@ class B12XPagedAttentionScratchPlan:
             )
         if self.caps.mode == "decode":
             raise RuntimeError("decode plans require prepare_decode_graph_replay_state")
-        if self.caps.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        if self.caps.device.type == "cuda" and _is_stream_capturing(self.caps.device):
             raise RuntimeError(
                 "prepare_graph_replay_state must be called before CUDA graph capture"
             )
@@ -2219,7 +2227,7 @@ class B12XPagedAttentionScratchPlan:
         Plans.  Re-preparation after a capture is rejected because replacing
         those tensors would invalidate addresses referenced by the graph.
         """
-        if self.caps.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        if self.caps.device.type == "cuda" and _is_stream_capturing(self.caps.device):
             raise RuntimeError(
                 "prepare_decode_graph_replay_state must be called before "
                 "CUDA graph capture"
@@ -2506,7 +2514,7 @@ class B12XPagedAttentionScratchPlan:
             and self.caps.use_cuda_graph
             and self.caps.mode == "decode"
             and self._plan_metadata_cache is not None
-            and torch.cuda.is_current_stream_capturing()
+            and _is_stream_capturing(self.caps.device)
         ):
             # Every prepared decode capture embeds Plan-owned addresses.  Dense
             # decode binds them directly; MSA graphs capture D2D copies whose
@@ -2853,6 +2861,39 @@ def make_compile_bindings(
     return {variant_key(binding): binding}
 
 
+def _is_laguna_decode_analytic_plan(plan: PagedPlan) -> bool:
+    batch_capacity = int(plan.page_table_shape[0])
+    return (
+        plan.mode == "decode"
+        and bool(plan.enable_cuda_graph)
+        and plan.kv_dtype == torch.float8_e4m3fn
+        and plan.dtype == torch.bfloat16
+        and plan.num_q_heads == 24
+        and plan.num_kv_heads == 4
+        and plan.head_dim_qk == 128
+        and plan.head_dim_vo == 128
+        and plan.page_size == 128
+        and plan.window_left < 0
+        and 1 <= batch_capacity <= 8
+    )
+
+
+def _regular_decode_graph_compile_invariant_plan(plan: PagedPlan) -> bool:
+    from ._controls import paged_control
+
+    return (
+        plan.mode == "decode"
+        and bool(plan.enable_cuda_graph)
+        and not bool(plan.msa_block_sparse)
+        and int(plan.gqa_group_size) <= int(plan.cta_tile_q)
+        and not _is_laguna_decode_analytic_plan(plan)
+        and not (
+            plan.kv_dtype == torch.float8_e4m3fn
+            and paged_control("B12X_TURBO_ATTN") == "1"
+        )
+    )
+
+
 def variant_key(binding: B12XPagedAttentionBinding) -> Hashable:
     """Return the static native codegen route for real or fake bindings."""
 
@@ -2901,6 +2942,11 @@ def variant_key(binding: B12XPagedAttentionBinding) -> Hashable:
         tuple(binding.v_cache.stride()),
         tuple(binding.output.stride()),
     )
+    config_key = (
+        None
+        if config is None or _regular_decode_graph_compile_invariant_plan(plan)
+        else config
+    )
     return (
         "paged-native-route-v1",
         plan.mode,
@@ -2919,7 +2965,7 @@ def variant_key(binding: B12XPagedAttentionBinding) -> Hashable:
         int(plan.window_left),
         bool(plan.msa_block_sparse),
         bool(plan.msa_union_tile),
-        config,
+        config_key,
         optional,
         layout,
     )

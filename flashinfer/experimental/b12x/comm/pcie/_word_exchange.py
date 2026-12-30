@@ -21,7 +21,11 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_kernel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from ._dcp_cute_common import _membar_sys
 
@@ -364,7 +368,15 @@ class WordExchange:
 
 @program_cache
 def compile_word_exchange(
-    rank, world, row_words, threads, blocks, chunks, has_gate=False
+    rank,
+    world,
+    row_words,
+    threads,
+    blocks,
+    chunks,
+    has_gate=False,
+    *,
+    device_index=None,
 ):
     if not 1 <= blocks <= MAX_BLOCKS:
         raise ValueError("word exchange grid limit must be between one and 64")
@@ -374,24 +386,25 @@ def compile_word_exchange(
     def pointer(dtype, address=16, alignment=16):
         return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=alignment)
 
-    executable = compile_kernel(
-        operation,
-        pointer(Uint32, alignment=4),
-        pointer(Uint32, alignment=4),
-        pointer(Uint32, alignment=4),
-        *(pointer(Uint8) for _ in range(8)),
-        Int64(256),
-        Int64(256),
-        Int64(256),
-        Int32(1),
-        Int32(1),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.word_exchange",
-            3,
-            (rank, world, row_words, threads, chunks, has_gate),
-        ),
-    )
+    with cuda_device_context(device_index):
+        executable = compile_kernel(
+            operation,
+            pointer(Uint32, alignment=4),
+            pointer(Uint32, alignment=4),
+            pointer(Uint32, alignment=4),
+            *(pointer(Uint8) for _ in range(8)),
+            Int64(256),
+            Int64(256),
+            Int64(256),
+            Int32(1),
+            Int32(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.word_exchange",
+                3,
+                (rank, world, row_words, threads, chunks, has_gate),
+            ),
+        )
 
     def launch(
         source, output, data, stride, offset, counter_offset, rows, gate_address=None
@@ -412,23 +425,25 @@ def compile_word_exchange(
             (rows * row_words + CHUNK_WORDS * (threads // 32) - 1)
             // (CHUNK_WORDS * (threads // 32)),
         )
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(grid),
-            stream=launch_stream,
-            owner="PCIe word_exchange",
-        )
-        executable(
-            pointer(Uint32, source, 4),
-            pointer(Uint32, output, 4),
-            pointer(Uint32, source if gate_address is None else gate_address, 4),
-            *(pointer(Uint8, value) for value in padded_data),
-            Int64(stride),
-            Int64(offset),
-            Int64(counter_offset),
-            Int32(rows),
-            Int32(grid),
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(grid),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe word_exchange",
+            )
+            executable(
+                pointer(Uint32, source, 4),
+                pointer(Uint32, output, 4),
+                pointer(Uint32, source if gate_address is None else gate_address, 4),
+                *(pointer(Uint8, value) for value in padded_data),
+                Int64(stride),
+                Int64(offset),
+                Int64(counter_offset),
+                Int32(rows),
+                Int32(grid),
+                launch_stream,
+            )
 
     return attach_programs(launch, executable)

@@ -30,7 +30,11 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
@@ -689,7 +693,6 @@ def get_twoshot_launcher(
         row_elems,
         device_index,
     )
-    del device_index  # part of the process-local cache key
     if world_size not in (2, 4, 8):
         raise ValueError(f"unsupported world size {world_size}")
     if rank < 0 or rank >= world_size:
@@ -721,44 +724,45 @@ def get_twoshot_launcher(
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
-    raw = b12x_compile(
-        launch,
-        make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        *(
-            make_ptr(
-                cutlass.Uint32,
-                16,
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            )
-            for _ in range(8)
-        ),
-        *(
-            make_ptr(
-                cutlass.Uint32,
-                16,
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            )
-            for _ in range(8)
-        ),
-        make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        0,
-        1,
-        1,
-        1,
-        256,
-        1,
-        16,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            f"comm.pcie.twoshot.{operation}",
-            4,
-            cache_key,
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            *(
+                make_ptr(
+                    cutlass.Uint32,
+                    16,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                for _ in range(8)
+            ),
+            *(
+                make_ptr(
+                    cutlass.Uint32,
+                    16,
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+                for _ in range(8)
+            ),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            0,
+            1,
+            1,
+            1,
+            256,
+            1,
+            16,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                f"comm.pcie.twoshot.{operation}",
+                4,
+                cache_key,
+            ),
+        )
 
     def run(
         payload_address: int,
@@ -778,60 +782,62 @@ def get_twoshot_launcher(
         """Launch the compiled two-shot collective with runtime arguments."""
         if len(staging_addresses) != 8 or len(signal_addresses) != 8:
             raise ValueError("two-shot scalar pointer ABI requires eight peers")
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(grid_x),
-            stream=launch_stream,
-            owner=f"PCIe twoshot.{operation}",
-        )
-        raw_args = (
-            make_ptr(
-                cutlass.Uint32,
-                payload_address,
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Float32,
-                scale_address,
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            *(
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(grid_x),
+                device=device_index,
+                stream=launch_stream,
+                owner=f"PCIe twoshot.{operation}",
+            )
+            raw_args = (
                 make_ptr(
                     cutlass.Uint32,
-                    address,
+                    payload_address,
                     cute.AddressSpace.gmem,
                     assumed_align=16,
-                )
-                for address in staging_addresses
-            ),
-            *(
+                ),
                 make_ptr(
-                    cutlass.Uint32,
-                    address,
+                    cutlass.Float32,
+                    scale_address,
                     cute.AddressSpace.gmem,
                     assumed_align=4,
-                )
-                for address in signal_addresses
-            ),
-            make_ptr(
-                cutlass.Uint32,
-                output_address,
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            rank,
-            pack_stride,
-            scale_offset,
-            scale_stride,
-            slot_bytes,
-            rows_per_rank,
-            row_elems,
-            grid_x,
-            launch_stream,
-        )
-        raw(*raw_args)
+                ),
+                *(
+                    make_ptr(
+                        cutlass.Uint32,
+                        address,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    for address in staging_addresses
+                ),
+                *(
+                    make_ptr(
+                        cutlass.Uint32,
+                        address,
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    )
+                    for address in signal_addresses
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    output_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                rank,
+                pack_stride,
+                scale_offset,
+                scale_stride,
+                slot_bytes,
+                rows_per_rank,
+                row_elems,
+                grid_x,
+                launch_stream,
+            )
+            raw(*raw_args)
 
     return attach_programs(run, raw)
 

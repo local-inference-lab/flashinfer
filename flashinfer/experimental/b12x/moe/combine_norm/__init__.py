@@ -21,6 +21,7 @@ META = OpMeta(
     entry_points=(
         "Caps",
         "Plan",
+        "FusedMoeCombineNormConfig",
         "FusedMoeCombineNormQuery",
         "FusedMoeCombineResidualNormKernel",
         "SUPPORTS_FUSED_MOE_COMBINE_NORM",
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from .api import (  # noqa: F401
         SUPPORTS_FUSED_MOE_COMBINE_NORM,
         Caps,
+        FusedMoeCombineNormConfig,
         FusedMoeCombineNormQuery,
         FusedMoeCombineResidualNormKernel,
         Plan,

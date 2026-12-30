@@ -507,7 +507,7 @@ TUNING = TuningContract(
         Knob(
             name="sparse_gqa_split_cta_cap",
             values=None,
-            binding=ParameterBinding.COMPILE,
+            binding=ParameterBinding.RUNTIME,
         ),
     ),
     parameters=_parameters,

@@ -21,6 +21,8 @@ their source fingerprints.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import sys
 
@@ -28,6 +30,31 @@ DEFAULT_L2_CACHE_BYTES = 96 << 20
 DEFAULT_SM121_L2_CACHE_BYTES = 24 << 20
 
 _CUDA_L2_CACHE: dict[int, tuple[int | None, tuple[int, int] | None]] = {}
+_SCOPED_DEVICE_L2: ContextVar[tuple[object, int] | None] = ContextVar(
+    "_b12x_scoped_device_l2", default=None
+)
+
+
+@contextmanager
+def device_l2_cache_bytes_scope(identity: object | None, l2_cache_size: int | None):
+    """Temporarily bind ``l2_cache_size`` for ``identity`` during tuning hooks.
+
+    Contracts receive portable ``DeviceIdentity`` descriptors from
+    ``PreparationSession`` (which do not carry an ``l2_cache_size`` field).
+    Entering this scope lets ``resolve_l2_cache_bytes(identity)`` observe the
+    session's detected L2 capacity for that exact identity without altering
+    ``DeviceIdentity`` equality or leaking across nested or unrelated devices.
+    """
+    value = (
+        (identity, int(l2_cache_size))
+        if identity is not None and type(l2_cache_size) is int and l2_cache_size > 0
+        else None
+    )
+    token = _SCOPED_DEVICE_L2.set(value)
+    try:
+        yield
+    finally:
+        _SCOPED_DEVICE_L2.reset(token)
 
 
 def _parse_compute_capability(value: object) -> tuple[int, int] | None:
@@ -138,17 +165,37 @@ def _is_unpatched_torch_get_device_properties(fn: object) -> bool:
     )
 
 
+def _offline_arch_key_capability(
+    ordinal: int | None,
+) -> tuple[int, int] | None:
+    offline_idx = _offline_compile_ordinal()
+    if offline_idx is None:
+        return None
+    idx = offline_idx if ordinal is None else int(ordinal)
+    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.compiler"
+    )
+    arch_keys = (
+        getattr(compiler, "_DEVICE_ARCH_KEYS", None) if compiler is not None else None
+    )
+    if isinstance(arch_keys, dict) and idx in arch_keys:
+        entry = arch_keys[idx]
+        if isinstance(entry, tuple) and len(entry) >= 2:
+            return _parse_compute_capability(entry[1])
+    return None
+
+
 def _query_cuda_l2_cache_bytes(
     ordinal: int | None,
 ) -> tuple[int | None, tuple[int, int] | None]:
     try:
         import torch
     except ImportError:
-        return None, None
+        return None, _offline_arch_key_capability(ordinal)
 
     try:
         if not torch.cuda.is_available():
-            return None, None
+            return None, _offline_arch_key_capability(ordinal)
         idx = _default_cuda_ordinal(torch) if ordinal is None else int(ordinal)
         if idx is None:
             return None, None
@@ -160,7 +207,7 @@ def _query_cuda_l2_cache_bytes(
                 return cached
         props = get_props(idx)
     except (AssertionError, RuntimeError, ValueError, TypeError, AttributeError):
-        return None, None
+        return None, _offline_arch_key_capability(ordinal)
 
     prop_cap: tuple[int, int] | None = None
     major = getattr(props, "major", None)
@@ -194,13 +241,17 @@ def resolve_l2_cache_bytes(
        compute capability (24 MiB on SM121, 96 MiB otherwise).
     2. Explicit ``l2_cache_size`` / ``L2_cache_size`` attribute on ``device`` or
        ``device.identity``.
-    3. Live ``torch.cuda.get_device_properties(ordinal).L2_cache_size`` when
+    3. Active thread/context-local ``device_l2_cache_bytes_scope(identity,
+       l2_cache_size)`` when ``device`` matches the scoped ``identity`` by exact
+       type and equality (for ``PreparationSession`` / ``Plan.memory_requirements``
+       forwarding ``DetectedDevice.l2_cache_size`` across ``DeviceIdentity`` hooks).
+    4. Live ``torch.cuda.get_device_properties(ordinal).L2_cache_size`` when
        ``device`` names a CUDA device, or when ``device`` and
        ``compute_capability`` are both omitted and CUDA is already initialized
        (or an offline compile worker ordinal is pinned). Index-less ``"cuda"``,
        ``torch.device("cuda")``, and ``None`` never trigger CUDA lazy
        initialization on an uninitialized runtime.
-    4. Architecture fallback: 24 MiB on ``(12, 1)``, 96 MiB otherwise. When a
+    5. Architecture fallback: 24 MiB on ``(12, 1)``, 96 MiB otherwise. When a
        live CUDA device probe supplies ``(major, minor)`` but reports a
        non-positive ``L2_cache_size``, the probed capability takes precedence
        over a caller-supplied fallback ``compute_capability``.
@@ -230,6 +281,11 @@ def resolve_l2_cache_bytes(
             cap = dev_cap
         if saw_l2_attr:
             return default_l2_cache_bytes_for_capability(cap)
+        scoped = _SCOPED_DEVICE_L2.get()
+        if scoped is not None:
+            scoped_identity, scoped_l2 = scoped
+            if type(device) is type(scoped_identity) and device == scoped_identity:
+                return scoped_l2
         is_cuda, ordinal = _parse_cuda_ordinal(device)
         if is_cuda:
             queried_l2, prop_cap = _query_cuda_l2_cache_bytes(ordinal)

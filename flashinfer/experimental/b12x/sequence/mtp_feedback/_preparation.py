@@ -15,8 +15,13 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation._efficiency import AutotuneEffort
 from b12x.preparation._tracing import safe_data_ptr
-from ._cute_prefill_config import TMA_ALIGNMENT_BYTES
+from ._cute_prefill_config import (
+    TMA_ALIGNMENT_BYTES,
+    projection_capacity_rows,
+    select_prefill_tile_config,
+)
 from ._impl import (
     Caps,
     _bind,
@@ -62,12 +67,150 @@ class _CompilePointer:
         return self.alignment
 
 
+_CANONICAL_MAX_TOKENS_CANDIDATES = (
+    1,
+    8,
+    16,
+    32,
+    64,
+    96,
+    256,
+    272,
+    288,
+    1024,
+    1040,
+    1056,
+)
+
+
+def _select_projection_tile_pair(
+    max_tokens: int, streams: int, hidden_size: int
+) -> tuple[tuple[int, int, int, int, int, int], tuple[int, int, int, int, int, int]]:
+    token_rows, state_rows = projection_capacity_rows(
+        max_tokens=max_tokens,
+        streams=streams,
+        hidden_size=hidden_size,
+    )
+    return (
+        select_prefill_tile_config(token_rows, hidden_size),
+        select_prefill_tile_config(state_rows, hidden_size),
+    )
+
+
+def _canonical_compile_max_tokens(query: MtpFeedbackQuery) -> int:
+    """Map ``query.max_tokens`` to a canonical representative sharing both CuTe tile configs."""
+    target = _select_projection_tile_pair(
+        query.max_tokens, query.streams, query.hidden_size
+    )
+    for candidate in _CANONICAL_MAX_TOKENS_CANDIDATES:
+        if (
+            _select_projection_tile_pair(candidate, query.streams, query.hidden_size)
+            == target
+        ):
+            return candidate
+    return query.max_tokens
+
+
+def _compile_query_payload(query: MtpFeedbackQuery) -> FrozenMapping:
+    """Canonicalize ``max_tokens`` and strip ``autotune_effort`` from CompileJob keys."""
+    payload = TUNING.encode_query(query)
+    payload.pop("autotune_effort", None)
+    payload["max_tokens"] = _canonical_compile_max_tokens(query)
+    return FrozenMapping(payload)
+
+
+@program_cache(scope="preparation")
+def _compile_token_norm(
+    hidden_size: int,
+    embedding_alignment: int,
+    token_weight_alignment: int,
+    norm_block_h: int,
+    norm_num_warps: int,
+    ordinal: int,
+):
+    from . import _kernels
+
+    device = torch.device("cuda", ordinal)
+    embedding = _CompilePointer(torch.bfloat16, embedding_alignment)
+    token_weight = _CompilePointer(torch.bfloat16, token_weight_alignment)
+    with torch.cuda.device(device):
+        return _kernels._token_norm_kernel.warmup(
+            embedding,
+            token_weight,
+            torch.bfloat16,
+            1e-6,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_H=norm_block_h,
+            num_warps=norm_num_warps,
+            num_stages=1,
+            grid=(1,),
+        )
+
+
+@program_cache(scope="preparation")
+def _compile_state_partial_sum(
+    hidden_size: int,
+    multi_state_alignment: int,
+    norm_block_h: int,
+    norm_num_warps: int,
+    ordinal: int,
+):
+    from . import _kernels
+
+    device = torch.device("cuda", ordinal)
+    multi_state = _CompilePointer(torch.bfloat16, multi_state_alignment)
+    with torch.cuda.device(device):
+        return _kernels._state_partial_sum_kernel.warmup(
+            multi_state,
+            torch.float32,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_H=norm_block_h,
+            num_warps=norm_num_warps,
+            num_stages=1,
+            grid=(1,),
+        )
+
+
+@program_cache(scope="preparation")
+def _compile_state_norm(
+    streams: int,
+    hidden_size: int,
+    multi_state_alignment: int,
+    state_weight_alignment: int,
+    norm_block_s: int,
+    norm_block_h: int,
+    norm_num_warps: int,
+    ordinal: int,
+):
+    from . import _kernels
+
+    device = torch.device("cuda", ordinal)
+    multi_state = _CompilePointer(torch.bfloat16, multi_state_alignment)
+    state_weight = _CompilePointer(torch.bfloat16, state_weight_alignment)
+    with torch.cuda.device(device):
+        return _kernels._state_norm_kernel.warmup(
+            multi_state,
+            torch.float32,
+            state_weight,
+            torch.bfloat16,
+            1e-6,
+            STREAMS=streams,
+            HIDDEN_SIZE=hidden_size,
+            BLOCK_S=norm_block_s,
+            BLOCK_H=norm_block_h,
+            num_warps=norm_num_warps,
+            num_stages=1,
+            grid=(1, streams),
+        )
+
+
 @program_cache(scope="preparation")
 def compile_feedback(query_payload, config_payload, ordinal):
-    from . import _kernels
     from ._cute_prefill import compile_mtp_prefill_capacity
 
-    query = MtpFeedbackQuery(**dict(query_payload))
+    payload = dict(query_payload)
+    payload.setdefault("autotune_effort", AutotuneEffort.DEFAULT.value)
+    query = MtpFeedbackQuery(**payload)
     config = MtpFeedbackConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
@@ -79,9 +222,7 @@ def compile_feedback(query_payload, config_payload, ordinal):
         streams=query.streams,
     )
     layout = _materialize_layout(caps, config)
-    embedding, multi_state, token_weight, state_weight = (
-        _CompilePointer(torch.bfloat16, value) for value in query.input_alignments
-    )
+    emb_align, state_align, token_w_align, state_w_align = query.input_alignments
     with torch.cuda.device(device):
         projections = compile_mtp_prefill_capacity(
             layout.token_projection_rows,
@@ -90,39 +231,30 @@ def compile_feedback(query_payload, config_payload, ordinal):
             device=device,
             streams=caps.streams,
         )
-        token_norm = _kernels._token_norm_kernel.warmup(
-            embedding,
-            token_weight,
-            torch.bfloat16,
-            1e-6,
-            HIDDEN_SIZE=caps.hidden_size,
-            BLOCK_H=config.norm_block_h,
-            num_warps=config.norm_num_warps,
-            num_stages=1,
-            grid=(caps.max_tokens,),
+        token_norm = _compile_token_norm(
+            caps.hidden_size,
+            emb_align,
+            token_w_align,
+            config.norm_block_h,
+            config.norm_num_warps,
+            ordinal,
         )
-        partial = _kernels._state_partial_sum_kernel.warmup(
-            multi_state,
-            torch.float32,
-            HIDDEN_SIZE=caps.hidden_size,
-            BLOCK_H=config.norm_block_h,
-            num_warps=config.norm_num_warps,
-            num_stages=1,
-            grid=(caps.max_tokens * caps.streams,),
+        partial = _compile_state_partial_sum(
+            caps.hidden_size,
+            state_align,
+            config.norm_block_h,
+            config.norm_num_warps,
+            ordinal,
         )
-        state_norm = _kernels._state_norm_kernel.warmup(
-            multi_state,
-            torch.float32,
-            state_weight,
-            torch.bfloat16,
-            1e-6,
-            STREAMS=caps.streams,
-            HIDDEN_SIZE=caps.hidden_size,
-            BLOCK_S=config.norm_block_s,
-            BLOCK_H=config.norm_block_h,
-            num_warps=config.norm_num_warps,
-            num_stages=1,
-            grid=(caps.max_tokens, caps.streams),
+        state_norm = _compile_state_norm(
+            caps.streams,
+            caps.hidden_size,
+            state_align,
+            state_w_align,
+            config.norm_block_s,
+            config.norm_block_h,
+            config.norm_num_warps,
+            ordinal,
         )
         return {
             "projections": projections,
@@ -431,12 +563,14 @@ def make_plan(caps, *, invocation, override):
             layouts[config] = _materialize_layout(caps, config)
         return layouts[config]
 
+    compile_payload = _compile_query_payload(query)
+
     def compile_jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.sequence.mtp_feedback._preparation:compile_feedback",
-                TUNING.encode_query(query),
-                config.to_dict(),
+                compile_payload,
+                FrozenMapping(config.to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -456,12 +590,24 @@ def make_plan(caps, *, invocation, override):
                 f"plan device {caps.device}"
             )
         target_device = torch.device("cuda", ordinal)
+        live_layout = layout(selection.config)
         with torch.cuda.device(target_device):
             programs = compile_feedback(
-                TUNING.encode_query(query), selection.config.to_dict(), ordinal
+                compile_payload,
+                FrozenMapping(selection.config.to_dict()),
+                ordinal,
             )
             load_programs(programs)
-        return _MtpState(query, layout(selection.config), MappingProxyType(programs))
+        if "projections" in programs:
+            token_proj, state_proj = programs["projections"]
+            programs = {
+                **programs,
+                "projections": (
+                    token_proj.for_rows(live_layout.token_projection_rows),
+                    state_proj.for_rows(live_layout.state_projection_rows),
+                ),
+            }
+        return _MtpState(query, live_layout, MappingProxyType(programs))
 
     return Plan(
         contract=TUNING,

@@ -647,3 +647,94 @@ def test_ring_planning_uses_the_configured_rank_count(world):
             (rank - 1) % world,
             (rank + 1) % world,
         }
+
+
+def _assert_symmetric(plans):
+    for a, plan_a in enumerate(plans):
+        assert plan_a[a] == []
+        for b, links_ab in enumerate(plan_a):
+            assert list(links_ab) == [(r, l) for l, r in plans[b][a]], (
+                f"ranks {a} and {b} disagree: {links_ab} vs {plans[b][a]}"
+            )
+
+
+@pytest.mark.parametrize("mode", [{"ring": True}, {"ring_open": True}])
+def test_ring_and_chain_agree_when_neighborhoods_have_different_breadths(mode):
+    from b12x.comm.roce._routes import neighbor_ranks
+
+    endpoints = [
+        [ep("a", "10.0.0.1/24"), ep("b", "10.0.1.1/24")],
+        [ep("a", "10.0.0.2/24"), ep("b", "10.0.1.2/24")],
+        [ep("a", "10.0.0.3/24"), ep("c", "10.0.2.3/24")],
+        [ep("b", "10.0.1.4/24"), ep("c", "10.0.2.4/24")],
+    ]
+    plans = [plan_routes(endpoints, rank, 1, **mode) for rank in range(4)]
+    _assert_symmetric(plans)
+    ring_open = bool(mode.get("ring_open", False))
+    for rank, plan in enumerate(plans):
+        expected = neighbor_ranks(rank, 4, ring_open=ring_open)
+        for peer, links in enumerate(plan):
+            if peer in expected:
+                assert len(links) == 1
+                l, r = links[0]
+                assert _link(endpoints, rank, peer, l, r)
+            else:
+                assert links == []
+
+
+def test_ring_and_ring_open_exclude_each_other():
+    endpoints = [[ep("sw0", f"10.0.0.{rank + 1}/24")] for rank in range(3)]
+    with pytest.raises(ValueError, match="ring and ring_open exclude each other"):
+        plan_routes(endpoints, 0, 1, ring=True, ring_open=True)
+
+
+def test_index_pairing_rejects_link_local_rail_device():
+    from b12x.comm.roce._routes import _breadths, _index_pairing_valid
+
+    endpoints = [
+        [
+            ep("p", f"169.254.1.{rank + 1}/16"),
+            ep("s0", f"192.168.0.{rank + 1}/24"),
+            ep("s1", f"192.168.1.{rank + 1}/24"),
+        ]
+        for rank in range(4)
+    ]
+    assert not _index_pairing_valid(endpoints, 2, _breadths(endpoints))
+    plans = [plan_routes(endpoints, rank, 2) for rank in range(4)]
+    _assert_symmetric(plans)
+    for rank in range(4):
+        for peer in range(4):
+            if peer != rank:
+                assert plans[rank][peer] == [(1, 1), (2, 2)]
+
+
+@pytest.mark.parametrize("prefix_len", [16, 24])
+def test_link_local_only_ranks_require_lldp_neighbors(prefix_len):
+    only = [
+        [ep("p", f"169.254.1.1/{prefix_len}")],
+        [ep("p", f"169.254.1.2/{prefix_len}")],
+    ]
+    with pytest.raises(
+        RuntimeError,
+        match=r"rank 0: 0 of 1 RoCE rails have a link to rank 1; "
+        r"link-local addresses link only devices that are LLDP neighbors",
+    ):
+        plan_routes(only, 0, 1)
+
+    cabled = [
+        [
+            dataclasses.replace(
+                ep("p", f"169.254.1.1/{prefix_len}"), mac="02:00:00:00:00:01"
+            )
+        ],
+        [
+            dataclasses.replace(
+                ep("p", f"169.254.1.2/{prefix_len}"),
+                mac="02:00:00:00:00:02",
+                neighbors=("02:00:00:00:00:01",),
+            )
+        ],
+    ]
+    plans = [plan_routes(cabled, rank, 1) for rank in range(2)]
+    _assert_symmetric(plans)
+    assert plans[0][1] == [(0, 0)]

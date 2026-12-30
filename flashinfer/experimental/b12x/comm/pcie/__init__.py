@@ -24,7 +24,10 @@ BF16 ``out`` at both calls. These options specialize the existing one-shot
 kernel; DMA and hierarchical collectives do not provide this operation.
 
 - ``AllReduce``: peer-safe world-size dispatch. TP2-TP8 use the all-peer
-  oneshot path; TP9/TP10/TP12/TP16 use bounded-degree islands of up to four GPUs.
+  oneshot path; single-channel TP9/TP10 auto preparation attempts direct
+  oneshot and falls back to bounded-degree islands on peer-mapping rejection,
+  while multichannel TP9/TP10 and TP12/TP16 use bounded-degree islands of up
+  to four GPUs.
 - ``OneshotAllReduce``: low-level one-shot all-reduce
   (+ ``all_reduce_fused_add_rms_norm``).
 - ``DmaAllReduce``: CE-copy ring reduce-scatter + all-gather for prefill
@@ -73,7 +76,10 @@ META = OpMeta(
         "supports_segmented_all_gather",
         "PCIeTwoShotBF16",
         "WireMxfp8RSAG",
+        "SUPPORTS_WIRE_MXFP8_RSAG",
+        "run_wire_mxfp8_rsag",
         "scale_mma_num_bytes",
+        "wire_bytes_per_row",
         "TwoShotReduceScatter",
         "DcpAllToAll",
         "DcpAllToAllPool",
@@ -153,8 +159,11 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         OneshotAllReduce,
         OneshotAllReducePool,
         PCIeTwoShotBF16,
+        SUPPORTS_WIRE_MXFP8_RSAG,
         WireMxfp8RSAG,
+        run_wire_mxfp8_rsag,
         scale_mma_num_bytes,
+        wire_bytes_per_row,
         TwoShotReduceScatter,
         VocabParallelArgmax,
         is_supported,

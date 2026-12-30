@@ -20,7 +20,7 @@ from b12x._lib.compiler import (
     launch as b12x_launch,
     run_compiled,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.compile_plan import attach_programs, compile_only_launches_enabled
 from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
 from ._controls import paged_control, paged_controls, snapshot_paged_controls
@@ -602,6 +602,7 @@ def _build_extend_forward_kernel(
     has_factored_relative_bias: bool = False,
     gqa_group_size: int = 1,
     split_kv: bool = False,
+    use_fp8_kv_repack_bf16: bool | None = None,
 ) -> object:
     return build_extend_forward_kernel(
         traits,
@@ -616,6 +617,7 @@ def _build_extend_forward_kernel(
         msa_union_tile=msa_union_tile,
         page_size=page_size,
         use_fp8_pv_repack=use_fp8_pv_repack,
+        use_fp8_kv_repack_bf16=use_fp8_kv_repack_bf16,
         split_kv=split_kv,
     )
 
@@ -790,54 +792,55 @@ def _capture_decode_graph_replay_metadata_if_needed(
     scratch_device = getattr(scratch, "device", None)
     if scratch_device is not None and torch.device(scratch_device).type != "cuda":
         return
-    if not torch.cuda.is_current_stream_capturing():
-        return
-    if not (
-        getattr(scratch, "use_cuda_graph", False)
-        and getattr(scratch, "mode", None) == "decode"
-    ):
-        return
-    if getattr(scratch, "_plan", None) is None:
-        raise RuntimeError(
-            "decode CUDA graph capture requires "
-            "prepare_decode_graph_replay_state before capture"
+    with cuda_device_context(scratch_device):
+        if not torch.cuda.is_current_stream_capturing():
+            return
+        if not (
+            getattr(scratch, "use_cuda_graph", False)
+            and getattr(scratch, "mode", None) == "decode"
+        ):
+            return
+        if getattr(scratch, "_plan", None) is None:
+            raise RuntimeError(
+                "decode CUDA graph capture requires "
+                "prepare_decode_graph_replay_state before capture"
+            )
+        owner_scratch_plan = getattr(scratch, "_owner_scratch_plan", None)
+        if owner_scratch_plan is not None and not getattr(
+            scratch, "_caller_owned_replay_metadata", False
+        ):
+            # ``Plan.bind()`` may have run before capture.  In that case the graph
+            # first sees the Plan-owned schedule addresses here, in ``run()``, and
+            # the owner must be pinned before a later prepare can replace them.
+            owner_scratch_plan._mark_decode_graph_replay_state_captured(
+                getattr(scratch, "_plan_metadata_cache", None)
+            )
+        if analytic_device_schedule:
+            # This specialization derives its active split count and balanced
+            # chunk ranges directly from the persistent device cache-length
+            # tensor.  Capturing the generic metadata updater would add a launch
+            # without contributing any state consumed by the forward or merge.
+            return
+        if getattr(scratch, "_decode_graph_chunk_pages_lut", None) is None:
+            raise RuntimeError(
+                "decode CUDA graph capture requires "
+                "prepare_decode_graph_replay_state before capture"
+            )
+        update_metadata = getattr(
+            scratch,
+            "update_decode_graph_replay_metadata_from_runtime_cache_seqlens",
+            None,
         )
-    owner_scratch_plan = getattr(scratch, "_owner_scratch_plan", None)
-    if owner_scratch_plan is not None and not getattr(
-        scratch, "_caller_owned_replay_metadata", False
-    ):
-        # ``Plan.bind()`` may have run before capture.  In that case the graph
-        # first sees the Plan-owned schedule addresses here, in ``run()``, and
-        # the owner must be pinned before a later prepare can replace them.
-        owner_scratch_plan._mark_decode_graph_replay_state_captured(
-            getattr(scratch, "_plan_metadata_cache", None)
-        )
-    if analytic_device_schedule:
-        # This specialization derives its active split count and balanced
-        # chunk ranges directly from the persistent device cache-length
-        # tensor.  Capturing the generic metadata updater would add a launch
-        # without contributing any state consumed by the forward or merge.
-        return
-    if getattr(scratch, "_decode_graph_chunk_pages_lut", None) is None:
-        raise RuntimeError(
-            "decode CUDA graph capture requires "
-            "prepare_decode_graph_replay_state before capture"
-        )
-    update_metadata = getattr(
-        scratch,
-        "update_decode_graph_replay_metadata_from_runtime_cache_seqlens",
-        None,
-    )
-    if update_metadata is None:
-        raise RuntimeError(
-            "decode CUDA graph scratch does not expose a replay metadata updater"
-        )
-    # Capture one device updater for every forward invocation.  The lifetime
-    # flag below records that fixed addresses escaped into at least one graph;
-    # it must not suppress the updater when the same prepared state is captured
-    # into a second graph.
-    update_metadata()
-    scratch._decode_graph_metadata_captured_in_graph = True
+        if update_metadata is None:
+            raise RuntimeError(
+                "decode CUDA graph scratch does not expose a replay metadata updater"
+            )
+        # Capture one device updater for every forward invocation.  The lifetime
+        # flag below records that fixed addresses escaped into at least one graph;
+        # it must not suppress the updater when the same prepared state is captured
+        # into a second graph.
+        update_metadata()
+        scratch._decode_graph_metadata_captured_in_graph = True
 
 
 def paged_attention_forward(
@@ -858,20 +861,7 @@ def paged_attention_forward(
     _launchers: _PagedLaunchers | None = None,
     _collect_launchers: _PagedLaunchers | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    (
-        q,
-        k_cache,
-        v_cache,
-        workspace,
-        output,
-        q2k_indices,
-        k_descale,
-        v_descale,
-        attention_sink_bias,
-        relative_attention_bias,
-        relative_bias_factors,
-        relative_bias_projection,
-    ) = _resolve_paged_attention_binding(
+    resolved = _resolve_paged_attention_binding(
         binding=binding,
         q=q,
         k_cache=k_cache,
@@ -885,6 +875,35 @@ def paged_attention_forward(
         relative_bias_factors=relative_bias_factors,
         relative_bias_projection=relative_bias_projection,
     )
+    with cuda_device_context(getattr(resolved[0], "device", None)):
+        return _paged_attention_forward_impl(
+            *resolved,
+            binding=binding,
+            _compile_only=_compile_only,
+            _launchers=_launchers,
+            _collect_launchers=_collect_launchers,
+        )
+
+
+def _paged_attention_forward_impl(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    workspace: object,
+    output: torch.Tensor,
+    q2k_indices: torch.Tensor | None,
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
+    attention_sink_bias: torch.Tensor | None,
+    relative_attention_bias: torch.Tensor | None,
+    relative_bias_factors: torch.Tensor | None,
+    relative_bias_projection: torch.Tensor | None,
+    *,
+    binding=None,
+    _compile_only: bool = False,
+    _launchers: _PagedLaunchers | None = None,
+    _collect_launchers: _PagedLaunchers | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     plan = workspace.plan
     page_table = workspace.page_table
     cache_seqlens = workspace.cache_seqlens
@@ -1171,9 +1190,13 @@ def paged_attention_forward(
             config = getattr(getattr(binding.plan, "selection", None), "config", None)
         extend_bf16_wide_tile = None if config is None else config.extend_bf16_wide_tile
         extend_fp8_pv_repack = None if config is None else config.extend_fp8_pv_repack
+        extend_fp8_kv_repack_d128 = (
+            None if config is None else config.extend_fp8_kv_repack_d128
+        )
         traits = select_paged_forward_traits_from_plan(
             plan,
             extend_bf16_wide_tile=extend_bf16_wide_tile,
+            extend_fp8_kv_repack_d128=extend_fp8_kv_repack_d128,
         )
         use_native_fp8_qk, use_native_fp8_pv, decode_native_fp8_runtime_chunk_guard = (
             _resolve_native_fp8_attention_mma_flags(plan=plan)
@@ -1247,6 +1270,7 @@ def paged_attention_forward(
                 has_factored_relative_bias=has_factored_relative_bias,
                 gqa_group_size=int(plan.gqa_group_size),
                 split_kv=bool(plan.split_kv),
+                use_fp8_kv_repack_bf16=extend_fp8_kv_repack_d128,
             )
         elif use_laguna_verify_kernel:
             forward_kernel = _build_laguna_verify_forward_kernel(
@@ -1565,8 +1589,26 @@ def paged_attention_forward(
     # Its rank-1 CuTe tensors are marked layout-dynamic below, so the launch
     # wrapper receives the selected bucket's real extent on every invocation.
     grid_worklist_dynamic_first_dim = (0,)
+    # Regular split-KV decode graphs already pass forward_output and forward_lse
+    # with layout-dynamic CuTe shapes and compute max_chunks_per_req at runtime
+    # from mO.shape[0] // mPageTable.shape[0]. Keep partial-row dim-0 dynamic so
+    # residency/chunk-policy tuning shares one compiled forward binary.
+    split_partial_dynamic_first_dim = (
+        (0,)
+        if (
+            plan.split_kv
+            and not use_laguna_decode_analytic_kernel
+            and not use_laguna_verify_kernel
+        )
+        else dynamic_first_dim
+    )
+    forward_output_dynamic_dims = (
+        split_partial_dynamic_first_dim if plan.split_kv else dynamic_first_dim
+    )
     forward_lse_dynamic_dims = (
-        dynamic_first_dim if plan.split_kv else (() if cuda_graph_decode else (1,))
+        split_partial_dynamic_first_dim
+        if plan.split_kv
+        else (() if cuda_graph_decode else (1,))
     )
     forward_lse_dynamic_strides = () if plan.split_kv or cuda_graph_decode else (0,)
     forward_cache_key = [
@@ -1601,6 +1643,7 @@ def paged_attention_forward(
             bool(laguna_verify_use_tma),
             int(page_size),
             int(page_tiles_per_entry),
+            bool(getattr(forward_kernel, "use_kv_repack_bf16", False)),
         ),
         _tensor_meta_key(q_cache_tensor, dynamic_dims=dynamic_first_dim),
         _paged_kv_cache_meta_key(k_cache),
@@ -1634,7 +1677,7 @@ def paged_attention_forward(
             relative_attention_bias,
             dynamic_dims=dynamic_first_dim,
         ),
-        _tensor_meta_key(output_cache_tensor, dynamic_dims=dynamic_first_dim),
+        _tensor_meta_key(output_cache_tensor, dynamic_dims=forward_output_dynamic_dims),
         _tensor_meta_key(
             forward_lse,
             dynamic_dims=forward_lse_dynamic_dims,
@@ -1789,7 +1832,7 @@ def paged_attention_forward(
         forward_args.extend((relative_bias_factors_arg, relative_bias_projection_arg))
     forward_spec = KernelCompileSpec.from_key(
         "attention.paged.forward",
-        34,
+        35,
         tuple(forward_cache_key),
         labels=tuple(cache_key_labels),
     )
@@ -1950,7 +1993,7 @@ def paged_attention_forward(
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.laguna_verify_merge",
-                5,
+                6,
                 (
                     _tensor_meta_key(forward_output),
                     _tensor_meta_key(forward_lse),
@@ -2007,9 +2050,16 @@ def paged_attention_forward(
                 total_num_rows_arg,
             )
             merge_dynamic_first_dim = () if cuda_graph_decode else (0,)
+            merge_partial_dynamic_first_dim = (
+                merge_dynamic_first_dim if merge_analytic_laguna_decode_graph else (0,)
+            )
             merge_cache_key = (
-                _tensor_meta_key(forward_output, dynamic_dims=merge_dynamic_first_dim),
-                _tensor_meta_key(forward_lse, dynamic_dims=merge_dynamic_first_dim),
+                _tensor_meta_key(
+                    forward_output, dynamic_dims=merge_partial_dynamic_first_dim
+                ),
+                _tensor_meta_key(
+                    forward_lse, dynamic_dims=merge_partial_dynamic_first_dim
+                ),
                 _tensor_meta_key(
                     workspace.merge_indptr, dynamic_dims=merge_dynamic_first_dim
                 ),
@@ -2035,7 +2085,7 @@ def paged_attention_forward(
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.merge",
-                13,
+                14,
                 merge_cache_key,
                 labels=(
                     "tmp_output",

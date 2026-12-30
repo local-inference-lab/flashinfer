@@ -680,52 +680,54 @@ def query_cluster_occupancy(
 
     Queries ``cuOccupancyMaxPotentialClusterSize`` and
     ``cuOccupancyMaxActiveClusters`` for ``cluster=(1, cluster_size, 1)`` on the
-    compiled kernel, binding ``hStream`` so green-context SM partitions are
-    respected.  Returns ``(0, 0)`` if the driver query fails.
+    compiled kernel inside ``cuda_device_context(resolved_ordinal)``, binding
+    ``hStream`` so green-context SM partitions are respected. Returns ``(0, 0)``
+    if ``ordinal`` is invalid/non-CUDA or if the driver query fails.
     """
     if _occupancy_query_prohibited():
         return (0, 0)
+    resolved_ordinal = _cuda_device_ordinal(ordinal)
+    if ordinal is not None and resolved_ordinal is None:
+        return (0, 0)
     try:
         import cuda.bindings.driver as cuda
+        from b12x._lib.utils.device import cuda_device_context
 
-        func = _resolve_cu_function(raw_program)
-        if func is None:
-            return (0, 0)
-        attr = cuda.CUlaunchAttribute()
-        attr.id = cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-        attr.value.clusterDim.x = 1
-        attr.value.clusterDim.y = int(cluster_size)
-        attr.value.clusterDim.z = 1
+        with cuda_device_context(resolved_ordinal):
+            func = _resolve_cu_function(raw_program)
+            if func is None:
+                return (0, 0)
+            attr = cuda.CUlaunchAttribute()
+            attr.id = cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+            attr.value.clusterDim.x = 1
+            attr.value.clusterDim.y = int(cluster_size)
+            attr.value.clusterDim.z = 1
 
-        cfg = cuda.CUlaunchConfig()
-        cfg.gridDimX = int(grid_x)
-        cfg.gridDimY = int(cluster_size)
-        cfg.gridDimZ = 1
-        cfg.blockDimX = int(threads_per_block)
-        cfg.blockDimY = 1
-        cfg.blockDimZ = 1
-        cfg.sharedMemBytes = int(dynamic_smem_bytes)
-        cu_stream = (
-            _resolve_cu_stream(ordinal, stream)
-            if ordinal is not None
-            else (
-                _resolve_cu_stream(int(torch.cuda.current_device()), stream)
-                if torch.cuda.is_available() and torch.cuda.is_initialized()
+            cfg = cuda.CUlaunchConfig()
+            cfg.gridDimX = int(grid_x)
+            cfg.gridDimY = int(cluster_size)
+            cfg.gridDimZ = 1
+            cfg.blockDimX = int(threads_per_block)
+            cfg.blockDimY = 1
+            cfg.blockDimZ = 1
+            cfg.sharedMemBytes = int(dynamic_smem_bytes)
+            cu_stream = (
+                _resolve_cu_stream(resolved_ordinal, stream)
+                if resolved_ordinal is not None
                 else None
             )
-        )
-        if cu_stream is not None:
-            cfg.hStream = cu_stream
-        cfg.attrs = [attr]
-        cfg.numAttrs = 1
+            if cu_stream is not None:
+                cfg.hStream = cu_stream
+            cfg.attrs = [attr]
+            cfg.numAttrs = 1
 
-        st_pot, potential = cuda.cuOccupancyMaxPotentialClusterSize(func, cfg)
-        if st_pot != cuda.CUresult.CUDA_SUCCESS:
-            return (0, 0)
-        st_act, active_clusters = cuda.cuOccupancyMaxActiveClusters(func, cfg)
-        if st_act != cuda.CUresult.CUDA_SUCCESS:
-            return (int(potential), 0)
-        return (int(potential), int(active_clusters))
+            st_pot, potential = cuda.cuOccupancyMaxPotentialClusterSize(func, cfg)
+            if st_pot != cuda.CUresult.CUDA_SUCCESS:
+                return (0, 0)
+            st_act, active_clusters = cuda.cuOccupancyMaxActiveClusters(func, cfg)
+            if st_act != cuda.CUresult.CUDA_SUCCESS:
+                return (int(potential), 0)
+            return (int(potential), int(active_clusters))
     except Exception:
         return (0, 0)
 
@@ -762,14 +764,20 @@ def validate_launcher_dsmem_cluster(
     """
     if _occupancy_query_prohibited():
         return True
+    resolved_ordinal = _cuda_device_ordinal(ordinal)
+    if ordinal is not None and resolved_ordinal is None:
+        return False
     deps = getattr(launcher, "__b12x_dependencies__", None)
     if not deps:
         return True
     raw = deps[0]
     active_sms = (
-        get_active_sm_count(ordinal, stream=stream) if ordinal is not None else 0
+        get_active_sm_count(resolved_ordinal, stream=stream)
+        if resolved_ordinal is not None
+        else 0
     )
     cache_key = (
+        resolved_ordinal,
         getattr(raw, "__b12x_programs__", id(raw)),
         int(grid_x),
         int(cluster_size),
@@ -787,7 +795,7 @@ def validate_launcher_dsmem_cluster(
             cluster_size=cluster_size,
             threads_per_block=threads_per_block,
             dynamic_smem_bytes=dynamic_smem_bytes,
-            ordinal=ordinal,
+            ordinal=resolved_ordinal,
             stream=stream,
         )
         if potential > 0 and active_clusters > 0:

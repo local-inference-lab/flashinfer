@@ -34,10 +34,37 @@ def compile_hyperconnection(query_payload, config_payload, ordinal):
     )
 
 
+_COMBINE_NORM_PACK_ELEMENTS = 8
+_COMBINE_NORM_FUSED4_MIN_TOKENS = 64
+
+
 def _program_query_payload(query_payload):
-    return {
+    """Canonicalize compile-invariant query fields for ``CompileJob`` and ``@program_cache``."""
+    values = {
         key: value for key, value in query_payload.items() if key != "autotune_effort"
     }
+    operation = values["operation"]
+    if operation == "combine_norm":
+        packed = int(values["hidden_size"]) % _COMBINE_NORM_PACK_ELEMENTS == 0
+        use_fused4 = (
+            packed
+            and int(values["streams"]) == 4
+            and int(values["max_tokens"]) >= _COMBINE_NORM_FUSED4_MIN_TOKENS
+        )
+        values["max_tokens"] = _COMBINE_NORM_FUSED4_MIN_TOKENS if use_fused4 else 1
+    else:
+        values["max_tokens"] = 1
+    values["eps"] = 1.0e-6
+    values["output_mode"] = (
+        "functional" if operation in ("combine", "combine_norm") else "provided"
+    )
+    if operation != "scaled_silu":
+        values["lowrank"] = 1
+    indexed = bool(int(values["indexed_rows"]))
+    values["indexed_rows"] = 1 if indexed else 0
+    if not indexed:
+        values["index_dtype"] = "int64"
+    return values
 
 
 @program_cache(scope="preparation")
@@ -83,7 +110,7 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
             INDEXED=bool(query.indexed_rows),
             num_warps=config.reduction_num_warps,
             enable_fp_fusion=False,
-            grid=(query.max_tokens * streams,),
+            grid=(streams,),
         )
     if role == "gate_mean":
         import triton
@@ -96,7 +123,7 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
             STREAMS=streams,
             BLOCK_H=config.pointwise_block,
             num_warps=4,
-            grid=(query.max_tokens, triton.cdiv(hidden, config.pointwise_block)),
+            grid=(1, triton.cdiv(hidden, config.pointwise_block)),
         )
     if role == "scaled_silu":
         return native._compile(

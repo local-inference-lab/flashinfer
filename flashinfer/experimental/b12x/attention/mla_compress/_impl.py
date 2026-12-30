@@ -3,7 +3,12 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import torch
+from torch.fx.experimental.symbolic_shapes import (
+    statically_known_false,
+    statically_known_true,
+)
 from b12x.preparation import Plan
+from b12x.preparation._tracing import resolve_fake_plan_handle
 from b12x.preparation.types import plan_from_handle, require_prepared
 from b12x.sequence.ple_hash._contracts import _require_mutation_alias_contract
 
@@ -18,6 +23,7 @@ def supports_strided_vg() -> bool:
 try:
     from ._cute import (
         _CompiledCompressPair,
+        _canonical_pdl_tokens,
         _compile_compress_no_commit,
     )
 except ImportError:  # pragma: no cover - CPU-only environments without cutlass DSL
@@ -95,31 +101,35 @@ class _State:
             )
         use_skip_commit = bool(skip_commit) and self.caps.ratio == 2
         if isinstance(self.compiled, _CompiledCompressPair):
-            from cutlass import Int32
+            from cutlass import Int32, Int64
             from b12x._lib.compiler import run_compiled
             from b12x._lib.utils.device import current_cuda_stream
 
+            c = self.caps
             target = self.compiled.no_commit if use_skip_commit else self.compiled.full
-            with torch.cuda.device(self.caps.device):
+            with torch.cuda.device(c.device):
                 run_compiled(
                     target,
                     (
                         *binding._pointers,
                         Int32(binding.val_row_stride),
                         Int32(binding.gate_row_stride),
+                        Int32(c.max_tokens),
+                        Int32(c.max_requests),
+                        Int64(c.max_states),
                         current_cuda_stream(),
                     ),
                 )
         elif use_skip_commit:
             if not _HAS_CUTE_NO_COMMIT:
                 raise RuntimeError("MLA compression skip_commit requires CuTe DSL")
-            from cutlass import Int32
+            from cutlass import Int32, Int64
             from b12x._lib.compiler import run_compiled
             from b12x._lib.utils.device import current_cuda_stream
 
             c = self.caps
             compiled_nc = _compile_compress_no_commit(
-                c.ratio, c.max_tokens, c.max_requests, c.max_states, c.device.index
+                c.ratio, _canonical_pdl_tokens(c.max_tokens), 1, 1, c.device.index
             )
             with torch.cuda.device(c.device):
                 run_compiled(
@@ -128,6 +138,9 @@ class _State:
                         *binding._pointers,
                         Int32(binding.val_row_stride),
                         Int32(binding.gate_row_stride),
+                        Int32(c.max_tokens),
+                        Int32(c.max_requests),
+                        Int64(c.max_states),
                         current_cuda_stream(),
                     ),
                 )
@@ -208,6 +221,7 @@ def _bind_state(
     pending_gates=None,
     pending_position=None,
     plan: Plan | None = None,
+    mutate_pending: bool = True,
 ):
     c = state.caps
     _need_2d_row_strided(
@@ -255,24 +269,29 @@ def _bind_state(
             raise ValueError("ratio 1 does not consume gates or pending state")
         gates = pending_values = pending_gates = pending_position = None
     mutable = (("out", out), ("emitted", emitted), ("emitted_slots", emitted_slots))
+    read_only = (
+        ("values", values),
+        ("gates", gates if gates is not None else values),
+        ("weight", weight),
+        ("query_start_loc", query_start_loc),
+        ("positions", positions),
+        ("state_ids", state_ids),
+        ("destination_slots", destination_slots),
+        ("live_counts", live_counts),
+    )
     if c.ratio == 2:
-        mutable += (
+        pending = (
             ("pending_values", pending_values),
             ("pending_gates", pending_gates),
             ("pending_position", pending_position),
         )
+        if mutate_pending:
+            mutable += pending
+        else:
+            read_only += pending
     _require_mutation_alias_contract(
         mutable=mutable,
-        read_only=(
-            ("values", values),
-            ("gates", gates if gates is not None else values),
-            ("weight", weight),
-            ("query_start_loc", query_start_loc),
-            ("positions", positions),
-            ("state_ids", state_ids),
-            ("destination_slots", destination_slots),
-            ("live_counts", live_counts),
-        ),
+        read_only=read_only,
     )
     from ._cute import pointers
 
@@ -361,6 +380,169 @@ def _run_ratio1(
     binding._state.run(binding)
 
 
+def _check_fake_cond(cond: bool | torch.SymBool, message: str) -> None:
+    if statically_known_false(cond):
+        raise ValueError(message)
+    if not statically_known_true(cond):
+        if isinstance(cond, torch.SymBool) and cond.node.has_hint():
+            if not bool(cond):
+                raise ValueError(message)
+        else:
+            torch._check(cond, lambda: message)
+
+
+def _need_fake(name, tensor, shape, dtype, device):
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a tensor")
+    msg = f"invalid {name} tensor contract"
+    if (
+        tensor.ndim != len(shape)
+        or tensor.dtype != dtype
+        or tensor.device != device
+        or not tensor.is_contiguous()
+    ):
+        raise ValueError(msg)
+    for actual, expected in zip(tensor.shape, shape, strict=True):
+        _check_fake_cond(actual == expected, msg)
+
+
+def _need_fake_2d_row_strided(name, tensor, shape, dtype, device):
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a tensor")
+    rows, cols = shape
+    msg = f"invalid {name} tensor contract"
+    if tensor.ndim != 2 or tensor.dtype != dtype or tensor.device != device:
+        raise ValueError(msg)
+    _check_fake_cond(tensor.shape[0] == rows, msg)
+    _check_fake_cond(tensor.shape[1] == cols, msg)
+    stride1 = tensor.stride(1)
+    stride0 = tensor.stride(0)
+    _check_fake_cond(stride1 == 1, msg)
+    if isinstance(stride0, int) and (
+        stride0 < 0
+        or (not statically_known_true(rows <= 1) and stride0 < cols)
+        or stride0 >= 2**31
+    ):
+        raise ValueError(msg)
+
+
+def _validate_fake_contract(
+    plan_handle,
+    *,
+    ratio: int,
+    values: torch.Tensor,
+    weight: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    state_ids: torch.Tensor,
+    destination_slots: torch.Tensor,
+    live_counts: torch.Tensor,
+    out: torch.Tensor,
+    emitted: torch.Tensor,
+    emitted_slots: torch.Tensor,
+    gates: torch.Tensor | None = None,
+    pending_values: torch.Tensor | None = None,
+    pending_gates: torch.Tensor | None = None,
+    pending_position: torch.Tensor | None = None,
+) -> None:
+    plan = resolve_fake_plan_handle(
+        plan_handle,
+        component_id="attention.mla_compress",
+    )
+    if not isinstance(values, torch.Tensor):
+        raise TypeError("values must be a tensor")
+    device = values.device
+    if device.type not in ("cuda", "meta"):
+        raise ValueError("MLA compression requires CUDA or meta tensors")
+    if values.ndim != 2 or query_start_loc.ndim != 1:
+        raise ValueError("invalid MLA compression operand ranks")
+    if plan is not None:
+        q = plan.query
+        if q.ratio != ratio:
+            raise ValueError(
+                f"MLA compression plan ratio {q.ratio} does not match ratio={ratio} op"
+            )
+        if device.type == "cuda":
+            prepared = getattr(plan, "_prepared", None)
+            if prepared is not None and getattr(prepared, "device", None) is not None:
+                prepared_ordinal = getattr(prepared.device, "ordinal", None)
+                if (
+                    isinstance(prepared_ordinal, int)
+                    and device.index is not None
+                    and device.index != prepared_ordinal
+                ):
+                    raise ValueError(
+                        "MLA compression operand device does not match plan"
+                    )
+            elif plan._device is not None:
+                expected_device = torch.device(plan._device)
+                if expected_device.type != "cuda" or (
+                    expected_device.index is not None
+                    and device.index is not None
+                    and device != expected_device
+                ):
+                    raise ValueError(
+                        "MLA compression operand device does not match plan"
+                    )
+        max_tokens = q.max_tokens
+        max_requests = q.max_requests
+        max_states = q.max_states
+    else:
+        max_tokens = values.shape[0]
+        max_requests = query_start_loc.shape[0] - 1
+        if ratio == 2:
+            if not isinstance(pending_values, torch.Tensor):
+                raise TypeError("pending_values must be a tensor")
+            if pending_values.ndim != 2:
+                raise ValueError("invalid pending_values tensor contract")
+            max_states = pending_values.shape[0]
+        else:
+            max_states = 0
+    if isinstance(max_tokens, int) and max_tokens <= 0:
+        raise ValueError("invalid values tensor contract")
+    if isinstance(max_requests, int) and max_requests <= 0:
+        raise ValueError("invalid query_start_loc tensor contract")
+    _need_fake_2d_row_strided(
+        "values",
+        values,
+        (max_tokens, 512),
+        torch.float32 if ratio == 2 else torch.bfloat16,
+        device,
+    )
+    _need_fake("weight", weight, (512,), torch.float32, device)
+    _need_fake(
+        "query_start_loc", query_start_loc, (max_requests + 1,), torch.int32, device
+    )
+    _need_fake("positions", positions, (max_requests,), torch.int64, device)
+    _need_fake("state_ids", state_ids, (max_requests,), torch.int64, device)
+    _need_fake(
+        "destination_slots", destination_slots, (max_tokens,), torch.int64, device
+    )
+    _need_fake("live_counts", live_counts, (2,), torch.int32, device)
+    _need_fake("out", out, (max_tokens, 512), torch.bfloat16, device)
+    _need_fake("emitted", emitted, (max_tokens,), torch.bool, device)
+    _need_fake("emitted_slots", emitted_slots, (max_tokens,), torch.int64, device)
+    if ratio == 2:
+        if isinstance(max_states, int) and max_states <= 0:
+            raise ValueError("invalid pending_values tensor contract")
+        _need_fake_2d_row_strided(
+            "gates", gates, (max_tokens, 512), torch.float32, device
+        )
+        _need_fake(
+            "pending_values",
+            pending_values,
+            (max_states, 512),
+            torch.float32,
+            device,
+        )
+        _need_fake(
+            "pending_gates", pending_gates, (max_states, 512), torch.float32, device
+        )
+        _need_fake(
+            "pending_position", pending_position, (max_states,), torch.int64, device
+        )
+
+
 @torch.library.register_fake("b12x::mla_compress_ratio1")
 def _run_ratio1_fake(
     plan_handle: int,
@@ -375,7 +557,20 @@ def _run_ratio1_fake(
     emitted: torch.Tensor,
     emitted_slots: torch.Tensor,
 ) -> None:
-    return None
+    _validate_fake_contract(
+        plan_handle,
+        ratio=1,
+        values=values,
+        weight=weight,
+        query_start_loc=query_start_loc,
+        positions=positions,
+        state_ids=state_ids,
+        destination_slots=destination_slots,
+        live_counts=live_counts,
+        out=out,
+        emitted=emitted,
+        emitted_slots=emitted_slots,
+    )
 
 
 @torch.library.custom_op(
@@ -407,6 +602,11 @@ def _run_ratio2(
     emitted_slots: torch.Tensor,
     skip_commit: bool = False,
 ) -> None:
+    if skip_commit:
+        raise ValueError(
+            "b12x::mla_compress_ratio2 is commit-only; use "
+            "b12x::mla_compress_ratio2_no_commit for skip_commit=True"
+        )
     binding = bind(
         plan_from_handle(plan_handle),
         values=values,
@@ -424,7 +624,7 @@ def _run_ratio2(
         emitted=emitted,
         emitted_slots=emitted_slots,
     )
-    binding._state.run(binding, skip_commit=skip_commit)
+    binding._state.run(binding)
 
 
 @torch.library.register_fake("b12x::mla_compress_ratio2")
@@ -446,7 +646,165 @@ def _run_ratio2_fake(
     emitted_slots: torch.Tensor,
     skip_commit: bool = False,
 ) -> None:
-    return None
+    if skip_commit:
+        raise ValueError(
+            "b12x::mla_compress_ratio2 is commit-only; use "
+            "b12x::mla_compress_ratio2_no_commit for skip_commit=True"
+        )
+    _validate_fake_contract(
+        plan_handle,
+        ratio=2,
+        values=values,
+        gates=gates,
+        weight=weight,
+        query_start_loc=query_start_loc,
+        positions=positions,
+        state_ids=state_ids,
+        destination_slots=destination_slots,
+        live_counts=live_counts,
+        pending_values=pending_values,
+        pending_gates=pending_gates,
+        pending_position=pending_position,
+        out=out,
+        emitted=emitted,
+        emitted_slots=emitted_slots,
+    )
+
+
+@torch.library.custom_op(
+    "b12x::mla_compress_ratio2_no_commit",
+    mutates_args=("out", "emitted", "emitted_slots"),
+)
+def _run_ratio2_no_commit(
+    plan_handle: int,
+    values: torch.Tensor,
+    gates: torch.Tensor,
+    weight: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    state_ids: torch.Tensor,
+    destination_slots: torch.Tensor,
+    live_counts: torch.Tensor,
+    pending_values: torch.Tensor,
+    pending_gates: torch.Tensor,
+    pending_position: torch.Tensor,
+    out: torch.Tensor,
+    emitted: torch.Tensor,
+    emitted_slots: torch.Tensor,
+) -> None:
+    binding = bind(
+        plan_from_handle(plan_handle),
+        values=values,
+        gates=gates,
+        weight=weight,
+        query_start_loc=query_start_loc,
+        positions=positions,
+        state_ids=state_ids,
+        destination_slots=destination_slots,
+        live_counts=live_counts,
+        pending_values=pending_values,
+        pending_gates=pending_gates,
+        pending_position=pending_position,
+        out=out,
+        emitted=emitted,
+        emitted_slots=emitted_slots,
+        mutate_pending=False,
+    )
+    binding._state.run(binding, skip_commit=True)
+
+
+@torch.library.register_fake("b12x::mla_compress_ratio2_no_commit")
+def _run_ratio2_no_commit_fake(
+    plan_handle: int,
+    values: torch.Tensor,
+    gates: torch.Tensor,
+    weight: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    state_ids: torch.Tensor,
+    destination_slots: torch.Tensor,
+    live_counts: torch.Tensor,
+    pending_values: torch.Tensor,
+    pending_gates: torch.Tensor,
+    pending_position: torch.Tensor,
+    out: torch.Tensor,
+    emitted: torch.Tensor,
+    emitted_slots: torch.Tensor,
+) -> None:
+    _validate_fake_contract(
+        plan_handle,
+        ratio=2,
+        values=values,
+        gates=gates,
+        weight=weight,
+        query_start_loc=query_start_loc,
+        positions=positions,
+        state_ids=state_ids,
+        destination_slots=destination_slots,
+        live_counts=live_counts,
+        pending_values=pending_values,
+        pending_gates=pending_gates,
+        pending_position=pending_position,
+        out=out,
+        emitted=emitted,
+        emitted_slots=emitted_slots,
+    )
+
+
+def run_ratio2(
+    plan_handle: int,
+    values: torch.Tensor,
+    gates: torch.Tensor,
+    weight: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    state_ids: torch.Tensor,
+    destination_slots: torch.Tensor,
+    live_counts: torch.Tensor,
+    pending_values: torch.Tensor,
+    pending_gates: torch.Tensor,
+    pending_position: torch.Tensor,
+    out: torch.Tensor,
+    emitted: torch.Tensor,
+    emitted_slots: torch.Tensor,
+    skip_commit: bool = False,
+) -> None:
+    if skip_commit:
+        _run_ratio2_no_commit(
+            plan_handle,
+            values,
+            gates,
+            weight,
+            query_start_loc,
+            positions,
+            state_ids,
+            destination_slots,
+            live_counts,
+            pending_values,
+            pending_gates,
+            pending_position,
+            out,
+            emitted,
+            emitted_slots,
+        )
+    else:
+        _run_ratio2(
+            plan_handle,
+            values,
+            gates,
+            weight,
+            query_start_loc,
+            positions,
+            state_ids,
+            destination_slots,
+            live_counts,
+            pending_values,
+            pending_gates,
+            pending_position,
+            out,
+            emitted,
+            emitted_slots,
+        )
 
 
 def run(binding: Binding, *, skip_commit: bool = False):
@@ -475,30 +833,47 @@ def run(binding: Binding, *, skip_commit: bool = False):
         )
     else:
         if (
-            binding.gates is None
-            or binding.pending_values is None
+            binding.pending_values is None
             or binding.pending_gates is None
             or binding.pending_position is None
         ):
             raise ValueError(
                 "ratio 2 MLA compression binding requires gate and pending-state tensors"
             )
-        _run_ratio2(
-            plan.handle,
-            binding.values,
-            binding.gates,
-            binding.weight,
-            binding.query_start_loc,
-            binding.positions,
-            binding.state_ids,
-            binding.destination_slots,
-            binding.live_counts,
-            binding.pending_values,
-            binding.pending_gates,
-            binding.pending_position,
-            binding.out,
-            binding.emitted,
-            binding.emitted_slots,
-            skip_commit=bool(skip_commit),
-        )
+        if skip_commit:
+            _run_ratio2_no_commit(
+                plan.handle,
+                binding.values,
+                binding.gates,
+                binding.weight,
+                binding.query_start_loc,
+                binding.positions,
+                binding.state_ids,
+                binding.destination_slots,
+                binding.live_counts,
+                binding.pending_values,
+                binding.pending_gates,
+                binding.pending_position,
+                binding.out,
+                binding.emitted,
+                binding.emitted_slots,
+            )
+        else:
+            _run_ratio2(
+                plan.handle,
+                binding.values,
+                binding.gates,
+                binding.weight,
+                binding.query_start_loc,
+                binding.positions,
+                binding.state_ids,
+                binding.destination_slots,
+                binding.live_counts,
+                binding.pending_values,
+                binding.pending_gates,
+                binding.pending_position,
+                binding.out,
+                binding.emitted,
+                binding.emitted_slots,
+            )
     return binding.out, binding.emitted, binding.emitted_slots

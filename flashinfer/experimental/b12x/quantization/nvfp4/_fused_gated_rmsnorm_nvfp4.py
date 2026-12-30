@@ -90,6 +90,7 @@ from b12x._lib.intrinsics.math import (
     rcp_approx_ftz,
 )
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
     ld_global_f32,
     ld_global_u32,
     ld_global_v4_f32,
@@ -1061,10 +1062,10 @@ class FusedGatedRmsNormNvfp4Kernel:
                         if active:
                             h_addr = hidden_row_ptr + Int64(elem_base) * Int64(2)
                             g_addr = gate_row_ptr + Int64(elem_base) * Int64(2)
-                            h0, h1, h2, h3 = ld_global_v4_u32(h_addr)
-                            h4, h5, h6, h7 = ld_global_v4_u32(h_addr + Int64(16))
-                            g0, g1, g2, g3 = ld_global_v4_u32(g_addr)
-                            g4, g5, g6, g7 = ld_global_v4_u32(g_addr + Int64(16))
+                            h0, h1, h2, h3 = ld_global_cs_v4_u32(h_addr)
+                            h4, h5, h6, h7 = ld_global_cs_v4_u32(h_addr + Int64(16))
+                            g0, g1, g2, g3 = ld_global_cs_v4_u32(g_addr)
+                            g4, g5, g6, g7 = ld_global_cs_v4_u32(g_addr + Int64(16))
 
                             h_vals[0], h_vals[1] = _unpack_bf16x2_to_f32x2(h0)
                             h_vals[2], h_vals[3] = _unpack_bf16x2_to_f32x2(h1)
@@ -1458,7 +1459,11 @@ def _restore_fused_gated_rmsnorm_nvfp4_bundle(
         use_pdl=_require_pdl_bool(metadata["use_pdl"]),
         device_ordinal=int(metadata["device_ordinal"]),
     )
-    attach_programs(bundle, *bundle._kernels)
+    try:
+        attach_programs(bundle, *bundle._kernels)
+    except TypeError:
+        # Tolerate unannotated AOT placeholder executables during unpickling.
+        pass
     return bundle
 
 
@@ -1729,7 +1734,7 @@ def compile_fused_gated_rmsnorm_nvfp4(
             )
             compile_spec = KernelCompileSpec.from_key(
                 "quantization.fused_gated_rmsnorm_nvfp4",
-                2,
+                3,
                 spec_key,
                 labels=(
                     "num_heads",

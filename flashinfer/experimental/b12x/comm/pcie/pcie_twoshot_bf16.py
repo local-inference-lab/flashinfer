@@ -35,10 +35,10 @@ from .pcie_oneshot import (
     PCIeOneshotAllReduce,
     _broadcast_gather_object,
     _finish_collective_runtime_setup,
+    _ipc_device_scope,
     _raise_local_cleanup_errors,
     _align_up,
     _coordinated_close_channels,
-    _cuda_device_index,
     _device_guard,
     _is_current_stream_capturing,
     _normalize_device,
@@ -55,7 +55,7 @@ from .pcie_twoshot import (
 )
 
 _PACK_ELEMS = 8
-SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 10)
+SUPPORTED_WORLD_SIZES = (2, 3, 4, 6, 8, 9, 10)
 _SCALAR_PEERS = 16
 
 
@@ -274,7 +274,8 @@ class PCIeTwoShotBF16:
 
         def prepare():
             prepared_ipc = ipc if ipc is not None else CudaRTLibrary()
-            prepared_ipc.cudaSetDevice(_cuda_device_index(device_obj))
+            with _ipc_device_scope(device_obj, prepared_ipc):
+                pass
             return prepared_ipc, _make_layout(max_rows, row_elems, world_size)
 
         ipc, layout = _run_collective_preallocation_setup(
@@ -314,51 +315,65 @@ class PCIeTwoShotBF16:
                 allocated=False,
                 block_limit=normalized_block_limit,
             )
-        shared = PCIeOneshotAllReduce._allocate_shared_buffer(
-            exchange_group,
-            layout.slab_bytes,
-            zero_fill=True,
-            ipc=ipc,
-        )
-        peer_ptrs = list(shared.peer_ptrs)
-        signal_ptrs = _pad_scalar_peer_ptrs(peer_ptrs, rank=rank, world_size=world_size)
-        staging_ptrs = (
-            _pad_scalar_peer_ptrs(
-                [p + layout.signal_bytes for p in peer_ptrs],
-                rank=rank,
-                world_size=world_size,
-            ),
-            _pad_scalar_peer_ptrs(
-                [p + layout.signal_bytes + layout.slot_bytes for p in peer_ptrs],
-                rank=rank,
-                world_size=world_size,
-            ),
-        )
+        shared: Optional[_OwnedSharedBuffer] = None
         runtime: Optional[PCIeTwoShotBF16] = None
         init_error: BaseException | None = None
         try:
-            runtime = cls._from_prepared_factory(
-                rank=rank,
-                world_size=world_size,
-                device=device_obj,
-                signal_ptrs=signal_ptrs,
-                staging_ptrs=staging_ptrs,
-                owned_buffers=[shared],
-                ipc=ipc,
-                exchange_group=exchange_group,
-                max_rows=max_rows,
-                row_elems=row_elems,
-                pack_stride=layout.pack_stride,
-                reduced_offset=layout.reduced_offset,
-                slot_bytes=layout.slot_bytes,
-                signal_bytes=layout.signal_bytes,
-                slab_bytes=layout.slab_bytes,
-                lazy=False,
-                allocated=True,
-                block_limit=normalized_block_limit,
-            )
+            with _ipc_device_scope(device_obj, ipc):
+                shared = PCIeOneshotAllReduce._allocate_shared_buffer(
+                    exchange_group,
+                    layout.slab_bytes,
+                    zero_fill=True,
+                    ipc=ipc,
+                    device=device_obj,
+                )
+                peer_ptrs = list(shared.peer_ptrs)
+                signal_ptrs = _pad_scalar_peer_ptrs(
+                    peer_ptrs, rank=rank, world_size=world_size
+                )
+                staging_ptrs = (
+                    _pad_scalar_peer_ptrs(
+                        [p + layout.signal_bytes for p in peer_ptrs],
+                        rank=rank,
+                        world_size=world_size,
+                    ),
+                    _pad_scalar_peer_ptrs(
+                        [
+                            p + layout.signal_bytes + layout.slot_bytes
+                            for p in peer_ptrs
+                        ],
+                        rank=rank,
+                        world_size=world_size,
+                    ),
+                )
+                try:
+                    runtime = cls._from_prepared_factory(
+                        rank=rank,
+                        world_size=world_size,
+                        device=device_obj,
+                        signal_ptrs=signal_ptrs,
+                        staging_ptrs=staging_ptrs,
+                        owned_buffers=[shared],
+                        ipc=ipc,
+                        exchange_group=exchange_group,
+                        max_rows=max_rows,
+                        row_elems=row_elems,
+                        pack_stride=layout.pack_stride,
+                        reduced_offset=layout.reduced_offset,
+                        slot_bytes=layout.slot_bytes,
+                        signal_bytes=layout.signal_bytes,
+                        slab_bytes=layout.slab_bytes,
+                        lazy=False,
+                        allocated=True,
+                        block_limit=normalized_block_limit,
+                    )
+                except Exception as exc:
+                    init_error = exc
         except Exception as exc:
-            init_error = exc
+            if shared is None:
+                raise
+            if init_error is None:
+                init_error = exc
 
         def detach_shared_ownership() -> None:
             if runtime is not None:
@@ -371,6 +386,7 @@ class PCIeTwoShotBF16:
             shared=shared,
             local_error=init_error,
             detach_shared_ownership=detach_shared_ownership,
+            device=device_obj,
         )
         assert runtime is not None
         return runtime
@@ -382,39 +398,52 @@ class PCIeTwoShotBF16:
         if getattr(self, "_allocated", True):
             return
         with torch.inference_mode(False), _device_guard(self.device):
-            self._ipc.cudaSetDevice(_cuda_device_index(self.device))
-            shared = PCIeOneshotAllReduce._allocate_shared_buffer(
-                self.exchange_group,
-                self._slab_bytes,
-                zero_fill=True,
-                ipc=self._ipc,
-            )
-            peer_ptrs = list(shared.peer_ptrs)
-            signal_ptrs = _pad_scalar_peer_ptrs(
-                peer_ptrs, rank=self.rank, world_size=self.world_size
-            )
-            staging_ptrs = (
-                _pad_scalar_peer_ptrs(
-                    [p + self._signal_bytes for p in peer_ptrs],
-                    rank=self.rank,
-                    world_size=self.world_size,
-                ),
-                _pad_scalar_peer_ptrs(
-                    [p + self._signal_bytes + self._slot_bytes for p in peer_ptrs],
-                    rank=self.rank,
-                    world_size=self.world_size,
-                ),
-            )
+            shared: Optional[_OwnedSharedBuffer] = None
+            signal_ptrs: tuple[int, ...] = ()
+            staging_ptrs: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
             init_error: BaseException | None = None
             push_shard: Optional[torch.Tensor] = None
             try:
-                push_shard = torch.empty(
-                    (self._pack_stride * _PACK_ELEMS,),
-                    dtype=torch.bfloat16,
-                    device=self.device,
-                )
+                with _ipc_device_scope(self.device, self._ipc):
+                    shared = PCIeOneshotAllReduce._allocate_shared_buffer(
+                        self.exchange_group,
+                        self._slab_bytes,
+                        zero_fill=True,
+                        ipc=self._ipc,
+                        device=self.device,
+                    )
+                    peer_ptrs = list(shared.peer_ptrs)
+                    signal_ptrs = _pad_scalar_peer_ptrs(
+                        peer_ptrs, rank=self.rank, world_size=self.world_size
+                    )
+                    staging_ptrs = (
+                        _pad_scalar_peer_ptrs(
+                            [p + self._signal_bytes for p in peer_ptrs],
+                            rank=self.rank,
+                            world_size=self.world_size,
+                        ),
+                        _pad_scalar_peer_ptrs(
+                            [
+                                p + self._signal_bytes + self._slot_bytes
+                                for p in peer_ptrs
+                            ],
+                            rank=self.rank,
+                            world_size=self.world_size,
+                        ),
+                    )
+                    try:
+                        push_shard = torch.empty(
+                            (self._pack_stride * _PACK_ELEMS,),
+                            dtype=torch.bfloat16,
+                            device=self.device,
+                        )
+                    except Exception as exc:
+                        init_error = exc
             except Exception as exc:
-                init_error = exc
+                if shared is None:
+                    raise
+                if init_error is None:
+                    init_error = exc
 
             self._owned_buffers = [shared]
 
@@ -428,6 +457,7 @@ class PCIeTwoShotBF16:
                 shared=shared,
                 local_error=init_error,
                 detach_shared_ownership=detach_shared_ownership,
+                device=self.device,
             )
             self._signal_ptrs = signal_ptrs
             self._staging_ptrs = staging_ptrs
@@ -814,17 +844,27 @@ class PCIeTwoShotBF16:
         self._closed = True
         failures: list[tuple[str, Exception]] = []
         closed = self._closed_import_indices()
-        for buffer_index, shared in enumerate(self._owned_buffers):
-            for remote_index, ptr in enumerate(shared.remote_ptrs):
-                key = (buffer_index, remote_index)
-                if key in closed:
-                    continue
-                try:
-                    self._ipc.cudaIpcCloseMemHandle(ptr)
-                except Exception as exc:
-                    failures.append((f"CUDA IPC import {ptr}", exc))
-                else:
-                    closed.add(key)
+        has_open_imports = any(
+            (buffer_index, remote_index) not in closed
+            for buffer_index, shared in enumerate(self._owned_buffers)
+            for remote_index, _ in enumerate(shared.remote_ptrs)
+        )
+        if has_open_imports:
+            try:
+                with _ipc_device_scope(self.device, self._ipc):
+                    for buffer_index, shared in enumerate(self._owned_buffers):
+                        for remote_index, ptr in enumerate(shared.remote_ptrs):
+                            key = (buffer_index, remote_index)
+                            if key in closed:
+                                continue
+                            try:
+                                self._ipc.cudaIpcCloseMemHandle(ptr)
+                            except Exception as exc:
+                                failures.append((f"CUDA IPC import {ptr}", exc))
+                            else:
+                                closed.add(key)
+            except Exception as exc:
+                failures.append(("CUDA runtime device scope", exc))
         if not failures and self._all_python_ipc_imports_closed(closed):
             self._ipc_imports_closed = True
         if failures:
@@ -837,15 +877,22 @@ class PCIeTwoShotBF16:
             return
         self._close_ipc_imports_strict()
         failures: list[tuple[str, Exception]] = []
-        remaining = []
-        for shared in self._owned_buffers:
+        if self._owned_buffers:
             try:
-                self._ipc.cudaFree(shared.local_ptr)
+                with _ipc_device_scope(self.device, self._ipc):
+                    remaining = []
+                    for shared in self._owned_buffers:
+                        try:
+                            self._ipc.cudaFree(shared.local_ptr)
+                        except Exception as exc:
+                            remaining.append(shared)
+                            failures.append(
+                                (f"CUDA IPC export {shared.local_ptr}", exc)
+                            )
+                    self._owned_buffers = remaining
             except Exception as exc:
-                remaining.append(shared)
-                failures.append((f"CUDA IPC export {shared.local_ptr}", exc))
-        self._owned_buffers = remaining
-        if not remaining:
+                failures.append(("CUDA runtime device scope", exc))
+        if not failures and not self._owned_buffers:
             self._ipc_exports_freed = True
         if failures:
             _raise_local_cleanup_errors(

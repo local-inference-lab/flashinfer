@@ -87,7 +87,7 @@ def ple_multipliers(
     for index in range(max_order):
         source = base_seed + SPLITMIX_GAMMA * (index + 1)
         values.append(2 * (splitmix64(source) % half_bound) + 1)
-    return torch.tensor(values, dtype=torch.int64)
+    return torch.tensor(values, dtype=torch.int64, device="cpu")
 
 
 def ple_table_geometry(
@@ -118,8 +118,8 @@ def ple_table_geometry(
         offsets.append(offset)
         offset += size
     return (
-        torch.tensor(sizes, dtype=torch.int64),
-        torch.tensor(offsets, dtype=torch.int64),
+        torch.tensor(sizes, dtype=torch.int64, device="cpu"),
+        torch.tensor(offsets, dtype=torch.int64, device="cpu"),
     )
 
 

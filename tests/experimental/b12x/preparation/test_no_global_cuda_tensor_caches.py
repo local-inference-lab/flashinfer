@@ -47,7 +47,7 @@ _TENSOR_FACTORIES = frozenset(
 # - moe/fused_moe/_impl.py:_W13_NORMALIZED_STORAGES tracks caller-owned weight tensors
 #   already normalized in-place from w31 to w13 (cleared by clear_tp_moe_caches()).
 # - quantization/mxfp6/fp6_dense_weights.py:{_QUANT_SCRATCH,_CAPTURE_ASSIGNED} hold
-#   mutable stream-local decode workspaces claimed per capture stream.
+#   mutable stream-local decode workspaces claimed per capture.
 # - testing/vllm_routing_trace.py:_owners holds opt-in vLLM routing trace buffers.
 _ALLOWED_NON_CONSTANT_TENSOR_DICTS = frozenset(
     {
@@ -1695,7 +1695,6 @@ def test_b12x_plan_materialize_routes_constants_through_persistent_allocator(
             owner.sources = (None, None, None)
             owner.key = ("ple-test",)
             owner._storage = None
-            owner._validated = True
             ple_tensors = owner.materialize(device)
             for tensor in (
                 ple_tensors.prime_sizes,

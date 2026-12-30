@@ -93,7 +93,11 @@ from b12x._lib.intrinsics.packed import (
     byte_perm,
     pack_f32x2_to_bfloat2,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x.attention._shared.cute.ops import LOG2_E
 
 from .decode_math import (
@@ -2560,7 +2564,7 @@ def bitmask_union_verify_mla(
     has_live_counts = live_counts is not None
     live_arg = live_counts if has_live_counts else swa_len_t
 
-    sm_count = get_active_sm_count(device, stream=current_cuda_stream())
+    sm_count = get_active_sm_count(device, stream=current_cuda_stream(device))
     c_split, use_dsmem = plan_bitmask_union_splits(
         batch_size=b,
         num_heads=h,
@@ -2626,7 +2630,7 @@ def bitmask_union_verify_mla(
     swa_mask_cute = cutlass.Uint8 if swa_mask_is_u8 else cutlass.Int32
     idx_mask_cute = cutlass.Uint8 if idx_mask_is_u8 else cutlass.Int32
 
-    stream = current_cuda_stream()
+    stream = current_cuda_stream(device)
     args = (
         _to_cute_tensor(q_3d, cutlass.BFloat16, leading_dim=2, assumed_align=16),
         _to_cute_tensor(swa_flat, cutlass.Uint8, assumed_align=16),
@@ -2732,76 +2736,86 @@ def bitmask_union_verify_mla(
             "swa_flat",
         ),
     )
-    b12x_launch(
-        kernel,
-        compile_spec=spec,
-        compile_args=args,
-        runtime_args=args,
-    )
-
-    if need_workspace:
-        merge_kernel = _build_bitmask_split_merge_kernel(
-            num_heads=h,
-            verify_width=w_q,
-            num_splits=c_split,
-            has_attn_sink=has_attn_sink,
-            return_lse=return_lse,
-            lse_is_natural=(lse_scale == "natural"),
-            has_live_counts=has_live_counts,
-        )
-        m_args = (
-            _to_cute_tensor(
-                mid_out_t, cutlass.BFloat16, leading_dim=3, assumed_align=16
-            ),
-            _to_cute_tensor(mid_lse_t, cutlass.Float32, leading_dim=2, assumed_align=4),
-            _to_cute_tensor(sink_arg, cutlass.Float32, assumed_align=4),
-            _to_cute_tensor(live_arg, cutlass.Int32, assumed_align=4),
-            _to_cute_tensor(out_3d, cutlass.BFloat16, leading_dim=2, assumed_align=16),
-            _to_cute_tensor(lse_2d, cutlass.Float32, leading_dim=1, assumed_align=4),
-            Int32(rows),
-            stream,
-        )
-        m_key = (
-            h,
-            w_q,
-            c_split,
-            int(has_attn_sink),
-            int(return_lse),
-            int(lse_scale == "natural"),
-            int(has_live_counts),
-            tensor_compile_fact(
-                "mid_out", mid_out_t, dynamic_dims=(0, 2), dynamic_strides=(0, 1, 2)
-            ),
-            tensor_compile_fact(
-                "mid_lse", mid_lse_t, dynamic_dims=(0, 2), dynamic_strides=(0, 1)
-            ),
-            tensor_compile_fact(
-                "out", out_3d, dynamic_dims=(0,), dynamic_strides=(0, 1)
-            ),
-        )
-        m_spec = KernelCompileSpec.from_key(
-            "attention.mla.bitmask_split_merge",
-            4,
-            m_key,
-            labels=(
-                "num_heads",
-                "verify_width",
-                "num_splits",
-                "has_attn_sink",
-                "return_lse",
-                "lse_is_natural",
-                "has_live_counts",
-                "mid_out",
-                "mid_lse",
-                "out",
-            ),
-        )
+    with cuda_device_context(device):
         b12x_launch(
-            merge_kernel,
-            compile_spec=m_spec,
-            compile_args=m_args,
-            runtime_args=m_args,
+            kernel,
+            compile_spec=spec,
+            compile_args=args,
+            runtime_args=args,
         )
+
+        if need_workspace:
+            merge_kernel = _build_bitmask_split_merge_kernel(
+                num_heads=h,
+                verify_width=w_q,
+                num_splits=c_split,
+                has_attn_sink=has_attn_sink,
+                return_lse=return_lse,
+                lse_is_natural=(lse_scale == "natural"),
+                has_live_counts=has_live_counts,
+            )
+            m_args = (
+                _to_cute_tensor(
+                    mid_out_t, cutlass.BFloat16, leading_dim=3, assumed_align=16
+                ),
+                _to_cute_tensor(
+                    mid_lse_t, cutlass.Float32, leading_dim=2, assumed_align=4
+                ),
+                _to_cute_tensor(sink_arg, cutlass.Float32, assumed_align=4),
+                _to_cute_tensor(live_arg, cutlass.Int32, assumed_align=4),
+                _to_cute_tensor(
+                    out_3d, cutlass.BFloat16, leading_dim=2, assumed_align=16
+                ),
+                _to_cute_tensor(
+                    lse_2d, cutlass.Float32, leading_dim=1, assumed_align=4
+                ),
+                Int32(rows),
+                stream,
+            )
+            m_key = (
+                h,
+                w_q,
+                c_split,
+                int(has_attn_sink),
+                int(return_lse),
+                int(lse_scale == "natural"),
+                int(has_live_counts),
+                tensor_compile_fact(
+                    "mid_out",
+                    mid_out_t,
+                    dynamic_dims=(0, 2),
+                    dynamic_strides=(0, 1, 2),
+                ),
+                tensor_compile_fact(
+                    "mid_lse", mid_lse_t, dynamic_dims=(0, 2), dynamic_strides=(0, 1)
+                ),
+                tensor_compile_fact(
+                    "out", out_3d, dynamic_dims=(0,), dynamic_strides=(0, 1)
+                ),
+            )
+            m_spec = KernelCompileSpec.from_key(
+                "attention.mla.bitmask_split_merge",
+                4,
+                m_key,
+                labels=(
+                    "num_heads",
+                    "verify_width",
+                    "num_splits",
+                    "has_attn_sink",
+                    "return_lse",
+                    "lse_is_natural",
+                    "has_live_counts",
+                    "mid_out",
+                    "mid_lse",
+                    "out",
+                ),
+            )
+            b12x_launch(
+                merge_kernel,
+                compile_spec=m_spec,
+                compile_args=m_args,
+                runtime_args=m_args,
+            )
 
     return (out_ret, lse_ret) if return_lse else out_ret
 

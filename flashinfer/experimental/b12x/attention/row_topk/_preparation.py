@@ -374,8 +374,14 @@ class _State:
         return out_values, out_indices
 
 
+def _compile_row_topk_payload(query: RowTopKQuery) -> FrozenMapping:
+    payload = TUNING.encode_query(query)
+    payload["rows"] = 1
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
-def compile_row_topk(payload, ordinal):
+def compile_row_topk_program(payload, ordinal):
     from torch._subclasses.fake_tensor import FakeTensorMode
     from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
 
@@ -409,7 +415,17 @@ def compile_row_topk(payload, ordinal):
     launcher = launchers.get(("row", True, True))
     if launcher is None:
         raise RuntimeError("row top-k compilation did not produce a launcher")
-    return attach_programs(_State(query, device, launcher), launcher)
+    return launcher
+
+
+@program_cache(scope="preparation")
+def compile_row_topk(payload, ordinal):
+    ordinal = _resolve_cuda_ordinal(ordinal)
+    query = RowTopKQuery(**dict(payload))
+    launcher = compile_row_topk_program(_compile_row_topk_payload(query), ordinal)
+    return attach_programs(
+        _State(query, torch.device("cuda", ordinal), launcher), launcher
+    )
 
 
 def plan(query: RowTopKQuery, *, device, invocation=FrozenMapping(), override=None):
@@ -428,9 +444,13 @@ def plan(query: RowTopKQuery, *, device, invocation=FrozenMapping(), override=No
                 f"detected device cuda:{ordinal}"
             )
         with torch.cuda.device(ordinal):
-            state = compile_row_topk(TUNING.encode_query(query), ordinal)
-            load_programs(state)
-        return state
+            launcher = compile_row_topk_program(
+                _compile_row_topk_payload(query), ordinal
+            )
+            load_programs(launcher)
+        return attach_programs(
+            _State(query, torch.device("cuda", ordinal), launcher), launcher
+        )
 
     return Plan(
         contract=TUNING,
@@ -439,8 +459,8 @@ def plan(query: RowTopKQuery, *, device, invocation=FrozenMapping(), override=No
         _device=plan_device,
         _compile_jobs=lambda config, detected: (
             CompileJob.create(
-                "b12x.attention.row_topk._preparation:compile_row_topk",
-                TUNING.encode_query(query),
+                "b12x.attention.row_topk._preparation:compile_row_topk_program",
+                _compile_row_topk_payload(query),
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),

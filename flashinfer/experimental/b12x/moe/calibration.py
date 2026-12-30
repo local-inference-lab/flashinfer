@@ -10,11 +10,33 @@ against stable tensors and are therefore safe to capture and replay.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import torch
 import triton
 import triton.language as tl
+
+from b12x._lib.utils.device import cuda_device_context
+
+
+def _require_same_cuda_device(
+    op_name: str,
+    *tensors: torch.Tensor,
+    buffers: object | None = None,
+) -> torch.device:
+    all_tensors = list(tensors)
+    if buffers is not None:
+        all_tensors.extend(getattr(buffers, f.name) for f in fields(buffers))
+    target = all_tensors[0].device
+    for tensor in all_tensors[1:]:
+        if tensor.device != target:
+            raise ValueError(
+                f"{op_name} tensors must share one CUDA device, "
+                f"got {target} and {tensor.device}"
+            )
+    if target.type != "cuda":
+        raise ValueError(f"{op_name} requires CUDA tensors, got {target}")
+    return target
 
 
 @dataclass(frozen=True)
@@ -432,44 +454,18 @@ def collect_route_input(
         raise ValueError("invalid route/input calibration shapes")
     if topk_ids.shape[0] != x.shape[0] or is_padding.numel() < x.shape[0]:
         raise ValueError("route/input calibration token dimensions differ")
+    target_device = _require_same_cuda_device(
+        "collect_route_input",
+        x,
+        topk_weights,
+        topk_ids,
+        is_padding,
+        buffers=buffers,
+    )
     m, width = map(int, x.shape)
     topk = int(topk_ids.shape[1])
     if topk > 32:
         raise ValueError("raw route sampling supports at most 32 experts per token")
-    _advance_epoch_kernel[(1,)](buffers.enabled, buffers.epoch_counter, buffers.epoch)
-    _route_stats_kernel[(m,)](
-        topk_ids,
-        topk_weights,
-        is_padding,
-        buffers.enabled,
-        buffers.tokens_routed,
-        buffers.gate_sum,
-        buffers.gate_sq_sum,
-        num_tokens=m,
-        topk=topk,
-        num_experts=int(num_experts),
-        collect_routing=bool(collect_routing),
-        BLOCK_TOPK=triton.next_power_of_2(topk),
-    )
-    block = 128
-    _input_moment_kernel[(m, triton.cdiv(width, block))](
-        x,
-        topk_ids,
-        topk_weights,
-        is_padding,
-        buffers.enabled,
-        buffers.epoch,
-        buffers.input_sq_sum,
-        buffers.input_weight_sum,
-        buffers.input_count,
-        num_tokens=m,
-        topk=topk,
-        width=width,
-        expert_begin=int(expert_begin),
-        expert_end=int(expert_end),
-        sample_rate=max(int(moment_sample_rate), 1),
-        BLOCK=block,
-    )
     if buffers.sample_values.numel():
         capacity = int(buffers.sample_values.shape[0])
         if tuple(buffers.sample_experts.shape) != (capacity, topk):
@@ -478,37 +474,76 @@ def collect_route_input(
             raise ValueError("sample_gates must have shape [capacity, topk]")
         if buffers.sample_split.numel() != capacity:
             raise ValueError("sample_split must have one entry per sample slot")
-        buffers.sample_slots[:m].fill_(-1)
-        _input_sample_meta_kernel[(m,)](
+    with cuda_device_context(target_device):
+        _advance_epoch_kernel[(1,)](
+            buffers.enabled, buffers.epoch_counter, buffers.epoch
+        )
+        _route_stats_kernel[(m,)](
+            topk_ids,
+            topk_weights,
+            is_padding,
+            buffers.enabled,
+            buffers.tokens_routed,
+            buffers.gate_sum,
+            buffers.gate_sq_sum,
+            num_tokens=m,
+            topk=topk,
+            num_experts=int(num_experts),
+            collect_routing=bool(collect_routing),
+            BLOCK_TOPK=triton.next_power_of_2(topk),
+        )
+        block = 128
+        _input_moment_kernel[(m, triton.cdiv(width, block))](
+            x,
             topk_ids,
             topk_weights,
             is_padding,
             buffers.enabled,
             buffers.epoch,
-            buffers.sample_cursor,
-            buffers.sample_dropped,
-            buffers.sample_slots,
-            buffers.sample_weight,
-            buffers.sample_observation,
-            buffers.sample_experts,
-            buffers.sample_gates,
-            buffers.sample_split,
+            buffers.input_sq_sum,
+            buffers.input_weight_sum,
+            buffers.input_count,
             num_tokens=m,
             topk=topk,
-            num_experts=int(num_experts),
-            capacity=capacity,
-            sample_rate=max(int(hessian_sample_rate), 1),
-            validation_modulus=max(int(validation_modulus), 1),
-        )
-        _sample_values_kernel[(m, triton.cdiv(width, block))](
-            x,
-            buffers.sample_slots,
-            buffers.sample_values,
-            rows=m,
             width=width,
-            source_stride=width,
+            expert_begin=int(expert_begin),
+            expert_end=int(expert_end),
+            sample_rate=max(int(moment_sample_rate), 1),
             BLOCK=block,
         )
+        if buffers.sample_values.numel():
+            capacity = int(buffers.sample_values.shape[0])
+            buffers.sample_slots[:m].fill_(-1)
+            _input_sample_meta_kernel[(m,)](
+                topk_ids,
+                topk_weights,
+                is_padding,
+                buffers.enabled,
+                buffers.epoch,
+                buffers.sample_cursor,
+                buffers.sample_dropped,
+                buffers.sample_slots,
+                buffers.sample_weight,
+                buffers.sample_observation,
+                buffers.sample_experts,
+                buffers.sample_gates,
+                buffers.sample_split,
+                num_tokens=m,
+                topk=topk,
+                num_experts=int(num_experts),
+                capacity=capacity,
+                sample_rate=max(int(hessian_sample_rate), 1),
+                validation_modulus=max(int(validation_modulus), 1),
+            )
+            _sample_values_kernel[(m, triton.cdiv(width, block))](
+                x,
+                buffers.sample_slots,
+                buffers.sample_values,
+                rows=m,
+                width=width,
+                source_stride=width,
+                BLOCK=block,
+            )
 
 
 def collect_paired_token_rows(
@@ -528,18 +563,26 @@ def collect_paired_token_rows(
         raise ValueError("paired sample width differs from its source")
     if int(sample_ready.numel()) != int(sample_values.shape[0]):
         raise ValueError("sample_ready must have one entry per sample slot")
-    if not sample_values.numel():
-        return
-    block = 128
-    _paired_sample_values_kernel[(rows, triton.cdiv(width, block))](
+    target_device = _require_same_cuda_device(
+        "collect_paired_token_rows",
         source,
         sample_slots,
         sample_values,
         sample_ready,
-        rows=rows,
-        width=width,
-        BLOCK=block,
     )
+    if not sample_values.numel():
+        return
+    block = 128
+    with cuda_device_context(target_device):
+        _paired_sample_values_kernel[(rows, triton.cdiv(width, block))](
+            source,
+            sample_slots,
+            sample_values,
+            sample_ready,
+            rows=rows,
+            width=width,
+            BLOCK=block,
+        )
 
 
 def unscale_route_rows_(
@@ -566,22 +609,30 @@ def unscale_route_rows_(
         raise ValueError("invalid route unscale stride/offset")
     if scales.numel() < int(scale_offset) + width:
         raise ValueError("route unscale scale table is too small")
-    # A shard may store scales for fewer experts than the global routing map.
-    scale_rows = 1 + (scales.numel() - int(scale_offset) - width) // int(scale_stride)
-    block = 128
-    _unscale_route_rows_kernel[(routes, triton.cdiv(width, block))](
+    target_device = _require_same_cuda_device(
+        "unscale_route_rows_",
         values,
         topk_ids,
         expert_map,
         scales,
-        num_routes=routes,
-        num_experts=int(num_experts),
-        scale_rows=min(int(num_experts), scale_rows),
-        width=width,
-        scale_stride=int(scale_stride),
-        scale_offset=int(scale_offset),
-        BLOCK=block,
     )
+    # A shard may store scales for fewer experts than the global routing map.
+    scale_rows = 1 + (scales.numel() - int(scale_offset) - width) // int(scale_stride)
+    block = 128
+    with cuda_device_context(target_device):
+        _unscale_route_rows_kernel[(routes, triton.cdiv(width, block))](
+            values,
+            topk_ids,
+            expert_map,
+            scales,
+            num_routes=routes,
+            num_experts=int(num_experts),
+            scale_rows=min(int(num_experts), scale_rows),
+            width=width,
+            scale_stride=int(scale_stride),
+            scale_offset=int(scale_offset),
+            BLOCK=block,
+        )
 
 
 def collect_mid(
@@ -612,63 +663,75 @@ def collect_mid(
         expert_map = buffers.sample_expert  # valid non-null placeholder
     elif int(expert_map.numel()) != int(num_experts):
         raise ValueError("expert_map length must equal num_experts")
-    block = 128
-    _mid_moment_kernel[(m, triton.cdiv(int(width), block))](
+    target_device = _require_same_cuda_device(
+        "collect_mid",
         source,
-        topk_ids,
         topk_weights,
+        topk_ids,
         expert_map,
         is_padding,
-        buffers.enabled,
-        buffers.epoch,
-        buffers.mid_sq_sum,
-        buffers.mid_weight_sum,
-        buffers.mid_count,
-        num_tokens=m,
-        topk=topk,
-        num_experts=int(num_experts),
-        width=int(width),
-        source_stride=int(source_stride),
-        sample_rate=max(int(moment_sample_rate), 1),
-        has_expert_map=has_map,
-        BLOCK=block,
+        buffers=buffers,
     )
     if buffers.sample_values.numel():
         capacity = int(buffers.sample_values.shape[0])
         if buffers.sample_split.numel() != capacity:
             raise ValueError("sample_split must have one entry per sample slot")
-        buffers.sample_slots[:routes].fill_(-1)
-        _mid_sample_meta_kernel[(routes,)](
+    block = 128
+    with cuda_device_context(target_device):
+        _mid_moment_kernel[(m, triton.cdiv(int(width), block))](
+            source,
             topk_ids,
             topk_weights,
             expert_map,
             is_padding,
             buffers.enabled,
             buffers.epoch,
-            buffers.sample_cursor,
-            buffers.sample_dropped,
-            buffers.sample_slots,
-            buffers.sample_weight,
-            buffers.sample_observation,
-            buffers.sample_expert,
-            buffers.sample_split,
-            num_routes=routes,
+            buffers.mid_sq_sum,
+            buffers.mid_weight_sum,
+            buffers.mid_count,
+            num_tokens=m,
             topk=topk,
             num_experts=int(num_experts),
-            capacity=capacity,
-            sample_rate=max(int(hessian_sample_rate), 1),
-            validation_modulus=max(int(validation_modulus), 1),
-            has_expert_map=has_map,
-        )
-        _sample_values_kernel[(routes, triton.cdiv(int(width), block))](
-            source,
-            buffers.sample_slots,
-            buffers.sample_values,
-            rows=routes,
             width=int(width),
             source_stride=int(source_stride),
+            sample_rate=max(int(moment_sample_rate), 1),
+            has_expert_map=has_map,
             BLOCK=block,
         )
+        if buffers.sample_values.numel():
+            capacity = int(buffers.sample_values.shape[0])
+            buffers.sample_slots[:routes].fill_(-1)
+            _mid_sample_meta_kernel[(routes,)](
+                topk_ids,
+                topk_weights,
+                expert_map,
+                is_padding,
+                buffers.enabled,
+                buffers.epoch,
+                buffers.sample_cursor,
+                buffers.sample_dropped,
+                buffers.sample_slots,
+                buffers.sample_weight,
+                buffers.sample_observation,
+                buffers.sample_expert,
+                buffers.sample_split,
+                num_routes=routes,
+                topk=topk,
+                num_experts=int(num_experts),
+                capacity=capacity,
+                sample_rate=max(int(hessian_sample_rate), 1),
+                validation_modulus=max(int(validation_modulus), 1),
+                has_expert_map=has_map,
+            )
+            _sample_values_kernel[(routes, triton.cdiv(int(width), block))](
+                source,
+                buffers.sample_slots,
+                buffers.sample_values,
+                rows=routes,
+                width=int(width),
+                source_stride=int(source_stride),
+                BLOCK=block,
+            )
 
 
 __all__ = [

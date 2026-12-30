@@ -575,6 +575,32 @@ def plan_from_handle(handle: int):
     return plan
 
 
+def validate_fake_plan_handle(
+    plan_handle: object,
+    component_id: str,
+    *,
+    op_name: str | None = None,
+) -> Plan | None:
+    """Resolve and validate a concrete ``Plan`` handle inside ``register_fake``.
+
+    Delegates to :func:`b12x.preparation._tracing.resolve_fake_plan_handle` so
+    symbolic handles (e.g., ``torch.SymInt``) return ``None`` without
+    concretizing unbacked symbols, while rejecting ``bool`` and non-integer
+    handles and verifying component ownership and liveness for concrete handles.
+    """
+    from ._tracing import resolve_fake_plan_handle
+
+    label = op_name or component_id
+    if isinstance(plan_handle, bool):
+        raise TypeError(f"{label} plan_handle must be an int, not bool")
+    return resolve_fake_plan_handle(
+        plan_handle,
+        component_id=component_id,
+        component_mismatch_message=f"{label} requires a {component_id} Plan",
+        closed_message=f"{label} plan has been closed",
+    )
+
+
 class _PreparedSlot:
     """Prepared-slot behavior shared by scalar and composite plans."""
 
@@ -686,6 +712,7 @@ class Plan(_PreparedSlot, Generic[ConfigT]):
 
     def memory_requirements(self):
         """Memory of the prepared configuration, else of the default one."""
+        from .._lib.utils.l2 import device_l2_cache_bytes_scope
         from .device import detect_device
 
         prepared = self.prepared
@@ -697,9 +724,10 @@ class Plan(_PreparedSlot, Generic[ConfigT]):
                 if self._device is not None
                 else getattr(self.query, "device", None)
             )
-            configuration = self.contract.configure(
-                self.query, device=device.identity, override=self.override
-            )
+            with device_l2_cache_bytes_scope(device.identity, device.l2_cache_size):
+                configuration = self.contract.configure(
+                    self.query, device=device.identity, override=self.override
+                )
             config = (
                 configuration.default
                 if configuration.pinned is None

@@ -2926,6 +2926,7 @@ class Pass1V3Kernel:
         has_texd: Int32,
         has_exsl: Int32,
         q_scale: Float32,
+        kmsb_cache_budget_bytes: Int64,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -2949,6 +2950,7 @@ class Pass1V3Kernel:
             has_texd,
             has_exsl,
             q_scale,
+            kmsb_cache_budget_bytes,
         ).launch(
             grid=(BH, M_splits, 1),
             block=(128, 1, 1),
@@ -2979,6 +2981,7 @@ class Pass1V3Kernel:
         has_texd: Int32,
         has_exsl: Int32,
         q_scale: Float32,
+        kmsb_cache_budget_bytes: Int64,
     ):
         (
             q_raw,
@@ -3950,7 +3953,9 @@ class Pass1V3Kernel:
                         Float32(sm_q[q_gid_off + kb1 + Int32(3)]),
                     )
 
-            cache_kmsb = (BH.to(Int64) * C.to(Int64) * Int64(8 * D)) <= Int64(72 << 20)
+            cache_kmsb = (
+                BH.to(Int64) * C.to(Int64) * Int64(8 * D)
+            ) <= kmsb_cache_budget_bytes
             qu8_w_off = (((gid & Int32(3)) << Int32(1)) | (gid >> Int32(2))).to(
                 Int64
             ) * Int64(4)

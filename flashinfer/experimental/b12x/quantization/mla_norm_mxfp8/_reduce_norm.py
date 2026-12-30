@@ -34,9 +34,12 @@ _TOTAL_FEATURES = _Q_FEATURES + _KV_FEATURES
 
 @triton.jit
 def _sum_slices(partials, offsets, total, mask, SLICES: tl.constexpr = 4):
-    accum = tl.load(partials + offsets, mask=mask, other=0)
-    for s in tl.static_range(1, SLICES):
-        accum += tl.load(partials + s * total + offsets, mask=mask, other=0)
+    total_i64 = tl.cast(total, tl.int64)
+    ptr = partials + offsets
+    accum = tl.load(ptr, mask=mask, other=0)
+    for _ in tl.static_range(1, SLICES):
+        ptr += total_i64
+        accum += tl.load(ptr, mask=mask, other=0)
     # Preserve the original QKV projection output rounding.
     return accum.to(tl.bfloat16).to(tl.float32)
 
@@ -66,7 +69,7 @@ def _quantize_mxfp8_group(grouped, MIN_AMAX: tl.constexpr):
 def reduce_norm_mxfp8_kernel(
     PARTIALS,
     PROJECTED,
-    TOTAL: tl.constexpr,
+    total,
     QW,
     KW,
     ANGLES,
@@ -114,10 +117,10 @@ def reduce_norm_mxfp8_kernel(
                 tl.extra.cuda.gdc_wait()
             row_off = row * (Q_FEATURES + KV_FEATURES)
             x0 = _sum_slices(
-                PARTIALS, row_off + c0, TOTAL, c0 < Q_FEATURES, SLICES=SLICES
+                PARTIALS, row_off + c0, total, c0 < Q_FEATURES, SLICES=SLICES
             )
             x1 = _sum_slices(
-                PARTIALS, row_off + c1, TOTAL, c1 < Q_FEATURES, SLICES=SLICES
+                PARTIALS, row_off + c1, total, c1 < Q_FEATURES, SLICES=SLICES
             )
             if WRITE_PROJECTED:
                 tl.store(PROJECTED + row_off + c0, x0)
@@ -154,7 +157,7 @@ def reduce_norm_mxfp8_kernel(
             if INCOMING_PDL:
                 tl.extra.cuda.gdc_wait()
             offsets = row * (Q_FEATURES + KV_FEATURES) + c
-            x = _sum_slices(PARTIALS, offsets, TOTAL, c < Q_FEATURES, SLICES=SLICES)
+            x = _sum_slices(PARTIALS, offsets, total, c < Q_FEATURES, SLICES=SLICES)
             if WRITE_PROJECTED:
                 tl.store(PROJECTED + offsets, x, c < Q_FEATURES)
             variance = tl.sum(x * x, 0) / Q_FEATURES
@@ -182,7 +185,7 @@ def reduce_norm_mxfp8_kernel(
             tl.extra.cuda.gdc_wait()
         kv_base = row * (Q_FEATURES + KV_FEATURES) + Q_FEATURES
         kv_offsets = kv_base + kc
-        kx = _sum_slices(PARTIALS, kv_offsets, TOTAL, kc < KV_FEATURES, SLICES=SLICES)
+        kx = _sum_slices(PARTIALS, kv_offsets, total, kc < KV_FEATURES, SLICES=SLICES)
         if WRITE_PROJECTED:
             tl.store(PROJECTED + kv_offsets, kx)
         inv_rms = tl.rsqrt(tl.sum(kx * kx, 0) / KV_FEATURES + EPSILON)
@@ -195,10 +198,10 @@ def reduce_norm_mxfp8_kernel(
             if TRIM_Q and KV_FEATURES == 512:
                 # Direct 64-col RoPE loads avoid masked (8, 32, 2) reduction.
                 kx_e = _sum_slices(
-                    PARTIALS, kv_base + ro, TOTAL, pair < 32, SLICES=SLICES
+                    PARTIALS, kv_base + ro, total, pair < 32, SLICES=SLICES
                 )
                 kx_o = _sum_slices(
-                    PARTIALS, kv_base + ro + 1, TOTAL, pair < 32, SLICES=SLICES
+                    PARTIALS, kv_base + ro + 1, total, pair < 32, SLICES=SLICES
                 )
                 kw_e = tl.load(KW + ro).to(tl.float32)
                 kw_o = tl.load(KW + ro + 1).to(tl.float32)
@@ -567,9 +570,8 @@ def _validate_reduce_norm_operands(
 
 
 @program_cache
-def _program(
+def _program_compiled(
     device_ordinal: int,
-    rows: int,
     query_dtype: torch.dtype,
     kv_dtype: torch.dtype,
     pdl: bool,
@@ -587,13 +589,6 @@ def _program(
     skip_q8: bool = False,
     trim_q: bool = False,
 ):
-    if not fuse_swa_write:
-        swa_page_size = 128
-        swa_slot_dtype = torch.int64
-    write_kv = bool(write_kv)
-    split_k_slices = int(split_k_slices)
-    skip_q8 = bool(skip_q8)
-    trim_q = bool(trim_q)
     if split_k_slices not in SUPPORTED_SPLIT_K_SLICES:
         raise ValueError(f"unsupported MLA split-K slice count: {split_k_slices}")
     raise_if_kernel_resolution_frozen(
@@ -601,7 +596,6 @@ def _program(
         target=reduce_norm_mxfp8_kernel,
         cache_key=(
             device_ordinal,
-            rows,
             query_dtype,
             kv_dtype,
             pdl,
@@ -625,7 +619,7 @@ def _program(
         result = reduce_norm_mxfp8_kernel.warmup(
             torch.float32,
             torch.bfloat16,
-            rows * _TOTAL_FEATURES,
+            1 << 33,
             query_dtype,
             kv_dtype,
             torch.float32,
@@ -655,13 +649,69 @@ def _program(
             split_k_slices,
             skip_q8,
             trim_q,
-            grid=(rows, 2, 1),
+            grid=(1, 2, 1),
             num_warps=warps,
             enable_fp_fusion=False,
             launch_pdl=pdl,
         )
         result._init_handles()
         return result
+
+
+def _program(
+    device_ordinal: int,
+    query_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    pdl: bool,
+    release: bool,
+    write_projected: bool = False,
+    write_qbf: bool = True,
+    fuse_kv_rope: bool = False,
+    split_angles: bool = False,
+    write_scale_rows: bool = True,
+    fuse_swa_write: bool = False,
+    swa_page_size: int = 128,
+    swa_slot_dtype: torch.dtype = torch.int64,
+    write_kv: bool = True,
+    split_k_slices: int = 4,
+    skip_q8: bool = False,
+    trim_q: bool = False,
+):
+    fuse_kv_rope = bool(fuse_kv_rope)
+    split_angles = fuse_kv_rope and bool(split_angles)
+    skip_q8 = bool(skip_q8)
+    write_scale_rows = (not skip_q8) and bool(write_scale_rows)
+    fuse_swa_write = bool(fuse_swa_write)
+    if not fuse_swa_write:
+        swa_page_size = 128
+        swa_slot_dtype = torch.int64
+    else:
+        swa_page_size = int(swa_page_size)
+    return _program_compiled(
+        int(device_ordinal),
+        query_dtype,
+        kv_dtype,
+        bool(pdl),
+        bool(release),
+        bool(write_projected),
+        bool(write_qbf),
+        fuse_kv_rope,
+        split_angles,
+        write_scale_rows,
+        fuse_swa_write,
+        swa_page_size,
+        swa_slot_dtype,
+        bool(write_kv),
+        int(split_k_slices),
+        skip_q8,
+        bool(trim_q),
+    )
+
+
+_program.cache_clear = _program_compiled.cache_clear
+_program.cache_info = _program_compiled.cache_info
+_program._values = _program_compiled._values
+_program._lock = _program_compiled._lock
 
 
 def prepare_reduce_norm(
@@ -694,13 +744,14 @@ def prepare_reduce_norm(
     effective_split_angles = effective_fuse_kv_rope and (
         bool(spec.split_angles) if split_angles is None else bool(split_angles)
     )
+    effective_skip_q8 = bool(skip_q8)
+    effective_write_scale_rows = (not effective_skip_q8) and bool(write_scale_rows)
     effective_write_kv = (not fuse_swa_write) if write_kv is None else bool(write_kv)
     effective_swa_page_size = int(swa_page_size) if fuse_swa_write else 128
     effective_swa_slot_dtype = swa_slot_dtype if fuse_swa_write else torch.int64
     with torch.cuda.device(device):
         _program(
             device.index,
-            spec.rows,
             getattr(torch, spec.query_weight_dtype),
             getattr(torch, spec.kv_weight_dtype),
             norm.programmatic_serialization,
@@ -709,13 +760,13 @@ def prepare_reduce_norm(
             bool(write_qbf),
             effective_fuse_kv_rope,
             effective_split_angles,
-            bool(write_scale_rows),
+            effective_write_scale_rows,
             bool(fuse_swa_write),
             effective_swa_page_size,
             effective_swa_slot_dtype,
             effective_write_kv,
             split_k_slices,
-            bool(skip_q8),
+            effective_skip_q8,
             trim_q,
         )
     return True
@@ -804,13 +855,15 @@ def reduce_norm_partials(
         swa_slot_capacity = 0
         swa_slot_dtype = torch.int64
         effective_swa_page_size = 128
+    effective_split_angles = bool(fuse_kv_rope) and bool(split_angles)
+    effective_skip_q8 = bool(skip_q8)
+    effective_write_scale_rows = (not effective_skip_q8) and bool(write_scale_rows)
     use_trim_q = _should_trim_q(rows) if trim_q is None else bool(trim_q)
     angles_arg = partials if angles is None else angles
     total = rows * _TOTAL_FEATURES
     with torch.cuda.device(partials.device):
         launch = _program(
             partials.device.index,
-            rows,
             qw.dtype,
             kw.dtype,
             bool(pdl),
@@ -818,14 +871,14 @@ def reduce_norm_partials(
             bool(write_projected),
             bool(write_qbf),
             bool(fuse_kv_rope),
-            bool(split_angles),
-            bool(write_scale_rows),
+            effective_split_angles,
+            effective_write_scale_rows,
             bool(fuse_swa_write),
             effective_swa_page_size,
             swa_slot_dtype,
             bool(write_kv),
             split_k_slices,
-            bool(skip_q8),
+            effective_skip_q8,
             use_trim_q,
         )
         launch[(rows, 2, 1)](
@@ -853,13 +906,13 @@ def reduce_norm_partials(
             bool(write_projected),
             bool(write_qbf),
             bool(fuse_kv_rope),
-            bool(split_angles),
-            bool(write_scale_rows),
+            effective_split_angles,
+            effective_write_scale_rows,
             bool(fuse_swa_write),
             effective_swa_page_size,
             bool(write_kv),
             split_k_slices,
-            bool(skip_q8),
+            effective_skip_q8,
             use_trim_q,
         )
 
@@ -891,15 +944,15 @@ class _NormalizePartials:
         self.write_projected = bool(write_projected)
         self.write_qbf = bool(write_qbf)
         self.fuse_kv_rope = bool(fuse_kv_rope)
-        self.split_angles = bool(split_angles)
-        self.write_scale_rows = bool(write_scale_rows)
+        self.split_angles = self.fuse_kv_rope and bool(split_angles)
+        self.skip_q8 = bool(skip_q8)
+        self.write_scale_rows = (not self.skip_q8) and bool(write_scale_rows)
         self.fuse_swa_write = bool(fuse_swa_write)
         self.swa_cache = swa_cache
         self.swa_slots = swa_slots
         self.swa_page_size = int(swa_page_size)
         self.write_kv = bool(write_kv)
         self.split_k_slices = int(split_k_slices)
-        self.skip_q8 = bool(skip_q8)
         self.trim_q = _should_trim_q(rows)
 
     def __getitem__(self, _grid):
@@ -936,7 +989,6 @@ class _NormalizePartials:
         with torch.cuda.device(partials.device):
             launch = _program(
                 partials.device.index,
-                self.rows,
                 qw.dtype,
                 kw.dtype,
                 pdl,

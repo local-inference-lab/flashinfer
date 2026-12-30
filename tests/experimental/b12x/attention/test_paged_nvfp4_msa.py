@@ -227,6 +227,7 @@ def test_paged_nvfp4_msa_query_config_and_supports_contracts():
                 split_kv=True,
                 work_slots=32,
                 partial_rows_capacity=512,
+                min_tiles_per_split=4,
             ),
         )
 
@@ -530,8 +531,8 @@ def test_paged_nvfp4_and_decode_msa_bind_and_dispatch_cpu(monkeypatch):
     )
     nv_state.run(nv_binding)
     # msa_union: 7 operands + max_q + stream = 9
-    # forward: 12 operands + partial_lse + 3 union + max_q + work_slots + partial_cap + scale + stream = 21
-    assert calls == [("UNION_PROG", 9), ("FWD_PROG", 21)]
+    # forward: 12 operands + partial_lse + 3 union + max_q + work_slots + partial_cap + min_tiles + scale + stream = 22
+    assert calls == [("UNION_PROG", 9), ("FWD_PROG", 22)]
 
     # --- paged_decode bind & run dispatch ---
     dec_q = PagedDecodeQuery(

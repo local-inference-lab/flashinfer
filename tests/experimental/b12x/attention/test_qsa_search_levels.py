@@ -151,12 +151,95 @@ def test_effort_capture_serialization_and_program_key_neutrality(monkeypatch):
     assert low_plan._compile_jobs(default, compile_device) == max_plan._compile_jobs(
         default, compile_device
     )
-    config = TUNING.encode_config(TUNING.default_config(low, DEVICE))
+    config = _contract._compile_config_payload(TUNING.default_config(low, DEVICE))
     assert CompileJob.create(
         "b12x.attention.qsa._contract:compile_qsa", low.program_payload(), config, 0
     ) == CompileJob.create(
         "b12x.attention.qsa._contract:compile_qsa", maximum.program_payload(), config, 0
     )
+
+
+def test_split_cta_cap_is_runtime_bound_and_deduplicates_compile_jobs(monkeypatch):
+    from b12x.attention.qsa import _contract
+    from b12x.preparation import ParameterBinding
+
+    bindings = {knob.name: knob.binding for knob in TUNING.knobs}
+    assert bindings == {
+        "backend": ParameterBinding.COMPILE,
+        "sparse_gqa_direct_kv_warps": ParameterBinding.COMPILE,
+        "sparse_gqa_split_cta_cap": ParameterBinding.RUNTIME,
+    }
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5090 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    compile_device = SimpleNamespace(ordinal=0)
+
+    # Multi-cap split-only decode query (max_q_rows=4, kv_heads=4 -> caps {0, 96, 192} on GB10).
+    q_split = replace(
+        query(), q_heads=48, kv_heads=4, max_q_rows=4, autotune_effort="default"
+    )
+    caps = _contract._caps_from_query(q_split, ordinal=0)
+    monkeypatch.setattr(_contract, "_query_from_caps", lambda *_: q_split)
+    declared = _contract.plan(caps)
+
+    gb10_choices = [cfg for _, cfg in TUNING.choices(q_split, gb10)]
+    assert {cfg.sparse_gqa_split_cta_cap for cfg in gb10_choices} == {0, 96, 192}
+    # All distinct split_cta_cap choices share one CompileJob (zero extra compiles).
+    gb10_jobs = [declared._compile_jobs(cfg, compile_device) for cfg in gb10_choices]
+    assert len(gb10_jobs) == 3
+    assert all(job == gb10_jobs[0] for job in gb10_jobs)
+    # Scratch requirements still track each cap's distinct split_row_product.
+    scratch_bytes = {
+        cfg.sparse_gqa_split_cta_cap: declared._memory_requirements(cfg, compile_device)
+        .scratch[0]
+        .nbytes
+        for cfg in gb10_choices
+    }
+    assert scratch_bytes[96] < scratch_bytes[192] < scratch_bytes[0]
+
+    # Materializing distinct split caps invokes compile_qsa with the canonical cap=0 payload
+    # while preserving each candidate's real sparse_gqa_split_cta_cap on the materialized state.
+    seen_compile_configs = []
+    monkeypatch.setattr(
+        _contract,
+        "compile_qsa",
+        lambda q_payload, c_payload, ordinal: (
+            seen_compile_configs.append(dict(c_payload)) or SimpleNamespace()
+        ),
+    )
+    monkeypatch.setattr(_contract, "load_programs", lambda programs: programs)
+    for cfg in gb10_choices:
+        state = declared._materialize(SimpleNamespace(config=cfg), compile_device)
+        assert state.config == cfg
+    assert len(seen_compile_configs) == len(gb10_choices)
+    assert {c["sparse_gqa_split_cta_cap"] for c in seen_compile_configs} == {0}
+
+    # Direct-capable query on SM120: distinct split caps deduplicate per direct_kv_warps,
+    # while distinct direct_kv_warps retain distinct CompileJobs.
+    q_wide = replace(query(), autotune_effort="default")
+    caps_wide = _contract._caps_from_query(q_wide, ordinal=0)
+    monkeypatch.setattr(_contract, "_query_from_caps", lambda *_: q_wide)
+    declared_wide = _contract.plan(caps_wide)
+    sm120_choices = [cfg for _, cfg in TUNING.choices(q_wide, rtx_5090)]
+    assert {cfg.sparse_gqa_split_cta_cap for cfg in sm120_choices} == {0, 340, 680}
+    sm120_jobs = [
+        declared_wide._compile_jobs(cfg, compile_device) for cfg in sm120_choices
+    ]
+    assert len(sm120_jobs) == 3
+    assert all(job == sm120_jobs[0] for job in sm120_jobs)
+    job_w2 = declared_wide._compile_jobs(
+        QsaConfig(
+            backend="cutedsl", sparse_gqa_direct_kv_warps=2, sparse_gqa_split_cta_cap=0
+        ),
+        compile_device,
+    )
+    job_w4 = declared_wide._compile_jobs(
+        QsaConfig(
+            backend="cutedsl", sparse_gqa_direct_kv_warps=4, sparse_gqa_split_cta_cap=0
+        ),
+        compile_device,
+    )
+    assert job_w2 != job_w4
 
 
 def test_unset_environment_captures_the_default_tier(monkeypatch):

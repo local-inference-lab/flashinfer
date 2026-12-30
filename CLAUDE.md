@@ -810,15 +810,19 @@ before `freeze()`; on real CUDA devices (`device.ordinal` and `device.identity`
 present), it additionally rejects any expected program that lacks a resident
 loaded executable.
 When `compile_workers` is unset, `PreparationSession` honors
-`B12X_COMPILE_WORKERS`, preserves `8` on synthetic host devices (`identity=None`)
-and `4` on GB10 Spark (also capping other integrated GPUs at `4`), and scales
-discrete GPUs up to `16` from effective CPU affinity (clamped by cgroup-v2
-`cpu.max`) and host `MemAvailable` (clamped by cgroup-v2 `memory.max -
-(memory.current - inactive_file)`). Shared CPU, cgroup `cpu.max`, and RAM
-budgets divide across `LOCAL_WORLD_SIZE`, skipping CPU-affinity division only
-when affinity is partitioned within the host/`cpuset.cpus.effective` pool (set
-`B12X_COMPILE_WORKERS` explicitly if multiple ranks share a non-cgroup
-`taskset` mask or if each rank runs in its own per-rank cgroup).
+`B12X_COMPILE_WORKERS`, preserves `8` on synthetic host devices (`identity=None`),
+caps GB10 Spark and other integrated GPUs at `max(1, min(cpus, 4 // co_tenants))`
+when cgroup-clamped host `MemAvailable` is unavailable or `<= 16 GiB`, and scales
+GB10 Spark and integrated GPUs up to `16` from per-rank CPUs (`max(4, cpus - 2)`,
+or `cpus` below `4`) and UMA `MemAvailable` when `> 16 GiB`, while discrete GPUs
+scale up to `16` from effective CPU affinity (`max(8, cpus // 4)`, or `cpus`
+below `8`, clamped by cgroup-v2 `cpu.max`) and host `MemAvailable` (clamped by
+cgroup-v2 `memory.max - (memory.current - inactive_file)`). Shared CPU, cgroup
+`cpu.max`, and RAM budgets divide across `LOCAL_WORLD_SIZE`, skipping
+CPU-affinity division only when affinity is partitioned within the
+host/`cpuset.cpus.effective` pool (set `B12X_COMPILE_WORKERS` explicitly if
+multiple ranks share a non-cgroup `taskset` mask or if each rank runs in its own
+per-rank cgroup).
 
 Every completed b12x tuning race appends a self-describing record to the
 `ledger_v1` table of the race-progress database beside the selection cache:

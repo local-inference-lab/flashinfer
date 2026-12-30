@@ -9,6 +9,7 @@ Kept free of CUTLASS/Triton top-level imports so ``b12x.moe.situ_moe.api`` and
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -16,6 +17,14 @@ import torch
 _CSF_MAX_FLAT_ELEMENTS = 1 << 24
 _E8M0_NAN_BYTE = 0xFF
 _VALIDATED_TOKEN = object()
+
+
+def _is_cuda_stream_capturing(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    ctx = torch.cuda.device(device) if torch.cuda.is_available() else nullcontext()
+    with ctx:
+        return bool(torch.cuda.is_current_stream_capturing())
 
 
 def _validate_packed_aligned(name: str, tensor: torch.Tensor, align: int) -> None:
@@ -77,7 +86,7 @@ def _validate_csf_slab_ranges(
         )
     _validate_packed_aligned(f"{name}_exc", exc, 4)
     _validate_packed_aligned(f"{name}_slab_offsets", slab_offsets, 4)
-    if exc.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if _is_cuda_stream_capturing(exc.device):
         raise RuntimeError(
             f"{name}: CSF scales must be prepared before CUDA graph capture"
         )
@@ -150,7 +159,7 @@ def partition_csf_slab_offsets(
         raise ValueError(
             f"CSF starts must have length {num_experts + 1}, got {starts.numel()}"
         )
-    if exceptions.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if _is_cuda_stream_capturing(exceptions.device):
         raise RuntimeError(
             "partition_csf_slab_offsets must be called before CUDA graph capture"
         )
@@ -322,7 +331,7 @@ def _validate_e8m0_grid(
     """Reuse b12x's canonical UE8M0 finite-grid validator (with CUTLASS-free fallback)."""
     if not isinstance(grid, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor")
-    if grid.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if _is_cuda_stream_capturing(grid.device):
         raise RuntimeError(
             f"{name}: MXFP8 scales must be prepared before CUDA graph capture"
         )

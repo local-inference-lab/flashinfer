@@ -23,11 +23,13 @@ import cutlass.cute as cute
 import torch
 from cutlass._mlir.dialects import llvm
 
-from cutlass import Float32, Int32, Uint32, const_expr
+from cutlass import Float32, Int32, Uint32, Uint64, const_expr
 from cutlass.cutlass_dsl import Int64, T, dsl_user_op
 
 from b12x.attention._shared.cute import ops as attention_ops
 from b12x._lib.intrinsics.memory import (
+    cp_async4_shared_global_l2hint,
+    create_l2_evict_first_policy,
     elem_offset_2d_i64,
     elem_offset_3d_i64,
     get_ptr_as_int64,
@@ -41,22 +43,6 @@ from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
 from b12x._lib.utils.device import get_active_sm_count
 
 from .planner import _resolve_active_sm_count
-
-
-@dsl_user_op
-def _cp_async_load_128b(smem_addr: Int32, gmem_addr: Int64, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [
-            Int32(smem_addr).ir_value(loc=loc, ip=ip),
-            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.cg.shared.global.L2::128B [$0], [$1], 16;",
-        "r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
 
 
 @dsl_user_op
@@ -376,6 +362,7 @@ def _merge_async_slot(
     state_o: cute.Tensor,
     state_m: Float32,
     state_d: Float32,
+    l2_evict_policy: Uint64,
     slot: cutlass.Constexpr[int],
 ) -> tuple[Float32, Float32]:
     tx, ty, _ = cute.arch.thread_idx()
@@ -453,7 +440,7 @@ def _merge_async_slot(
                     * Int64(head_dim)
                     + Int64(load_base_k),
                 )
-                _cp_async_load_128b(smem_addr, gmem_addr)
+                cp_async4_shared_global_l2hint(smem_addr, gmem_addr, l2_evict_policy)
         else:
             smem_addr = shared_ptr_to_u32(
                 s_stage_partial.iterator
@@ -467,7 +454,7 @@ def _merge_async_slot(
                     * Int64(head_dim)
                     + Int64(base_k),
                 )
-                _cp_async_load_128b(smem_addr, gmem_addr)
+                cp_async4_shared_global_l2hint(smem_addr, gmem_addr, l2_evict_policy)
         cute.arch.cp_async_commit_group()
     return state_m, state_d
 
@@ -878,6 +865,7 @@ class PagedPersistentMergeKernel:
                 if can_stage_async and (
                     bytes_per_vec == 16 or num_index_sets >= Int32(8)
                 ):
+                    l2_evict_policy = create_l2_evict_first_policy()
                     for stage_idx in cutlass.range_constexpr(self.num_smem_stages):
                         staged_linear_idx = stage_idx * self.bdy + ty
                         if const_expr(bytes_per_vec == 8):
@@ -902,7 +890,9 @@ class PagedPersistentMergeKernel:
                                     * Int64(head_dim)
                                     + Int64(load_base_k),
                                 )
-                                _cp_async_load_128b(smem_addr, gmem_addr)
+                                cp_async4_shared_global_l2hint(
+                                    smem_addr, gmem_addr, l2_evict_policy
+                                )
                         else:
                             smem_addr = shared_ptr_to_u32(
                                 s_stage_partial.iterator
@@ -919,7 +909,9 @@ class PagedPersistentMergeKernel:
                                     * Int64(head_dim)
                                     + Int64(base_k),
                                 )
-                                _cp_async_load_128b(smem_addr, gmem_addr)
+                                cp_async4_shared_global_l2hint(
+                                    smem_addr, gmem_addr, l2_evict_policy
+                                )
                         cute.arch.cp_async_commit_group()
 
                     num_stage_iters = (num_index_sets + self.bdy - 1) // self.bdy
@@ -947,6 +939,7 @@ class PagedPersistentMergeKernel:
                             state_o=state_o,
                             state_m=state_m,
                             state_d=state_d,
+                            l2_evict_policy=l2_evict_policy,
                             slot=0,
                         )
                         state_m, state_d = _merge_async_slot(
@@ -971,6 +964,7 @@ class PagedPersistentMergeKernel:
                             state_o=state_o,
                             state_m=state_m,
                             state_d=state_d,
+                            l2_evict_policy=l2_evict_policy,
                             slot=1,
                         )
                         state_m, state_d = _merge_async_slot(
@@ -995,6 +989,7 @@ class PagedPersistentMergeKernel:
                             state_o=state_o,
                             state_m=state_m,
                             state_d=state_d,
+                            l2_evict_policy=l2_evict_policy,
                             slot=2,
                         )
                         state_m, state_d = _merge_async_slot(
@@ -1019,6 +1014,7 @@ class PagedPersistentMergeKernel:
                             state_o=state_o,
                             state_m=state_m,
                             state_d=state_d,
+                            l2_evict_policy=l2_evict_policy,
                             slot=3,
                         )
                         iter_idx += Int32(4)
@@ -1286,6 +1282,7 @@ class LagunaVerifierMergeKernel:
                 cute.make_layout((self.vec_size,), stride=(1,)), Float32
             )
             state_m, state_d = _state_init(state_o)
+            l2_evict_policy = create_l2_evict_first_policy()
 
             for stage_idx in cutlass.range_constexpr(self.num_smem_stages):
                 staged_linear_idx = stage_idx * self.bdy + ty
@@ -1301,7 +1298,9 @@ class LagunaVerifierMergeKernel:
                         * Int64(self.head_dim)
                         + Int64(base_k),
                     )
-                    _cp_async_load_128b(smem_addr, gmem_addr)
+                    cp_async4_shared_global_l2hint(
+                        smem_addr, gmem_addr, l2_evict_policy
+                    )
                 cute.arch.cp_async_commit_group()
 
             num_stage_iters = (num_index_sets + Int32(self.bdy - 1)) // Int32(self.bdy)
@@ -1329,6 +1328,7 @@ class LagunaVerifierMergeKernel:
                     state_o=state_o,
                     state_m=state_m,
                     state_d=state_d,
+                    l2_evict_policy=l2_evict_policy,
                     slot=0,
                 )
                 state_m, state_d = _merge_async_slot(
@@ -1353,6 +1353,7 @@ class LagunaVerifierMergeKernel:
                     state_o=state_o,
                     state_m=state_m,
                     state_d=state_d,
+                    l2_evict_policy=l2_evict_policy,
                     slot=1,
                 )
                 state_m, state_d = _merge_async_slot(
@@ -1377,6 +1378,7 @@ class LagunaVerifierMergeKernel:
                     state_o=state_o,
                     state_m=state_m,
                     state_d=state_d,
+                    l2_evict_policy=l2_evict_policy,
                     slot=2,
                 )
                 state_m, state_d = _merge_async_slot(
@@ -1401,6 +1403,7 @@ class LagunaVerifierMergeKernel:
                     state_o=state_o,
                     state_m=state_m,
                     state_d=state_d,
+                    l2_evict_policy=l2_evict_policy,
                     slot=3,
                 )
                 iter_idx += Int32(4)

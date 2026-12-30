@@ -951,10 +951,44 @@ def effective_cooperative_sms(
     return active_sms - reserve_sms
 
 
+def cuda_device_context(
+    device: torch.device | int | str | None,
+):
+    """Return ``torch.cuda.device(device)`` for CUDA devices when CUDA is available.
+
+    Returns ``nullcontext()`` when CUDA is unavailable or ``device`` is ``None``,
+    a boolean, a negative integer, or a non-CUDA device (including string names
+    such as ``"cpu"`` or ``"meta"``).
+    """
+    if device is None or isinstance(device, bool) or not torch.cuda.is_available():
+        return nullcontext()
+    if isinstance(device, int):
+        return torch.cuda.device(device) if device >= 0 else nullcontext()
+    dev = torch.device(device) if isinstance(device, str) else device
+    if isinstance(dev, torch.device) and dev.type == "cuda":
+        return torch.cuda.device(dev)
+    return nullcontext()
+
+
 @torch._dynamo.disable
-def current_cuda_stream() -> cuda.CUstream:
-    """Return the current Torch CUDA stream as a CUDA driver stream handle."""
-    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+def current_cuda_stream(
+    device: torch.device | int | str | None = None,
+) -> cuda.CUstream:
+    """Return the current Torch CUDA stream as a CUDA driver stream handle.
+
+    When ``device`` names a CUDA device (``torch.device``, non-negative integer
+    ordinal, or CUDA device string), resolves Torch's current stream on that
+    device instead of the ambient current CUDA device. ``None`` and non-CUDA
+    devices fall back to the ambient current stream.
+    """
+    if device is None or isinstance(device, bool):
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    dev = torch.device(device) if isinstance(device, str) else device
+    if isinstance(dev, torch.device) and dev.type != "cuda":
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    if isinstance(dev, int) and dev < 0:
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
 
 
 def cuda_stream_to_int(stream: object | None) -> int | None:
@@ -967,11 +1001,118 @@ def cuda_stream_to_int(stream: object | None) -> int | None:
     return int(stream)
 
 
-def cuda_stream_from_int_or_current(stream_int: int | None) -> cuda.CUstream:
+def cuda_stream_from_int_or_current(
+    stream_int: int | None,
+    device: torch.device | int | str | None = None,
+) -> cuda.CUstream:
     """Use a supplied raw CUDA stream handle, or fall back to Torch's current stream."""
     if stream_int is None:
-        return current_cuda_stream()
+        return current_cuda_stream(device)
     return cuda.CUstream(int(stream_int))
+
+
+def is_cuda_stream_capturing(
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+) -> bool:
+    """Return whether ``device``'s current stream or ``stream`` is capturing a CUDA graph.
+
+    Scoping the capture query inside ``torch.cuda.device(device)`` avoids reading
+    another GPU's capture state in multi-device setups.  For real driver stream
+    handles (excluding small synthetic integer test stubs), also probes
+    ``cuStreamIsCapturing`` directly without switching Torch's active stream or
+    constructing ``ExternalStream``.
+    """
+    if device is None and isinstance(stream, torch.cuda.Stream):
+        dev: torch.device | None = stream.device
+    else:
+        dev = None if device is None else torch.device(device)
+    if dev is not None and dev.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+
+    def _probe() -> bool:
+        if torch.cuda.is_current_stream_capturing():
+            return True
+        if stream is None:
+            return False
+        if not (
+            (isinstance(stream, (int, cuda.CUstream)) and not isinstance(stream, bool))
+            or getattr(stream, "cuda_stream", None) is not None
+        ):
+            return False
+        raw = cuda_stream_to_int(stream)
+        if raw is None:
+            return False
+        raw_int = int(raw)
+        # Skip small synthetic integer handles used by unit tests; permit real
+        # driver handles (>= 0x10000) and standard driver stream sentinels
+        # (0 default, 1 CU_STREAM_LEGACY, 2 CU_STREAM_PER_THREAD).
+        if raw_int not in (0, 1, _CU_STREAM_PER_THREAD) and raw_int < 0x10000:
+            return False
+        if not torch.cuda.is_initialized():
+            return False
+        try:
+            ctx_err, ctx = cuda.cuCtxGetCurrent()
+            if ctx_err != cuda.CUresult.CUDA_SUCCESS or ctx is None or int(ctx) == 0:
+                return False
+        except Exception:
+            return False
+        result, status = cuda.cuStreamIsCapturing(cuda.CUstream(raw_int))
+        if result == cuda.CUresult.CUDA_ERROR_STREAM_CAPTURE_IMPLICIT:
+            return True
+        return result == cuda.CUresult.CUDA_SUCCESS and int(status) != 0
+
+    if dev is not None:
+        with torch.cuda.device(dev):
+            return _probe()
+    return _probe()
+
+
+def record_stream_tensors(
+    tensors: tuple[torch.Tensor | None, ...] | list[torch.Tensor | None],
+    stream: object | None,
+    *,
+    device: torch.device | int | str | None = None,
+    caller_capturing: bool = False,
+    deduplicate_storage: bool = False,
+) -> None:
+    """Record ``tensors`` on ``stream`` unless the caller or target stream is capturing.
+
+    Does not skip when ``stream`` matches ``current_stream``: PyTorch's caching
+    allocator tracks each block's allocation stream and already no-ops in C++
+    when ``stream == block->stream``, whereas skipping on ``stream == current``
+    drops lifetime tracking for tensors allocated on another stream and launched
+    inside ``with torch.cuda.stream(side):``.
+    """
+    if stream is None or caller_capturing:
+        return
+    dev = None if device is None else torch.device(device)
+    if is_cuda_stream_capturing(dev, stream):
+        return
+    if isinstance(stream, int) and not isinstance(stream, bool):
+        if dev is None or dev.type != "cuda":
+            return
+        target_stream: object = (
+            torch.cuda.default_stream(dev)
+            if int(stream) == 0
+            else torch.cuda.ExternalStream(int(stream), device=dev)
+        )
+    else:
+        target_stream = stream
+    seen_storages: set[int] | None = set() if deduplicate_storage else None
+    for tensor in tensors:
+        if tensor is None:
+            continue
+        if seen_storages is not None:
+            if not tensor.is_cuda:
+                continue
+            storage_ptr = int(tensor.untyped_storage().data_ptr())
+            if storage_ptr in seen_storages:
+                continue
+            seen_storages.add(storage_ptr)
+        tensor.record_stream(target_stream)
 
 
 def zero_u32_async(
@@ -983,17 +1124,22 @@ def zero_u32_async(
     Uses ``cuMemsetD32Async`` directly so the memset captures cleanly into CUDA
     graphs and Helios native graph exports without launching a separate kernel.
     """
+    if tensor.device.type != "cuda":
+        raise ValueError(
+            f"zero_u32_async requires a CUDA tensor, got device {tensor.device}"
+        )
+    if tensor.element_size() != 4 or not tensor.is_contiguous():
+        raise ValueError("zero_u32_async requires a contiguous 32-bit tensor")
     nwords = int(tensor.numel())
     if nwords == 0:
         return
-    if tensor.element_size() != 4 or not tensor.is_contiguous():
-        raise ValueError("zero_u32_async requires a contiguous 32-bit tensor")
-    cu_stream = (
-        stream
-        if isinstance(stream, cuda.CUstream)
-        else cuda_stream_from_int_or_current(stream)
-    )
-    (err,) = cuda.cuMemsetD32Async(tensor.data_ptr(), 0, nwords, cu_stream)
+    with cuda_device_context(tensor.device):
+        cu_stream = (
+            stream
+            if isinstance(stream, cuda.CUstream)
+            else cuda_stream_from_int_or_current(stream, device=tensor.device)
+        )
+        (err,) = cuda.cuMemsetD32Async(tensor.data_ptr(), 0, nwords, cu_stream)
     if err != cuda.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cuMemsetD32Async failed with {err}")
 

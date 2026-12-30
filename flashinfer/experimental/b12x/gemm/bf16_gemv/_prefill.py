@@ -37,7 +37,7 @@ from b12x._lib.compiler import (
     run_compiled,
     tensor_key,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 
 
 def _to_kernel_tensor(tensor, dtype, *, dynamic_layout=False):
@@ -783,21 +783,6 @@ def prefill_mm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None
         raise ValueError("output must not alias either input")
     if not x.shape[0]:
         return
-    args = (
-        _to_kernel_tensor(x, cutlass.BFloat16, dynamic_layout=True),
-        # A static singleton row collapses the swizzled TMA load to an invalid
-        # one-dimensional transfer. Keep its extent dynamic in the descriptor.
-        _to_kernel_tensor(
-            weight, cutlass.BFloat16, dynamic_layout=weight.shape[0] == 1
-        ),
-        _to_kernel_tensor(
-            out,
-            cutlass.Float32 if out.dtype == torch.float32 else cutlass.BFloat16,
-            dynamic_layout=True,
-        ),
-        Int32(x.shape[0]),
-        current_cuda_stream(),
-    )
     key = tuple(
         tensor_key(
             name,
@@ -809,14 +794,30 @@ def prefill_mm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None
         )
         for name, t in (("source", x), ("weight", weight), ("output", out))
     )
-    launch(
-        _kernel(weight.shape[0], weight.shape[1], tile_m=32),
-        compile_spec=KernelCompileSpec.from_key(
-            "gemm.bf16_prefill", 9, (*key, ("tile_m", 32))
-        ),
-        compile_args=args,
-        runtime_args=args,
-    )
+    with cuda_device_context(x.device):
+        args = (
+            _to_kernel_tensor(x, cutlass.BFloat16, dynamic_layout=True),
+            # A static singleton row collapses the swizzled TMA load to an invalid
+            # one-dimensional transfer. Keep its extent dynamic in the descriptor.
+            _to_kernel_tensor(
+                weight, cutlass.BFloat16, dynamic_layout=weight.shape[0] == 1
+            ),
+            _to_kernel_tensor(
+                out,
+                cutlass.Float32 if out.dtype == torch.float32 else cutlass.BFloat16,
+                dynamic_layout=True,
+            ),
+            Int32(x.shape[0]),
+            current_cuda_stream(),
+        )
+        launch(
+            _kernel(weight.shape[0], weight.shape[1], tile_m=32),
+            compile_spec=KernelCompileSpec.from_key(
+                "gemm.bf16_prefill", 9, (*key, ("tile_m", 32))
+            ),
+            compile_args=args,
+            runtime_args=args,
+        )
 
 
 def _prepared_args(x, weight, out, alpha=1.0, *, has_alpha: bool = False):

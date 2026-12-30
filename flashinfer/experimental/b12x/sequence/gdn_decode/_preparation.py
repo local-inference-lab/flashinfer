@@ -224,6 +224,15 @@ def _metadata_binding(query, layout):
     return cls(_state=layout, scratch=scratch, **data)
 
 
+def _compile_query_payload(query: GdnQuery) -> FrozenMapping:
+    """Canonicalize capacity fields that do not affect compiled GDN/KDA kernels."""
+    payload = query.to_dict()
+    payload["max_tokens"] = 1
+    payload["max_seqs"] = 1
+    payload["max_state_slots"] = 1
+    return FrozenMapping(payload)
+
+
 def _gdn_decode_pdl_context_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     from ._cute_kernels import _pdl_enabled
@@ -280,7 +289,6 @@ def compile_decode(query_payload, config_payload, ordinal):
                 stride_indices_column=b.state_indices.stride(1),
                 stride_output_token=b.output.stride(0),
                 stride_output_head=b.output.stride(1),
-                MAX_SEQS=caps.max_seqs,
                 KEY_HEADS=caps.key_heads,
                 VALUE_HEADS=caps.value_heads,
                 KEY_HEAD_DIM=128,
@@ -290,17 +298,17 @@ def compile_decode(query_payload, config_payload, ordinal):
                 QK_L2NORM=caps.qk_l2norm,
                 HAS_NULL_STATE_INDEX=caps.null_state_index is not None,
                 NULL_STATE_INDEX=int(caps.null_state_index or 0),
+                EVICT_STATE=config.evict_state,
                 num_warps=layout.recurrent_num_warps,
                 num_stages=3,
-                grid=(triton.cdiv(128, config.recurrent_block_v), n * caps.value_heads),
+                grid=(triton.cdiv(128, config.recurrent_block_v), caps.value_heads, n),
             )
         else:
             from ._cute_kernels import _compile, _compile_norm_tensors
 
-            recurrent = _compile(b, use_pdl=use_pdl)[1]
+            recurrent = _compile(b, use_pdl=use_pdl, evict_state=config.evict_state)[1]
             norm = _compile_norm_tensors(
                 device_index=ordinal,
-                max_tokens=caps.max_tokens,
                 value_heads=caps.value_heads,
                 gate_activation=caps.gate_activation,
                 norm_weight_dtype=b.norm_weight.dtype,
@@ -372,6 +380,7 @@ class _GdnState:
     _kda: bool = field(init=False)
     _has_null: bool = field(init=False)
     _null: int = field(init=False)
+    _evict_state: bool = field(init=False)
     _value_tiles: int = field(init=False)
     _sigmoid_gate: bool = field(init=False)
     _norm_fp32: bool = field(init=False)
@@ -384,6 +393,9 @@ class _GdnState:
             "_kda": q.is_kda,
             "_has_null": q.null_state_index is not None,
             "_null": int(q.null_state_index or 0),
+            "_evict_state": bool(
+                getattr(getattr(self.layout, "config", None), "evict_state", False)
+            ),
             "_value_tiles": triton.cdiv(128, self.layout.recurrent_block_v),
             "_sigmoid_gate": q.gate_activation == "sigmoid",
             "_norm_fp32": q.norm_weight_dtype == "float32",
@@ -536,7 +548,7 @@ class _GdnState:
         stride_r, stride_c = state_indices.stride()
         kda = self._kda
         if kda:
-            self.recurrent[(self._value_tiles, n * q.value_heads, 1)](
+            self.recurrent[(self._value_tiles, q.value_heads, n)](
                 mixed_qkv,
                 a,
                 b,
@@ -556,7 +568,6 @@ class _GdnState:
                 stride_r,
                 stride_c,
                 *q.kda_strides[9:],
-                q.max_seqs,
                 q.key_heads,
                 q.value_heads,
                 128,
@@ -566,6 +577,7 @@ class _GdnState:
                 q.qk_l2norm,
                 self._has_null,
                 self._null,
+                self._evict_state,
             )
         else:
             self.recurrent(
@@ -618,18 +630,21 @@ def plan(
         raise TypeError("plan requires GDN Caps")
     invocation = FrozenMapping(invocation)
     query = _query_from_caps(caps, invocation)
+    compile_payload = _compile_query_payload(query)
 
     def compile_jobs(config, device):
+        del device
         return (
             CompileJob.create(
                 "b12x.sequence.gdn_decode._preparation:compile_decode",
-                query.to_dict(),
-                TUNING.encode_config(config),
+                compile_payload,
+                FrozenMapping(TUNING.encode_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def memory(config, device):
+        del device
         return MemoryRequirements(
             scratch=_scratch_layout(caps, config=config).scratch_specs()
         )
@@ -637,7 +652,9 @@ def plan(
     def materialize(selection, device):
         config = selection.config
         programs = compile_decode(
-            query.to_dict(), TUNING.encode_config(config), device.ordinal
+            compile_payload,
+            FrozenMapping(TUNING.encode_config(config)),
+            device.ordinal,
         )
         load_programs(programs)
         return _GdnState(query, _scratch_layout(caps, config=config), **programs)

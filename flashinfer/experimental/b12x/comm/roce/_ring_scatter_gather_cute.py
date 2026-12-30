@@ -35,7 +35,11 @@ from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
@@ -676,31 +680,32 @@ def get_launcher(
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
-    raw = b12x_compile(
-        launch,
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        8,
-        128,
-        1,
-        1,
-        16,
-        16,
-        16,
-        4096,
-        16,
-        16,
-        16,
-        16,
-        1,
-        0,
-        0,
-        4,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.roce.ring_scatter_gather", 4, cache_key
-        ),
-    )
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            8,
+            128,
+            1,
+            1,
+            16,
+            16,
+            16,
+            4096,
+            16,
+            16,
+            16,
+            16,
+            1,
+            0,
+            0,
+            4,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.roce.ring_scatter_gather", 4, cache_key
+            ),
+        )
 
     def run(
         input_address: int,
@@ -723,37 +728,45 @@ def get_launcher(
         addend_address: int = 0,
     ) -> None:
         """Launch the compiled 1-hop ring kernel with runtime scalar arguments."""
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(grid_x),
-            stream=launch_stream,
-            owner="RoCE ring_scatter_gather",
-        )
-        raw(
-            make_ptr(
-                cutlass.Uint32, input_address, cute.AddressSpace.gmem, assumed_align=16
-            ),
-            make_ptr(
-                cutlass.Uint32, output_address, cute.AddressSpace.gmem, assumed_align=16
-            ),
-            int(size_packs),
-            int(nbytes),
-            int(chunk_packs),
-            int(chunks),
-            int(send_base),
-            int(recv_base),
-            int(flag_base),
-            int(shard_cap),
-            int(ctrl_base),
-            int(epoch_address),
-            int(counter_base),
-            int(poison_address),
-            int(spin_limit),
-            int(col_row_packs),
-            int(addend_address),
-            int(grid_x),
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(grid_x),
+                device=device_index,
+                stream=launch_stream,
+                owner="RoCE ring_scatter_gather",
+            )
+            raw(
+                make_ptr(
+                    cutlass.Uint32,
+                    input_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    output_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(size_packs),
+                int(nbytes),
+                int(chunk_packs),
+                int(chunks),
+                int(send_base),
+                int(recv_base),
+                int(flag_base),
+                int(shard_cap),
+                int(ctrl_base),
+                int(epoch_address),
+                int(counter_base),
+                int(poison_address),
+                int(spin_limit),
+                int(col_row_packs),
+                int(addend_address),
+                int(grid_x),
+                launch_stream,
+            )
 
     _PREPARED_LAUNCHERS.add(process_key)
     return attach_programs(run, raw)

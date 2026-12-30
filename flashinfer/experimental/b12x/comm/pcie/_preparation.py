@@ -25,6 +25,7 @@ _OWNER_SURFACES = frozenset(
     (
         "DcpTopKOwnerExchange.stage_candidates",
         "SmP2PAllGather.all_gather_to_dst",
+        "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag",
         "DcpKvGather.gather",
         "DcpKvReconstruct.reconstruct",
         "VocabParallelArgmax.fused_add_argmax",
@@ -67,6 +68,7 @@ def _selected_gather_query(query, transport, thread_counts):
     if (
         call.get("has_gate", False)
         or call.get("rank_major_out", False)
+        or call.get("gather_twohop", False)
         or (
             query.world_size not in (8, 16)
             and not (
@@ -299,6 +301,7 @@ def plan(
         if (
             query.surface.endswith(".all_gather_heads")
             and not query.call.get("rank_major_out", False)
+            and not query.call.get("gather_twohop", False)
             and query.world_size in (2, 3, 4, 8)
             and query.setup.get("exchange_chunks", 0) > 0
             and query.call.get("word_aligned", False)

@@ -76,46 +76,96 @@ _CAPTURE_ASSIGNED: dict[tuple, tuple] = {}
 _CAPTURE_CLAIMED: dict[tuple, list[int]] = {}
 
 
-def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device) -> tuple:
-    """Return stream-local decode scratch with capture-stable ownership.
+def _active_capture_id(stream: int) -> int | None:
+    """Return the non-zero CUDA driver capture ID for an active stream capture, or None."""
+    from cuda.bindings import driver as cuda
+    from b12x._lib.utils.device import _can_query_capture_stream
 
-    Capture claims a prewarmed eager bucket and fails if none is available;
-    allocation and zero-initialization never occur inside capture.
+    raw_stream = _can_query_capture_stream(stream)
+    if raw_stream is None:
+        return None
+    try:
+        info = cuda.cuStreamGetCaptureInfo(cuda.CUstream(raw_stream))
+    except Exception:
+        return None
+    if (
+        not info
+        or len(info) < 3
+        or info[0] != cuda.CUresult.CUDA_SUCCESS
+        or info[1] != cuda.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+    ):
+        return None
+    capture_id = int(info[2])
+    return capture_id if capture_id != 0 else None
+
+
+def _small_m_quant_scratch(m_pad: int, k: int, device: torch.device | str) -> tuple:
+    """Return stream-local decode scratch with per-capture stable ownership.
+
+    Each distinct CUDA graph capture claims its own unclaimed prewarmed eager
+    bucket and fails closed if none is available or if no active driver capture
+    ID can be queried; allocation and zero-initialization never occur inside
+    capture.
     """
     from b12x.quantization.mxfp6 import allocate_bf16_to_fp6_tma_outputs
 
-    capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-    # Stream ownership permits independent main and side-stream execution.
-    stream = (
-        torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
-    )
-    key = (device.type, device.index or 0, stream, m_pad, k)
-    bucket_key = (device.type, device.index or 0, m_pad, k)
+    target_device = torch.device(device)
+    if target_device.type == "cuda":
+        dev_idx = (
+            torch.cuda.current_device()
+            if target_device.index is None
+            else target_device.index
+        )
+        target_device = torch.device("cuda", dev_idx)
+        with torch.cuda.device(dev_idx):
+            capturing = bool(torch.cuda.is_current_stream_capturing())
+            # Stream ownership permits independent main and side-stream execution.
+            stream = int(torch.cuda.current_stream(target_device).cuda_stream)
+            capture_id = _active_capture_id(stream) if capturing else None
+    else:
+        dev_idx = 0 if target_device.index is None else target_device.index
+        capturing = False
+        stream = 0
+        capture_id = None
+    key = (target_device.type, dev_idx, stream, m_pad, k)
+    bucket_key = (target_device.type, dev_idx, m_pad, k)
     if _PERSISTENT_SCRATCH and not capturing:
         entry = _QUANT_SCRATCH.get(key)
         claimed = _CAPTURE_CLAIMED.get(bucket_key, ())
         if entry is not None and id(entry) not in claimed:
             return entry
     if capturing:
-        assigned = _CAPTURE_ASSIGNED.get(key)
+        if capture_id is None or capture_id == 0:
+            raise RuntimeError(
+                "decode quantization cannot claim a scratch bucket during "
+                "CUDA graph capture without a valid active capture ID."
+            )
+        capture_key = (target_device.type, dev_idx, stream, capture_id, m_pad, k)
+        assigned = _CAPTURE_ASSIGNED.get(capture_key)
         if assigned is not None:
             return assigned
         claimed = _CAPTURE_CLAIMED.setdefault(bucket_key, [])
+        own = _QUANT_SCRATCH.get(key)
+        if own is not None and id(own) not in claimed:
+            _CAPTURE_ASSIGNED[capture_key] = own
+            claimed.append(id(own))
+            return own
         for (dt, di, _s, mp, kk), entry in _QUANT_SCRATCH.items():
             if (dt, di, mp, kk) == bucket_key and id(entry) not in claimed:
-                _CAPTURE_ASSIGNED[key] = entry
+                _CAPTURE_ASSIGNED[capture_key] = entry
                 claimed.append(id(entry))
                 return entry
         raise RuntimeError(
             "decode quantization requires a prewarmed scratch bucket during "
-            "CUDA graph capture. Run an eager forward on each capture stream "
-            "at the required shape before capture."
+            "CUDA graph capture. Each distinct capture claims its own unclaimed "
+            "bucket; run an eager forward at the required shape before each "
+            "capture or prewarm one bucket per distinct capture/stream."
         )
-    out = allocate_bf16_to_fp6_tma_outputs(m_pad, k, device=device, emit="bytes")
-    alpha = torch.zeros(1, dtype=torch.float32, device=device)
+    out = allocate_bf16_to_fp6_tma_outputs(m_pad, k, device=target_device, emit="bytes")
+    alpha = torch.zeros(1, dtype=torch.float32, device=target_device)
     # Per-row output-correction buffer for the in-kernel per-row path: sized
     # at the small-M ceiling so every m <= 16 shares the (m_pad, k) bucket.
-    inv_gs = torch.ones(_SMALL_M_QUANT_MAX, dtype=torch.bfloat16, device=device)
+    inv_gs = torch.ones(_SMALL_M_QUANT_MAX, dtype=torch.bfloat16, device=target_device)
     entry = (out, alpha, inv_gs)
     if _PERSISTENT_SCRATCH and not capturing:
         _QUANT_SCRATCH[key] = entry
@@ -305,7 +355,9 @@ def _quantize_matrix_fp6_bytes_small_m(
     )
 
     m, k = mat_bf16.shape
-    launch = compile_bf16_to_fp6_small_m(m, k, fmt=fmt, per_row=per_row)
+    launch = compile_bf16_to_fp6_small_m(
+        m, k, fmt=fmt, per_row=per_row, device=mat_bf16.device
+    )
     # The persistent stream-local scratch is safe because the kernel overwrites
     # every real row and the GEMM consumes the result before return, so the
     # buffers are safely reused across layers/steps on the compute stream.

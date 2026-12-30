@@ -22,13 +22,13 @@ from .pcie_oneshot import (
     IPC_SLAB_ALIGNMENT,
     PCIeOneshotAllReduce,
     _finish_collective_runtime_setup,
+    _ipc_device_scope,
     _raise_local_cleanup_errors,
     _align_up,
     _broadcast_gather_object,
     _collective_capture_needs_preparation,
     _coordinated_close_channels,
     _current_stream_key,
-    _cuda_device_index,
     _device_guard,
     _is_current_stream_capturing,
     _normalize_device,
@@ -684,6 +684,11 @@ class PCIeDCPA2A:
             if block_limit is None
             else int(block_limit)
         )
+        from ._island_slab_layout import island_env_flag
+
+        self._gather_twohop_enabled = self.world_size in (8, 16) and island_env_flag(
+            "B12X_PCIE_A2A_TWOHOP_GATHER", default=False
+        )
         self._max_concurrent_channels = 1
         self._stream_affine = bool(stream_affine)
         self._owner_stream_key: Optional[int] = None
@@ -790,7 +795,8 @@ class PCIeDCPA2A:
 
         def prepare():
             prepared_ipc = supplied_ipc if supplied_ipc is not None else CudaRTLibrary()
-            prepared_ipc.cudaSetDevice(_cuda_device_index(device_obj))
+            with _ipc_device_scope(device_obj, prepared_ipc):
+                pass
             layout = _staging_layout(
                 signal_bytes=(
                     int(ext_module.meta_size())
@@ -823,40 +829,60 @@ class PCIeDCPA2A:
                 layout,
             ),
         )
-        slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-            exchange_group,
-            layout.slab_bytes,
-            zero_fill=True,
-            ipc=ipc,
-        )
-        runtime, init_error = cls._from_prepared_factory(
-            rank=rank,
-            world_size=world_size,
-            device=device_obj,
-            signal_ptrs=slab.peer_ptrs,
-            staging0_ptrs=tuple(ptr + layout.staging0_offset for ptr in slab.peer_ptrs),
-            staging1_ptrs=tuple(ptr + layout.staging1_offset for ptr in slab.peer_ptrs),
-            max_batch_size=max_batch_size,
-            total_heads=total_heads,
-            head_dim=head_dim,
-            output_capacity_elems=layout.output_capacity_elems,
-            lse_offset=layout.lse_offset,
-            lse_capacity=layout.lse_capacity,
-            query_head_dim=query_head_dim,
-            exchange_group=exchange_group,
-            ipc=ipc,
-            owned_buffers=[slab],
-            ext_module=ext_module,
-            stream_affine=stream_affine,
-            threads=threads,
-            block_limit=block_limit,
-        )
-        runtime._signal_bytes = layout.signal_bytes
-        runtime._exchange_chunks = layout.exchange_chunks
-        runtime._exchange_offset = layout.exchange_offset
-        runtime._exchange_counter_offset = layout.exchange_counter_offset
+        slab: Optional[_OwnedSharedBuffer] = None
+        runtime: Optional[PCIeDCPA2A] = None
+        init_error: BaseException | None = None
+        try:
+            with _ipc_device_scope(device_obj, ipc):
+                slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                    exchange_group,
+                    layout.slab_bytes,
+                    zero_fill=True,
+                    ipc=ipc,
+                    device=device_obj,
+                )
+                try:
+                    runtime, init_error = cls._from_prepared_factory(
+                        rank=rank,
+                        world_size=world_size,
+                        device=device_obj,
+                        signal_ptrs=slab.peer_ptrs,
+                        staging0_ptrs=tuple(
+                            ptr + layout.staging0_offset for ptr in slab.peer_ptrs
+                        ),
+                        staging1_ptrs=tuple(
+                            ptr + layout.staging1_offset for ptr in slab.peer_ptrs
+                        ),
+                        max_batch_size=max_batch_size,
+                        total_heads=total_heads,
+                        head_dim=head_dim,
+                        output_capacity_elems=layout.output_capacity_elems,
+                        lse_offset=layout.lse_offset,
+                        lse_capacity=layout.lse_capacity,
+                        query_head_dim=query_head_dim,
+                        exchange_group=exchange_group,
+                        ipc=ipc,
+                        owned_buffers=[slab],
+                        ext_module=ext_module,
+                        stream_affine=stream_affine,
+                        threads=threads,
+                        block_limit=block_limit,
+                    )
+                    runtime._signal_bytes = layout.signal_bytes
+                    runtime._exchange_chunks = layout.exchange_chunks
+                    runtime._exchange_offset = layout.exchange_offset
+                    runtime._exchange_counter_offset = layout.exchange_counter_offset
+                except Exception as exc:
+                    init_error = exc
+        except Exception as exc:
+            if slab is None:
+                raise
+            if init_error is None:
+                init_error = exc
 
         def abort_native_runtime() -> None:
+            if runtime is None:
+                return
             pointer = getattr(runtime, "_ptr", 0)
             if pointer:
                 assert runtime._legacy_ext_module is not None
@@ -864,7 +890,8 @@ class PCIeDCPA2A:
                 runtime._ptr = 0
 
         def detach_shared_ownership() -> None:
-            runtime._owned_buffers.clear()
+            if runtime is not None:
+                runtime._owned_buffers.clear()
 
         _finish_collective_runtime_setup(
             owner="PCIe DCP A2A",
@@ -874,7 +901,9 @@ class PCIeDCPA2A:
             local_error=init_error,
             local_cleanup=abort_native_runtime,
             detach_shared_ownership=detach_shared_ownership,
+            device=device_obj,
         )
+        assert runtime is not None
         return runtime
 
     @classmethod
@@ -1394,6 +1423,7 @@ class PCIeDCPA2A:
                 has_gate=has_gate,
                 rank_major_out=rank_major_out,
                 gather_pull=state.query.call.get("gather_pull"),
+                gather_twohop=bool(state.query.call.get("gather_twohop", False)),
             ):
                 raise RuntimeError(
                     "cold PCIe DCP gather CUDA graph capture is not allowed; "
@@ -1943,25 +1973,35 @@ class PCIeDCPA2A:
             else:
                 self._ptr = 0
         closed = self._closed_import_indices()
-        if self._ipc is not None:
-            for buffer_index, shared in enumerate(self._owned_buffers):
-                for remote_index, ptr in enumerate(shared.remote_ptrs):
-                    key = (buffer_index, remote_index)
-                    if key in closed:
-                        continue
-                    try:
-                        self._ipc.cudaIpcCloseMemHandle(ptr)
-                    except Exception as exc:
-                        failures.append((f"CUDA IPC import {ptr}", exc))
-                    else:
-                        closed.add(key)
-        elif any(shared.remote_ptrs for shared in self._owned_buffers):
-            failures.append(
-                (
-                    "CUDA IPC imports",
-                    RuntimeError("CUDA runtime is unavailable for IPC unmap"),
+        has_open_imports = any(
+            (buffer_index, remote_index) not in closed
+            for buffer_index, shared in enumerate(self._owned_buffers)
+            for remote_index, _ in enumerate(shared.remote_ptrs)
+        )
+        if has_open_imports:
+            if self._ipc is not None:
+                try:
+                    with _ipc_device_scope(self.device, self._ipc):
+                        for buffer_index, shared in enumerate(self._owned_buffers):
+                            for remote_index, ptr in enumerate(shared.remote_ptrs):
+                                key = (buffer_index, remote_index)
+                                if key in closed:
+                                    continue
+                                try:
+                                    self._ipc.cudaIpcCloseMemHandle(ptr)
+                                except Exception as exc:
+                                    failures.append((f"CUDA IPC import {ptr}", exc))
+                                else:
+                                    closed.add(key)
+                except Exception as exc:
+                    failures.append(("CUDA runtime device scope", exc))
+            else:
+                failures.append(
+                    (
+                        "CUDA IPC imports",
+                        RuntimeError("CUDA runtime is unavailable for IPC unmap"),
+                    )
                 )
-            )
 
         if (
             not failures
@@ -1977,24 +2017,30 @@ class PCIeDCPA2A:
             return
         self._close_ipc_imports_strict()
         failures: list[tuple[str, Exception]] = []
-        remaining = []
-        if self._ipc is not None:
-            for shared in self._owned_buffers:
+        if self._owned_buffers:
+            if self._ipc is not None:
                 try:
-                    self._ipc.cudaFree(shared.local_ptr)
+                    with _ipc_device_scope(self.device, self._ipc):
+                        remaining = []
+                        for shared in self._owned_buffers:
+                            try:
+                                self._ipc.cudaFree(shared.local_ptr)
+                            except Exception as exc:
+                                remaining.append(shared)
+                                failures.append(
+                                    (f"CUDA IPC export {shared.local_ptr}", exc)
+                                )
+                        self._owned_buffers = remaining
                 except Exception as exc:
-                    remaining.append(shared)
-                    failures.append((f"CUDA IPC export {shared.local_ptr}", exc))
-        elif self._owned_buffers:
-            remaining = list(self._owned_buffers)
-            failures.append(
-                (
-                    "CUDA IPC exports",
-                    RuntimeError("CUDA runtime is unavailable for export free"),
+                    failures.append(("CUDA runtime device scope", exc))
+            else:
+                failures.append(
+                    (
+                        "CUDA IPC exports",
+                        RuntimeError("CUDA runtime is unavailable for export free"),
+                    )
                 )
-            )
-        self._owned_buffers = remaining
-        if not remaining:
+        if not failures and not self._owned_buffers:
             self._ipc_exports_freed = True
         if failures:
             _raise_local_cleanup_errors("PCIe DCP A2A", "IPC export free", failures)

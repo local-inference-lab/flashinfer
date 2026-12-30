@@ -21,7 +21,11 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import graph_epoch_arrive_serialized
 
@@ -1345,9 +1349,20 @@ def compile_interleaved_topk_slots(world: int, device_ordinal: int = 0):
     """Compile the pure CuTeDSL interleaved top-2048 slot selector for ``world``."""
     import torch
 
+    if (
+        isinstance(device_ordinal, bool)
+        or not isinstance(device_ordinal, int)
+        or device_ordinal < 0
+    ):
+        raise ValueError(
+            "interleaved_topk_slots requires a non-negative integer device_ordinal, "
+            f"got {device_ordinal!r}"
+        )
+    ordinal = device_ordinal
+    expected_device = torch.device("cuda", ordinal)
     world = int(world)
     launch = InterleavedTopKSlotsLaunch(world)
-    with torch.cuda.device(int(device_ordinal)):
+    with cuda_device_context(ordinal):
         raw = b12x_compile(
             launch,
             _i32_ptr(16),
@@ -1388,30 +1403,45 @@ def compile_interleaved_topk_slots(world: int, device_ordinal: int = 0):
         rank: int,
         cache_pages: int,
     ) -> None:
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(ids.size(0)),
-            device=ids.device,
-            stream=launch_stream,
-            owner="PCIe interleaved_topk_slots",
-        )
-        raw(
-            _i32_ptr(ids.data_ptr()),
-            _u32_ptr(scores.data_ptr()),
-            _i64_ptr(positions.data_ptr()),
-            _i32_ptr(tables.data_ptr()),
-            _i32_ptr(owners.data_ptr()),
-            _i32_ptr(slots.data_ptr()),
-            _i32_ptr(counts.data_ptr()),
-            tuple(_u8_ptr(ptr) for ptr in stages),
-            tuple(_u32_ptr(ptr, align=8) for ptr in signals),
-            Int64(bank_stride),
-            Int32(rank),
-            Int64(tables.stride(0)),
-            Int64(tables.size(1)),
-            Int32(cache_pages),
-            Int32(ids.size(0)),
-            launch_stream,
-        )
+        for name, tensor in (
+            ("ids", ids),
+            ("scores", scores),
+            ("positions", positions),
+            ("tables", tables),
+            ("owners", owners),
+            ("slots", slots),
+            ("counts", counts),
+        ):
+            if tensor.device.type == "cuda" and tensor.device != expected_device:
+                raise ValueError(
+                    f"interleaved_topk_slots {name} must be on {expected_device}, "
+                    f"got {tensor.device}"
+                )
+        with cuda_device_context(ordinal):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(ids.size(0)),
+                device=ids.device,
+                stream=launch_stream,
+                owner="PCIe interleaved_topk_slots",
+            )
+            raw(
+                _i32_ptr(ids.data_ptr()),
+                _u32_ptr(scores.data_ptr()),
+                _i64_ptr(positions.data_ptr()),
+                _i32_ptr(tables.data_ptr()),
+                _i32_ptr(owners.data_ptr()),
+                _i32_ptr(slots.data_ptr()),
+                _i32_ptr(counts.data_ptr()),
+                tuple(_u8_ptr(ptr) for ptr in stages),
+                tuple(_u32_ptr(ptr, align=8) for ptr in signals),
+                Int64(bank_stride),
+                Int32(rank),
+                Int64(tables.stride(0)),
+                Int64(tables.size(1)),
+                Int32(cache_pages),
+                Int32(ids.size(0)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)

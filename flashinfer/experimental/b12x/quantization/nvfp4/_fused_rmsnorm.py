@@ -46,6 +46,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.math import align_up, div_rn_f32, fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
     ld_global_nc_v4_f32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
@@ -518,8 +519,10 @@ class FusedRmsNormNvfp4Kernel:
                     local_hmax = Float32(0.0)
                     if tid < Int32(self.k_blocks):
                         blk_off = Int64(tid * Int32(16)) * Int64(2)
-                        x0, x1, x2, x3 = ld_global_v4_u32(x_row + blk_off)
-                        x4, x5, x6, x7 = ld_global_v4_u32(x_row + blk_off + Int64(16))
+                        x0, x1, x2, x3 = ld_global_cs_v4_u32(x_row + blk_off)
+                        x4, x5, x6, x7 = ld_global_cs_v4_u32(
+                            x_row + blk_off + Int64(16)
+                        )
                         xs = (x0, x1, x2, x3, x4, x5, x6, x7)
                         if cutlass.const_expr(self.fuse_residual):
                             r0, r1, r2, r3 = ld_global_v4_u32(res_in_row + blk_off)
@@ -670,8 +673,8 @@ class FusedRmsNormNvfp4Kernel:
                         if k_blk < Int32(self.k_blocks):
                             blk_off = Int64(k_blk * Int32(16)) * Int64(2)
                             h_vals = cute.make_rmem_tensor((16,), Float32)
-                            x0, x1, x2, x3 = ld_global_v4_u32(x_row + blk_off)
-                            x4, x5, x6, x7 = ld_global_v4_u32(
+                            x0, x1, x2, x3 = ld_global_cs_v4_u32(x_row + blk_off)
+                            x4, x5, x6, x7 = ld_global_cs_v4_u32(
                                 x_row + blk_off + Int64(16)
                             )
                             xs = (x0, x1, x2, x3, x4, x5, x6, x7)
@@ -1120,7 +1123,7 @@ def compile_fused_rmsnorm_nvfp4(
             stream,
             compile_spec=KernelCompileSpec.from_key(
                 "quantization.fused_rmsnorm_nvfp4",
-                1,
+                2,
                 spec_key,
                 labels=(
                     "grid_ctas",

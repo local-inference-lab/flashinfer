@@ -1355,3 +1355,343 @@ def test_isocast_phase_cluster_wd_1d_and_modes_stride_m_cuda():
                 got.reshape(-1), ref_f.reshape(-1), dim=0
             ).item()
             assert cos >= 0.97, f"mode={mode} stride_m={stride_m} cos={cos:.4f}"
+
+
+@pytest.mark.parametrize(
+    ("l2_mib", "expected_budget_mib"),
+    [
+        (24, 18),
+        (32, 24),
+        (48, 36),
+        (64, 48),
+        (96, 72),
+        (128, 96),
+    ],
+)
+def test_isocast_kmsb_cache_budget_scales_with_device_l2(
+    l2_mib: int, expected_budget_mib: int
+):
+    from types import SimpleNamespace
+
+    from b12x.attention.isocast import _preparation as prep
+
+    detected = SimpleNamespace(
+        identity=_fake_device(
+            48 if l2_mib == 24 else 170, cc=(12, 1) if l2_mib == 24 else (12, 0)
+        ),
+        l2_cache_size=l2_mib << 20,
+    )
+    assert prep.kmsb_cache_budget_bytes(detected) == (expected_budget_mib << 20)
+
+
+def test_isocast_kmsb_cache_budget_fallbacks_and_compile_version():
+    from b12x.attention.isocast import _preparation as prep
+
+    assert prep._DECODE_PASS1_COMPILE_VERSION >= 3
+    assert prep.kmsb_cache_budget_bytes(_fake_device(48, cc=(12, 1))) == (18 << 20)
+    assert prep.kmsb_cache_budget_bytes(_fake_device(170, cc=(12, 0))) == (72 << 20)
+
+
+def test_isocast_build_launch_args_propagates_kmsb_cache_budget(monkeypatch):
+    import collections
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    import b12x._lib.utils.device as device_utils
+    from b12x.attention.isocast import _preparation as prep
+    from b12x.attention.isocast._tuning import IsoCastConfig, IsoCastQuery
+
+    @contextlib.contextmanager
+    def fake_cuda_device(_dev):
+        yield
+
+    fake_cutlass = SimpleNamespace(
+        BFloat16="bf16",
+        Float16="f16",
+        Float32=float,
+        Int32=int,
+        Int64=int,
+        Uint8="u8",
+    )
+    monkeypatch.setitem(sys.modules, "cutlass", fake_cutlass)
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.attention.isocast._kernels",
+        SimpleNamespace(tensor_ptr=lambda _t, _dt: 0),
+    )
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(device_utils, "current_cuda_stream", lambda: "s0")
+    monkeypatch.setattr(
+        "b12x.preparation.get_active_sm_count", lambda _dev, stream=None: 48
+    )
+
+    q = IsoCastQuery(
+        num_q_heads=16,
+        num_kv_heads=4,
+        head_dim=64,
+        max_batch=1,
+        max_pages_per_req=2,
+        max_exact_tokens=32,
+        include_pack=False,
+    )
+    cfg = IsoCastConfig(decouple_exact=False, page_tiled=False)
+    dummy_q = torch.zeros((1, 16, 1, 64), dtype=torch.bfloat16)
+    dummy_ex = torch.zeros((1, 4, 32, 64), dtype=torch.bfloat16)
+    dummy_i32 = torch.zeros((1, 2), dtype=torch.int32)
+    dummy_1d = torch.zeros((1,), dtype=torch.int32)
+    pool = SimpleNamespace(
+        plane_p1=dummy_1d,
+        cell_stats=dummy_1d,
+        plane_mo=dummy_1d,
+        plane_v=dummy_1d,
+        s_V=dummy_1d,
+        plane_k_lsb=dummy_1d,
+        max_pages=2,
+        num_kv_heads=4,
+        head_dim=64,
+        device=torch.device("cuda:0"),
+    )
+
+    for budget in (18 << 20, 96 << 20):
+        state = prep.PreparedIsoCast(
+            query=q,
+            config=cfg,
+            device=torch.device("cuda:0"),
+            num_sms=48,
+            decode_programs=collections.defaultdict(lambda: (lambda *_a: None)),
+            pack_programs=None,
+            dummy_buf=torch.zeros((16,), dtype=torch.int64),
+            zero_bh=None,
+            bisect_ax_plain=None,
+            bisect_ax_phase=None,
+            kmsb_cache_budget_bytes=budget,
+        )
+        ws = {
+            spec.name: torch.zeros(spec.shape, dtype=spec.dtype)
+            for spec in state.scratch_specs()
+        }
+        binding = prep.Binding(
+            plan=SimpleNamespace(),
+            q=dummy_q,
+            k_exact=dummy_ex,
+            v_exact=dummy_ex,
+            pool=pool,
+            page_table=dummy_i32,
+            num_cells_per_req=dummy_1d,
+            t_ex_per_req=dummy_1d,
+            max_cells=32,
+            signs=torch.ones((64,), dtype=torch.float32),
+            output=torch.zeros((1, 1, 16, 64), dtype=torch.bfloat16),
+            output_lse=None,
+            ws=ws,
+            softmax_scale=0.125,
+        )
+        p1_args, _, _, _ = state._build_launch_args(binding)
+        assert p1_args[-1] == budget
+
+    # Direct construction with default kmsb_cache_budget_bytes=None resolves from self.device.
+    monkeypatch.setattr(prep, "kmsb_cache_budget_bytes", lambda _dev=None: 36 << 20)
+    state_fallback = prep.PreparedIsoCast(
+        query=q,
+        config=cfg,
+        device=torch.device("cuda:0"),
+        num_sms=48,
+        decode_programs=collections.defaultdict(lambda: (lambda *_a: None)),
+        pack_programs=None,
+        dummy_buf=torch.zeros((16,), dtype=torch.int64),
+        zero_bh=None,
+        bisect_ax_plain=None,
+        bisect_ax_phase=None,
+    )
+    ws = {
+        spec.name: torch.zeros(spec.shape, dtype=spec.dtype)
+        for spec in state_fallback.scratch_specs()
+    }
+    binding = prep.Binding(
+        plan=SimpleNamespace(),
+        q=dummy_q,
+        k_exact=dummy_ex,
+        v_exact=dummy_ex,
+        pool=pool,
+        page_table=dummy_i32,
+        num_cells_per_req=dummy_1d,
+        t_ex_per_req=dummy_1d,
+        max_cells=32,
+        signs=torch.ones((64,), dtype=torch.float32),
+        output=torch.zeros((1, 1, 16, 64), dtype=torch.bfloat16),
+        output_lse=None,
+        ws=ws,
+        softmax_scale=0.125,
+    )
+    p1_args_fb, _, _, _ = state_fallback._build_launch_args(binding)
+    assert p1_args_fb[-1] == (36 << 20)
+
+
+@pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="Requires SM120/SM121 CUDA GPU and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_isocast_kmsb_cache_budget_runtime_parity_cuda():
+    from dataclasses import replace
+
+    from cutlass import Int64
+
+    from b12x.attention import isocast
+    from b12x.attention.isocast import _preparation as prep
+    from b12x.preparation import PreparationSession, detect_device
+
+    torch.manual_seed(121)
+    dev = torch.device("cuda:0")
+    detected = detect_device(dev)
+    expected_budget = prep.kmsb_cache_budget_bytes(detected)
+
+    batch, h_kv, g, d = 2, 4, 8, 128
+    h_q = h_kv * g
+    num_pages_req = 4
+    far_tokens = num_pages_req * PAGE_TOKENS
+    t_ex = 64
+
+    caps = isocast.Caps(
+        device=dev,
+        num_q_heads=h_q,
+        num_kv_heads=h_kv,
+        head_dim=d,
+        max_batch=batch,
+        max_pages_per_req=num_pages_req,
+        max_exact_tokens=t_ex,
+        mode="balanced",
+        return_lse=True,
+        include_pack=True,
+    )
+    p = isocast.plan(caps)
+    with PreparationSession(device=dev, autotune=False) as session:
+        p = session.prepare(
+            (p.request(name="kmsb_parity", prepare_call=p._benchmark_call),)
+        ).plans["kmsb_parity"]
+
+    signs = make_rademacher_signs(d, device=dev)
+    k_far = (
+        torch.randn((batch, h_kv, far_tokens, d), device=dev, dtype=torch.bfloat16)
+        * 0.5
+    )
+    v_far = (
+        torch.randn((batch, h_kv, far_tokens, d), device=dev, dtype=torch.bfloat16)
+        * 0.5
+    )
+    k_ex_raw = (
+        torch.randn((batch, h_kv, t_ex, d), device=dev, dtype=torch.bfloat16) * 0.5
+    )
+    v_ex_raw = (
+        torch.randn((batch, h_kv, t_ex, d), device=dev, dtype=torch.bfloat16) * 0.5
+    )
+    q = torch.randn((batch, h_q, 1, d), device=dev, dtype=torch.bfloat16) * 0.45
+
+    lam_d = torch.empty((batch, h_kv, d), device=dev, dtype=torch.float32)
+    signs_q = torch.empty((batch, h_kv, d), device=dev, dtype=torch.float32)
+    signs_k = torch.empty((batch, h_kv, d), device=dev, dtype=torch.float32)
+    isocast.compute_sb0_gauge(
+        p,
+        k_sb0=k_far[:, :, :PAGE_TOKENS, :].contiguous(),
+        signs=signs,
+        lam_d_out=lam_d,
+        signs_q_out=signs_q,
+        signs_k_out=signs_k,
+    )
+    k_ex = torch.empty_like(k_ex_raw)
+    v_ex = torch.empty_like(v_ex_raw)
+    isocast.transform_exact(
+        p,
+        k_in=k_ex_raw,
+        v_in=v_ex_raw,
+        signs=signs,
+        signs_k=signs_k,
+        k_out=k_ex,
+        v_out=v_ex,
+    )
+    pool = isocast.PagedIsoCastPool.allocate(batch * num_pages_req, h_kv, d, dev)
+    pt = torch.arange(batch * num_pages_req, device=dev, dtype=torch.int32).reshape(
+        batch, num_pages_req
+    )
+    vref_sum = torch.empty((batch, h_kv), device=dev, dtype=torch.float32)
+    isocast.bisect_and_pack_paged(
+        p,
+        k_far_raw=k_far,
+        v_far_raw=v_far,
+        signs=signs,
+        pool=pool,
+        page_table=pt,
+        out_vref_sum=vref_sum,
+        lam_d=lam_d,
+        signs_k=signs_k,
+    )
+
+    out_default = torch.full(
+        (batch, 1, h_q, d), float("nan"), device=dev, dtype=torch.bfloat16
+    )
+    lse_default = torch.full(
+        (batch, h_q), float("nan"), device=dev, dtype=torch.float32
+    )
+    num_cells = torch.full(
+        (batch,), num_pages_req * PAGE_CELLS, device=dev, dtype=torch.int32
+    )
+    t_ex_dev = torch.full((batch,), t_ex, device=dev, dtype=torch.int32)
+    binding = isocast.bind(
+        p,
+        q=q,
+        k_exact=k_ex,
+        v_exact=v_ex,
+        pool=pool,
+        page_table=pt,
+        num_cells_per_req=num_cells,
+        t_ex_per_req=t_ex_dev,
+        max_cells=num_pages_req * PAGE_CELLS,
+        signs=signs,
+        signs_q=signs_q,
+        signs_k=signs_k,
+        output=out_default,
+        output_lse=lse_default,
+    )
+    assert binding.pass1_args is not None
+    assert int(binding.pass1_args[-1]) == expected_budget
+
+    # Unmocked default path.
+    got_def, lse_def = isocast.run(binding)
+    torch.cuda.synchronize(dev)
+    assert torch.isfinite(got_def).all() and torch.isfinite(lse_def).all()
+
+    # Exercise both streaming (budget=0) and caching (budget=1<<40) on the same compiled cubin.
+    from b12x.preparation import require_prepared
+
+    state = require_prepared(p, "attention.isocast", dev)
+    assert state.kmsb_cache_budget_bytes == expected_budget
+    pass1_prog = state.decode_programs["pass1"]
+    for forced_budget in (0, 1 << 40):
+        out_f = torch.full_like(out_default, float("nan"))
+        lse_f = torch.full_like(lse_default, float("nan"))
+        b_f = isocast.bind(
+            p,
+            q=q,
+            k_exact=k_ex,
+            v_exact=v_ex,
+            pool=pool,
+            page_table=pt,
+            num_cells_per_req=num_cells,
+            t_ex_per_req=t_ex_dev,
+            max_cells=num_pages_req * PAGE_CELLS,
+            signs=signs,
+            signs_q=signs_q,
+            signs_k=signs_k,
+            output=out_f,
+            output_lse=lse_f,
+        )
+        assert (
+            require_prepared(p, "attention.isocast", dev).decode_programs["pass1"]
+            is pass1_prog
+        )
+        b_forced = replace(b_f, pass1_args=(*b_f.pass1_args[:-1], Int64(forced_budget)))
+        got_f, got_lse_f = isocast.run(b_forced)
+        torch.cuda.synchronize(dev)
+        assert torch.isfinite(got_f).all() and torch.isfinite(got_lse_f).all()
+        assert torch.allclose(got_f.float(), got_def.float(), atol=1e-3, rtol=1e-3)
+        assert torch.allclose(got_lse_f, lse_def, atol=1e-3, rtol=1e-3)

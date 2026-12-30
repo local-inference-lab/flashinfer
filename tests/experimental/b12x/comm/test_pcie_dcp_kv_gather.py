@@ -1654,11 +1654,14 @@ def test_compiled_kv_gather_enforces_min_compute_sms_and_device_index_cache(
 
         return raw
 
+    from contextlib import nullcontext
+
     monkeypatch.setattr(cute_mod, "b12x_compile", fake_compile)
     monkeypatch.setattr(cute_mod, "current_cuda_stream", lambda: 0)
     monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
     monkeypatch.setattr(
         device_utils,
         "_normalize_cuda_device",

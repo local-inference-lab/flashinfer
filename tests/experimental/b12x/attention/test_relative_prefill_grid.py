@@ -103,6 +103,7 @@ def test_ragged_prefill_launch_budget(
             prep._forward_kernel(query, cfg),
             *operands,
             cutlass.Float32(1.0),
+            cutlass.Int32(cfg.min_stages_per_split),
             cute.runtime.make_fake_stream(),
             options=f"--gpu-arch={gpu_arch}",
             no_jit_engine=True,

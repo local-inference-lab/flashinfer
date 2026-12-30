@@ -7183,6 +7183,7 @@ class MoEMicroKernelBackend:
         w1_prefill_global: torch.Tensor | None = None,
         w2_prefill_global: torch.Tensor | None = None,
         cooperative: bool | None = None,
+        reserve_sms: int = 0,
     ):
         def ptr(dt, t):
             return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
@@ -7204,6 +7205,7 @@ class MoEMicroKernelBackend:
                 device=x.device,
                 stream=stream,
                 owner="MoEMicroKernelBackend",
+                reserve_sms=reserve_sms,
             )
         extra_args = ()
         if trellis_lut is not None:

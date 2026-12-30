@@ -106,54 +106,124 @@ static bool open_driver(failure_t* failure, int* version) {
   return ok;
 }
 
+static bool save_cuda_device(int* previous) {
+  *previous = -1;
+  return cudaGetDevice(previous) == cudaSuccess;
+}
+static void restore_cuda_device(bool had_previous, int previous, int target) {
+  if (had_previous && previous != target) (void)cudaSetDevice(previous);
+}
+static bool check_reader_usable_locked(const gds_reader_t* r, failure_t* failure) {
+  if (r->closed) {
+    snprintf(failure->message, sizeof(failure->message), "GDS reader is closed");
+    return false;
+  }
+  if (r->unsafe) {
+    snprintf(failure->message, sizeof(failure->message),
+             "GDS reader is unusable after an incomplete teardown or DMA failure; create a new "
+             "reader");
+    return false;
+  }
+  if (r->poisoned) {
+    snprintf(failure->message, sizeof(failure->message),
+             "GDS reader is unusable after a transport failure; create a new reader");
+    return false;
+  }
+  return true;
+}
+
 static void release(gds_reader_t* r) {
   if (r->closed || r->unsafe) return;
-  int previous;
-  cudaGetDevice(&previous);
-  cudaSetDevice(r->device);
-  for (unsigned i = 0; i < r->batch_count; i++) {
-    if (r->batches[i].gathered) {
-      cudaEventSynchronize(r->batches[i].gathered);
-      cudaEventDestroy(r->batches[i].gathered);
-    }
-    if (r->batches[i].handle) cuFileBatchIODestroy(r->batches[i].handle);
+  bool has_cuda = r->handle_count > 0 || r->registered > 0 || r->allocation != NULL ||
+                  r->host_desc != NULL || r->device_desc != NULL;
+  for (unsigned i = 0; i < r->batch_count && !has_cuda; i++) {
+    if (r->batches[i].gathered || r->batches[i].handle) has_cuda = true;
   }
-  for (size_t i = 0; i < r->handle_count; i++) cuFileHandleDeregister(r->handles[i]);
-  for (unsigned i = 0; i < r->registered; i++)
-    cuFileBufDeregister((char*)r->arena + (size_t)i * PLE_READ_MAX);
-  if (r->allocation) cudaFree(r->allocation);
-  if (r->host_desc) cudaFreeHost(r->host_desc);
-  if (r->device_desc) cudaFree(r->device_desc);
+  if (has_cuda) {
+    int previous = -1;
+    bool had_previous = save_cuda_device(&previous);
+    if (cudaSetDevice(r->device) != cudaSuccess) {
+      /* Cannot select r->device to prove gather drain or release CUDA/cuFile
+         resources; retain DMA targets until process exit and prevent reuse. */
+      r->poisoned = true;
+      r->unsafe = true;
+      return;
+    }
+    bool drained = true;
+    for (unsigned i = 0; i < r->batch_count; i++) {
+      if (r->batches[i].gathered && cudaEventSynchronize(r->batches[i].gathered) != cudaSuccess)
+        drained = false;
+    }
+    if (!drained) {
+      r->poisoned = true;
+      r->unsafe = true;
+      restore_cuda_device(had_previous, previous, r->device);
+      return;
+    }
+    for (unsigned i = 0; i < r->batch_count; i++) {
+      if (r->batches[i].gathered) {
+        cudaEventDestroy(r->batches[i].gathered);
+        r->batches[i].gathered = NULL;
+      }
+      if (r->batches[i].handle) {
+        cuFileBatchIODestroy(r->batches[i].handle);
+        r->batches[i].handle = NULL;
+      }
+    }
+    bool arena_deregistered = true;
+    for (unsigned i = 0; i < r->registered; i++) {
+      if (cuFileBufDeregister((char*)r->arena + (size_t)i * PLE_READ_MAX).err != CU_FILE_SUCCESS)
+        arena_deregistered = false;
+    }
+    if (arena_deregistered) {
+      r->registered = 0;
+      if (r->allocation) {
+        cudaFree(r->allocation);
+        r->allocation = NULL;
+        r->arena = NULL;
+      }
+    } else {
+      r->poisoned = true;
+      r->unsafe = true;
+    }
+    for (size_t i = 0; i < r->handle_count; i++) cuFileHandleDeregister(r->handles[i]);
+    r->handle_count = 0;
+    if (r->host_desc) {
+      cudaFreeHost(r->host_desc);
+      r->host_desc = NULL;
+    }
+    if (r->device_desc) {
+      cudaFree(r->device_desc);
+      r->device_desc = NULL;
+    }
+    restore_cuda_device(had_previous, previous, r->device);
+    if (r->unsafe) return;
+  }
   ple_plan_release(&r->plan);
   free(r->handles);
+  r->handles = NULL;
   free(r->params);
+  r->params = NULL;
   free(r->events);
+  r->events = NULL;
   free(r->completed);
+  r->completed = NULL;
   r->closed = true;
-  cudaSetDevice(previous);
 }
 static void destroy(PyObject* capsule) {
   gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
   if (!r) return;
-  Py_BEGIN_ALLOW_THREADS drain_all(r);
+  Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&r->mutex);
+  drain_all(r);
   release(r);
+  bool unsafe = r->unsafe;
+  pthread_mutex_unlock(&r->mutex);
   /* Never return DMA targets to an allocator if completion could not be proven. */
-  if (!r->unsafe) {
+  if (!unsafe) {
     pthread_mutex_destroy(&r->mutex);
     free(r);
   }
   Py_END_ALLOW_THREADS
-}
-static gds_reader_t* get_reader(PyObject* capsule) {
-  gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
-  if (r && (r->closed || r->poisoned)) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    r->closed
-                        ? "GDS reader is closed"
-                        : "GDS reader is unusable after a transport failure; create a new reader");
-    return NULL;
-  }
-  return r;
 }
 
 static PyObject* create(PyObject* self, PyObject* args) {
@@ -178,8 +248,13 @@ static PyObject* create(PyObject* self, PyObject* args) {
     snprintf(failure.message, sizeof(failure.message),
              "invalid GDS geometry or metadata allocation: %s", strerror(error));
   Py_BEGIN_ALLOW_THREADS CUfileDrvProps_t props = {0};
-  if (!failure.message[0] && gpu_ok(cudaSetDevice(device), "select GDS device", &failure) &&
-      open_driver(&failure, &r->version) &&
+  int previous = -1;
+  bool had_previous = save_cuda_device(&previous);
+  bool device_scoped = false;
+  if (!failure.message[0] && gpu_ok(cudaSetDevice(device), "select GDS device", &failure)) {
+    device_scoped = true;
+  }
+  if (device_scoped && open_driver(&failure, &r->version) &&
       gds_ok(cuFileDriverGetProperties(&props), "cuFileDriverGetProperties", &failure)) {
     r->depth =
         (unsigned)depth < props.max_batch_io_size ? (unsigned)depth : props.max_batch_io_size;
@@ -222,17 +297,22 @@ static PyObject* create(PyObject* self, PyObject* args) {
                "create GDS gather event", &failure);
     }
   }
+  if (device_scoped) restore_cuda_device(had_previous, previous, device);
   Py_END_ALLOW_THREADS if (failure.message[0]) {
     release(r);
-    pthread_mutex_destroy(&r->mutex);
-    free(r);
+    if (!r->unsafe) {
+      pthread_mutex_destroy(&r->mutex);
+      free(r);
+    }
     return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
   }
   PyObject* capsule = PyCapsule_New(r, GDS_CAPSULE, destroy);
   if (!capsule) {
     release(r);
-    pthread_mutex_destroy(&r->mutex);
-    free(r);
+    if (!r->unsafe) {
+      pthread_mutex_destroy(&r->mutex);
+      free(r);
+    }
   }
   return capsule;
 }
@@ -241,6 +321,14 @@ static int register_files(ple_plan_t* plan, void* owner) {
   CUfileHandle_t* handles = realloc(r->handles, plan->file_count * sizeof(*handles));
   if (!handles) return -ENOMEM;
   r->handles = handles;
+  if (r->handle_count >= plan->file_count) return 0;
+  int previous = -1;
+  bool had_previous = save_cuda_device(&previous);
+  if (!gpu_ok(cudaSetDevice(r->device), "select GDS device", &plan->failure)) {
+    r->poisoned = true;
+    return -EIO;
+  }
+  int result = 0;
   while (r->handle_count < plan->file_count) {
     /* Source validation uses O_NONBLOCK to reject FIFOs without waiting. */
     int fd = plan->files[r->handle_count].fd;
@@ -248,18 +336,21 @@ static int register_files(ple_plan_t* plan, void* owner) {
     if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
       system_error(&plan->failure, "clear nonblocking source flag");
       r->poisoned = true;
-      return -EIO;
+      result = -EIO;
+      break;
     }
     CUfileDescr_t desc = {.type = CU_FILE_HANDLE_TYPE_OPAQUE_FD};
     desc.handle.fd = fd;
     if (!gds_ok(cuFileHandleRegister(&r->handles[r->handle_count], &desc),
                 "cuFileHandleRegister (direct GDS required)", &plan->failure)) {
       r->poisoned = true;
-      return -EIO;
+      result = -EIO;
+      break;
     }
     r->handle_count++;
   }
-  return 0;
+  restore_cuda_device(had_previous, previous, r->device);
+  return result;
 }
 static PyObject* add(PyObject* self, PyObject* args) {
   (void)self;
@@ -268,14 +359,18 @@ static PyObject* add(PyObject* self, PyObject* args) {
   const char* path;
   int scale;
   if (!PyArg_ParseTuple(args, "OLsLp", &capsule, &shard, &path, &offset, &scale)) return NULL;
-  gds_reader_t* r = get_reader(capsule);
+  gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
   if (!r) return NULL;
-  int error;
-  failure_t failure;
+  int error = 0;
+  failure_t failure = {{0}};
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&r->mutex);
-  r->plan.failure.message[0] = 0;
-  error = ple_add_source(&r->plan, shard, path, offset, scale != 0, register_files, r);
-  failure = r->plan.failure;
+  if (!check_reader_usable_locked(r, &failure)) {
+    error = EIO;
+  } else {
+    r->plan.failure.message[0] = 0;
+    error = ple_add_source(&r->plan, shard, path, offset, scale != 0, register_files, r);
+    failure = r->plan.failure;
+  }
   pthread_mutex_unlock(&r->mutex);
   Py_END_ALLOW_THREADS if (error) return PyErr_Format(
       PyExc_RuntimeError, "%s", failure.message[0] ? failure.message : strerror(error));
@@ -287,58 +382,73 @@ static PyObject* begin(PyObject* self, PyObject* args) {
   Py_ssize_t count;
   unsigned long long stream_pointer;
   if (!PyArg_ParseTuple(args, "OOnK", &capsule, &ids_object, &count, &stream_pointer)) return NULL;
-  gds_reader_t* r = get_reader(capsule);
+  gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
   if (!r) return NULL;
   if (count < 0 || (size_t)count > r->plan.max_lookups)
     return PyErr_Format(PyExc_ValueError, "GDS lookup count exceeds batch capacity");
-  for (unsigned i = 0; i < r->batch_count; i++)
-    if (r->batches[i].active) return PyErr_Format(PyExc_RuntimeError, "GDS batch is still active");
   Py_buffer ids;
   if (PyObject_GetBuffer(ids_object, &ids, PyBUF_CONTIG_RO) < 0) return NULL;
   if ((size_t)ids.len < (size_t)count * 8) {
     PyBuffer_Release(&ids);
     return PyErr_Format(PyExc_ValueError, "GDS IDs do not cover count");
   }
-  bool ok;
-  failure_t failure;
+  bool ok = false;
+  size_t job_count = 0;
+  failure_t failure = {{0}};
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&r->mutex);
   ple_plan_t* p = &r->plan;
-  p->failure.message[0] = 0;
-  p->lookups = count;
-  p->requested_bytes = p->read_bytes = p->read_calls = 0;
-  p->unique_blocks = p->coalesced_reads = p->submit_calls = 0;
-  p->execution_seconds = 0;
-  r->status_calls = 0;
-  r->submit_seconds = r->status_seconds = 0;
-  double start = seconds();
-  ok = ple_plan(p, ids.buf, NULL, NULL, count);
-  p->planning_seconds = seconds() - start;
-  r->next_job = 0;
-  start = seconds();
-  if (ok) {
-    for (size_t i = 0; i < p->job_count; i++) {
-      ple_job_t* job = &p->jobs[i];
-      for (size_t j = job->begin; j < job->end; j++) {
-        ple_fragment_t* f = &p->fragments[j];
-        int64_t* d = r->host_desc + j * 4;
-        d[0] = (int64_t)(i % r->depth) * PLE_READ_MAX + f->offset - job->offset;
-        d[1] = (int64_t)f->destination;
-        d[2] = f->length;
-        d[3] = f->scale;
+  bool active = false;
+  for (unsigned i = 0; i < r->batch_count; i++) active |= r->batches[i].active;
+  if (!check_reader_usable_locked(r, &failure)) {
+    ok = false;
+  } else if (active) {
+    snprintf(failure.message, sizeof(failure.message), "GDS batch is still active");
+    ok = false;
+  } else {
+    p->failure.message[0] = 0;
+    p->lookups = count;
+    p->requested_bytes = p->read_bytes = p->read_calls = 0;
+    p->unique_blocks = p->coalesced_reads = p->submit_calls = 0;
+    p->execution_seconds = 0;
+    r->status_calls = 0;
+    r->submit_seconds = r->status_seconds = 0;
+    double start = seconds();
+    ok = ple_plan(p, ids.buf, NULL, NULL, count);
+    p->planning_seconds = seconds() - start;
+    r->next_job = 0;
+    start = seconds();
+    if (ok) {
+      for (size_t i = 0; i < p->job_count; i++) {
+        ple_job_t* job = &p->jobs[i];
+        for (size_t j = job->begin; j < job->end; j++) {
+          ple_fragment_t* f = &p->fragments[j];
+          int64_t* d = r->host_desc + j * 4;
+          d[0] = (int64_t)(i % r->depth) * PLE_READ_MAX + f->offset - job->offset;
+          d[1] = (int64_t)f->destination;
+          d[2] = f->length;
+          d[3] = f->scale;
+        }
+      }
+      if (p->fragment_count) {
+        int previous = -1;
+        bool had_previous = save_cuda_device(&previous);
+        bool switched = gpu_ok(cudaSetDevice(r->device), "select GDS device", &p->failure);
+        ok = switched &&
+             gpu_ok(cudaMemcpyAsync(r->device_desc, r->host_desc,
+                                    p->fragment_count * 4 * sizeof(int64_t),
+                                    cudaMemcpyHostToDevice, (cudaStream_t)(uintptr_t)stream_pointer),
+                    "copy GDS gather descriptors", &p->failure);
+        if (switched) restore_cuda_device(had_previous, previous, r->device);
       }
     }
-    if (p->fragment_count)
-      ok = gpu_ok(
-          cudaMemcpyAsync(r->device_desc, r->host_desc, p->fragment_count * 4 * sizeof(int64_t),
-                          cudaMemcpyHostToDevice, (cudaStream_t)(uintptr_t)stream_pointer),
-          "copy GDS gather descriptors", &p->failure);
+    p->execution_seconds += seconds() - start;
+    job_count = p->job_count;
+    failure = p->failure;
   }
-  p->execution_seconds += seconds() - start;
-  failure = p->failure;
   pthread_mutex_unlock(&r->mutex);
   Py_END_ALLOW_THREADS PyBuffer_Release(&ids);
   if (!ok) return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
-  return PyLong_FromSize_t(r->plan.job_count);
+  return PyLong_FromSize_t(job_count);
 }
 
 static bool drain(gds_reader_t* r, gds_batch_t* b, bool cancelling) {
@@ -439,31 +549,49 @@ static PyObject* configure_gather(PyObject* self, PyObject* args) {
   unsigned threads, shared;
   if (!PyArg_ParseTuple(args, "OKIIKK", &capsule, &function, &threads, &shared, &weight, &scale))
     return NULL;
-  gds_reader_t* r = get_reader(capsule);
+  gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
   if (!r) return NULL;
   if (threads != 128 || shared || !function || !weight || !scale)
     return PyErr_Format(PyExc_ValueError, "invalid GDS gather launch contract");
   CUfunction kernel = (CUfunction)(uintptr_t)function;
   failure_t failure = {{0}};
-  /* Four data pointers, followed by up to two unused Triton scratch pointers. */
-  unsigned parameters = 0;
-  for (; parameters <= 6; parameters++) {
-    size_t offset, size;
-    CUresult status = cuFuncGetParamInfo(kernel, parameters, &offset, &size);
-    if (parameters >= 4 && status == CUDA_ERROR_INVALID_VALUE) break;
-    if (!driver_ok(status, "query GDS gather parameter", &failure)) break;
-    if (parameters == 6 || size != sizeof(void*) || offset != parameters * sizeof(void*)) {
-      snprintf(failure.message, sizeof(failure.message),
-               "GDS gather kernel parameter ABI is unsupported");
-      break;
+  Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&r->mutex);
+  bool active = false;
+  for (unsigned i = 0; i < r->batch_count; i++) active |= r->batches[i].active;
+  if (check_reader_usable_locked(r, &failure)) {
+    if (active) {
+      snprintf(failure.message, sizeof(failure.message), "GDS batch is still active");
+    } else {
+      int previous = -1;
+      bool had_previous = save_cuda_device(&previous);
+      if (gpu_ok(cudaSetDevice(r->device), "select GDS device", &failure)) {
+        /* Four data pointers, followed by up to two unused Triton scratch pointers. */
+        unsigned parameters = 0;
+        for (; parameters <= 6; parameters++) {
+          size_t offset, size;
+          CUresult status = cuFuncGetParamInfo(kernel, parameters, &offset, &size);
+          if (parameters >= 4 && status == CUDA_ERROR_INVALID_VALUE) break;
+          if (!driver_ok(status, "query GDS gather parameter", &failure)) break;
+          if (parameters == 6 || size != sizeof(void*) || offset != parameters * sizeof(void*)) {
+            snprintf(failure.message, sizeof(failure.message),
+                     "GDS gather kernel parameter ABI is unsupported");
+            break;
+          }
+        }
+        restore_cuda_device(had_previous, previous, r->device);
+      }
+      if (!failure.message[0]) {
+        r->gather = kernel;
+        r->gather_threads = threads;
+        r->gather_shared = shared;
+        r->weight = (void*)(uintptr_t)weight;
+        r->scale = (void*)(uintptr_t)scale;
+      }
     }
   }
-  if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
-  r->gather = kernel;
-  r->gather_threads = threads;
-  r->gather_shared = shared;
-  r->weight = (void*)(uintptr_t)weight;
-  r->scale = (void*)(uintptr_t)scale;
+  pthread_mutex_unlock(&r->mutex);
+  Py_END_ALLOW_THREADS if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s",
+                                                                   failure.message);
   Py_RETURN_NONE;
 }
 static PyObject* execute(PyObject* self, PyObject* args) {
@@ -471,90 +599,148 @@ static PyObject* execute(PyObject* self, PyObject* args) {
   PyObject* capsule;
   unsigned long long stream_pointer;
   if (!PyArg_ParseTuple(args, "OK", &capsule, &stream_pointer)) return NULL;
-  gds_reader_t* r = get_reader(capsule);
+  gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
   if (!r) return NULL;
-  if (!r->gather) return PyErr_Format(PyExc_RuntimeError, "GDS gather is not configured");
-  failure_t failure;
+  failure_t failure = {{0}};
+  bool unsafe = false;
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&r->mutex);
-  double start = seconds();
-  ple_plan_t* p = &r->plan;
-  cudaStream_t stream = (cudaStream_t)(uintptr_t)stream_pointer;
-  unsigned pending = 0;
-  for (unsigned i = 0; i < r->batch_count && !p->failure.message[0]; i++) {
-    if (r->next_job < p->job_count && submit_batch(r, &r->batches[i])) pending++;
-  }
-  unsigned lane = 0;
-  while (pending && !p->failure.message[0]) {
-    gds_batch_t* b = &r->batches[lane];
-    if (!drain(r, b, false) || p->failure.message[0]) break;
-    pending--;
-    size_t begin = p->jobs[b->first].begin;
-    size_t end = p->jobs[b->first + b->count - 1].end;
-    void* descriptors = r->device_desc + begin * 4;
-    void* scratch = NULL;
-    void* params[] = {&r->arena, &descriptors, &r->weight, &r->scale, &scratch, &scratch};
-    if (!driver_ok(cuLaunchKernel(r->gather, (unsigned)(end - begin), 1, 1, r->gather_threads, 1, 1,
-                                  r->gather_shared, (CUstream)stream, params, NULL),
-                   "launch GDS byte gather", &p->failure) ||
-        !gpu_ok(cudaEventRecord(b->gathered, stream), "record GDS gather completion", &p->failure))
-      break;
-    if (r->next_job < p->job_count) {
-      if (!gpu_ok(cudaEventSynchronize(b->gathered), "wait for GDS gather", &p->failure) ||
-          !submit_batch(r, b))
-        break;
-      pending++;
+  if (!check_reader_usable_locked(r, &failure)) {
+    unsafe = r->unsafe;
+  } else if (!r->gather) {
+    snprintf(failure.message, sizeof(failure.message), "GDS gather is not configured");
+  } else {
+    int previous = -1;
+    bool had_previous = save_cuda_device(&previous);
+    bool device_scoped = false;
+    double start = seconds();
+    ple_plan_t* p = &r->plan;
+    cudaStream_t stream = (cudaStream_t)(uintptr_t)stream_pointer;
+    unsigned pending = 0;
+    if (r->next_job < p->job_count &&
+        gpu_ok(cudaSetDevice(r->device), "select GDS device", &p->failure)) {
+      device_scoped = true;
+      for (unsigned i = 0; i < r->batch_count && !p->failure.message[0]; i++) {
+        if (r->next_job < p->job_count && submit_batch(r, &r->batches[i])) pending++;
+      }
     }
-    lane = (lane + 1) % r->batch_count;
+    unsigned lane = 0;
+    while (pending && !p->failure.message[0]) {
+      gds_batch_t* b = &r->batches[lane];
+      if (!drain(r, b, false) || p->failure.message[0]) break;
+      pending--;
+      size_t begin = p->jobs[b->first].begin;
+      size_t end = p->jobs[b->first + b->count - 1].end;
+      void* descriptors = r->device_desc + begin * 4;
+      void* scratch = NULL;
+      void* params[] = {&r->arena, &descriptors, &r->weight, &r->scale, &scratch, &scratch};
+      if (!driver_ok(cuLaunchKernel(r->gather, (unsigned)(end - begin), 1, 1, r->gather_threads, 1,
+                                    1, r->gather_shared, (CUstream)stream, params, NULL),
+                     "launch GDS byte gather", &p->failure) ||
+          !gpu_ok(cudaEventRecord(b->gathered, stream), "record GDS gather completion",
+                  &p->failure))
+        break;
+      if (r->next_job < p->job_count) {
+        if (!gpu_ok(cudaEventSynchronize(b->gathered), "wait for GDS gather", &p->failure) ||
+            !submit_batch(r, b))
+          break;
+        pending++;
+      }
+      lane = (lane + 1) % r->batch_count;
+    }
+    if (p->failure.message[0]) drain_all(r);
+    p->execution_seconds += seconds() - start;
+    failure = p->failure;
+    unsafe = r->unsafe;
+    if (device_scoped) restore_cuda_device(had_previous, previous, r->device);
   }
-  if (p->failure.message[0]) drain_all(r);
-  p->execution_seconds += seconds() - start;
-  failure = p->failure;
   pthread_mutex_unlock(&r->mutex);
   Py_END_ALLOW_THREADS if (failure.message[0]) return PyErr_Format(
       PyExc_RuntimeError, "%s%s", failure.message,
-      r->unsafe ? "; DMA completion unproven; registered storage retained until process exit" : "");
+      unsafe ? "; DMA completion unproven; registered storage retained until process exit" : "");
   Py_RETURN_NONE;
 }
 static PyObject* info(PyObject* self, PyObject* capsule) {
   (void)self;
-  gds_reader_t* r = get_reader(capsule);
+  gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
   if (!r) return NULL;
-  return Py_BuildValue("KKnni", (unsigned long long)(uintptr_t)r->arena,
-                       (unsigned long long)(uintptr_t)r->device_desc, (Py_ssize_t)r->arena_bytes,
-                       (Py_ssize_t)r->plan.capacity, r->batch_count);
+  failure_t failure = {{0}};
+  void *arena = NULL, *device_desc = NULL;
+  size_t arena_bytes = 0, capacity = 0;
+  unsigned batch_count = 0;
+  Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&r->mutex);
+  if (check_reader_usable_locked(r, &failure)) {
+    arena = r->arena;
+    device_desc = r->device_desc;
+    arena_bytes = r->arena_bytes;
+    capacity = r->plan.capacity;
+    batch_count = r->batch_count;
+  }
+  pthread_mutex_unlock(&r->mutex);
+  Py_END_ALLOW_THREADS if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s",
+                                                                   failure.message);
+  return Py_BuildValue("KKnni", (unsigned long long)(uintptr_t)arena,
+                       (unsigned long long)(uintptr_t)device_desc, (Py_ssize_t)arena_bytes,
+                       (Py_ssize_t)capacity, batch_count);
 }
 static PyObject* stats(PyObject* self, PyObject* capsule) {
   (void)self;
-  gds_reader_t* r = get_reader(capsule);
+  gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
   if (!r) return NULL;
-  ple_plan_t* p = &r->plan;
+  failure_t failure = {{0}};
+  uint64_t lookups = 0, requested_bytes = 0, read_bytes = 0, read_calls = 0;
+  uint64_t unique_blocks = 0, coalesced_reads = 0, submit_calls = 0;
+  uint64_t staging_bytes = 0, descriptor_bytes = 0, metadata_bytes = 0, status_calls = 0;
+  double planning_seconds = 0, execution_seconds = 0, submit_seconds = 0, status_seconds = 0;
+  int version = 0;
+  Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&r->mutex);
+  if (check_reader_usable_locked(r, &failure)) {
+    ple_plan_t* p = &r->plan;
+    lookups = p->lookups;
+    requested_bytes = p->requested_bytes;
+    read_bytes = p->read_bytes;
+    read_calls = p->read_calls;
+    unique_blocks = p->unique_blocks;
+    coalesced_reads = p->coalesced_reads;
+    submit_calls = p->submit_calls;
+    staging_bytes = (uint64_t)(r->arena_bytes + PLE_READ_MAX);
+    descriptor_bytes = (uint64_t)(p->capacity * 4 * sizeof(int64_t));
+    metadata_bytes =
+        (uint64_t)(sizeof(*r) + p->capacity * (sizeof(ple_fragment_t) + sizeof(ple_job_t)) +
+                   r->depth * (sizeof(CUfileIOParams_t) + sizeof(CUfileIOEvents_t) + sizeof(bool)) +
+                   p->source_count * sizeof(ple_source_t) +
+                   p->file_count * (sizeof(ple_file_t) + sizeof(CUfileHandle_t)));
+    planning_seconds = p->planning_seconds;
+    execution_seconds = p->execution_seconds + p->planning_seconds;
+    version = r->version;
+    status_calls = r->status_calls;
+    submit_seconds = r->submit_seconds;
+    status_seconds = r->status_seconds;
+  }
+  pthread_mutex_unlock(&r->mutex);
+  Py_END_ALLOW_THREADS if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s",
+                                                                   failure.message);
   return Py_BuildValue(
-      "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:d,s:d,s:i,s:i,s:K,s:d,s:d}", "lookups",
-      p->lookups, "requested_bytes", p->requested_bytes, "read_bytes", p->read_bytes, "read_calls",
-      p->read_calls, "unique_blocks", p->unique_blocks, "coalesced_reads", p->coalesced_reads,
-      "submit_calls", p->submit_calls, "staging_bytes", (uint64_t)(r->arena_bytes + PLE_READ_MAX),
-      "descriptor_bytes", (uint64_t)(p->capacity * 4 * sizeof(int64_t)), "metadata_bytes",
-      (uint64_t)(sizeof(*r) + p->capacity * (sizeof(ple_fragment_t) + sizeof(ple_job_t)) +
-                 r->depth * (sizeof(CUfileIOParams_t) + sizeof(CUfileIOEvents_t) + sizeof(bool)) +
-                 p->source_count * sizeof(ple_source_t) +
-                 p->file_count * (sizeof(ple_file_t) + sizeof(CUfileHandle_t))),
-      "planning_seconds", p->planning_seconds, "execution_seconds",
-      p->execution_seconds + p->planning_seconds, "gds_version", r->version, "gds_enabled", 1,
-      "status_calls", r->status_calls, "submit_seconds", r->submit_seconds, "status_seconds",
-      r->status_seconds);
+      "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:d,s:d,s:i,s:i,s:K,s:d,s:d}", "lookups", lookups,
+      "requested_bytes", requested_bytes, "read_bytes", read_bytes, "read_calls", read_calls,
+      "unique_blocks", unique_blocks, "coalesced_reads", coalesced_reads, "submit_calls",
+      submit_calls, "staging_bytes", staging_bytes, "descriptor_bytes", descriptor_bytes,
+      "metadata_bytes", metadata_bytes, "planning_seconds", planning_seconds, "execution_seconds",
+      execution_seconds, "gds_version", version, "gds_enabled", 1, "status_calls", status_calls,
+      "submit_seconds", submit_seconds, "status_seconds", status_seconds);
 }
 static PyObject* close_reader(PyObject* self, PyObject* capsule) {
   (void)self;
   gds_reader_t* r = PyCapsule_GetPointer(capsule, GDS_CAPSULE);
   if (!r) return NULL;
-  if (r->unsafe)
-    return PyErr_Format(PyExc_RuntimeError,
-                        "cannot release GDS buffers while DMA completion is unproven");
+  bool unsafe = false;
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&r->mutex);
-  drain_all(r);
-  release(r);
+  if (!r->unsafe) {
+    drain_all(r);
+    release(r);
+  }
+  unsafe = r->unsafe;
   pthread_mutex_unlock(&r->mutex);
-  Py_END_ALLOW_THREADS if (r->unsafe) return PyErr_Format(
+  Py_END_ALLOW_THREADS if (unsafe) return PyErr_Format(
       PyExc_RuntimeError, "cannot release GDS buffers while DMA completion is unproven");
   Py_RETURN_NONE;
 }

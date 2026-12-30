@@ -23,8 +23,8 @@ GB202 (SM 12.0) Dual-Occupancy Hardware Contracts:
   TP2 ``1152``, TP1 ``2304``), and BOTH DS4.1 Target (``E=384, k=6``) and
   DSpark Draft (``E=128, k=3``).
 - Tags every compiled W4A8 handle with ``tag_compiled_w4a8_weight_pack``.
-- Includes optional 32 MiB stream-level ``cudaAccessPolicyWindow`` L2
-  persistence helper (``configure_l2_persistence``).
+- Includes a stream-level ``accessPolicyWindow`` L2 persistence helper
+  (``configure_l2_persistence``) clamped to device limits.
 """
 
 from __future__ import annotations
@@ -107,9 +107,11 @@ from b12x._lib.quant.csf_inline import (
 from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     get_active_sm_count,
+    require_min_compute_sms,
 )
 from b12x._lib.utils.pointers import make_ptr
 from b12x.comm.pcie._cute_intrinsics import unpack_bf16x2
@@ -488,50 +490,147 @@ def w4a8_decode_split_k_params(
     )
 
 
+def _access_policy_window_attr_id():
+    """Return the CUDA driver stream attribute enum for ``accessPolicyWindow``.
+
+    ``cuda.bindings.driver`` (CUDA 13+) aliases ``CUstreamAttrID`` to
+    ``CUlaunchAttributeID``, where the member is
+    ``CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW``; older bindings expose
+    ``CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW``.
+    """
+    attr_id = getattr(
+        cuda.CUstreamAttrID, "CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW", None
+    )
+    if attr_id is not None:
+        return attr_id
+    return cuda.CUstreamAttrID.CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW
+
+
 def configure_l2_persistence(
     arena: torch.Tensor,
     *,
-    max_persist_bytes: int = _L2_PERSIST_DEFAULT_BYTES,
+    max_persist_bytes: int | None = None,
     stream=None,
 ) -> bool:
-    """Configure stream-level GB202 ``cudaAccessPolicyWindow`` L2 persistence on scratch.
+    """Configure stream-level ``accessPolicyWindow`` L2 persistence on scratch.
 
-    Pins up to ``max_persist_bytes`` (default 32 MiB of GB202's 128 MiB L2)
-    covering ``arena`` with ``CU_ACCESS_PROPERTY_PERSISTING`` so streaming
-    ``L2::evict_first`` weights never evict hot activations, routing tables, or
-    Lamport scratch. Used by downstream recipe wrappers (e.g.
+    Pins up to ``max_persist_bytes`` covering ``arena`` with
+    ``CU_ACCESS_PROPERTY_PERSISTING`` so streaming ``L2::evict_first`` weights
+    never evict hot activations, routing tables, or Lamport scratch. When
+    ``max_persist_bytes`` is omitted, defaults to 25% of the device's L2 cache
+    capped at 32 MiB (32 MiB on 128 MiB GB202, 6 MiB on 24 MiB GB10). Both
+    default and explicit budgets are clamped to the device's
+    ``CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`` and
+    ``CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE`` limits so
+    ``cuCtxSetLimit`` and ``cuStreamSetAttribute`` do not fail on smaller-L2
+    GPUs. Used by downstream recipe wrappers (e.g.
     ``PreparedPersistentDecodeLayer._ensure_l2_persistence``). Returns True on
     success, False if unsupported on host/driver.
     """
     if not arena.is_cuda or arena.numel() == 0:
         return False
-    nbytes = min(int(arena.numel() * arena.element_size()), int(max_persist_bytes))
-    if nbytes <= 0:
+    arena_bytes = int(arena.numel() * arena.element_size())
+    if arena_bytes <= 0:
+        return False
+    if max_persist_bytes is not None and int(max_persist_bytes) <= 0:
         return False
     try:
         dev = arena.device
+        if hasattr(stream, "device") and stream.device != dev:
+            return False
         with torch.cuda.device(dev):
-            status = cuda.cuCtxSetLimit(
-                cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE, nbytes
-            )[0]
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                return False
-            attr_val = cuda.CUstreamAttrValue()
-            win = attr_val.accessPolicyWindow
-            win.base_ptr = int(arena.data_ptr())
-            win.num_bytes = nbytes
-            win.hitRatio = 1.0
-            win.hitProp = cuda.CUaccessProperty.CU_ACCESS_PROPERTY_PERSISTING
-            win.missProp = cuda.CUaccessProperty.CU_ACCESS_PROPERTY_STREAMING
-            cu_stream = cuda_stream_from_int_or_current(
-                stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
-            )
-            status = cuda.cuStreamSetAttribute(
-                cu_stream,
-                cuda.CUstreamAttrID.CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
-                attr_val,
-            )[0]
-            return status == cuda.CUresult.CUDA_SUCCESS
+            retained_dev = None
+            pushed_ctx = False
+            try:
+                cu_stream = cuda_stream_from_int_or_current(
+                    stream.cuda_stream if hasattr(stream, "cuda_stream") else stream,
+                    dev,
+                )
+                status, cu_dev = cuda.cuCtxGetDevice()
+                if status != cuda.CUresult.CUDA_SUCCESS:
+                    # A fresh thread may not have a bound CUDA driver primary
+                    # context yet; retain and push it for this call, then pop
+                    # and release in ``finally``.
+                    ordinal = (
+                        int(torch.cuda.current_device())
+                        if dev.index is None
+                        else int(dev.index)
+                    )
+                    st_dev, cu_dev = cuda.cuDeviceGet(ordinal)
+                    if st_dev != cuda.CUresult.CUDA_SUCCESS:
+                        return False
+                    st_ret, primary_ctx = cuda.cuDevicePrimaryCtxRetain(cu_dev)
+                    if st_ret != cuda.CUresult.CUDA_SUCCESS:
+                        return False
+                    retained_dev = cu_dev
+                    st_push = cuda.cuCtxPushCurrent(primary_ctx)[0]
+                    if st_push != cuda.CUresult.CUDA_SUCCESS:
+                        return False
+                    pushed_ctx = True
+                st_p, max_hw_persist = cuda.cuDeviceGetAttribute(
+                    cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+                    cu_dev,
+                )
+                st_w, max_hw_window = cuda.cuDeviceGetAttribute(
+                    cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+                    cu_dev,
+                )
+                if (
+                    st_p != cuda.CUresult.CUDA_SUCCESS
+                    or st_w != cuda.CUresult.CUDA_SUCCESS
+                    or int(max_hw_persist) <= 0
+                    or int(max_hw_window) <= 0
+                ):
+                    return False
+                if max_persist_bytes is None:
+                    st_l2, l2_bytes = cuda.cuDeviceGetAttribute(
+                        cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
+                        cu_dev,
+                    )
+                    if st_l2 == cuda.CUresult.CUDA_SUCCESS and int(l2_bytes) > 0:
+                        budget = min(_L2_PERSIST_DEFAULT_BYTES, int(l2_bytes) // 4)
+                    else:
+                        budget = _L2_PERSIST_DEFAULT_BYTES
+                else:
+                    budget = int(max_persist_bytes)
+                nbytes = min(
+                    arena_bytes, budget, int(max_hw_persist), int(max_hw_window)
+                )
+                if nbytes <= 0:
+                    return False
+                st_get, cur_limit = cuda.cuCtxGetLimit(
+                    cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE
+                )
+                if st_get != cuda.CUresult.CUDA_SUCCESS or int(cur_limit) < nbytes:
+                    status = cuda.cuCtxSetLimit(
+                        cuda.CUlimit.CU_LIMIT_PERSISTING_L2_CACHE_SIZE, nbytes
+                    )[0]
+                    if status != cuda.CUresult.CUDA_SUCCESS:
+                        return False
+                attr_val = cuda.CUstreamAttrValue()
+                win = attr_val.accessPolicyWindow
+                win.base_ptr = int(arena.data_ptr())
+                win.num_bytes = nbytes
+                win.hitRatio = 1.0
+                win.hitProp = cuda.CUaccessProperty.CU_ACCESS_PROPERTY_PERSISTING
+                win.missProp = cuda.CUaccessProperty.CU_ACCESS_PROPERTY_STREAMING
+                status = cuda.cuStreamSetAttribute(
+                    cu_stream,
+                    _access_policy_window_attr_id(),
+                    attr_val,
+                )[0]
+                return status == cuda.CUresult.CUDA_SUCCESS
+            finally:
+                if pushed_ctx:
+                    try:
+                        cuda.cuCtxPopCurrent()
+                    except Exception:
+                        pass
+                if retained_dev is not None:
+                    try:
+                        cuda.cuDevicePrimaryCtxRelease(retained_dev)
+                    except Exception:
+                        pass
     except Exception:
         return False
 
@@ -542,45 +641,50 @@ def query_persistent_blocks_per_sm(
     threads: int,
     dynamic_smem_bytes: int = 0,
     allow_load: bool = False,
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
 ) -> int | None:
     """Query actual ``cuOccupancyMaxActiveBlocksPerMultiprocessor`` for a compiled kernel."""
     if not torch.cuda.is_initialized():
         return None
-    if isinstance(compiled_program, DeferredCuTeKernel):
-        resolved = getattr(compiled_program, "_resolved", None)
-        if resolved is None:
-            if (
-                not allow_load
-                or planning()
-                or compile_only_launches_enabled()
-                or torch.cuda.is_current_stream_capturing()
-            ):
-                return None
-            try:
-                resolved = compiled_program._load()
-            except Exception:
-                return None
-        compiled_program = resolved
-    executable = getattr(compiled_program, "_executable", None)
-    if executable is None or not getattr(executable, "kernel_info", None):
-        return None
-    library = cuda.CUlibrary(int(executable.library))
-    min_blocks: int | None = None
-    for name in executable.kernel_info:
-        status, kernel_h = cuda.cuLibraryGetKernel(library, name.encode())
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            continue
-        status, func = cuda.cuKernelGetFunction(kernel_h)
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            continue
-        status, bpsm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
-            func, int(threads), int(dynamic_smem_bytes)
-        )
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            return 0
-        val = int(bpsm)
-        min_blocks = val if min_blocks is None else min(min_blocks, val)
-    return min_blocks
+    with cuda_device_context(device):
+        if isinstance(compiled_program, DeferredCuTeKernel):
+            resolved = getattr(compiled_program, "_resolved", None)
+            if resolved is None:
+                if not allow_load or planning() or compile_only_launches_enabled():
+                    return None
+                if isinstance(stream, torch.cuda.Stream):
+                    with torch.cuda.stream(stream):
+                        capturing = torch.cuda.is_current_stream_capturing()
+                else:
+                    capturing = torch.cuda.is_current_stream_capturing()
+                if capturing:
+                    return None
+                try:
+                    resolved = compiled_program._load()
+                except Exception:
+                    return None
+            compiled_program = resolved
+        executable = getattr(compiled_program, "_executable", None)
+        if executable is None or not getattr(executable, "kernel_info", None):
+            return None
+        library = cuda.CUlibrary(int(executable.library))
+        min_blocks: int | None = None
+        for name in executable.kernel_info:
+            status, kernel_h = cuda.cuLibraryGetKernel(library, name.encode())
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                continue
+            status, func = cuda.cuKernelGetFunction(kernel_h)
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                continue
+            status, bpsm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                func, int(threads), int(dynamic_smem_bytes)
+            )
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                return 0
+            val = int(bpsm)
+            min_blocks = val if min_blocks is None else min(min_blocks, val)
+        return min_blocks
 
 
 @dsl_user_op
@@ -18229,17 +18333,20 @@ def _compile_w4a8_decode_cubin(
         compiled = b12x_compile(
             kernel,
             *fake_args,
-            current_cuda_stream(),
+            current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key(
                 "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 104, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
+        measured_bpsm = query_persistent_blocks_per_sm(
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            device=ordinal,
+        )
     tag_compiled_w4a8_weight_pack(compiled, resolved_pack)
     layout = kernel.scratch_layout()
-    measured_bpsm = query_persistent_blocks_per_sm(
-        compiled, threads=kernel.threads, dynamic_smem_bytes=0
-    )
     bundle = _CompiledW4A8DecodeBundle(
         compiled, kernel, layout, measured_bpsm, resolved_pack
     )
@@ -18356,7 +18463,11 @@ def compile_w4a8_decode_layer(
     measured_bpsm = bundle.measured_bpsm
     if measured_bpsm is None and torch.cuda.is_initialized():
         measured_bpsm = query_persistent_blocks_per_sm(
-            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            allow_load=False,
+            device=ordinal,
         )
         if measured_bpsm is not None:
             bundle.measured_bpsm = measured_bpsm
@@ -18572,18 +18683,6 @@ def compile_w4a8_decode_layer(
                     f"required {layout.work_bytes} B"
                 )
             work_addr = int(work_scratch.data_ptr())
-        measured_bpsm = bundle.measured_bpsm
-        if measured_bpsm is None and torch.cuda.is_initialized():
-            measured_bpsm = query_persistent_blocks_per_sm(
-                compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=True
-            )
-            if measured_bpsm is not None:
-                bundle.measured_bpsm = measured_bpsm
-                run.measured_blocks_per_sm = measured_bpsm
-        if measured_bpsm == 0:
-            raise RuntimeError(
-                "W4A8DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
-            )
         target_dev = (
             resid_in.device
             if resid_in.device.type == "cuda"
@@ -18592,6 +18691,23 @@ def compile_w4a8_decode_layer(
         eff_stream = stream
         if eff_stream is None and torch.cuda.is_initialized():
             eff_stream = torch.cuda.current_stream(target_dev)
+        measured_bpsm = bundle.measured_bpsm
+        if measured_bpsm is None and torch.cuda.is_initialized():
+            measured_bpsm = query_persistent_blocks_per_sm(
+                compiled,
+                threads=kernel.threads,
+                dynamic_smem_bytes=0,
+                allow_load=True,
+                device=target_dev,
+                stream=eff_stream,
+            )
+            if measured_bpsm is not None:
+                bundle.measured_bpsm = measured_bpsm
+                run.measured_blocks_per_sm = measured_bpsm
+        if measured_bpsm == 0:
+            raise RuntimeError(
+                "W4A8DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
+            )
         if measured_bpsm is None and torch.cuda.is_initialized():
             with torch.cuda.device(target_dev):
                 if isinstance(eff_stream, torch.cuda.Stream):
@@ -18604,7 +18720,15 @@ def compile_w4a8_decode_layer(
                     "W4A8DecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
                     "call load_programs() or run one eager warmup launch before capturing"
                 )
-        active_sms = get_active_sm_count(ordinal, stream=eff_stream)
+        active_sms = max(1, int(get_active_sm_count(target_dev, stream=eff_stream)))
+        require_min_compute_sms(
+            active_sms,
+            device=target_dev,
+            stream=eff_stream,
+            owner=(
+                "W4A8DecodeFfnKernel" if kernel.ffn_only else "W4A8DecodeLayerKernel"
+            ),
+        )
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
@@ -18671,37 +18795,47 @@ def compile_w4a8_decode_layer(
         stream_int = (
             eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
         )
-        run_compiled(
-            compiled,
-            (
-                *(
-                    make_ptr(Uint8, addr, cute.AddressSpace.gmem, assumed_align=1)
-                    for addr in ptr_addrs
+        with cuda_device_context(target_dev):
+            run_compiled(
+                compiled,
+                (
+                    *(
+                        make_ptr(Uint8, addr, cute.AddressSpace.gmem, assumed_align=1)
+                        for addr in ptr_addrs
+                    ),
+                    Int64(shard_packs),
+                    Int64(region_packs),
+                    Int64(bank_stride_packs),
+                    Int64(ag_off_packs),
+                    Int64(cs_stride),
+                    make_ptr(
+                        Uint8,
+                        scratch.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=256,
+                    ),
+                    make_ptr(
+                        Uint8, work_addr, cute.AddressSpace.gmem, assumed_align=256
+                    ),
+                    Float32(routed_scaling_factor),
+                    Int32(m),
+                    Int32(eff_wo_groups),
+                    Int32(rank_i32),
+                    Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
+                    Int32(grid_ctas),
+                    cuda_stream_from_int_or_current(stream_int, target_dev),
                 ),
-                Int64(shard_packs),
-                Int64(region_packs),
-                Int64(bank_stride_packs),
-                Int64(ag_off_packs),
-                Int64(cs_stride),
-                make_ptr(
-                    Uint8, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=256
-                ),
-                make_ptr(Uint8, work_addr, cute.AddressSpace.gmem, assumed_align=256),
-                Float32(routed_scaling_factor),
-                Int32(m),
-                Int32(eff_wo_groups),
-                Int32(rank_i32),
-                Int32(slot_mode_i32 if slot_mode is None else int(slot_mode)),
-                Int32(grid_ctas),
-                cuda_stream_from_int_or_current(stream_int),
-            ),
-        )
+            )
 
     def _refresh_measured_bpsm() -> int | None:
         if not torch.cuda.is_initialized():
             return bundle.measured_bpsm
         bpsm_q = query_persistent_blocks_per_sm(
-            compiled, threads=kernel.threads, dynamic_smem_bytes=0, allow_load=False
+            compiled,
+            threads=kernel.threads,
+            dynamic_smem_bytes=0,
+            allow_load=False,
+            device=ordinal,
         )
         if bpsm_q is not None:
             bundle.measured_bpsm = bpsm_q

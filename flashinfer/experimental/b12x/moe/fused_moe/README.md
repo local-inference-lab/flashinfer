@@ -112,7 +112,7 @@ full-inline suppression threshold. Compact-N64 BF16 MXFP4 W4A8
 SM120 prefill to grouped `dynamic` `dynamic_tile_m=128` at
 `routed_rows >= 32 * num_experts` and `num_tokens >= 2048` (`>= 3072` for CSF
 bundles, keeping `csf_inline_scales=False`), with `default` CSF wide-M searches
-pruning to `M128` via `sm120_wide_prefill_w4a8_search` and `audit` retaining
+pruning to `M128` via `wide_prefill_w4a8_search` and `audit` retaining
 `M16`/`M64`/`M128`. These are untuned
 defaults; autotuning retains both supported scale choices, including compact
 N64 inline candidates. On SM121, untuned packed NVFP4 `m8` W4A16 decode defaults
@@ -149,11 +149,16 @@ through `32 * num_experts` routed rows from `num_tokens >= 33` (NVFP4) or
 `hidden_size >= 6144` (`num_tokens >= 8`); `dynamic` NVFP4 and non-compact
 BF16 `w4a8_mx` for `num_tokens >= 8`, `dynamic_tile_m in {16, 32}`, and
 `routed_rows <= dynamic_tile_m * num_experts`; and `dynamic` `w4a8_mx` M128
-(`silu`/`situ`, BF16 and prequantized MXFP8) for `num_tokens >= 8` and
-`routed_rows <= 128 * num_experts`. When `w4a8_mx` routing density exceeds one
-expert tile (`routed_rows > dynamic_tile_m * num_experts`) at
-`num_tokens >= 3072`, eligible SM121 plans enable `csf_inline_phase2=True`
-instead of full inline scales. On SM121 `dynamic` NVFP4 grouped
+(`silu`/`situ`, BF16 and prequantized MXFP8) for `num_tokens >= 8` through
+`128 * num_experts` routed rows when the expanded UE8M0 scale footprint fits
+within device L2 (`<= 24 MiB` on GB10) or through `256 * num_experts` routed
+rows when it spills L2 (`> 24 MiB`). For 128-aligned
+`clamped_relu2`, full Phase-1+Phase-2 inline CSF (`csf_inline_scales=True`) is
+eligible on SM121 via explicit config override or tuning, while untuned SM121
+defaults engage Phase-2-only `csf_inline_phase2=True` at `num_tokens >= 24`
+(and gated activations engage `csf_inline_phase2=True` at `num_tokens >= 3072`
+above the applicable inline cutoff—`128 * num_experts` for L2-resident scale
+planes or `256 * num_experts` for L2-spilling M128 scale planes). On SM121 `dynamic` NVFP4 grouped
 token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
 control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
 for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted
@@ -170,9 +175,9 @@ when the active expanded scale output footprint (`min(routes, num_experts)`
 experts) is at most 24 MiB.
 For eligible `w4a8_mx` (`fp4_e8m0_k32`) plans on SM121 (see
 `_sm121_w4a8_mx_default_config` in `_tuning.py` for the full guard predicate;
-CSF-weighted `silu`/`situ` plans join the M128 prefill promotion at
-`num_tokens >= 1024`, while `< 1024` tokens and `clamped_relu2` CSF plans
-retain their prior defaults), untuned defaults select grouped `dynamic`
+CSF-weighted `silu`/`situ` and 128-aligned `clamped_relu2` plans join the M128
+prefill promotion at `num_tokens >= 1024`, while `< 1024` tokens retain their
+prior defaults), untuned defaults select grouped `dynamic`
 `dynamic_tile_m=128` for gated (`silu`, `situ`) non-compact BF16 decode
 (`1 <= num_tokens <= 4`, `intermediate_size >= 256`, `hidden_size >= 1024`),
 gated non-compact prefill (`num_tokens >= 128`, `routed_rows >= 12 * num_experts`,
@@ -218,8 +223,12 @@ ladder rungs that remain valid across SM counts. The default effort omits caps
 below a quarter of the ladder maximum, restricts small-SM (`sm_count <= 64`,
 `num_tokens <= 8`) compact W4A8 micro searches to exact-divisor and wave-aligned
 SM-relative rungs, omits `micro` candidates for `w4a8_mx` launches at
-`num_tokens >= 512`, and applies SM120 wide-M (`num_tokens >= 3072`) CSF prefill
-pruning only when `sm_count >= 128`. The audit effort lifts these efficiency
+`num_tokens >= 512`, applies SM120 wide-M (`num_tokens >= 3072`) CSF prefill
+pruning when `sm_count >= 128`, and applies SM121 wide-M (`num_tokens >= 3072`)
+CSF prefill pruning (locking `dynamic_tile_m=128` when `dynamic_tile_mn` is
+unpinned, plus `route_planner="triton"` and `max_active_clusters=None` on
+eligible prequantized Triton-planned queries while keeping all three CSF scale
+modes reachable). The audit effort lifts these efficiency
 predicates, races every rung, and retains capability-legal candidates. `off`
 selects the heuristic configuration. Effort is captured in the tuning query and
 does not affect compiled program identities. Compact MXFP4 W4A8
@@ -460,8 +469,9 @@ The launch geometry is not an option. One `P8LaunchConfig` (the direct and
 grouped tile M, the direct carrier stride, the direct arm's FC1 pipeline depth
 and warp count, and the resident-grid cap) is a candidate of the component's
 tuning contract: preparation races the configurations that can change the
-capacity's own call, compiles one set of programs per configuration, and fixes
-the winner in the prepared state. The serving configuration is one of the
+capacity's own call, compiles one set of programs per unique compile geometry
+(while the runtime launch axes `rp2_stride` and `mac` race without extra
+compilations), and fixes the winner in the prepared state. The serving configuration is one of the
 candidates, and it is also what a runtime uses when a call names no
 configuration. A `P8LaunchConfig` passed to `plan_execution` pins the choice
 and skips the race. The resident-grid cap has one owner per value: a cap

@@ -5,12 +5,40 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 from array import array
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 
 from ._native import load
+
+
+def _record_close_error(first_error: Exception | None, exc: Exception) -> Exception:
+    if first_error is None:
+        return exc
+    first_error.add_note(f"during cleanup: {type(exc).__name__}: {exc}")
+    return first_error
+
+
+def _close_fds(fds, first_error: Exception | None = None) -> Exception | None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            first_error = _record_close_error(first_error, exc)
+    return first_error
+
+
+def _clear_nonblock(fd: int) -> None:
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    if not nonblock or os.name == "nt":
+        return
+    import fcntl
+
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    if flags & nonblock:
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~nonblock)
 
 
 def _unique_object(pairs):
@@ -103,29 +131,40 @@ class DirectWeightSession:
             self._close()
 
     def _close(self):
-        if self.shared_read_group is not None:
-            self.shared_read_group.close()
-        self.records = array("Q")
-        self.destinations.clear()
-        self.executor = None
-        self.transform_scratch = None
-        self.sources.clear()
-        for fd in self.files:
-            os.close(fd)
-        self.files.clear()
-        self.file_identities.clear()
-        self.reader = None
+        first_error = None
+        try:
+            if self.shared_read_group is not None:
+                try:
+                    self.shared_read_group.close()
+                except Exception as exc:
+                    first_error = _record_close_error(first_error, exc)
+        finally:
+            self.records = array("Q")
+            self.destinations.clear()
+            self.executor = None
+            self.transform_scratch = None
+            self.sources.clear()
+            files = list(self.files)
+            self.files.clear()
+            self.file_identities.clear()
+            self.reader = None
+            first_error = _close_fds(files, first_error)
+        if first_error is not None:
+            raise first_error
 
     @staticmethod
-    def _file_identity(fd):
-        stat = os.fstat(fd)
+    def _file_identity_from_stat(st):
         return (
-            stat.st_dev,
-            stat.st_ino,
-            stat.st_size,
-            stat.st_mtime_ns,
-            stat.st_ctime_ns,
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
         )
+
+    @classmethod
+    def _file_identity(cls, fd):
+        return cls._file_identity_from_stat(os.fstat(fd))
 
     def _validate_source_identities(self):
         for fd, identity in self.file_identities.items():
@@ -243,82 +282,103 @@ class DirectWeightSession:
     def manifest(self, path):
         import torch
 
-        fd = (
-            self.native.direct_open(os.fspath(path))
-            if os.name == "nt"
-            else os.open(path, os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
-        )
-        self.files.append(fd)
-        if self.shared_read_group is not None:
-            self.file_identities[fd] = self._file_identity(fd)
-        size = os.fstat(fd).st_size
-        length = int.from_bytes(
-            self.native.direct_bytes(self.reader, fd, 0, 8), "little"
-        )
-        if length > 100 << 20 or length > size - 8:
-            raise ValueError(f"invalid safetensors header length in {path}")
-        header = json.loads(
-            self.native.direct_bytes(self.reader, fd, 8, length),
-            object_pairs_hook=_unique_object,
-        )
-        if not isinstance(header, dict):
-            raise ValueError("safetensors header must be an object")
-        dtypes = {
-            "BOOL": torch.bool,
-            "U8": torch.uint8,
-            "I8": torch.int8,
-            "I16": torch.int16,
-            "I32": torch.int32,
-            "I64": torch.int64,
-            "U16": torch.uint16,
-            "U32": torch.uint32,
-            "U64": torch.uint64,
-            "F16": torch.float16,
-            "BF16": torch.bfloat16,
-            "F32": torch.float32,
-            "F64": torch.float64,
-            "F8_E4M3": torch.float8_e4m3fn,
-            "F8_E5M2": torch.float8_e5m2,
-            "F8_E8M0": torch.float8_e8m0fnu,
-        }
-        result = []
-        for name, entry in header.items():
-            if name == "__metadata__":
-                if not isinstance(entry, dict) or not all(
-                    isinstance(k, str) and isinstance(v, str) for k, v in entry.items()
-                ):
-                    raise ValueError("invalid safetensors metadata")
-                continue
-            if not isinstance(entry, dict):
-                raise ValueError(f"invalid tensor entry: {name}")
-            shape = entry.get("shape")
-            offsets = entry.get("data_offsets")
-            dtype = dtypes.get(entry.get("dtype"))
-            if (
-                dtype is None
-                or not isinstance(shape, list)
-                or any(type(d) is not int or d < 0 for d in shape)
-                or not isinstance(offsets, list)
-                or len(offsets) != 2
-                or any(type(d) is not int or d < 0 for d in offsets)
-            ):
-                raise ValueError(f"invalid tensor metadata: {name}")
-            start, end = offsets
-            nbytes = math.prod(shape) * dtype.itemsize
-            if end - start != nbytes or end > size - length - 8:
-                raise ValueError(f"invalid tensor file range: {name}")
-            result.append(
-                TensorRange(name, fd, 8 + length + start, nbytes, tuple(shape), dtype)
+        if os.name == "nt":
+            fd = self.native.direct_open(os.fspath(path))
+        else:
+            flags = (
+                os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
             )
-        end = 8 + length
-        for tensor in sorted(result, key=lambda t: (t.offset, t.nbytes)):
-            if tensor.offset != end:
-                raise ValueError(
-                    f"overlap or hole in safetensors payload: {tensor.name}"
+            fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"checkpoint path must be a regular file: {path}")
+            _clear_nonblock(fd)
+            identity = (
+                self._file_identity_from_stat(st)
+                if self.shared_read_group is not None
+                else None
+            )
+            size = st.st_size
+            length = int.from_bytes(
+                self.native.direct_bytes(self.reader, fd, 0, 8), "little"
+            )
+            if length > 100 << 20 or length > size - 8:
+                raise ValueError(f"invalid safetensors header length in {path}")
+            header = json.loads(
+                self.native.direct_bytes(self.reader, fd, 8, length),
+                object_pairs_hook=_unique_object,
+            )
+            if not isinstance(header, dict):
+                raise ValueError("safetensors header must be an object")
+            dtypes = {
+                "BOOL": torch.bool,
+                "U8": torch.uint8,
+                "I8": torch.int8,
+                "I16": torch.int16,
+                "I32": torch.int32,
+                "I64": torch.int64,
+                "U16": torch.uint16,
+                "U32": torch.uint32,
+                "U64": torch.uint64,
+                "F16": torch.float16,
+                "BF16": torch.bfloat16,
+                "F32": torch.float32,
+                "F64": torch.float64,
+                "F8_E4M3": torch.float8_e4m3fn,
+                "F8_E5M2": torch.float8_e5m2,
+                "F8_E8M0": torch.float8_e8m0fnu,
+            }
+            result = []
+            for name, entry in header.items():
+                if name == "__metadata__":
+                    if not isinstance(entry, dict) or not all(
+                        isinstance(k, str) and isinstance(v, str)
+                        for k, v in entry.items()
+                    ):
+                        raise ValueError("invalid safetensors metadata")
+                    continue
+                if not isinstance(entry, dict):
+                    raise ValueError(f"invalid tensor entry: {name}")
+                shape = entry.get("shape")
+                offsets = entry.get("data_offsets")
+                dtype = dtypes.get(entry.get("dtype"))
+                if (
+                    dtype is None
+                    or not isinstance(shape, list)
+                    or any(type(d) is not int or d < 0 for d in shape)
+                    or not isinstance(offsets, list)
+                    or len(offsets) != 2
+                    or any(type(d) is not int or d < 0 for d in offsets)
+                ):
+                    raise ValueError(f"invalid tensor metadata: {name}")
+                start, end = offsets
+                nbytes = math.prod(shape) * dtype.itemsize
+                if end - start != nbytes or end > size - length - 8:
+                    raise ValueError(f"invalid tensor file range: {name}")
+                result.append(
+                    TensorRange(
+                        name, fd, 8 + length + start, nbytes, tuple(shape), dtype
+                    )
                 )
-            end += tensor.nbytes
-        if end != size:
-            raise ValueError("safetensors payload does not cover file")
+            end = 8 + length
+            for tensor in sorted(result, key=lambda t: (t.offset, t.nbytes)):
+                if tensor.offset != end:
+                    raise ValueError(
+                        f"overlap or hole in safetensors payload: {tensor.name}"
+                    )
+                end += tensor.nbytes
+            if end != size:
+                raise ValueError("safetensors payload does not cover file")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        self.files.append(fd)
+        if identity is not None:
+            self.file_identities[fd] = identity
         return result
 
     def weights(

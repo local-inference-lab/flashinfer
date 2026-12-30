@@ -56,7 +56,8 @@ def _gather_records(
 
 
 @triton.jit(
-    do_not_specialize_on_alignment=["peer_bases", "owners", "slots", "counts", "out"]
+    do_not_specialize=["total"],
+    do_not_specialize_on_alignment=["peer_bases", "owners", "slots", "counts", "out"],
 )
 def _gather_records_words(
     peer_bases,
@@ -64,7 +65,7 @@ def _gather_records_words(
     slots,
     counts,
     out,
-    TOTAL: tl.constexpr,
+    total,
     TOPK: tl.constexpr,
     WORLD: tl.constexpr,
     PEER_RECORDS: tl.constexpr,
@@ -72,13 +73,14 @@ def _gather_records_words(
     TILE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    total_i64 = total.to(tl.int64)
     column = tl.arange(0, BLOCK).to(tl.int64)
     col_valid = column < WORDS
     start = tl.program_id(0).to(tl.int64) * TILE
     step = tl.num_programs(0).to(tl.int64) * TILE
-    while start < TOTAL:
+    while start < total_i64:
         record = start + tl.arange(0, TILE).to(tl.int64)
-        in_bounds = record < TOTAL
+        in_bounds = record < total_i64
         row = record // TOPK
         col = record % TOPK
         owner = tl.load(owners + record, mask=in_bounds, other=-1)
@@ -152,7 +154,7 @@ def _gather_records_words_chunked(
 
 
 @triton.jit(
-    do_not_specialize=["first"],
+    do_not_specialize=["first", "rows", "capacity"],
     do_not_specialize_on_alignment=[
         "Peers",
         "Table",
@@ -172,57 +174,134 @@ def _stage_interleaved(
     Counts,
     Out,
     first,
-    ROWS: tl.constexpr,
+    rows,
     TOPK: tl.constexpr,
     WORLD: tl.constexpr,
     PAGE: tl.constexpr,
     COLUMNS: tl.constexpr,
     PEER_PAGES: tl.constexpr,
-    CAPACITY: tl.constexpr,
+    capacity,
     WORDS: tl.constexpr,
     TILE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     end = tl.maximum(tl.load(End), 0)
-    prefix = end <= CAPACITY
+    prefix = end <= capacity.to(tl.int64)
     if not prefix or first != 0:
-        column = tl.arange(0, BLOCK).to(tl.int64)
-        col_mask = column < WORDS
         if prefix:
             # Group contiguous local slots from one peer per CTA so each warp streams
             # contiguous peer DRAM instead of striding across all WORLD peers.
+            # Each (peer, local_idx) maps bijectively to one logical token in [0, end),
+            # so peer source reads have zero cross-row reuse and safely stream with .cs.
             per_peer = (end + WORLD - 1) // WORLD
             blocks_per_peer = (per_peer + TILE - 1) // TILE
             total_blocks = blocks_per_peer * WORLD
             bid = tl.program_id(0).to(tl.int64)
             step = tl.num_programs(0).to(tl.int64)
-            while bid < total_blocks:
-                peer = bid % WORLD
-                local_blk = bid // WORLD
-                local_idx = local_blk * TILE + tl.arange(0, TILE).to(tl.int64)
-                token = local_idx * WORLD + peer
-                live = token < end
-                page_column = local_idx // PAGE
-                page = tl.load(
-                    Table + page_column, live & (page_column < COLUMNS), other=-1
-                ).to(tl.int64)
-                slot = page * PAGE + local_idx % PAGE
-                live &= (slot >= 0) & (slot < PEER_PAGES * PAGE)
-                base = tl.load(Peers + peer).to(tl.uint64)
-                addr = base.to(tl.pointer_type(tl.int32)) + slot * WORDS
-                value = tl.load(
-                    addr[:, None] + column[None, :],
-                    ((base != 0) & live)[:, None] & col_mask[None, :],
-                    other=0,
-                )
-                tl.store(
-                    Out + token[:, None] * WORDS + column[None, :],
-                    value,
-                    (token < end)[:, None] & col_mask[None, :],
-                )
-                bid += step
+            use_v4 = False
+            if WORDS % 4 == 0:
+                out_u64 = Out.to(tl.uint64)
+                aligned_or = out_u64 & 15
+                p = 0
+                while p < WORLD:
+                    aligned_or |= tl.load(Peers + p).to(tl.uint64) & 15
+                    p += 1
+                use_v4 = aligned_or == 0
+            if use_v4:
+                out_u64 = Out.to(tl.uint64)
+                col4 = tl.arange(0, BLOCK // 4).to(tl.int64)
+                col4_mask = col4 < (WORDS // 4)
+                col4_bytes = (col4 * 16).to(tl.uint64)
+                while bid < total_blocks:
+                    peer = bid % WORLD
+                    local_blk = bid // WORLD
+                    local_idx = local_blk * TILE + tl.arange(0, TILE).to(tl.int64)
+                    token = local_idx * WORLD + peer
+                    live = token < end
+                    page_column = local_idx // PAGE
+                    page = tl.load(
+                        Table + page_column, live & (page_column < COLUMNS), other=-1
+                    ).to(tl.int64)
+                    slot = page * PAGE + local_idx % PAGE
+                    live &= (slot >= 0) & (slot < PEER_PAGES * PAGE)
+                    base = tl.load(Peers + peer).to(tl.uint64)
+                    safe_slot = tl.where(live, slot, 0).to(tl.uint64)
+                    src_base = base + safe_slot * (WORDS * 4)
+                    dst_base = out_u64 + (token * (WORDS * 4)).to(tl.uint64)
+                    src_addr = src_base[:, None] + col4_bytes[None, :]
+                    dst_addr = dst_base[:, None] + col4_bytes[None, :]
+                    load_pred = (((base != 0) & live)[:, None] & col4_mask[None, :]).to(
+                        tl.int32
+                    )
+                    store_pred = ((token < end)[:, None] & col4_mask[None, :]).to(
+                        tl.int32
+                    )
+                    v0, v1, v2, v3 = tl.inline_asm_elementwise(
+                        """
+                        {
+                            .reg .pred %p;
+                            setp.ne.b32 %p, $5, 0;
+                            mov.b32 $0, 0;
+                            mov.b32 $1, 0;
+                            mov.b32 $2, 0;
+                            mov.b32 $3, 0;
+                            @%p ld.global.cs.v4.b32 {$0, $1, $2, $3}, [$4];
+                        }
+                        """,
+                        "=r,=r,=r,=r,l,r",
+                        [src_addr, load_pred],
+                        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+                        is_pure=False,
+                        pack=1,
+                    )
+                    tl.inline_asm_elementwise(
+                        """
+                        {
+                            .reg .pred %p;
+                            setp.ne.b32 %p, $6, 0;
+                            @%p st.global.v4.b32 [$1], {$2, $3, $4, $5};
+                            mov.u32 $0, 0;
+                        }
+                        """,
+                        "=r,l,r,r,r,r,r",
+                        [dst_addr, v0, v1, v2, v3, store_pred],
+                        dtype=tl.uint32,
+                        is_pure=False,
+                        pack=1,
+                    )
+                    bid += step
+            else:
+                column = tl.arange(0, BLOCK).to(tl.int64)
+                col_mask = column < WORDS
+                while bid < total_blocks:
+                    peer = bid % WORLD
+                    local_blk = bid // WORLD
+                    local_idx = local_blk * TILE + tl.arange(0, TILE).to(tl.int64)
+                    token = local_idx * WORLD + peer
+                    live = token < end
+                    page_column = local_idx // PAGE
+                    page = tl.load(
+                        Table + page_column, live & (page_column < COLUMNS), other=-1
+                    ).to(tl.int64)
+                    slot = page * PAGE + local_idx % PAGE
+                    live &= (slot >= 0) & (slot < PEER_PAGES * PAGE)
+                    base = tl.load(Peers + peer).to(tl.uint64)
+                    addr = base.to(tl.pointer_type(tl.int32)) + slot * WORDS
+                    value = tl.load(
+                        addr[:, None] + column[None, :],
+                        ((base != 0) & live)[:, None] & col_mask[None, :],
+                        other=0,
+                    )
+                    tl.store(
+                        Out + token[:, None] * WORDS + column[None, :],
+                        value,
+                        (token < end)[:, None] & col_mask[None, :],
+                    )
+                    bid += step
         else:
-            limit = ROWS * TOPK
+            column = tl.arange(0, BLOCK).to(tl.int64)
+            col_mask = column < WORDS
+            limit = rows.to(tl.int64) * TOPK
             start = tl.program_id(0).to(tl.int64) * TILE
             step = tl.num_programs(0).to(tl.int64) * TILE
             while start < limit:

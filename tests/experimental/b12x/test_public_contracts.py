@@ -1965,8 +1965,8 @@ def test_decode_direct_runner_and_raw_ipc_and_device_stream_contracts():
         tmx_mod.run_compiled = lambda _c, args: tmx_launches.append(args)
         w4a8_mod.get_active_sm_count = lambda _ord, stream=None: 1
         tmx_mod.get_active_sm_count = lambda _ord, stream=None: 1
-        w4a8_mod.cuda_stream_from_int_or_current = lambda s: s
-        tmx_mod.cuda_stream_from_int_or_current = lambda s: s
+        w4a8_mod.cuda_stream_from_int_or_current = lambda s, _dev=None: s
+        tmx_mod.cuda_stream_from_int_or_current = lambda s, _dev=None: s
 
         def _aligned_cpu_bytes(nbytes: int, align: int = 256) -> torch.Tensor:
             buf = torch.zeros((int(nbytes) + align,), dtype=torch.uint8)

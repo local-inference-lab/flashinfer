@@ -40,7 +40,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
-from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    effective_cooperative_sms,
+)
 from b12x.attention.dsa_indexer.contiguous_kernel import (
     _INDEX_HEAD_DIM,
     _permuted_offset_128b,
@@ -2575,107 +2579,108 @@ def run_fp8_grouped_decode(
     w_flat = weights.view(-1)
     out_i_flat = out_indices.view(-1)
     out_s_flat = out_scores.view(-1)
-    cu_stream = current_cuda_stream()
+    with cuda_device_context(dev):
+        cu_stream = current_cuda_stream()
 
-    build_args = (
-        _to_kernel_tensor(request_ids, Int32, assumed_align=4),
-        _to_kernel_tensor(seqlens, Int32, assumed_align=4),
-        _to_kernel_tensor(aw_tensor, Int32, assumed_align=4),
-        _to_kernel_tensor(group_meta, Int32, assumed_align=4),
-        Int32(q_rows),
-        Int32(num_requests),
-        Int32(eff_ctas),
-        Int32(pt_width),
-        Int32(has_aw),
-        cu_stream,
-    )
-    score_args = (
-        _to_kernel_tensor(q_flat, cutlass.Uint8, assumed_align=16),
-        _to_kernel_tensor(w_flat, Float32, assumed_align=4),
-        _to_kernel_tensor(k_1page, cutlass.Uint8, assumed_align=16),
-        _to_kernel_tensor(pt_flat, Int32, assumed_align=4),
-        _to_kernel_tensor(seqlens, Int32, assumed_align=4),
-        _to_kernel_tensor(aw_tensor, Int32, assumed_align=4),
-        _to_kernel_tensor(group_meta, Int32, assumed_align=4),
-        _to_kernel_tensor(carry_pairs, Uint64, assumed_align=8),
-        _to_kernel_tensor(split_counts, Int32, assumed_align=4),
-        _to_kernel_tensor(out_i_flat, Int32, assumed_align=4),
-        _to_kernel_tensor(out_s_flat, Float32, assumed_align=4),
-        Int32(q_rows),
-        Int32(pt_width),
-        Int64(pt_row_stride),
-        Int32(num_cache_pages),
-        Int64(k_cache_row_stride),
-        Int32(has_aw),
-        Int32(eff_ctas),
-        cu_stream,
-    )
-    merge_args = (
-        _to_kernel_tensor(group_meta, Int32, assumed_align=4),
-        _to_kernel_tensor(carry_pairs, Uint64, assumed_align=8),
-        _to_kernel_tensor(split_counts, Int32, assumed_align=4),
-        _to_kernel_tensor(out_i_flat, Int32, assumed_align=4),
-        _to_kernel_tensor(out_s_flat, Float32, assumed_align=4),
-        Int32(q_rows),
-        cu_stream,
-    )
+        build_args = (
+            _to_kernel_tensor(request_ids, Int32, assumed_align=4),
+            _to_kernel_tensor(seqlens, Int32, assumed_align=4),
+            _to_kernel_tensor(aw_tensor, Int32, assumed_align=4),
+            _to_kernel_tensor(group_meta, Int32, assumed_align=4),
+            Int32(q_rows),
+            Int32(num_requests),
+            Int32(eff_ctas),
+            Int32(pt_width),
+            Int32(has_aw),
+            cu_stream,
+        )
+        score_args = (
+            _to_kernel_tensor(q_flat, cutlass.Uint8, assumed_align=16),
+            _to_kernel_tensor(w_flat, Float32, assumed_align=4),
+            _to_kernel_tensor(k_1page, cutlass.Uint8, assumed_align=16),
+            _to_kernel_tensor(pt_flat, Int32, assumed_align=4),
+            _to_kernel_tensor(seqlens, Int32, assumed_align=4),
+            _to_kernel_tensor(aw_tensor, Int32, assumed_align=4),
+            _to_kernel_tensor(group_meta, Int32, assumed_align=4),
+            _to_kernel_tensor(carry_pairs, Uint64, assumed_align=8),
+            _to_kernel_tensor(split_counts, Int32, assumed_align=4),
+            _to_kernel_tensor(out_i_flat, Int32, assumed_align=4),
+            _to_kernel_tensor(out_s_flat, Float32, assumed_align=4),
+            Int32(q_rows),
+            Int32(pt_width),
+            Int64(pt_row_stride),
+            Int32(num_cache_pages),
+            Int64(k_cache_row_stride),
+            Int32(has_aw),
+            Int32(eff_ctas),
+            cu_stream,
+        )
+        merge_args = (
+            _to_kernel_tensor(group_meta, Int32, assumed_align=4),
+            _to_kernel_tensor(carry_pairs, Uint64, assumed_align=8),
+            _to_kernel_tensor(split_counts, Int32, assumed_align=4),
+            _to_kernel_tensor(out_i_flat, Int32, assumed_align=4),
+            _to_kernel_tensor(out_s_flat, Float32, assumed_align=4),
+            Int32(q_rows),
+            cu_stream,
+        )
 
-    if launchers is not None:
-        l_build, l_score, l_merge = launchers
-        run_compiled(l_build, build_args)
-        run_compiled(l_score, score_args)
-        run_compiled(l_merge, merge_args)
-        return out_indices, out_scores
+        if launchers is not None:
+            l_build, l_score, l_merge = launchers
+            run_compiled(l_build, build_args)
+            run_compiled(l_score, score_args)
+            run_compiled(l_merge, merge_args)
+            return out_indices, out_scores
 
-    k_build = _build_group_kernel(eff_slots)
-    k_score = _build_score_kernel(num_heads, topk, eff_slots, carry_cap)
-    k_merge = _build_merge_kernel(topk, eff_slots, carry_cap)
+        k_build = _build_group_kernel(eff_slots)
+        k_score = _build_score_kernel(num_heads, topk, eff_slots, carry_cap)
+        k_merge = _build_merge_kernel(topk, eff_slots, carry_cap)
 
-    build_spec = KernelCompileSpec.from_key(
-        "attention.dsa_indexer.fp8_grouped_build",
-        3,
-        (eff_slots, _MAX_SPLITS, _BUILD_SMEM_GROUPS),
-        labels=("carry_slots", "max_splits", "smem_groups"),
-    )
-    score_spec = KernelCompileSpec.from_key(
-        "attention.dsa_indexer.fp8_grouped_score",
-        4,
-        (
-            num_heads,
-            topk,
-            eff_slots,
-            carry_cap,
-            tensor_compile_fact("q", q_flat, dynamic_dims=(0,)),
-            tensor_compile_fact("w", w_flat, dynamic_dims=(0,)),
-            tensor_compile_fact("k", k_1page, dynamic_dims=(0,)),
-        ),
-        labels=("num_heads", "topk", "carry_slots", "carry_cap", "q", "w", "k"),
-    )
-    merge_spec = KernelCompileSpec.from_key(
-        "attention.dsa_indexer.fp8_grouped_merge",
-        3,
-        (topk, eff_slots, carry_cap, _MERGE_SMEM_CAP),
-        labels=("topk", "carry_slots", "carry_cap", "smem_cap"),
-    )
+        build_spec = KernelCompileSpec.from_key(
+            "attention.dsa_indexer.fp8_grouped_build",
+            3,
+            (eff_slots, _MAX_SPLITS, _BUILD_SMEM_GROUPS),
+            labels=("carry_slots", "max_splits", "smem_groups"),
+        )
+        score_spec = KernelCompileSpec.from_key(
+            "attention.dsa_indexer.fp8_grouped_score",
+            4,
+            (
+                num_heads,
+                topk,
+                eff_slots,
+                carry_cap,
+                tensor_compile_fact("q", q_flat, dynamic_dims=(0,)),
+                tensor_compile_fact("w", w_flat, dynamic_dims=(0,)),
+                tensor_compile_fact("k", k_1page, dynamic_dims=(0,)),
+            ),
+            labels=("num_heads", "topk", "carry_slots", "carry_cap", "q", "w", "k"),
+        )
+        merge_spec = KernelCompileSpec.from_key(
+            "attention.dsa_indexer.fp8_grouped_merge",
+            3,
+            (topk, eff_slots, carry_cap, _MERGE_SMEM_CAP),
+            labels=("topk", "carry_slots", "carry_cap", "smem_cap"),
+        )
 
-    l_build = b12x_launch(
-        k_build,
-        compile_args=build_args,
-        runtime_args=build_args,
-        compile_spec=build_spec,
-    )
-    l_score = b12x_launch(
-        k_score,
-        compile_args=score_args,
-        runtime_args=score_args,
-        compile_spec=score_spec,
-    )
-    l_merge = b12x_launch(
-        k_merge,
-        compile_args=merge_args,
-        runtime_args=merge_args,
-        compile_spec=merge_spec,
-    )
+        l_build = b12x_launch(
+            k_build,
+            compile_args=build_args,
+            runtime_args=build_args,
+            compile_spec=build_spec,
+        )
+        l_score = b12x_launch(
+            k_score,
+            compile_args=score_args,
+            runtime_args=score_args,
+            compile_spec=score_spec,
+        )
+        l_merge = b12x_launch(
+            k_merge,
+            compile_args=merge_args,
+            runtime_args=merge_args,
+            compile_spec=merge_spec,
+        )
     if launcher_sink is not None:
         launcher_sink["fp8_grouped_build"] = l_build
         launcher_sink["fp8_grouped_score"] = l_score

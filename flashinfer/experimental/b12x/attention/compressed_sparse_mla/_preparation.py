@@ -437,10 +437,36 @@ def _fake(shape, *, dtype, device, stride=None):
     return torch.empty_strided(shape, stride, dtype=dtype, device=device)
 
 
-def _fake_binding(query: SparseMlaQuery, config: SparseMlaConfig, ordinal: int):
+def _fake_binding(
+    query: SparseMlaQuery,
+    config: SparseMlaConfig,
+    ordinal: int,
+    *,
+    sm_count: int | None = None,
+):
     caps = _caps(query, config, ordinal)
     device = torch.device("cuda", ordinal)
-    scratch_plan = plan_compressed_sparse_mla_scratch(caps, execution_config=config)
+    needs_h24_split_plan = (
+        bool(config.single_pass)
+        and query.cache_format == "deepseek_v41"
+        and config.v41_compute_mode != "fp8"
+        and int(query.num_q_heads) == 24
+        and not query.fused_mxfp8_wo
+    )
+    if needs_h24_split_plan and torch.cuda.is_available():
+        cap: tuple[int, int] | None = tuple(torch.cuda.get_device_capability(device))
+        active_sms: int | None = (
+            int(sm_count) if sm_count is not None else int(get_active_sm_count(device))
+        )
+    else:
+        cap = None
+        active_sms = sm_count
+    scratch_plan = plan_compressed_sparse_mla_scratch(
+        caps,
+        execution_config=config,
+        compute_capability=cap,
+        sm_count=active_sms,
+    )
     (spec,) = scratch_plan.scratch_specs()
     scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
     q = _fake(
@@ -500,6 +526,12 @@ def _lower_launch(
     ordinal: int,
     *,
     sm_count: int | None = None,
+    compile_stage: str = "all",
+    forced_num_splits: int | None = None,
+    dsv4_heads_per_block: int | None = None,
+    cand_window: int | None = None,
+    kv_bufs: int | None = None,
+    fused_merge: bool | None = None,
 ):
     """Resolve and retain the exact native route selected by this declaration."""
     if config.single_pass:
@@ -533,7 +565,9 @@ def _lower_launch(
     )
 
     with torch.cuda.device(ordinal), FakeTensorMode():
-        device, binding, swa, indexed = _fake_binding(query, config, ordinal)
+        device, binding, swa, indexed = _fake_binding(
+            query, config, ordinal, sm_count=sm_count
+        )
         sink = (
             _fake((query.num_q_heads,), dtype=torch.float32, device=device)
             if query.attn_sink_present
@@ -562,15 +596,20 @@ def _lower_launch(
             indexed_indices=binding.indexed_indices,
             indexed_page_size=query.indexed_page_size if indexed is not None else None,
             attn_sink=sink,
+            forced_num_splits=forced_num_splits,
             return_lse=query.return_lse,
             v41_compute_mode=config.v41_compute_mode,
             traits_override=traits,
             v41_heads_per_block=config.v41_heads_per_block
             if query.cache_format == "deepseek_v41"
             else None,
+            dsv4_heads_per_block=dsv4_heads_per_block,
             q_angles_present=query.q_angles_present,
             split_swa_present=query.swa_history_present,
             kv_ready_before_pdl=query.kv_ready_before_pdl,
+            fused_merge=fused_merge,
+            cand_window=cand_window,
+            kv_bufs=kv_bufs,
         )
         if query.swa_history_present and not launch.h24_split_swa:
             raise ValueError(
@@ -597,6 +636,7 @@ def _lower_launch(
             decode_swa_history_rows = None
         return compile_unified_decode_launch(
             prepared=launch,
+            compile_stage=compile_stage,
             q_all=binding.q,
             swa_k_cache=swa,
             swa_indices=binding.swa_indices,
@@ -684,7 +724,9 @@ def _lower_prefill_launch(
     )
 
     with torch.cuda.device(ordinal), FakeTensorMode(), compile_only_launches():
-        device, binding, swa, indexed = _fake_binding(query, config, ordinal)
+        device, binding, swa, indexed = _fake_binding(
+            query, config, ordinal, sm_count=sm_count
+        )
         sink = (
             _fake((query.num_q_heads,), dtype=torch.float32, device=device)
             if query.attn_sink_present
@@ -905,6 +947,246 @@ def _compressed_sparse_mla_pdl_key(
         if is_prefill
         else False,
     )
+
+
+def _plan_compressed_decode_grid_spec(
+    query: SparseMlaQuery,
+    config: SparseMlaConfig,
+    sm_count: int | None,
+) -> dict[str, object] | None:
+    """Return a split-count-invariant grid spec for non-H24 multi-split decode, or None."""
+    if config.single_pass or int(config.max_chunks_per_row) < 2:
+        return None
+    if sm_count is None or int(sm_count) <= 0:
+        return None
+    # H24 decode uses compile-time split bounds; keep it on the monolithic job.
+    if (
+        query.cache_format == "deepseek_v41"
+        and config.v41_compute_mode == "bf16"
+        and query.num_q_heads == 24
+    ):
+        return None
+    from b12x.attention._shared.mla.decode_policy import (
+        DSV4_H8_MAX_CHUNKS,
+        MLA_CAND_WINDOW,
+        dsv4_h16_auto,
+        dsv4_spark_short_gather_num_splits,
+    )
+    from b12x.attention._shared.mla.kernel import (
+        _env_dsv4_h16_native_mode,
+        plan_unified_cw32_splits,
+        plan_unified_decode_splits,
+        should_use_unified_fused_merge,
+    )
+    from b12x.attention._shared.mla.traits import ModelType
+
+    model_type = (
+        int(ModelType.DSV41)
+        if query.cache_format == "deepseek_v41"
+        else int(ModelType.DSV4)
+    )
+    rows = int(query.query_rows)
+    heads = int(query.num_q_heads)
+    topk = int(query.swa_width)
+    has_extra = bool(query.indexed_cache_present)
+    extra_topk = int(query.indexed_width) if has_extra else 0
+    max_chunks = int(config.max_chunks_per_row)
+    native_dsv41_fp8 = bool(
+        model_type == int(ModelType.DSV41) and config.v41_compute_mode == "fp8"
+    )
+    dsv4_h16_allowed = bool(
+        model_type == int(ModelType.DSV4)
+        and heads % 16 == 0
+        and (topk + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW
+        + (extra_topk + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW
+        <= DSV4_H8_MAX_CHUNKS
+    )
+    h8_chunks, h8_splits, _ = plan_unified_decode_splits(
+        topk=topk,
+        extra_topk=extra_topk,
+        max_chunks=max_chunks,
+        num_tokens=rows,
+        h_blocks=max(1, heads // 8),
+        sm_count=int(sm_count),
+    )
+    h16_mode = _env_dsv4_h16_native_mode()
+    native_dsv4_h16 = bool(
+        dsv4_h16_allowed
+        and (
+            dsv4_h16_auto(
+                rows=rows,
+                heads=heads,
+                num_chunks=h8_chunks,
+                h8_num_splits=h8_splits,
+                sm_count=int(sm_count),
+            )
+            if h16_mode is None
+            else h16_mode
+        )
+    )
+    native_dsv4_h8 = bool(
+        model_type == int(ModelType.DSV4)
+        and heads % 8 == 0
+        and h8_chunks <= DSV4_H8_MAX_CHUNKS
+        and not native_dsv4_h16
+    )
+    hpb = (
+        int(config.v41_heads_per_block)
+        if native_dsv41_fp8
+        else (8 if native_dsv4_h8 else 16)
+    )
+    h_blocks_full, rem_heads = divmod(heads, hpb)
+    h_blocks = h_blocks_full + bool(rem_heads)
+    preferred = (
+        dsv4_spark_short_gather_num_splits(
+            rows=rows,
+            heads=heads,
+            num_chunks=h8_chunks,
+            sm_count=int(sm_count),
+            native_dsv4_h16=native_dsv4_h16,
+        )
+        if model_type == int(ModelType.DSV4)
+        else None
+    )
+    num_chunks, num_splits, chunks_per_split = plan_unified_decode_splits(
+        topk=topk,
+        extra_topk=extra_topk,
+        max_chunks=max_chunks,
+        num_tokens=rows,
+        h_blocks=h_blocks,
+        sm_count=int(sm_count),
+        preferred_num_splits=preferred,
+    )
+    planned_cw, planned_kv_bufs, num_chunks, num_splits, _, _ = (
+        plan_unified_cw32_splits(
+            model_type=model_type,
+            native_dsv41_fp8=native_dsv41_fp8,
+            native_dsv41_h24=False,
+            topk=topk,
+            extra_topk=extra_topk,
+            has_extra=has_extra,
+            max_chunks=max_chunks,
+            num_tokens=rows,
+            h_blocks=h_blocks,
+            sm_count=int(sm_count),
+            cw64_splits=num_splits,
+            cw64_cps=chunks_per_split,
+            return_lse=bool(query.return_lse),
+        )
+    )
+    if num_splits < 2:
+        return None
+    unified_fused_merge = should_use_unified_fused_merge(
+        model_type=model_type,
+        num_splits=num_splits,
+        direct_output=False,
+        return_lse=bool(query.return_lse),
+        cand_window=planned_cw,
+        sm_count=int(sm_count),
+    )
+    dsv4_hpb = 16 if native_dsv4_h16 else (8 if native_dsv4_h8 else None)
+    return {
+        "v41_compute_mode": config.v41_compute_mode,
+        "v41_heads_per_block": int(config.v41_heads_per_block),
+        "dsv4_heads_per_block": dsv4_hpb,
+        "cand_window": int(planned_cw),
+        "kv_bufs": int(planned_kv_bufs),
+        "fused_merge": bool(unified_fused_merge),
+    }
+
+
+def _compressed_sparse_mla_grid_pdl_key(
+    query_payload, grid_spec_payload, ordinal, sm_count=None
+):
+    del query_payload, grid_spec_payload, sm_count
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=False
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_compressed_sparse_mla_grid_pdl_key)
+def compile_compressed_sparse_mla_decode_grid(
+    query_payload, grid_spec_payload, ordinal, sm_count=None
+):
+    """Compile the split-count-invariant UnifiedDecodeKernel grid (+ mapper) once across split capacities."""
+    from ._tuning import _split_config
+
+    query = SparseMlaQuery(**dict(query_payload))
+    TUNING.validate_query(query, None)
+    canonical_split = _split_config(query, 2)
+    canonical_config = SparseMlaConfig(
+        max_chunks_per_row=max(2, canonical_split.num_chunks),
+        split_chunk_size=canonical_split.chunk_size,
+        single_pass=False,
+        v41_compute_mode=str(grid_spec_payload["v41_compute_mode"]),
+        v41_heads_per_block=int(grid_spec_payload["v41_heads_per_block"]),
+    )
+    if query.compute_mode != "auto" or query.swa_history_present:
+        from b12x.preparation.device import detect_device
+
+        device_identity = detect_device(torch.device("cuda", ordinal)).identity
+        TUNING.validate_config(query, canonical_config, device_identity)
+    launch = _lower_launch(
+        query,
+        canonical_config,
+        ordinal,
+        sm_count=sm_count,
+        compile_stage="grid",
+        forced_num_splits=2,
+        dsv4_heads_per_block=grid_spec_payload["dsv4_heads_per_block"],
+        cand_window=int(grid_spec_payload["cand_window"]),
+        kv_bufs=int(grid_spec_payload["kv_bufs"]),
+        fused_merge=bool(grid_spec_payload["fused_merge"]),
+    )
+    mapper = _lower_indexed_mapper(query, canonical_config, ordinal)
+    programs = _CompressedSparseMlaPrograms(launch, mapper)
+    if not programs.__b12x_programs__:
+        raise RuntimeError(
+            "compressed MLA grid preparation produced no native programs"
+        )
+    return programs
+
+
+def _compressed_sparse_mla_merge_pdl_key(
+    query_payload, config_payload, ordinal, sm_count=None
+):
+    del query_payload, config_payload, sm_count
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL", default=True),
+    )
+
+
+@program_cache(scope="preparation", context_key=_compressed_sparse_mla_merge_pdl_key)
+def compile_compressed_sparse_mla_decode_merge(
+    query_payload, config_payload, ordinal, sm_count=None
+):
+    """Compile only the split-merge (and optional final-LSE) kernels for one compressed decode config."""
+    query = SparseMlaQuery(**dict(query_payload))
+    config = SparseMlaConfig.from_config(FrozenMapping(config_payload))
+    TUNING.validate_query(query, None)
+    if query.compute_mode != "auto" or query.swa_history_present:
+        from b12x.preparation.device import detect_device
+
+        device_identity = detect_device(torch.device("cuda", ordinal)).identity
+        TUNING.validate_config(query, config, device_identity)
+    launch = _lower_launch(
+        query,
+        config,
+        ordinal,
+        sm_count=sm_count,
+        compile_stage="merge",
+    )
+    programs = _CompressedSparseMlaPrograms(launch, None)
+    if not programs.__b12x_programs__:
+        raise RuntimeError(
+            "compressed MLA merge preparation produced no native programs"
+        )
+    return programs
 
 
 @program_cache(scope="preparation", context_key=_compressed_sparse_mla_pdl_key)
@@ -1364,27 +1646,53 @@ def plan(
     contract = contract_for_query(query)
     contract.validate_query(query, None)
 
+    from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
     def state_caps(config, device):
         return _caps(query, config, device.ordinal)
 
-    def scratch_plan(config, device):
+    def scratch_plan(config, device, *, sm_count: int | None = None):
+        resolved_sms = resolve_active_sm_count(device) if sm_count is None else sm_count
+        identity = getattr(device, "identity", device)
+        raw_cap = getattr(identity, "compute_capability", None)
+        cap = None if raw_cap is None else (int(raw_cap[0]), int(raw_cap[1]))
         return plan_compressed_sparse_mla_scratch(
             state_caps(config, device),
             execution_config=config,
+            compute_capability=cap,
+            sm_count=resolved_sms,
         )
 
     def compile_jobs(config, device):
-        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
-
         payload = contract.encode_query(query)
         del payload["autotune_effort"]
+        sm_count = resolve_active_sm_count(device)
+        grid_spec = _plan_compressed_decode_grid_spec(query, config, sm_count)
+        if grid_spec is not None:
+            grid_job = CompileJob.create(
+                "b12x.attention.compressed_sparse_mla._preparation:compile_compressed_sparse_mla_decode_grid",
+                payload,
+                grid_spec,
+                CompileJob.DEVICE_ORDINAL,
+                sm_count,
+            )
+            if grid_spec["fused_merge"]:
+                return (grid_job,)
+            merge_job = CompileJob.create(
+                "b12x.attention.compressed_sparse_mla._preparation:compile_compressed_sparse_mla_decode_merge",
+                payload,
+                contract.encode_config(config),
+                CompileJob.DEVICE_ORDINAL,
+                sm_count,
+            )
+            return (grid_job, merge_job)
         return (
             CompileJob.create(
                 "b12x.attention.compressed_sparse_mla._preparation:compile_compressed_sparse_mla",
                 payload,
                 contract.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
-                resolve_active_sm_count(device),
+                sm_count,
             ),
         )
 
@@ -1392,8 +1700,6 @@ def plan(
         return MemoryRequirements(scratch=scratch_plan(config, device).scratch_specs())
 
     def materialize(selection, device):
-        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
-
         # Resolve process-local executable owners only after the pool has made
         # their artifacts available.  The returned launch is the sole runtime
         # dispatcher; program keys are never used as an execution surrogate.
@@ -1444,7 +1750,7 @@ def plan(
             _PreparedCompressedSparseMla(
                 query=query,
                 config=selection.config,
-                scratch_plan=scratch_plan(selection.config, device),
+                scratch_plan=scratch_plan(selection.config, device, sm_count=sm_count),
                 launch=programs.launch,
                 mapper=programs.mapper,
                 split_arrive=split_arrive,

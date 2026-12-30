@@ -47,7 +47,6 @@ def _packed_sequential_kda_decode_kernel(
     stride_indices_column,
     stride_output_token: tl.constexpr,
     stride_output_head: tl.constexpr,
-    MAX_SEQS: tl.constexpr,
     KEY_HEADS: tl.constexpr,
     VALUE_HEADS: tl.constexpr,
     KEY_HEAD_DIM: tl.constexpr,
@@ -57,11 +56,11 @@ def _packed_sequential_kda_decode_kernel(
     QK_L2NORM: tl.constexpr,
     HAS_NULL_STATE_INDEX: tl.constexpr,
     NULL_STATE_INDEX: tl.constexpr,
+    EVICT_STATE: tl.constexpr = False,
 ):
     value_tile = tl.program_id(0)
-    request_value_head = tl.program_id(1)
-    request = request_value_head // VALUE_HEADS
-    value_head = request_value_head % VALUE_HEADS
+    value_head = tl.program_id(1)
+    request = tl.program_id(2)
     key_head = value_head
 
     live_seqs = tl.load(num_seqs).to(tl.int32)
@@ -108,9 +107,17 @@ def _packed_sequential_kda_decode_kernel(
         + value_rows[:, None].to(tl.int64) * stride_state_v
         + key_cols[None, :].to(tl.int64)
     )
-    state = tl.load(recurrent_state + source_offsets, mask=state_mask, other=0.0).to(
-        tl.float32
-    )
+    if EVICT_STATE:
+        state = tl.load(
+            recurrent_state + source_offsets,
+            mask=state_mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+    else:
+        state = tl.load(
+            recurrent_state + source_offsets, mask=state_mask, other=0.0
+        ).to(tl.float32)
 
     for relative_token in range(STATE_INDEX_COLUMNS):
         if (relative_token < state_index_columns) & (relative_token < (end - start)):
@@ -186,11 +193,19 @@ def _packed_sequential_kda_decode_kernel(
             destination_mask = state_mask
             if HAS_NULL_STATE_INDEX:
                 destination_mask &= destination_idx != NULL_STATE_INDEX
-            tl.store(
-                recurrent_state + destination_offsets,
-                state,
-                mask=destination_mask,
-            )
+            if EVICT_STATE:
+                tl.store(
+                    recurrent_state + destination_offsets,
+                    state,
+                    mask=destination_mask,
+                    eviction_policy="evict_first",
+                )
+            else:
+                tl.store(
+                    recurrent_state + destination_offsets,
+                    state,
+                    mask=destination_mask,
+                )
 
 
 @triton.jit(

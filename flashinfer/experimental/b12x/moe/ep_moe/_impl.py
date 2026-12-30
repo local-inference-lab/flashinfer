@@ -26,7 +26,11 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    effective_cooperative_sms,
+    get_active_sm_count,
+)
 from b12x.moe._shared.execution import MoEWeightPreparationPlan
 from b12x.moe._shared.kernels.activations import (
     moe_activation_w1_rows,
@@ -104,8 +108,12 @@ def prepare_ep_expert_map(
         raise TypeError("expert_map must have dtype torch.int32")
     if expert_map.ndim != 1 or not expert_map.is_contiguous():
         raise ValueError("expert_map must be a contiguous rank-1 tensor")
-    if expert_map.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("EP expert_map must be prepared before CUDA graph capture")
+    if expert_map.device.type == "cuda":
+        with cuda_device_context(expert_map.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "EP expert_map must be prepared before CUDA graph capture"
+                )
 
     expected_device = expert_map.device if device is None else torch.device(device)
     if expert_map.device != expected_device:

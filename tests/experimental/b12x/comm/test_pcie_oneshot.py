@@ -3906,3 +3906,128 @@ def test_tagged_launchers_fail_closed_without_tagged_storage(
                 )
     finally:
         kernels.get_oneshot_launcher.cache_clear()
+
+
+def test_fused_oneshot_round_before_weight_and_pdl_keys() -> None:
+    from b12x.comm.pcie._oneshot_cute import _fused_oneshot_process_key
+    from b12x.comm.pcie._oneshot_preparation import _fused_semantics
+
+    k_default = _fused_oneshot_process_key(
+        dtype_name="bfloat16",
+        world_size=9,
+        rank=0,
+        mode="remote_push_full",
+        single_cta=False,
+        register_normalize=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        threads=256,
+        device_index=0,
+        round_before_weight=False,
+        use_pdl=False,
+    )
+    k_round = _fused_oneshot_process_key(
+        dtype_name="bfloat16",
+        world_size=9,
+        rank=0,
+        mode="remote_push_full",
+        single_cta=False,
+        register_normalize=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        threads=256,
+        device_index=0,
+        round_before_weight=True,
+        use_pdl=False,
+    )
+    k_pdl = _fused_oneshot_process_key(
+        dtype_name="bfloat16",
+        world_size=9,
+        rank=0,
+        mode="remote_push_full",
+        single_cta=False,
+        register_normalize=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        threads=256,
+        device_index=0,
+        round_before_weight=True,
+        use_pdl=True,
+    )
+    assert len({k_default, k_round, k_pdl}) == 3
+    sem = _fused_semantics(torch.bfloat16, round_before_weight=True, use_pdl=True)
+    assert sem["round_before_weight"] is True
+    assert sem["use_pdl"] is True
+    sem_default = _fused_semantics(torch.bfloat16)
+    assert "round_before_weight" not in sem_default
+    assert "use_pdl" not in sem_default
+
+    # round_before_weight fails closed when combined with zero_centered or non-BF16 operands.
+    with pytest.raises(ValueError, match="zero_centered"):
+        _fused_semantics(torch.bfloat16, zero_centered=True, round_before_weight=True)
+    with pytest.raises(ValueError, match="bfloat16"):
+        _fused_semantics(torch.float16, round_before_weight=True)
+    with pytest.raises(ValueError, match="bfloat16"):
+        _fused_semantics(
+            torch.bfloat16, output_dtype=torch.float32, round_before_weight=True
+        )
+
+
+def test_tp9_plain_oneshot_launch_accepts_all_remote_push_transports() -> None:
+    from b12x.comm.pcie._oneshot_cute import _OneshotLaunch
+
+    for transport in (
+        "remote_push_ll",
+        "remote_push_simple",
+        "remote_push_full",
+        "remote_push_rsag",
+    ):
+        launcher = _OneshotLaunch(
+            dtype_name="bfloat16",
+            world_size=9,
+            rank=4,
+            stage_input=True,
+            device_slot_selection=True,
+            slot_bias=0,
+            transport=transport,
+            threads=128,
+        )
+        assert launcher._world_size == 9
+        assert launcher._transport == transport
+
+
+def test_benchmark_reduction_reference_tracks_round_before_weight() -> None:
+    from types import SimpleNamespace
+    from b12x.comm.pcie._benchmark import _REFERENCES, _reduction_reference
+
+    base_call = {
+        "group_size": 0,
+        "group_id_limit": 0,
+        "input_addend": False,
+        "reduction_dtype": None,
+        "residual_dtype": "bfloat16",
+        "normalize": True,
+        "output_dtype": "bfloat16",
+        "zero_centered": False,
+    }
+    q_default = SimpleNamespace(
+        world_size=4, rank=0, setup={"logical_shape": (4, 64)}, call=dict(base_call)
+    )
+    q_round = SimpleNamespace(
+        world_size=4,
+        rank=0,
+        setup={"logical_shape": (4, 64)},
+        call={**base_call, "round_before_weight": True},
+    )
+    _REFERENCES.clear()
+    try:
+        ref_default = _reduction_reference(
+            q_default, (4, 64), torch.bfloat16, torch.device("cpu"), fused=True
+        )
+        ref_round = _reduction_reference(
+            q_round, (4, 64), torch.bfloat16, torch.device("cpu"), fused=True
+        )
+        assert ref_default is not ref_round
+        assert len(ref_round.expected) == len(ref_default.expected) == 3
+    finally:
+        _REFERENCES.clear()

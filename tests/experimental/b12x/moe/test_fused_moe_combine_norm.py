@@ -380,7 +380,7 @@ def test_warm_hit_skips_is_supported_cpu(monkeypatch):
     def _as_cuda(t: torch.Tensor) -> torch.Tensor:
         return torch.Tensor._make_subclass(_FakeCudaTensor, t)
 
-    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False)
+    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False, 8)
     cache_key = (0, key)
     sentinel = object()
     support_calls = 0
@@ -428,7 +428,7 @@ def test_compile_only_launches_under_fake_tensor_mode_cpu(monkeypatch):
 
     prog_key = ProgramKey("cute", "1" * 64, "moe.fused_combine_residual_norm")
     carrier = _DummyCarrier(prog_key)
-    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False)
+    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False, 8)
     cache_key = (0, key)
 
     monkeypatch.setattr(moe_exit, "is_supported", lambda _dev=None: True)
@@ -476,7 +476,7 @@ def test_cold_plan_compilations_does_not_poison_cache_cpu(monkeypatch):
         calls["n"] += 1
         return deferred if calls["n"] == 1 else materialized
 
-    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False)
+    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False, 8)
     cache_key = (0, key)
     monkeypatch.setattr(moe_exit, "compile_cute", _fake_compile_cute)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -522,14 +522,34 @@ def test_offline_sm120_compile_cpu(monkeypatch):
         kernel = moe_exit.FusedMoeCombineResidualNormKernel(
             256, 4, norm_dtype="fp32", use_pdl=True
         )
-        key = (True, True, 256, 4, "fp32", str(torch.bfloat16), True, False)
+        key = (
+            True,
+            True,
+            256,
+            4,
+            "fp32",
+            str(torch.bfloat16),
+            True,
+            False,
+            moe_exit._WARPS,
+        )
         compiled = kernel._compile(torch.device("cuda", 0), torch.bfloat16, key)
         assert len(program_keys(compiled)) == 1
         # Also exercise norm_dtype=None path (Sub #2 zero values rmem allocation).
         kernel_none = moe_exit.FusedMoeCombineResidualNormKernel(
             256, 4, norm_dtype=None, use_pdl=False
         )
-        key_none = (False, False, 256, 4, None, str(torch.float32), False, False)
+        key_none = (
+            False,
+            False,
+            256,
+            4,
+            None,
+            str(torch.float32),
+            False,
+            False,
+            moe_exit._WARPS,
+        )
         compiled_none = kernel_none._compile(
             torch.device("cuda", 0), torch.float32, key_none
         )
@@ -938,7 +958,7 @@ def test_autograd_contract_and_version_bump_cpu(monkeypatch):
 
     # Direct kernel launch must bump output._version once so saved-for-backward mutation is caught,
     # while preserving any pre-existing cache entries.
-    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False)
+    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False, 8)
     cache_key = (0, key)
     sentinel = object()
     monkeypatch.setattr(moe_exit, "is_supported", lambda _dev=None: True)

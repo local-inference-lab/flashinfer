@@ -63,7 +63,9 @@ def _configure_cufile():
     payload = json.dumps(settings, sort_keys=True) + "\n"
     digest = hashlib.sha256(payload.encode()).hexdigest()[:24]
     cache = (
-        Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "b12x" / "gds"
+        Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+        / "b12x"
+        / "gds"
     )
     cache.mkdir(parents=True, exist_ok=True)
     target = cache / f"cufile-{digest}.json"
@@ -179,7 +181,7 @@ def _load():
         :24
     ]
     cache = (
-        Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
         / "b12x"
         / "gds"
         / digest

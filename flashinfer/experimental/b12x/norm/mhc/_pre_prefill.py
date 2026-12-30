@@ -21,7 +21,7 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from ._alias import overlaps
 from ._kernels import (
     _MHC_MULT,
@@ -415,67 +415,68 @@ def prepare_lagged_prefill(
         return
     pre_mix_arg = pre_mix if lagged_y else partials
     y_arg = y if lagged_y else output
-    norm_tensor = _norm_weight_kernel_tensor(
-        norm_weight if fuse_norm else None,
-        y_arg,
-    )
-    args = (
-        _to_kernel_tensor(
-            residual, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
-        ),
-        _to_kernel_tensor(
-            output, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
-        ),
-        _to_kernel_tensor(
-            partials, cutlass.Float32, assumed_align=4, dynamic_layout=True
-        ),
-        _to_kernel_tensor(
-            pre_mix_arg, cutlass.Float32, assumed_align=4, dynamic_layout=True
-        ),
-        _to_kernel_tensor(
-            y_arg, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
-        ),
-        norm_tensor,
-        Int32(tokens),
-        current_cuda_stream(),
-    )
-    if _prepared is not None:
-        return run_compiled(_prepared, args)
-    key = (
-        ("lagged_y", lagged_y),
-        ("fuse_norm", fuse_norm),
-        ("norm_eps", float(norm_eps) if fuse_norm else 0.0),
-        ("pdl", _MHC_PDL),
-        *(
-            tensor_key(
-                name,
-                tensor,
-                dims=(DimKey.dynamic(),)
-                + tuple(DimKey.exact(v) for v in tensor.shape[1:]),
-            )
-            for name, tensor in (
-                ("residual", residual),
-                ("output", output),
-                ("partials", partials),
-            )
-        ),
-    )
-    if lagged_y:
-        assert pre_mix is not None and y is not None
-        key += (
-            tensor_key(
-                "pre_mix", pre_mix, dims=(DimKey.dynamic(), DimKey.exact(_MHC_MULT))
-            ),
-            tensor_key("y", y, dims=(DimKey.dynamic(), DimKey.exact(hidden))),
-            tensor_key("norm_weight", norm_weight, dims=(DimKey.exact(hidden),))
-            if fuse_norm
-            else ("norm_weight", None),
+    with cuda_device_context(residual.device):
+        norm_tensor = _norm_weight_kernel_tensor(
+            norm_weight if fuse_norm else None,
+            y_arg,
         )
-    return _compile_mhc_entry(
-        _kernel(hidden, lagged_y, fuse_norm, float(norm_eps) if fuse_norm else 0.0),
-        compile_spec=KernelCompileSpec.from_key(
-            "norm.mhc.lagged_prefill_prepare", 5, key
-        ),
-        compile_args=args,
-        runtime_args=args,
-    )
+        args = (
+            _to_kernel_tensor(
+                residual, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
+            ),
+            _to_kernel_tensor(
+                output, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
+            ),
+            _to_kernel_tensor(
+                partials, cutlass.Float32, assumed_align=4, dynamic_layout=True
+            ),
+            _to_kernel_tensor(
+                pre_mix_arg, cutlass.Float32, assumed_align=4, dynamic_layout=True
+            ),
+            _to_kernel_tensor(
+                y_arg, cutlass.BFloat16, assumed_align=2, dynamic_layout=True
+            ),
+            norm_tensor,
+            Int32(tokens),
+            current_cuda_stream(),
+        )
+        if _prepared is not None:
+            return run_compiled(_prepared, args)
+        key = (
+            ("lagged_y", lagged_y),
+            ("fuse_norm", fuse_norm),
+            ("norm_eps", float(norm_eps) if fuse_norm else 0.0),
+            ("pdl", _MHC_PDL),
+            *(
+                tensor_key(
+                    name,
+                    tensor,
+                    dims=(DimKey.dynamic(),)
+                    + tuple(DimKey.exact(v) for v in tensor.shape[1:]),
+                )
+                for name, tensor in (
+                    ("residual", residual),
+                    ("output", output),
+                    ("partials", partials),
+                )
+            ),
+        )
+        if lagged_y:
+            assert pre_mix is not None and y is not None
+            key += (
+                tensor_key(
+                    "pre_mix", pre_mix, dims=(DimKey.dynamic(), DimKey.exact(_MHC_MULT))
+                ),
+                tensor_key("y", y, dims=(DimKey.dynamic(), DimKey.exact(hidden))),
+                tensor_key("norm_weight", norm_weight, dims=(DimKey.exact(hidden),))
+                if fuse_norm
+                else ("norm_weight", None),
+            )
+        return _compile_mhc_entry(
+            _kernel(hidden, lagged_y, fuse_norm, float(norm_eps) if fuse_norm else 0.0),
+            compile_spec=KernelCompileSpec.from_key(
+                "norm.mhc.lagged_prefill_prepare", 5, key
+            ),
+            compile_args=args,
+            runtime_args=args,
+        )

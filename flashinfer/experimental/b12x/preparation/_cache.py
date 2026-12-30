@@ -11,6 +11,7 @@ from pathlib import Path
 
 import _flashinfer_filelock as filelock
 
+from .._lib.cache_integrity import _fsync_directory
 from .types import FrozenMapping
 
 
@@ -194,43 +195,48 @@ class SelectionCache:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.with_suffix(".lock").open("a") as lock:
                 filelock.lock(lock.fileno())
-                disk_records, disk_sha, _ = self._read_disk()
-                merged = dict(disk_records)
-                changed = False
-                for key, (record, overwrite) in pending.items():
-                    if not overwrite and key in merged:
-                        continue
-                    if merged.get(key) != record:
-                        merged[key] = record
-                        changed = True
-                if changed:
-                    encoded = _json(
-                        {"identity": self.identity, "records": merged}
-                    ).encode("utf-8")
-                    content_sha256 = hashlib.sha256(encoded).hexdigest()
-                    temporary = None
-                    try:
-                        with tempfile.NamedTemporaryFile(
-                            mode="wb",
-                            dir=self.path.parent,
-                            suffix=".tmp",
-                            delete=False,
-                        ) as stream:
-                            temporary = stream.name
-                            stream.write(encoded)
-                            stream.flush()
-                            os.fsync(stream.fileno())
-                        os.replace(temporary, self.path)
-                    finally:
-                        if temporary is not None and os.path.exists(temporary):
-                            os.unlink(temporary)
-                else:
-                    content_sha256 = disk_sha
-                if merged == self.records:
-                    self._content_sha256 = content_sha256
-                    self._records_len_at_digest = len(self.records)
-                else:
-                    self._content_sha256 = None
+                try:
+                    disk_records, disk_sha, _ = self._read_disk()
+                    merged = dict(disk_records)
+                    changed = False
+                    for key, (record, overwrite) in pending.items():
+                        if not overwrite and key in merged:
+                            continue
+                        if merged.get(key) != record:
+                            merged[key] = record
+                            changed = True
+                    if changed:
+                        encoded = _json(
+                            {"identity": self.identity, "records": merged}
+                        ).encode("utf-8")
+                        content_sha256 = hashlib.sha256(encoded).hexdigest()
+                        temporary = None
+                        try:
+                            with tempfile.NamedTemporaryFile(
+                                mode="wb",
+                                dir=self.path.parent,
+                                suffix=".tmp",
+                                delete=False,
+                            ) as stream:
+                                temporary = stream.name
+                                stream.write(encoded)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                            os.replace(temporary, self.path)
+                            temporary = None
+                            _fsync_directory(self.path.parent)
+                        finally:
+                            if temporary is not None and os.path.exists(temporary):
+                                os.unlink(temporary)
+                    else:
+                        content_sha256 = disk_sha
+                    if merged == self.records:
+                        self._content_sha256 = content_sha256
+                        self._records_len_at_digest = len(self.records)
+                    else:
+                        self._content_sha256 = None
+                finally:
+                    filelock.unlock(lock.fileno())
         except BaseException:
             restored = dict(pending)
             for key, (record, overwrite) in self._pending.items():

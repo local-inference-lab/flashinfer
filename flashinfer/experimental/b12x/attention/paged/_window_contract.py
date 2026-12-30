@@ -10,7 +10,7 @@ from b12x._lib.compiler import (
     compile as compile_kernel,
     run_compiled,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x.attention._window_stage import WindowStageKernel
 
 from ._selected_forward import (
@@ -122,47 +122,69 @@ def run_window_attention(
         if output_gate is not None
         else _fake_pointer(BFloat16)
     )
-    stream = current_cuda_stream()
-    run_compiled(
-        programs["attention"],
-        (
-            _pointer(query, BFloat16),
-            _pointer(history_key, kv_type),
-            _pointer(history_value, kv_type),
-            _pointer(descale, Float32),
-            _pointer(descale, Float32),
-            _fake_pointer(Int32),
-            _pointer(requests, Int64),
-            _fake_pointer(Int32),
-            _pointer(positions, Int64),
-            partial,
-            lse,
-            _pointer(output, BFloat16),
-            gate_ptr,
-            continuation,
-            history_key.shape[0],
-            starts.numel(),
-            0,
-            dim**-0.5,
-            rows,
-            splits,
-            stream,
-        ),
-    )
-    if splits > 1:
+    target_device = query.device
+    for name, tensor in (
+        ("key", key),
+        ("value", value),
+        ("history_key", history_key),
+        ("history_value", history_value),
+        ("requests", requests),
+        ("positions", positions),
+        ("starts", starts),
+        ("begins", begins),
+        ("states", states),
+        ("output", output),
+        ("output_gate", output_gate),
+        ("descale", descale),
+        ("scratch", scratch),
+    ):
+        if tensor is not None and tensor.device != target_device:
+            raise ValueError(
+                f"window attention {name} must be on {target_device}, "
+                f"got {tensor.device}"
+            )
+    with cuda_device_context(target_device):
+        stream = current_cuda_stream()
         run_compiled(
-            programs["merge"],
+            programs["attention"],
             (
+                _pointer(query, BFloat16),
+                _pointer(history_key, kv_type),
+                _pointer(history_value, kv_type),
+                _pointer(descale, Float32),
+                _pointer(descale, Float32),
+                _fake_pointer(Int32),
+                _pointer(requests, Int64),
+                _fake_pointer(Int32),
+                _pointer(positions, Int64),
                 partial,
                 lse,
                 _pointer(output, BFloat16),
-                _fake_pointer(Float32),
                 gate_ptr,
+                continuation,
+                history_key.shape[0],
+                starts.numel(),
+                0,
+                dim**-0.5,
                 rows,
                 splits,
                 stream,
             ),
         )
+        if splits > 1:
+            run_compiled(
+                programs["merge"],
+                (
+                    partial,
+                    lse,
+                    _pointer(output, BFloat16),
+                    _fake_pointer(Float32),
+                    gate_ptr,
+                    rows,
+                    splits,
+                    stream,
+                ),
+            )
 
 
 def _window_stage_operands(history_dtype: str):
@@ -227,7 +249,7 @@ def compile_window_stage(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "attention.window_stage",
-                3,
+                4,
                 (
                     heads,
                     dim,
@@ -251,6 +273,13 @@ def run_window_stage(
     import cutlass
     from cutlass.cute.runtime import from_dlpack
 
+    target_device = arguments[0].device
+    for idx, tensor in enumerate(arguments[1:], start=1):
+        if tensor.device != target_device:
+            raise ValueError(
+                f"window stage argument[{idx}] must be on {target_device}, "
+                f"got {tensor.device}"
+            )
     converted = []
     for tensor, (_, dtype) in zip(
         arguments, _window_stage_operands(history_dtype), strict=True
@@ -261,7 +290,8 @@ def run_window_stage(
         value = from_dlpack(storage, assumed_align=4)
         value.element_type = dtype
         converted.append(value.mark_layout_dynamic(leading_dim=tensor.ndim - 1))
-    run_compiled(
-        program,
-        (*converted, cutlass.Int32(arguments[6].numel()), current_cuda_stream()),
-    )
+    with cuda_device_context(target_device):
+        run_compiled(
+            program,
+            (*converted, cutlass.Int32(arguments[6].numel()), current_cuda_stream()),
+        )

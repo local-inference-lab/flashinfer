@@ -155,7 +155,7 @@ def test_vocab_argmax_rejects_invalid_wait_cycles(
         _wait_nanosleep_cycles_from_env()
 
 
-def _fake_runtime() -> PCIeVocabParallelArgmax:
+def _fake_runtime(*, with_ipc: bool = False) -> PCIeVocabParallelArgmax:
     runtime = PCIeVocabParallelArgmax.__new__(PCIeVocabParallelArgmax)
     runtime.device = torch.device("cpu")
     runtime.local_vocab_size = 16
@@ -163,8 +163,12 @@ def _fake_runtime() -> PCIeVocabParallelArgmax:
     runtime._closed = False
     runtime._slab_ptrs = tuple(range(16))
     runtime._ipc = MagicMock()
-    runtime._remote_ptrs = [456]
-    runtime._local_ptr = 789
+    runtime._remote_ptrs = [456] if with_ipc else []
+    runtime._local_ptr = 789 if with_ipc else 0
+    runtime._closed_remote_indices = set()
+    runtime._ipc_imports_closed = not with_ipc
+    runtime._ipc_exports_freed = not with_ipc
+    runtime._coordinated_close_complete = not with_ipc
     return runtime
 
 
@@ -252,51 +256,210 @@ def test_vocab_argmax_resolves_implicit_cuda_device(
         zero_fill=True,
         ipc=ipc,
         peer_ranks=(1, 2, 3, 4, 8, 12),
+        device=torch.device("cuda:7"),
     )
     ipc.cudaSetDevice.assert_called_once_with(7)
     assert runtime._slab_ptrs == tuple(range(16))
     assert runtime._remote_ptrs == list(range(2000, 2006))
+    runtime._coordinated_close_complete = True
     runtime._closed = True
 
 
-def test_vocab_argmax_destructor_never_enters_collective_teardown(
+def test_vocab_argmax_destructor_quarantines_without_gc_cuda_free(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = _fake_runtime()
+    runtime = _fake_runtime(with_ipc=True)
     runtime.group = MagicMock()
     barrier = MagicMock()
     monkeypatch.setattr(torch.distributed, "barrier", barrier)
 
-    with pytest.warns(ResourceWarning, match="without close"):
+    quarantine = vocab_argmax_module._ABANDONED_PCIE_RUNTIME_QUARANTINE
+    try:
         runtime.__del__()
+        barrier.assert_not_called()
+        runtime._ipc.cudaIpcCloseMemHandle.assert_not_called()
+        runtime._ipc.cudaFree.assert_not_called()
+        assert quarantine.get(id(runtime)) is runtime
+        assert runtime._remote_ptrs == [456]
+        assert runtime._local_ptr == 789
+    finally:
+        quarantine.pop(id(runtime), None)
+        runtime._coordinated_close_complete = True
 
-    barrier.assert_not_called()
-    runtime._ipc.cudaIpcCloseMemHandle.assert_called_once_with(456)
-    runtime._ipc.cudaFree.assert_called_once_with(789)
-    assert runtime._closed
-    assert runtime._slab_ptrs == ()
-    assert runtime._remote_ptrs == []
-    assert runtime._local_ptr == 0
 
-
-def test_vocab_argmax_close_reaches_all_barriers_after_ipc_close_failure(
+def test_vocab_argmax_close_withholds_local_free_on_unmap_failure_and_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime = _fake_runtime()
+    runtime = _fake_runtime(with_ipc=True)
+    runtime.device = torch.device("cuda:2")
     runtime.group = MagicMock()
-    runtime._ipc.cudaIpcCloseMemHandle.side_effect = RuntimeError("IPC close failed")
+    runtime._remote_ptrs = [101, 102, 103]
+    runtime._local_ptr = 789
+
+    active_device = [0]
+    set_devices: list[int] = []
+    unmap_calls: list[tuple[int, int]] = []
+    free_calls: list[tuple[int, int]] = []
+    fail_102 = [True]
+
+    class _FakeIpc:
+        def cudaGetDevice(self) -> int:
+            return active_device[0]
+
+        def cudaSetDevice(self, index: int) -> None:
+            active_device[0] = index
+            set_devices.append(index)
+
+        def cudaIpcCloseMemHandle(self, ptr: int) -> None:
+            unmap_calls.append((ptr, active_device[0]))
+            if ptr == 102 and fail_102[0]:
+                raise RuntimeError("IPC close failed on 102")
+
+        def cudaFree(self, ptr: int) -> None:
+            free_calls.append((ptr, active_device[0]))
+
+    runtime._ipc = _FakeIpc()
     barrier = MagicMock()
     monkeypatch.setattr(torch.cuda, "synchronize", MagicMock())
     monkeypatch.setattr(torch.distributed, "barrier", barrier)
+    monkeypatch.setattr(
+        vocab_argmax_module.PCIeOneshotAllReduce,
+        "_allocate_shared_buffer",
+        MagicMock(),
+    )
+    from b12x.comm.pcie import pcie_oneshot as oneshot_mod
 
-    with pytest.raises(RuntimeError, match="IPC close failed"):
+    monkeypatch.setattr(
+        oneshot_mod,
+        "_exchange_close_failures",
+        lambda local_failures, **kw: (local_failures,),
+    )
+
+    try:
+        # First close: 102 fails, 101 and 103 still close under device 2, active device restored to 0,
+        # and local export 789 is NOT freed while any peer unmap failed.
+        with pytest.raises(RuntimeError, match="IPC close failed on 102"):
+            runtime.close()
+
+        assert unmap_calls == [(101, 2), (102, 2), (103, 2)]
+        assert free_calls == []
+        assert active_device[0] == 0
+        assert runtime._slab_ptrs == ()
+        assert runtime.mapped_peer_count == 1
+        assert runtime._local_ptr == 789
+        assert not runtime._coordinated_close_complete
+
+        # Retry close: only remaining handle 102 is closed (zero double-unmap of 101/103),
+        # then local export 789 is freed under device 2 and active device restored to 0.
+        fail_102[0] = False
+        unmap_calls.clear()
+        free_calls.clear()
         runtime.close()
 
-    assert barrier.call_count == 3
-    runtime._ipc.cudaFree.assert_called_once_with(789)
-    assert runtime._slab_ptrs == ()
-    assert runtime._remote_ptrs == []
-    assert runtime._local_ptr == 0
+        assert unmap_calls == [(102, 2)]
+        assert free_calls == [(789, 2)]
+        assert active_device[0] == 0
+        assert runtime.mapped_peer_count == 0
+        assert runtime._remote_ptrs == []
+        assert runtime._local_ptr == 0
+        assert runtime._coordinated_close_complete
+
+        # Idempotent subsequent close does nothing.
+        unmap_calls.clear()
+        free_calls.clear()
+        runtime.close()
+        assert unmap_calls == []
+        assert free_calls == []
+    finally:
+        runtime._coordinated_close_complete = True
+
+
+def test_vocab_argmax_cuda_runtime_device_restores_on_failure() -> None:
+    runtime = _fake_runtime()
+    runtime.device = torch.device("cuda:3")
+    active = [1]
+    fail_restore = [False]
+
+    class _FakeIpc:
+        def cudaGetDevice(self) -> int:
+            return active[0]
+
+        def cudaSetDevice(self, index: int) -> None:
+            if fail_restore[0] and index == 1:
+                raise RuntimeError("restore failed")
+            active[0] = index
+
+    runtime._ipc = _FakeIpc()
+
+    with runtime._cuda_runtime_device():
+        assert active[0] == 3
+    assert active[0] == 1
+
+    # Restore failure during active exception must not mask the primary error.
+    fail_restore[0] = True
+    with pytest.raises(ValueError, match="primary boom"):
+        with runtime._cuda_runtime_device():
+            assert active[0] == 3
+            raise ValueError("primary boom")
+
+
+def test_vocab_argmax_close_commits_ownership_before_device_restore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import pcie_oneshot as oneshot_mod
+
+    runtime = _fake_runtime(with_ipc=True)
+    runtime.device = torch.device("cuda:2")
+    runtime.group = MagicMock()
+    runtime._remote_ptrs = [101]
+    runtime._local_ptr = 789
+    active = [0]
+    fail_restore = [True]
+    unmap_calls: list[int] = []
+    free_calls: list[int] = []
+
+    class _FakeIpc:
+        def cudaGetDevice(self) -> int:
+            return active[0]
+
+        def cudaSetDevice(self, index: int) -> None:
+            if fail_restore[0] and index == 0:
+                raise RuntimeError("restore failed after unmap")
+            active[0] = index
+
+        def cudaIpcCloseMemHandle(self, ptr: int) -> None:
+            unmap_calls.append(ptr)
+
+        def cudaFree(self, ptr: int) -> None:
+            free_calls.append(ptr)
+
+    runtime._ipc = _FakeIpc()
+    monkeypatch.setattr(torch.cuda, "synchronize", MagicMock())
+    monkeypatch.setattr(torch.distributed, "barrier", MagicMock())
+    monkeypatch.setattr(
+        oneshot_mod,
+        "_exchange_close_failures",
+        lambda local_failures, **kw: (local_failures,),
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="restore failed after unmap"):
+            runtime.close()
+        # Handle 101 was already unmapped and committed before restore failed; local export retained.
+        assert unmap_calls == [101]
+        assert free_calls == []
+        assert runtime._ipc_imports_closed is True
+        assert runtime._local_ptr == 789
+
+        # Retry skips already-unmapped 101 (zero double-unmap) and frees 789 once.
+        fail_restore[0] = False
+        unmap_calls.clear()
+        runtime.close()
+        assert unmap_calls == []
+        assert free_calls == [789]
+        assert runtime._coordinated_close_complete is True
+    finally:
+        runtime._coordinated_close_complete = True
 
 
 def test_vocab_argmax_allocates_int64_output_and_dispatches(

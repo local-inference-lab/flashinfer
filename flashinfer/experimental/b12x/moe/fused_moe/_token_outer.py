@@ -556,6 +556,11 @@ def _layout(q, c):
     return tuple(result), triton.cdiv(offset, 256) * 256
 
 
+def _compile_config_payload(config: Config) -> dict[str, object]:
+    """Encode compile-relevant token-outer knobs without runtime-only fuse_tasks."""
+    return asdict(replace(config, fuse_tasks=False))
+
+
 @program_cache(scope="preparation")
 def compile_programs(query, config, ordinal):
     q, c = Query(**query), Config(**config)
@@ -1121,7 +1126,7 @@ def plan(
                 CompileJob.create(
                     "b12x.moe.fused_moe._token_outer:compile_programs",
                     asdict(q),
-                    asdict(c),
+                    _compile_config_payload(c),
                     d.ordinal,
                 ),
             )
@@ -1136,7 +1141,9 @@ def plan(
             )
 
         def materialize(selection, d):
-            programs = compile_programs(asdict(q), asdict(selection.config), d.ordinal)
+            programs = compile_programs(
+                asdict(q), _compile_config_payload(selection.config), d.ordinal
+            )
             scale_decoder = (
                 None
                 if decoder is None

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit and GB10/SM121 CUDA tests for paged_nvfp4 split_wave_factor tuning."""
+"""Unit and SM120/SM121 CUDA tests for paged_nvfp4 split_wave_factor tuning."""
 
 from __future__ import annotations
 
@@ -37,6 +37,11 @@ SM121_GREEN_24 = DeviceIdentity("nvidia", (12, 1), 24, "NVIDIA GB10 GreenCtx 24S
 SM121_TINY_4 = DeviceIdentity("nvidia", (12, 1), 4, "Synthetic SM121 4SM")
 SM120_188 = DeviceIdentity("nvidia", (12, 0), 188, "Synthetic SM120 188SM")
 SM120_170 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA RTX 5090")
+SM120_128 = DeviceIdentity("nvidia", (12, 0), 128, "Synthetic SM120 128SM")
+SM120_84 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA RTX 5080")
+SM120_70 = DeviceIdentity("nvidia", (12, 0), 70, "NVIDIA RTX 5070 Ti")
+SM120_36 = DeviceIdentity("nvidia", (12, 0), 36, "NVIDIA RTX 5060 Ti")
+SM120_GREEN_24 = DeviceIdentity("nvidia", (12, 0), 24, "Synthetic SM120 GreenCtx 24SM")
 SM103_148 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
 
 
@@ -63,12 +68,28 @@ def _query(**changes) -> _tuning.PagedNVFP4Query:
     )
 
 
-@pytest.mark.parametrize("device", [SM121_48, SM121_44, SM121_40, SM121_GREEN_24])
-def test_sm121_split_wave_factor_search_space_and_compile_dedup(device):
+@pytest.mark.parametrize(
+    "device",
+    [
+        SM121_48,
+        SM121_44,
+        SM121_40,
+        SM121_GREEN_24,
+        SM120_36,
+        SM120_70,
+        SM120_84,
+        SM120_128,
+        SM120_170,
+        SM120_188,
+        SM120_GREEN_24,
+    ],
+)
+def test_sm12x_split_wave_factor_search_space_and_compile_dedup(device):
     q = _query(max_q_per_req=16)
     default_cfg = _tuning.default_config(q, device)
     assert default_cfg.split_kv is True
     assert default_cfg.work_slots == device.sm_count
+    assert default_cfg.num_stages == (3 if device.compute_capability == (12, 1) else 4)
 
     off_cfgs = [
         c for _, c in _tuning.TUNING.choices(replace(q, autotune_effort="off"), device)
@@ -87,10 +108,10 @@ def test_sm121_split_wave_factor_search_space_and_compile_dedup(device):
     assert off_cfgs == [default_cfg]
     assert set(off_cfgs) <= set(def_cfgs) <= set(aud_cfgs)
 
-    # default races non-split + wf=1 + wf=2 across all 3 stages (9 total);
-    # audit adds wf=3 and wf=4 (15 total).
-    assert len(def_cfgs) == 9
-    assert len(aud_cfgs) == 15
+    # default races non-split + (wf in {1, 2} x min_tiles in {2, 4, 8, 16}) across all 3 stages (27 total);
+    # audit adds wf in {3, 4} and min_tiles=1 (63 total).
+    assert len(def_cfgs) == 3 + 3 * 2 * len(_tuning._DEFAULT_EFFORT_MIN_TILES_PER_SPLIT)
+    assert len(aud_cfgs) == 3 + 3 * 4 * len(_tuning.MIN_TILES_PER_SPLIT_CHOICES)
     assert sorted({c.work_slots for c in def_cfgs if c.split_kv}) == [
         device.sm_count // 2,
         device.sm_count,
@@ -102,8 +123,18 @@ def test_sm121_split_wave_factor_search_space_and_compile_dedup(device):
         device.sm_count * 2,
     ]
 
-    # All split_wave_factor variants for the same num_stages share one compile key
-    # and one CompileJob (zero extra cubin compilations).
+    # Wrapped DetectedDevice-like objects must resolve identically to DeviceIdentity.
+    wrapped = SimpleNamespace(ordinal=0, identity=device)
+    assert _tuning.default_config(q, wrapped) == default_cfg
+    assert [
+        c
+        for _, c in _tuning.TUNING.choices(
+            replace(q, autotune_effort="default"), wrapped
+        )
+    ] == def_cfgs
+
+    # All (split_wave_factor, min_tiles_per_split) variants for the same num_stages
+    # share one compile key and one CompileJob (zero extra cubin compilations).
     caps = paged_nvfp4.Caps(
         device="cuda:0",
         kv_format=q.kv_format,
@@ -118,16 +149,29 @@ def test_sm121_split_wave_factor_search_space_and_compile_dedup(device):
     with autotune_effort("audit"):
         plan = paged_nvfp4.plan(caps)
     detected = SimpleNamespace(ordinal=0, identity=device)
-    split_s3 = [c for c in aud_cfgs if c.split_kv and c.num_stages == 3]
-    assert len(split_s3) == 4
-    compile_keys = {_preparation._compile_key(q, c) for c in split_s3}
-    compile_jobs = [plan._compile_jobs(c, detected) for c in split_s3]
+    split_s4 = [c for c in aud_cfgs if c.split_kv and c.num_stages == 4]
+    assert len(split_s4) == 4 * len(_tuning.MIN_TILES_PER_SPLIT_CHOICES)
+    compile_keys = {_preparation._compile_key(q, c) for c in split_s4}
+    compile_jobs = [plan._compile_jobs(c, detected) for c in split_s4]
     assert len(compile_keys) == 1
     assert all(job == compile_jobs[0] for job in compile_jobs)
+    for cfg in split_s4:
+        _tuning.validate_config(q, cfg, device)
+        specs = _preparation.scratch_specs(q, cfg, torch.device("cpu"))
+        assert [s.name for s in specs] == [
+            "paged_nvfp4.split_o",
+            "paged_nvfp4.split_lse",
+        ]
+        assert specs[0].shape == (
+            cfg.partial_rows_capacity,
+            q.num_q_heads,
+            q.head_dim_vo,
+        )
+        assert specs[1].shape == (cfg.partial_rows_capacity, q.num_q_heads)
 
 
-@pytest.mark.parametrize("device", [SM120_188, SM120_170, SM103_148, None])
-def test_non_sm121_and_none_keep_wf2_only_across_efforts(device):
+@pytest.mark.parametrize("device", [SM103_148, None])
+def test_non_sm12x_and_none_keep_wf2_only_across_efforts(device):
     q = _query(max_q_per_req=16)
     for effort in ("off", "default", "audit"):
         active = replace(q, autotune_effort=effort)
@@ -139,7 +183,7 @@ def test_non_sm121_and_none_keep_wf2_only_across_efforts(device):
             assert {c.work_slots for c in split_cfgs} == {device.sm_count}
 
     if device is not None:
-        with pytest.raises(ValueError, match="SM121"):
+        with pytest.raises(ValueError, match="SM120/SM121"):
             _tuning._materialize(
                 q,
                 device,
@@ -166,9 +210,24 @@ def test_sm121_dedup_and_partial_eligibility_preserve_default():
             replace(q_mid, autotune_effort="audit"), SM121_48
         )
     ]
-    assert len(def_cfgs) == 6
-    assert len(aud_cfgs) == 12
+    assert len(def_cfgs) == 3 + 3 * len(_tuning._DEFAULT_EFFORT_MIN_TILES_PER_SPLIT)
+    assert len(aud_cfgs) == 3 + 3 * 3 * len(_tuning.MIN_TILES_PER_SPLIT_CHOICES)
     assert _tuning.default_config(q_mid, SM121_48) in def_cfgs
+
+    # SM120 partial eligibility on 36-SM RTX 5060 Ti at max_q=384 (24 q-tiles, grid_y=2):
+    # wf=1 yields 18 <= 24 (ineligible), while wf=2 (36), wf=3 (54), wf=4 (72) remain eligible.
+    q_sm120_mid = _query(max_q_per_req=384)
+    assert _tuning._eligible_split_wave_factors(q_sm120_mid, SM120_36) == (2, 3, 4)
+    sm120_def_cfgs = [
+        c
+        for _, c in _tuning.TUNING.choices(
+            replace(q_sm120_mid, autotune_effort="default"), SM120_36
+        )
+    ]
+    assert len(sm120_def_cfgs) == 3 + 3 * len(
+        _tuning._DEFAULT_EFFORT_MIN_TILES_PER_SPLIT
+    )
+    assert _tuning.default_config(q_sm120_mid, SM120_36) in sm120_def_cfgs
 
     # Tiny SM count (4 SMs, grid_y=4): wf=1 -> 1 (<=1 tile, ineligible), wf=2 -> 2 (eligible).
     q_d256 = _query(
@@ -286,10 +345,10 @@ def _build_kv_inputs(
     ("kv_format", "head_dim"),
     [("nvfp4_4o6k", 128), ("nvfp4_4o6kv", 256)],
 )
-def test_sm121_split_wave_factor_cuda_graph_fp32_parity(kv_format, head_dim):
+def test_sm12x_split_wave_factor_cuda_graph_fp32_parity(kv_format, head_dim):
     device = require_b12x()
-    if torch.cuda.get_device_capability(device) != (12, 1):
-        pytest.skip("SM121-only split_wave_factor test")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("SM120/SM121-only split_wave_factor test")
 
     num_q_heads, num_kv_heads = 16, 2
     page_size, q_len, kv_len = 128, 16, 4096
@@ -342,7 +401,15 @@ def test_sm121_split_wave_factor_cuda_graph_fp32_parity(kv_format, head_dim):
                     base_plan.query,
                     sess.device.identity,
                     FrozenMapping(
-                        {"num_stages": 3, "split_kv": True, "split_wave_factor": wf}
+                        {
+                            "num_stages": 3,
+                            "split_kv": True,
+                            "split_wave_factor": wf,
+                            "min_tiles_per_split": _tuning.default_min_tiles_per_split(
+                                page_size,
+                                _tuning.default_stage_rows(head_dim, head_dim),
+                            ),
+                        }
                     ),
                 ),
             )
@@ -390,10 +457,10 @@ def test_sm121_split_wave_factor_cuda_graph_fp32_parity(kv_format, head_dim):
 
 
 @torch.no_grad()
-def test_sm121_preparation_session_autotune_races_split_wave_factor(tmp_path):
+def test_sm12x_preparation_session_autotune_races_split_wave_factor(tmp_path):
     device = require_b12x()
-    if torch.cuda.get_device_capability(device) != (12, 1):
-        pytest.skip("SM121-only split_wave_factor autotune test")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("SM120/SM121-only split_wave_factor autotune test")
 
     num_q_heads, num_kv_heads = 16, 2
     head_dim, page_size, q_len, kv_len = 128, 128, 16, 8192
@@ -474,7 +541,7 @@ def test_sm121_preparation_session_autotune_races_split_wave_factor(tmp_path):
         sess.prepare(
             (
                 tuned_plan.request(
-                    name="sm121_wf_race",
+                    name="sm12x_wf_race",
                     prepare_call=lambda _s: PreparedCall(run=lambda: None),
                     benchmark_call=_bench_call,
                 ),

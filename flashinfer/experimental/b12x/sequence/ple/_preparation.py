@@ -74,6 +74,15 @@ def _geometry(query):
     return channels, length, length + query.max_speculative_tokens, block_h
 
 
+def _compile_query_payload(query: PleQuery) -> FrozenMapping:
+    """Canonicalize runtime capacity fields ignored by ``compile_layer``."""
+    payload = {name: getattr(query, name) for name in PleQuery.__dataclass_fields__}
+    payload["max_tokens"] = 1
+    payload["max_seqs"] = 1
+    payload["max_state_slots"] = 1
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_layer(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
@@ -101,7 +110,6 @@ def compile_layer(query_payload, config_payload, ordinal):
     state_options = dict(
         CHANNELS=channels,
         STATE_LENGTH=length,
-        STATE_CAPACITY=capacity,
         stride_state_slot=query.state_strides[0],
         stride_state_channel=query.state_strides[1],
         stride_state_position=query.state_strides[2],
@@ -119,7 +127,6 @@ def compile_layer(query_payload, config_payload, ordinal):
                 p["num_seqs"],
                 p["num_tokens"],
                 p["request_ids"],
-                MAX_TOKENS=m,
                 num_warps=1,
                 grid=(m,),
             ),
@@ -131,6 +138,7 @@ def compile_layer(query_payload, config_payload, ordinal):
                 p["request_is_prefill"],
                 p["num_seqs"],
                 p["gathered_state"],
+                state_capacity=capacity,
                 **state_options,
             ),
             kernels._gated_u_norm_kernel.warmup(
@@ -228,6 +236,7 @@ class _PleState:
     decode: bool = field(init=False)
     mixed: bool = field(init=False)
     state_args: tuple = field(init=False)
+    update_state_args: tuple = field(init=False)
 
     def __post_init__(self):
         channels, length, capacity, block_h = _geometry(self.query)
@@ -248,6 +257,19 @@ class _PleState:
                 channels,
                 length,
                 capacity,
+                *self.query.state_strides,
+                self.query.max_speculative_tokens,
+                self.decode,
+                self.mixed,
+                128,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "update_state_args",
+            (
+                channels,
+                length,
                 *self.query.state_strides,
                 self.query.max_speculative_tokens,
                 self.decode,
@@ -338,9 +360,7 @@ class _PleState:
         count = int(residual.shape[0])
         state_args = self.state_args
         with torch.cuda.device(self.layout.caps.device):
-            p[0][(count, 1, 1)](
-                query_start_loc, num_seqs, num_tokens, request_ids, q.max_tokens
-            )
+            p[0][(count, 1, 1)](query_start_loc, num_seqs, num_tokens, request_ids)
             p[1][(q.max_seqs, self.channel_grid, 1)](
                 conv_state,
                 state_slot_ids,
@@ -392,7 +412,7 @@ class _PleState:
                 request_is_prefill,
                 num_seqs,
                 conv_state,
-                *state_args,
+                *self.update_state_args,
             )
 
 
@@ -414,18 +434,17 @@ def make_plan(caps: LayerCaps, *, invocation, override):
         **dict(invocation),
     )
 
-    # The compile factory receives the full declared query; the selection
-    # key omits the pool's state slot count.
-    query_payload = {
-        name: getattr(query, name) for name in PleQuery.__dataclass_fields__
-    }
+    # Canonicalize runtime capacity fields that only affect launch grids and
+    # scratch sizing so capacity buckets share one CompileJob and program cache
+    # entry; _PleState retains the uncanonicalized query for runtime checks.
+    compile_payload = _compile_query_payload(query)
 
     def compile_jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.sequence.ple._preparation:compile_layer",
-                query_payload,
-                config.to_dict(),
+                compile_payload,
+                FrozenMapping(config.to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -437,7 +456,7 @@ def make_plan(caps: LayerCaps, *, invocation, override):
 
     def materialize(selection, device):
         programs = compile_layer(
-            query_payload, selection.config.to_dict(), device.ordinal
+            compile_payload, FrozenMapping(selection.config.to_dict()), device.ordinal
         )
         load_programs(programs)
         return _PleState(

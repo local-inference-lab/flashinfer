@@ -18,7 +18,7 @@ import os
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
@@ -31,7 +31,6 @@ from b12x._lib.compiler import (
 from b12x._lib.intrinsics.math import fmax_f32, fmin_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_pred,
-    cp_async4_shared_global_pred_l2_256b,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
     ldmatrix_m8n8x4_b16,
@@ -40,7 +39,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
-from b12x._lib.utils.device import current_cuda_stream, effective_cooperative_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    effective_cooperative_sms,
+)
 from b12x._lib.utils.l2 import _offline_compile_ordinal, resolve_l2_cache_bytes
 from b12x.attention.dsa_indexer.contiguous_kernel import (
     _INDEX_HEAD_DIM,
@@ -943,6 +946,57 @@ def _store_quad_4(
             carry_u32[q_idx_base + Int64(slot)] = Uint32(k3)
 
 
+@dsl_user_op
+def _create_l2_evict_first_policy_pure(*, loc=None, ip=None) -> Uint64:
+    """Create a rematerializable L2 evict-first cache policy for one-pass K pages."""
+    # Marking the pure descriptor constructor has_side_effects=False lets LLVM/ptxas
+    # CSE it across adjacent cp.async loads and rematerialize it in UR instead of
+    # holding a 64-bit policy value live across the inner MMA/top-k loop.
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _cp_async4_shared_global_l2_256b_l2hint(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    *,
+    loc=None,
+    ip=None,
+):
+    """16-byte ``cp.async.cg.shared.global.L2::256B.L2::cache_hint`` evict-first copy."""
+    # Masking smem_addr to 20 bits (1 MiB > SM120 SMEM) prevents ptxas 13.x on
+    # sm_120a from folding a uniform dynamic-SMEM base (UR) into LDGSTS alongside
+    # the L2 cache-policy descriptor, which otherwise mis-encodes desc[UR1] (err 715).
+    cache_policy = _create_l2_evict_first_policy_pure(loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.cg.shared.global.L2::256B.L2::cache_hint [sm], [$1], 16, $2; }",
+        "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _issue_4page_step(
     stage_idx: Int32,
@@ -973,33 +1027,28 @@ def _issue_4page_step(
         s_ctrl[Int32(6) + stage_idx * Int32(4) + cp_page_slot] = v_my
     if v_my != Int32(0):
         poff = Int64(pid_my) * k_cache_row_stride + k_cp_src_off0
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off0,
             get_ptr_as_int64(index_k_cache, poff),
-            Int32(1),
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off1,
             get_ptr_as_int64(index_k_cache, poff + Int64(16 * _INDEX_HEAD_DIM)),
-            Int32(1),
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off2,
             get_ptr_as_int64(index_k_cache, poff + Int64(32 * _INDEX_HEAD_DIM)),
-            Int32(1),
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off3,
             get_ptr_as_int64(index_k_cache, poff + Int64(48 * _INDEX_HEAD_DIM)),
-            Int32(1),
         )
         if ks_cp_active:
-            cp_async4_shared_global_pred_l2_256b(
+            _cp_async4_shared_global_l2_256b_l2hint(
                 s_ks_stage_base + ks_cp_dst_off,
                 get_ptr_as_int64(
                     index_k_cache, Int64(pid_my) * k_cache_row_stride + ks_cp_src_off
                 ),
-                Int32(1),
             )
     cute.arch.cp_async_commit_group()
 
@@ -2166,6 +2215,23 @@ def run_fp8_prefill_fused(
             "fp8 prefill fused indexer requires 16-byte-aligned q_fp8 storage, "
             f"got data_ptr={q_fp8.data_ptr()}"
         )
+    dev = q_fp8.device
+    if dev.type != "cuda":
+        raise ValueError(f"fp8 prefill fused indexer requires CUDA tensors, got {dev}")
+    for name, tensor in (
+        ("weights", weights),
+        ("index_k_cache", index_k_cache),
+        ("real_page_table", real_page_table),
+        ("seqlens", seqlens),
+        ("carry_pairs", carry_pairs),
+        ("out_indices", out_indices),
+        ("out_scores", out_scores),
+        ("active_width", active_width),
+    ):
+        if tensor is not None and tensor.device != dev:
+            raise ValueError(
+                f"{name} device {tensor.device} must match q_fp8 device {dev}"
+            )
 
     if weights.ndim == 3 and weights.shape[2] == 1:
         weights_2d = weights.squeeze(-1)
@@ -2334,73 +2400,74 @@ def run_fp8_prefill_fused(
 
     w_cutlass_dtype = cutlass.BFloat16 if weights_bf16 else cutlass.Float32
     w_align = 2 if weights_bf16 else 4
-    cute_args = (
-        _to_kernel_tensor(q_flat, cutlass.Uint8, assumed_align=16),
-        _to_kernel_tensor(w_flat, w_cutlass_dtype, assumed_align=w_align),
-        _to_kernel_tensor(k_flat, cutlass.Uint8, assumed_align=16),
-        _to_kernel_tensor(pt_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(seq_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(aw_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(carry_u32, cutlass.Uint32, assumed_align=8),
-        _to_kernel_tensor(oi_flat, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(os_flat, cutlass.Float32, assumed_align=4),
-        Int32(q_rows),
-        Int32(page_table_width),
-        Int32(num_cache_pages),
-        Int64(k_cache_row_stride),
-        Int32(has_active_width),
-        Int32(num_ctas),
-        current_cuda_stream(),
-    )
+    with cuda_device_context(dev):
+        cute_args = (
+            _to_kernel_tensor(q_flat, cutlass.Uint8, assumed_align=16),
+            _to_kernel_tensor(w_flat, w_cutlass_dtype, assumed_align=w_align),
+            _to_kernel_tensor(k_flat, cutlass.Uint8, assumed_align=16),
+            _to_kernel_tensor(pt_flat, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(seq_flat, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(aw_flat, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(carry_u32, cutlass.Uint32, assumed_align=8),
+            _to_kernel_tensor(oi_flat, cutlass.Int32, assumed_align=4),
+            _to_kernel_tensor(os_flat, cutlass.Float32, assumed_align=4),
+            Int32(q_rows),
+            Int32(page_table_width),
+            Int32(num_cache_pages),
+            Int64(k_cache_row_stride),
+            Int32(has_active_width),
+            Int32(num_ctas),
+            current_cuda_stream(),
+        )
 
-    if compiled_launcher is not None:
-        from b12x._lib.compiler import run_compiled
+        if compiled_launcher is not None:
+            from b12x._lib.compiler import run_compiled
 
-        run_compiled(compiled_launcher, cute_args)
-        return out_indices, out_scores
+            run_compiled(compiled_launcher, cute_args)
+            return out_indices, out_scores
 
-    kernel = _build_fp8_prefill_fused_kernel(
-        num_heads=num_heads,
-        topk=topk_val,
-        q_tile=qt,
-        carry_cap=ccap,
-        output_physical_slots=bool(output_physical_slots),
-        write_scores=write_scores,
-        weights_bf16=weights_bf16,
-    )
+        kernel = _build_fp8_prefill_fused_kernel(
+            num_heads=num_heads,
+            topk=topk_val,
+            q_tile=qt,
+            carry_cap=ccap,
+            output_physical_slots=bool(output_physical_slots),
+            write_scores=write_scores,
+            weights_bf16=weights_bf16,
+        )
 
-    key_tensors = (
-        ("q_flat", q_flat),
-        ("w_flat", w_flat),
-        ("k_flat", k_flat),
-        ("pt_flat", pt_flat),
-        ("seq_flat", seq_flat),
-        ("aw_flat", aw_flat),
-        ("carry_u32", carry_u32),
-        ("oi_flat", oi_flat),
-        ("os_flat", os_flat),
-    )
-    policy = (
-        "fp8_prefill_fused",
-        num_heads,
-        topk_val,
-        qt,
-        ccap,
-        bool(output_physical_slots),
-        write_scores,
-        weights_bf16,
-    )
-    cache_key = tuple(
-        tensor_compile_fact(name, t, dynamic_dims=(0,)) for name, t in key_tensors
-    ) + (policy,)
-    labels = tuple(name for name, _ in key_tensors) + ("policy",)
-    compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.fp8_prefill_fused", 3, cache_key, labels=labels
-    )
-    b12x_launch(
-        kernel,
-        compile_spec=compile_spec,
-        compile_args=cute_args,
-        runtime_args=cute_args,
-    )
+        key_tensors = (
+            ("q_flat", q_flat),
+            ("w_flat", w_flat),
+            ("k_flat", k_flat),
+            ("pt_flat", pt_flat),
+            ("seq_flat", seq_flat),
+            ("aw_flat", aw_flat),
+            ("carry_u32", carry_u32),
+            ("oi_flat", oi_flat),
+            ("os_flat", os_flat),
+        )
+        policy = (
+            "fp8_prefill_fused",
+            num_heads,
+            topk_val,
+            qt,
+            ccap,
+            bool(output_physical_slots),
+            write_scores,
+            weights_bf16,
+        )
+        cache_key = tuple(
+            tensor_compile_fact(name, t, dynamic_dims=(0,)) for name, t in key_tensors
+        ) + (policy,)
+        labels = tuple(name for name, _ in key_tensors) + ("policy",)
+        compile_spec = KernelCompileSpec.from_key(
+            "attention.indexer.fp8_prefill_fused", 4, cache_key, labels=labels
+        )
+        b12x_launch(
+            kernel,
+            compile_spec=compile_spec,
+            compile_args=cute_args,
+            runtime_args=cute_args,
+        )
     return out_indices, out_scores

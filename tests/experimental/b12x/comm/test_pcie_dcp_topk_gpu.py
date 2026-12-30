@@ -14,6 +14,7 @@ from b12x.preparation import PreparationSession
 
 from b12x.comm.pcie.pcie_dcp_topk import (
     PCIeDCPTopKOwnerExchange,
+    dcp_topk_fused_merge_reference,
     owner_stage_reference,
 )
 
@@ -406,6 +407,159 @@ def _worker(
         graph_owner.close_coordinated()
         owner.close_coordinated()
         dist.destroy_process_group()
+
+
+def _fused_merge_inputs(
+    step: int, rank: int, rows: int, topk: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    gen = torch.Generator().manual_seed(9000 + step * 97 + rank * 17 + topk)
+    indices = torch.randint(
+        0, 65536, (rows, topk), dtype=torch.int32, generator=gen
+    ).to(device)
+    scores = torch.randn((rows, topk), dtype=torch.float32, generator=gen).to(device)
+    if rows >= 3:
+        indices[1, :4] = -1
+        scores[1, :4] = -torch.inf
+    active = torch.ones((rows,), dtype=torch.uint8, device=device)
+    if rows >= 4:
+        active[rows - 1] = 0
+    return indices, scores, active
+
+
+def _fused_merge_worker(rank: int, world_size: int, port: int) -> None:
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    for topk in (512, 2048):
+        channel = PCIeDCPTopKOwnerExchange.from_exchange_group(
+            exchange_group=dist.group.WORLD,
+            device=device,
+            max_rows=64,
+            topk=topk,
+        )
+        try:
+            for convert_l2g in (False, True):
+                for emit_counts in (False, True):
+                    channel.prepare_fused_merge_kernel(
+                        convert_l2g=convert_l2g,
+                        emit_owner_counts=emit_counts,
+                    )
+            for step, (rows, group_records, emit_counts) in enumerate(
+                (
+                    (1, 0, False),
+                    (3, 8, False),
+                    (8, 8, True),
+                    (16, 0, True),
+                    (16, 8, True),
+                )
+            ):
+                li, ls, active = _fused_merge_inputs(step, rank, rows, topk, device)
+                out = torch.full((rows, topk), -99, dtype=torch.int32, device=device)
+                counts_out = (
+                    torch.full(
+                        (rows, world_size), -99, dtype=torch.int32, device=device
+                    )
+                    if emit_counts
+                    else None
+                )
+                channel.fused_merge(
+                    li,
+                    ls,
+                    active,
+                    out,
+                    group_records=group_records,
+                    owner_counts_out=counts_out,
+                )
+                torch.cuda.synchronize(device)
+                peers = [
+                    _fused_merge_inputs(step, r, rows, topk, torch.device("cpu"))
+                    for r in range(world_size)
+                ]
+                expected = dcp_topk_fused_merge_reference(
+                    torch.stack([p[0] for p in peers]),
+                    torch.stack([p[1] for p in peers]),
+                    peers[0][2],
+                    group_records=group_records,
+                    return_owner_counts=emit_counts,
+                )
+                if emit_counts:
+                    exp_out, exp_counts = expected
+                    assert torch.equal(out.cpu(), exp_out)
+                    assert counts_out is not None
+                    assert torch.equal(counts_out.cpu(), exp_counts)
+                else:
+                    assert torch.equal(out.cpu(), expected)
+
+            # CUDA graph capture + multi-step replay with convert_l2g=True & owner counts.
+            rows = 8
+            g_li, g_ls, g_active = _fused_merge_inputs(100, rank, rows, topk, device)
+            g_out = torch.full((rows, topk), -99, dtype=torch.int32, device=device)
+            g_counts = torch.full(
+                (rows, world_size), -99, dtype=torch.int32, device=device
+            )
+            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            dist.barrier()
+            with channel.capture(), torch.cuda.graph(graph):
+                channel.fused_merge(
+                    g_li,
+                    g_ls,
+                    g_active,
+                    g_out,
+                    group_records=8,
+                    owner_counts_out=g_counts,
+                )
+            assert _cuda_graph_kernel_count(graph) == 1
+            for replay_step in (101, 102, 103):
+                n_li, n_ls, n_active = _fused_merge_inputs(
+                    replay_step, rank, rows, topk, device
+                )
+                g_li.copy_(n_li)
+                g_ls.copy_(n_ls)
+                g_active.copy_(n_active)
+                g_out.fill_(-99)
+                g_counts.fill_(-99)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                peers = [
+                    _fused_merge_inputs(replay_step, r, rows, topk, torch.device("cpu"))
+                    for r in range(world_size)
+                ]
+                exp_out, exp_counts = dcp_topk_fused_merge_reference(
+                    torch.stack([p[0] for p in peers]),
+                    torch.stack([p[1] for p in peers]),
+                    peers[0][2],
+                    group_records=8,
+                    return_owner_counts=True,
+                )
+                assert torch.equal(g_out.cpu(), exp_out)
+                assert torch.equal(g_counts.cpu(), exp_counts)
+            graph.reset()
+        finally:
+            channel.close_coordinated()
+    dist.barrier()
+    torch.cuda.synchronize(device)
+    dist.destroy_process_group()
+
+
+def test_pcie_dcp_topk_fused_merge_eager_and_graph_replay():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    world_size = int(
+        os.getenv("B12X_PCIE_DCP_TOPK_DCP", str(min(torch.cuda.device_count(), 3)))
+    )
+    if world_size < 2 or torch.cuda.device_count() < world_size:
+        pytest.skip(f"need >= {max(2, world_size)} CUDA devices")
+    mp.spawn(
+        _fused_merge_worker,
+        args=(world_size, _free_port()),
+        nprocs=world_size,
+        join=True,
+    )
 
 
 def test_pcie_dcp_topk_exact_owner_exchange():

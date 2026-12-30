@@ -172,7 +172,8 @@ Requirements and opt-in policy:
   races `packed_contiguous` against `prefill_fused` on supported SM120/SM121
   plans via `DsaIndexerConfig.fp8_route` without requiring an environment
   variable (and decode plans similarly race `paged_fused` across
-  `fp8_ctas_per_group` rungs against `paged_tiled`). Callers can also select
+  `fp8_ctas_per_group` rungs against `paged_tiled` across `fp8_stream_ctas`
+  rungs). Callers can also select
   `route="prefill_fused"` explicitly.
 - `benchmarks/experimental/b12x/benchmark_paged_indexer.py --mode supertile-topk --route prefill-fused`
   benchmarks the route directly.

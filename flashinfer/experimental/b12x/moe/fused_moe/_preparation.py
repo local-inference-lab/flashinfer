@@ -407,6 +407,11 @@ def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
     return payload
 
 
+def _compile_config_payload(config: MoeDecodeConfig) -> dict[str, object]:
+    """Encode compile-relevant MoE config fields without runtime-only launch caps."""
+    return TUNING.encode_config(replace(config, max_active_clusters=None))
+
+
 def _decode_query(payload) -> MoeDecodeQuery:
     values = dict(payload)
     values["controls"] = FrozenMapping(values["controls"])
@@ -3382,11 +3387,12 @@ def plan(
                 caps.skip_zero_scatter
                 and _plan_uses_split_materialized_dynamic(launch_plan, caps)
             )
+            compile_config = _compile_config_payload(config)
             return (
                 CompileJob.create(
                     "b12x.moe.fused_moe._preparation:compile_fused_moe",
                     _program_query_payload(query),
-                    TUNING.encode_config(config),
+                    compile_config,
                     weight_payload,
                     scale_counts,
                     CompileJob.DEVICE_ORDINAL,
@@ -3431,7 +3437,7 @@ def plan(
                         CompileJob.create(
                             "b12x.moe.fused_moe._preparation:compile_fused_moe_split_phases",
                             _program_query_payload(query),
-                            TUNING.encode_config(config),
+                            compile_config,
                             weight_payload,
                             CompileJob.DEVICE_ORDINAL,
                         ),
@@ -3454,9 +3460,10 @@ def plan(
 
         def materialize(selection, device):
             caps = caps_for(selection.config, device)
+            compile_config = _compile_config_payload(selection.config)
             programs = compile_fused_moe(
                 _program_query_payload(query),
-                TUNING.encode_config(selection.config),
+                compile_config,
                 weight_payload,
                 scale_counts,
                 device.ordinal,
@@ -3519,7 +3526,7 @@ def plan(
                 launchers.extend(
                     compile_fused_moe_split_phases(
                         _program_query_payload(query),
-                        TUNING.encode_config(selection.config),
+                        compile_config,
                         weight_payload,
                         device.ordinal,
                     )

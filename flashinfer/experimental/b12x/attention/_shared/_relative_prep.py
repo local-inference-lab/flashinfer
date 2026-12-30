@@ -11,7 +11,16 @@ from cutlass.cute.runtime import from_dlpack
 from b12x._lib.device_constants import allocate_constant
 from b12x._lib.scratch import ScratchBufferSpec
 
-LAUNCH_ONLY_FIELDS = frozenset(("max_batch", "max_total_q", "sm_count", "max_splits"))
+LAUNCH_ONLY_FIELDS = frozenset(
+    (
+        "max_batch",
+        "max_total_q",
+        "sm_count",
+        "max_splits",
+        "min_tiles_per_split",
+        "min_stages_per_split",
+    )
+)
 
 _CUTLASS_TO_TORCH_DTYPES = {
     cutlass.BFloat16: (torch.bfloat16,),

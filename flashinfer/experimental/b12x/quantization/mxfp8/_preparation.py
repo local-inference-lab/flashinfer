@@ -181,6 +181,14 @@ def query_from_call(
     return query
 
 
+def _compile_query_payload(query: Mxfp8Query) -> FrozenMapping:
+    payload = TUNING.encode_query(query)
+    payload["rows"] = (
+        1 if query.value_order == "trellis_native_mma" or query.rows <= 8 else 9
+    )
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_mxfp8_rows(query_payload, ordinal, sm_count):
     """Compile the actual fixed CuTe quantizer from metadata only."""
@@ -298,7 +306,7 @@ def plan(
         target = torch.device("cuda", device.ordinal)
         with torch.cuda.device(target):
             quantizer = compile_mxfp8_rows(
-                TUNING.encode_query(query), device.ordinal, device.identity.sm_count
+                _compile_query_payload(query), device.ordinal, device.identity.sm_count
             )
             load_programs(quantizer)
         return _Mxfp8RowsExecutionState(query, target, quantizer)
@@ -312,7 +320,7 @@ def plan(
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.quantization.mxfp8._preparation:compile_mxfp8_rows",
-                TUNING.encode_query(query),
+                _compile_query_payload(query),
                 CompileJob.DEVICE_ORDINAL,
                 device.identity.sm_count,
             ),

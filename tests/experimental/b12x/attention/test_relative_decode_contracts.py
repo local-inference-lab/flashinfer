@@ -238,8 +238,6 @@ def test_direct_kernel_constructors_and_tma_swizzle_pinning_cpu(monkeypatch) -> 
         kernel_mod.RelativeDecodeKernel(num_stages=0)
     with pytest.raises(ValueError, match="num_consumer_warps"):
         kernel_mod.RelativeDecodeKernel(num_consumer_warps=9)
-    with pytest.raises(ValueError, match="min_tiles_per_split"):
-        kernel_mod.RelativeDecodeKernel(min_tiles_per_split=0)
     with pytest.raises(TypeError):
         kernel_mod.RelativeDecodeKernel(max_q_per_req=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
@@ -1584,7 +1582,6 @@ def test_cuda_merge_kernel_over_32_splits() -> None:
         page_or_window=16,
         window_left=-1,
         stage_rows=16,
-        min_tiles_per_split=1,
     )
     o_part = torch.zeros((1, HQ, S, D), dtype=torch.float32, device=dev)
     o_part[:, :, -1, :] = 1.0
@@ -1605,6 +1602,7 @@ def test_cuda_merge_kernel_over_32_splits() -> None:
             kernel_operand(gate, cutlass.BFloat16, 8),
             kernel_operand(sink, cutlass.BFloat16, 2),
             kernel_operand(gated, cutlass.BFloat16, 8),
+            cutlass.Int32(1),
             stream,
         )
         torch.cuda.synchronize()

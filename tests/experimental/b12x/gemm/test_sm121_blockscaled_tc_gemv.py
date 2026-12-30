@@ -1952,3 +1952,239 @@ def test_sm121_mxfp8_wide_shortk_dsmem_splitk_cudagraph_parity_gpu(
                 assert_close(out, -ref)
             finally:
                 graph.reset()
+
+
+def test_sm121_nvfp4_mxfp4_tc_gemv_12mib_evict_first_threshold_cpu() -> None:
+    """SM121 lowers chunk_k=128 NVFP4/MXFP4 TC-GEMV evict_first threshold to 12 MiB while preserving chunk_k=256 and SM120/SM103/None."""
+    from dataclasses import replace
+
+    from b12x.gemm.blockscaled._nvfp4_tc_gemv import (
+        NVFP4MultiRowTCGemvKernel,
+        nvfp4_tc_gemv_evict_ck128_min_bytes,
+    )
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledQuery,
+        TUNING,
+        _nvfp4_tc_gemv_evict_ck128_applicable,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA SM103")
+
+    assert nvfp4_tc_gemv_evict_ck128_min_bytes(sm121) == 12 << 20
+    assert nvfp4_tc_gemv_evict_ck128_min_bytes(sm120) == 16 << 20
+    assert nvfp4_tc_gemv_evict_ck128_min_bytes(sm103) == 16 << 20
+    assert nvfp4_tc_gemv_evict_ck128_min_bytes(None) == 16 << 20
+
+    # Packed weight bytes = n * k // 2:
+    # - (4096, 4096) -> 8 MiB (< 12 MiB)
+    # - (6144, 4096) -> 12 MiB (>= 12 MiB, < 16 MiB)
+    # - (6144, 5120) -> 15 MiB (>= 12 MiB, < 16 MiB)
+    # - (8192, 4096) -> 16 MiB (>= 16 MiB)
+    for recipe in ("nvfp4", "mxfp4"):
+        # chunk_k=256 decode regime (M<=16, max_m_tiles=2): keeps 16 MiB threshold on SM121
+        # so 12-15 MiB M<=16 projections avoid isolated evict_first overhead.
+        k_12m_ck256 = NVFP4MultiRowTCGemvKernel(
+            6144,
+            4096,
+            4096,
+            2,
+            split_k=1,
+            warps=4,
+            n_per_cta=64,
+            recipe=recipe,
+            evict_ck128_min_bytes=12 << 20,
+        )
+        assert k_12m_ck256.chunk_k == 256 and k_12m_ck256.evict_first is False
+
+        k_16m_ck256 = NVFP4MultiRowTCGemvKernel(
+            8192,
+            4096,
+            4096,
+            2,
+            split_k=1,
+            warps=4,
+            n_per_cta=64,
+            recipe=recipe,
+            evict_ck128_min_bytes=12 << 20,
+        )
+        assert k_16m_ck256.chunk_k == 256 and k_16m_ck256.evict_first is True
+
+        # chunk_k=128 (tile_n=64, M=64 -> max_m_tiles=8): SM121 enables evict_first at >= 12 MiB
+        # when evict_ck128 is on, while < 12 MiB and SM120 (16 MiB) keep evict_first=False.
+        k_8m_ck128 = NVFP4MultiRowTCGemvKernel(
+            4096,
+            4096,
+            4096,
+            8,
+            split_k=1,
+            warps=4,
+            n_per_cta=64,
+            recipe=recipe,
+            evict_ck128=None,
+            evict_ck128_min_bytes=12 << 20,
+        )
+        assert k_8m_ck128.chunk_k == 128 and k_8m_ck128.evict_first is False
+
+        k_ck128_on = NVFP4MultiRowTCGemvKernel(
+            6144,
+            4096,
+            4096,
+            8,
+            split_k=1,
+            warps=4,
+            n_per_cta=64,
+            recipe=recipe,
+            evict_ck128=None,
+            evict_ck128_min_bytes=12 << 20,
+        )
+        assert k_ck128_on.chunk_k == 128 and k_ck128_on.evict_ck128 is True
+        assert k_ck128_on.evict_first is True
+
+        k_ck128_sm120 = NVFP4MultiRowTCGemvKernel(
+            6144,
+            4096,
+            4096,
+            8,
+            split_k=1,
+            warps=4,
+            n_per_cta=64,
+            recipe=recipe,
+            evict_ck128=None,
+            evict_ck128_min_bytes=16 << 20,
+        )
+        assert k_ck128_sm120.chunk_k == 128 and k_ck128_sm120.evict_first is False
+
+        k_ck128_off = NVFP4MultiRowTCGemvKernel(
+            6144,
+            4096,
+            4096,
+            8,
+            split_k=1,
+            warps=4,
+            n_per_cta=64,
+            recipe=recipe,
+            evict_ck128=False,
+            evict_ck128_min_bytes=12 << 20,
+        )
+        assert k_ck128_off.chunk_k == 128 and k_ck128_off.evict_first is False
+
+        # Tuning contract: 12 MiB shape (M=64, chunk_k=128) exposes tc_gemv_evict_ck128
+        # in audit on SM121 only, while keeping default effort free of the evict_ck128=False L2-warm trap.
+        q_12m = BlockscaledQuery(
+            recipe=recipe,
+            num_tokens=64,
+            in_features=4096,
+            padded_in_features=4096,
+            out_features=6144,
+            source_contiguous=True,
+            workspace_form="provided",
+            workspace_nbytes=32 << 20,
+        )
+        assert (
+            _nvfp4_tc_gemv_evict_ck128_applicable(q_12m, 64, 1, 4, device=sm121) is True
+        )
+        for other in (sm120, sm103, None):
+            assert (
+                _nvfp4_tc_gemv_evict_ck128_applicable(q_12m, 64, 1, 4, device=other)
+                is False
+            )
+
+        def_cfgs = [c for _, c in TUNING.choices(q_12m, sm121)]
+        assert all(c.tc_gemv_evict_ck128 is None for c in def_cfgs)
+
+        audit_cfgs = [
+            c for _, c in TUNING.choices(replace(q_12m, autotune_effort="audit"), sm121)
+        ]
+        assert {
+            c.tc_gemv_evict_ck128
+            for c in audit_cfgs
+            if c.mode == "a16" and c.a16_backend == "tc_gemv" and c.tile_n == 64
+        } == {None, False, True}
+
+
+@pytest.mark.parametrize("recipe", ("nvfp4", "mxfp4"))
+@pytest.mark.parametrize("m", (1, 16, 64))
+def test_sm121_nvfp4_mxfp4_tc_gemv_12mib_evict_first_gpu_parity(
+    recipe: str, m: int
+) -> None:
+    """GPU parity and CUDA-graph replay for 12 MiB NVFP4/MXFP4 TC-GEMV with SM121 evict_first."""
+    from b12x.gemm.blockscaled import mm, plan, query_from_call
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121 12 MiB evict_first GPU parity test")
+    n, k = 6144, 4096
+    torch.manual_seed(7700 + m * 17 + (0 if recipe == "nvfp4" else 1))
+    if recipe == "nvfp4":
+        weight, decoded, _ = make_weight("nvfp4", n, k)
+    else:
+        from b12x._lib.intrinsics.reference import swizzle_block_scale
+        from .test_blockscaled import _dequantize_mxfp4_rows, _quantize_mxfp4_rows
+
+        w_src = torch.randn(n, k, device=device, dtype=torch.bfloat16) * 0.25
+        w_vals, w_scales = _quantize_mxfp4_rows(w_src)
+        weight = blockscaled.pack_weight(
+            w_vals, swizzle_block_scale(w_scales), recipe="mxfp4"
+        )
+        decoded = _dequantize_mxfp4_rows(w_vals, w_scales)
+    source = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    workspace = torch.empty(16 << 20, dtype=torch.uint8, device=device)
+    values, scales, gain, _ = _weight_parts(weight)
+    # MXFP4 auto selects mode="quantized"; request activation_mode="a16" to exercise
+    # NVFP4MultiRowTCGemvKernel with the SM121 12 MiB evict_first threshold directly.
+    activation_mode = "a16" if recipe == "mxfp4" else "auto"
+    q = query_from_call(
+        source,
+        weight,
+        activation_mode=activation_mode,
+        out=out,
+        workspace=workspace,
+    )
+    assert q.recipe == recipe
+    with PreparationSession(device=device, autotune=False) as session:
+        decl = plan(q)
+        session.prepare(
+            (
+                decl.request(
+                    name=f"{recipe}_12mib_{m}",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            source,
+                            values,
+                            scales,
+                            gain,
+                            out=out,
+                            workspace=workspace,
+                        )
+                    ),
+                ),
+            )
+        )
+        cfg = decl.selection.config
+        assert cfg.mode == "a16" and cfg.a16_backend == "tc_gemv", cfg
+        session.freeze()
+        out.fill_(float("nan"))
+        mm(source, weight, out=out, workspace=workspace, plan=decl)
+        torch.cuda.synchronize(device)
+        ref = source.float() @ decoded.float().T
+        assert torch.isfinite(out).all()
+        assert_close(out, ref)
+
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                mm(source, weight, out=out, workspace=workspace, plan=decl)
+            source.neg_()
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out).all()
+            assert_close(out, -ref)
+        finally:
+            graph.reset()

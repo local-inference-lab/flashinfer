@@ -11,6 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
@@ -263,7 +264,8 @@ class _CacheWriterState:
                 self.query.cache_kind,
                 self.query.cache_format,
             )
-        writer.run_compiled(self.compiled, args)
+        with cuda_device_context(cache.device):
+            writer.run_compiled(self.compiled, args)
 
 
 def plan(
@@ -290,8 +292,9 @@ def plan(
         )
 
     def materialize(_selection, detected):
-        compiled = compile_cache_writer(query.to_dict(), detected.ordinal)
-        load_programs(compiled)
+        with cuda_device_context(detected.ordinal):
+            compiled = compile_cache_writer(query.to_dict(), detected.ordinal)
+            load_programs(compiled)
         return attach_programs(_CacheWriterState(query, compiled), compiled)
 
     return Plan(

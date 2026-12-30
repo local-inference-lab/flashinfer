@@ -37,7 +37,11 @@ from b12x._lib.compile_pool import CompileJob
 from b12x.moe._shared.kernels import trellismx_boundary_fused
 from b12x.moe._shared.kernels.trellismx_boundary_fused import fused_output_stage
 from b12x.moe._shared.p8.p8_native_kernel import _arm_key, _select_arm
-from b12x.moe._shared.p8.plan import p8_capacity_launch_rows, p8_launch_rows
+from b12x.moe._shared.p8.plan import (
+    compile_launch_spec,
+    p8_capacity_launch_rows,
+    p8_launch_rows,
+)
 from b12x.moe._shared.p8.tile_policy import select_tile
 from b12x.moe.fused_moe.trellismx_p8 import (
     P8_OPTION_ATTRIBUTES,
@@ -262,18 +266,26 @@ def test_options_reject_wrong_types_and_values(field, value, error) -> None:
 
 
 def test_direct_rp2_auto_selection_is_one_tile_policy_arm() -> None:
-    """Direct RP2 keeps one fixed geometry across its enabled row counts."""
+    """Direct RP2 keeps one fixed geometry across its enabled row counts and strides."""
 
-    spec = SimpleNamespace(
-        rp2_direct_tile_m=0,
-        grouped_tile_m=0,
-        rp2_stride=192,
-        fc1_pipeline_stages=2,
-        fc1_warps=4,
-    )
     rows = range(1, int(P8RuntimeOptions().rp2_direct_max_tokens) + 1)
-    keys = {_arm_key(spec, True, True, row) for row in rows}
-    assert keys == {(True, True, select_tile(1)[0], 192, 2, 4)}
+    keys = {
+        _arm_key(
+            SimpleNamespace(
+                rp2_direct_tile_m=0,
+                grouped_tile_m=0,
+                rp2_stride=stride,
+                fc1_pipeline_stages=2,
+                fc1_warps=4,
+            ),
+            True,
+            True,
+            row,
+        )
+        for stride in (128, 192, 256)
+        for row in rows
+    }
+    assert keys == {(True, True, select_tile(1)[0], 0, 2, 4)}
 
 
 @pytest.mark.parametrize(
@@ -979,7 +991,10 @@ def test_the_attachment_declares_the_runtime_programs(cpu_layer3) -> None:
     assert entry.programs == runtime.program_declaration
     expected = (
         CompileJob.create(
-            P8_PROGRAM_FACTORY, runtime.program_spec, 17, CompileJob.DEVICE_ORDINAL
+            P8_PROGRAM_FACTORY,
+            compile_launch_spec(runtime.program_spec),
+            17,
+            CompileJob.DEVICE_ORDINAL,
         ),
     )
     assert entry.compile_jobs(17) == expected

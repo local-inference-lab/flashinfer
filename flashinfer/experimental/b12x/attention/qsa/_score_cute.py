@@ -36,7 +36,11 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 _CACHE: dict[tuple, object] = {}
@@ -855,6 +859,15 @@ def launch_score_representatives(
         }[t.dtype]
         for t in tensors
     )
+    if not compile_only_launches_enabled():
+        if prepared_query.device.type != "cuda":
+            raise ValueError(
+                f"QSA representative scoring requires CUDA tensors, got {prepared_query.device}"
+            )
+        if any(t.device != prepared_query.device for t in tensors[1:]):
+            raise ValueError(
+                "all QSA representative scoring tensors must be on one device"
+            )
     raw = (
         _prepared
         if _prepared is not None
@@ -879,16 +892,17 @@ def launch_score_representatives(
         for program in program_keys(raw):
             record_program(program)
         return raw
-    raw(
-        tuple(_pointer(t, dt) for t, dt in zip(tensors, types, strict=True)),
-        (
-            Int64(compressed_cache.stride(0)),
-            Int64(compressed_cache.stride(1)),
-            Int64(compressed_block_table.stride(0)),
-            Int64(scores.stride(0)),
-        ),
-        Int32(prepared_query.shape[0]),
-        Int32(group_offset),
-        Int32(group_count),
-        current_cuda_stream(),
-    )
+    with cuda_device_context(prepared_query.device):
+        raw(
+            tuple(_pointer(t, dt) for t, dt in zip(tensors, types, strict=True)),
+            (
+                Int64(compressed_cache.stride(0)),
+                Int64(compressed_cache.stride(1)),
+                Int64(compressed_block_table.stride(0)),
+                Int64(scores.stride(0)),
+            ),
+            Int32(prepared_query.shape[0]),
+            Int32(group_offset),
+            Int32(group_count),
+            current_cuda_stream(),
+        )

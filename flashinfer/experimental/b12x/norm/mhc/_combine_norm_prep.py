@@ -93,6 +93,13 @@ COMBINE_NORM_MXFP8_TUNING = make_fixed_contract(
 )
 
 
+def _compile_query_payload(query: FusedMhcCombineNormMxfp8Query) -> FrozenMapping:
+    """Canonicalize ``max_tokens`` so capacity buckets share one compiled bundle."""
+    payload = COMBINE_NORM_MXFP8_TUNING.encode_query(query)
+    payload["max_tokens"] = FUSED_MHC_COMBINE_NORM_MXFP8_MAX_TOKENS
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_combine_norm_mxfp8_plan(payload, ordinal):
     q = FusedMhcCombineNormMxfp8Query(**dict(payload))
@@ -135,6 +142,14 @@ class PreparedMhcCombineNormMxfp8:
         weight_offset: float = 0.0,
     ) -> None:
         q = self.query
+        if (
+            isinstance(state, torch.Tensor)
+            and state.ndim == 3
+            and int(state.shape[0]) > q.max_tokens
+        ):
+            raise ValueError(
+                f"runtime num_tokens={int(state.shape[0])} exceeds compiled max_tokens={q.max_tokens}"
+            )
         launch_fused_mhc_combine_norm_mxfp8(
             state,
             norm_weight,
@@ -151,7 +166,7 @@ class PreparedMhcCombineNormMxfp8:
             eps_outside_sqrt=q.eps_outside_sqrt,
             min_amax=q.min_amax,
             use_pdl=q.use_pdl,
-            max_tokens=q.max_tokens,
+            max_tokens=None,
             compiled=self.bundle,
         )
 
@@ -247,19 +262,19 @@ def plan_combine_norm_mxfp8(
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
 
+    compile_payload = _compile_query_payload(query)
+
     def jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.norm.mhc._combine_norm_prep:compile_combine_norm_mxfp8_plan",
-                COMBINE_NORM_MXFP8_TUNING.encode_query(query),
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, detected):
-        bundle = compile_combine_norm_mxfp8_plan(
-            COMBINE_NORM_MXFP8_TUNING.encode_query(query), detected.ordinal
-        )
+        bundle = compile_combine_norm_mxfp8_plan(compile_payload, detected.ordinal)
         load_programs(bundle)
         cuda_device = torch.device("cuda", detected.ordinal)
         return attach_programs(

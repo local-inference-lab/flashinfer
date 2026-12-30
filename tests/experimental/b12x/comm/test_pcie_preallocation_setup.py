@@ -463,6 +463,7 @@ def test_oneshot_direct_cuda_constructor_executes_all_collective_gates(
         "preflight",
         ("set-device", 0),
         "contract",
+        ("set-device", 0),
         "native-init",
         "native-verdict",
     ]

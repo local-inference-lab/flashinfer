@@ -57,7 +57,7 @@ def test_compile_window_stage_keys_compile_spec_by_effective_lookback(monkeypatc
     spec_full = compile_window_stage(**common, lookback=1152)
     spec_short = compile_window_stage(**common, lookback=1024)
 
-    assert spec_default.version == 3
+    assert spec_default.version == 4
     assert spec_default == spec_full
     assert spec_default.hash_key == spec_full.hash_key
     assert spec_default.json_key == spec_full.json_key

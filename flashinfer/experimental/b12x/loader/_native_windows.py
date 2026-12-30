@@ -54,7 +54,7 @@ def build() -> Path:
         source.read_bytes() + source.with_name("_cuda_range.h").read_bytes() + identity
     ).hexdigest()[:24]
     cache = (
-        Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
         / "b12x/loader"
         / digest
     )

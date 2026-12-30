@@ -57,6 +57,26 @@ def _pointers():
     }
 
 
+def _compile_query_payload(query: EngramQuery) -> FrozenMapping:
+    """Canonicalize query fields ignored by ``compile_engram`` for the declared operation."""
+    payload = {name: getattr(query, name) for name in EngramQuery.__dataclass_fields__}
+    payload["max_seqs"] = 1
+    payload["max_requests"] = 1
+    payload["layer_id"] = 0
+    payload["compressed_vocab_size"] = 1
+    if query.operation == "hash":
+        payload["max_tokens"] = 1
+        payload["tp_size"] = 1
+        payload["tp_rank"] = 0
+        payload["table_rows"] = 1
+        payload["compact_rows"] = False
+        payload["resident_scales"] = False
+    else:
+        payload["vocab_size"] = 1
+        payload["pad_id"] = 0
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_engram(query_payload, config_payload, ordinal):
     """Compile only the native operation admitted by this declaration."""
@@ -115,9 +135,8 @@ def compile_engram(query_payload, config_payload, ordinal):
                 p["num_seqs"],
                 p["num_tokens"],
                 p["request_ids"],
-                MAX_TOKENS=t,
                 num_warps=1,
-                grid=(t, 1, 1),
+                grid=(1, 1, 1),
             ),
             kernels._hash_vec.warmup(
                 p["compressed"],
@@ -240,6 +259,8 @@ def make_plan(
             )
         return MemoryRequirements(scratch=scratch, persistent=persistent)
 
+    compile_payload = _compile_query_payload(query)
+
     def materialize(selection, device):
         del device
         spec = memory(selection.config, None).scratch
@@ -278,8 +299,8 @@ def make_plan(
             spec,
             load_programs(
                 compile_engram(
-                    TUNING.encode_query(query),
-                    TUNING.encode_config(selection.config),
+                    compile_payload,
+                    FrozenMapping(TUNING.encode_config(selection.config)),
                     caps.device.index,
                 )
             ),
@@ -294,8 +315,8 @@ def make_plan(
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.sequence.engram._preparation:compile_engram",
-                TUNING.encode_query(query),
-                TUNING.encode_config(config),
+                compile_payload,
+                FrozenMapping(TUNING.encode_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),

@@ -11,14 +11,31 @@ import triton.language as tl
 
 from b12x._lib.compile_plan import launch_triton
 from b12x._lib.device_constants import copy_to_device_constant
+from b12x._lib.utils.device import cuda_device_context
 
 _DECODE_BLOCK_CHUNKS = 128
 _DECODE_BLOCK_PAGES = 128
+_DECODE_BLOCK_WORK_ITEMS = 512
+_MIN_BLOCK_BATCH = 32
 _PREFILL_BLOCK_WORK_ITEMS = 128
 _PREFILL_BLOCK_ROWS = 128
 _MSA_UNION_TOPK = 16
 _MSA_UNION_TOKENS_PER_TILE = 8
 _MSA_UNION_MAX_BLOCKS = _MSA_UNION_TOPK * _MSA_UNION_TOKENS_PER_TILE
+
+
+def _block_batch(batch: int) -> int:
+    """Round batch up to a warp-aligned power-of-two Triton tile width."""
+    return max(_MIN_BLOCK_BATCH, int(triton.next_power_of_2(int(batch))))
+
+
+def _launch_device(args: Sequence[object]) -> torch.device | None:
+    """Return the first tensor device among Triton launch arguments, if any."""
+    for arg in args:
+        device = getattr(arg, "device", None)
+        if device is not None:
+            return device
+    return None
 
 
 def _metadata_launch(
@@ -28,22 +45,38 @@ def _metadata_launch(
     grid: tuple[int, ...],
     args: tuple[object, ...],
     constexprs: dict[str, object],
+    *,
+    device: torch.device | int | str | None = None,
 ) -> object:
     """Launch a resident replay kernel or resolve its exact Triton program."""
-    if prepared is not None:
-        try:
-            compiled = prepared[key]
-        except KeyError:
-            raise RuntimeError(
-                f"prepared graph replay metadata is missing {key!r}"
-            ) from None
-        # CompiledKernel takes runtime arguments only.  Its grid ABI is always
-        # three-dimensional even when the Triton source uses fewer axes.
-        return compiled[tuple((*grid, 1, 1)[:3])](*args)
-    return launch_triton(kernel, grid, *args, **constexprs)
+    target_device = _launch_device(args) if device is None else device
+    with cuda_device_context(target_device):
+        if prepared is not None:
+            try:
+                compiled = prepared[key]
+            except KeyError:
+                raise RuntimeError(
+                    f"prepared graph replay metadata is missing {key!r}"
+                ) from None
+            # CompiledKernel takes runtime arguments only.  Its grid ABI is always
+            # three-dimensional even when the Triton source uses fewer axes.
+            return compiled[tuple((*grid, 1, 1)[:3])](*args)
+        return launch_triton(kernel, grid, *args, **constexprs)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "req_to_token_row_stride",
+        "req_to_token_numel",
+        "page_table_row_stride",
+        "swa_page_table_row_stride",
+        "req_pool_indices_stride",
+        "seq_lens_stride",
+        "swa_index_mapping_size",
+        "batch",
+        "max_pages",
+    ]
+)
 def stage_decode_cuda_graph_metadata_triton(
     req_to_token_ptr,
     req_pool_indices_ptr,
@@ -60,9 +93,9 @@ def stage_decode_cuda_graph_metadata_triton(
     req_pool_indices_stride,
     seq_lens_stride,
     swa_index_mapping_size,
+    batch,
+    max_pages,
     PAGE_SIZE: tl.constexpr,
-    BATCH: tl.constexpr,
-    MAX_PAGES: tl.constexpr,
     HAS_SWA: tl.constexpr,
     BLOCK_PAGES: tl.constexpr,
 ):
@@ -73,10 +106,10 @@ def stage_decode_cuda_graph_metadata_triton(
         seq_len = tl.load(seq_lens_ptr + req_idx * seq_lens_stride).to(tl.int32)
         tl.store(cache_seqlens_ptr + req_idx, seq_len)
         tl.store(cu_seqlens_q_ptr + req_idx, req_idx)
-        tl.store(cu_seqlens_q_ptr + BATCH, BATCH, mask=req_idx == 0)
+        tl.store(cu_seqlens_q_ptr + batch, batch, mask=req_idx == 0)
 
     page_offsets = page_block_idx * BLOCK_PAGES + tl.arange(0, BLOCK_PAGES)
-    page_mask = page_offsets < MAX_PAGES
+    page_mask = page_offsets < max_pages
     req_pool_idx = tl.load(req_pool_indices_ptr + req_idx * req_pool_indices_stride).to(
         tl.int64
     )
@@ -115,7 +148,16 @@ def stage_decode_cuda_graph_metadata_triton(
         )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "page_table_row_stride",
+        "swa_page_table_row_stride",
+        "out_cache_loc_stride",
+        "out_cache_loc_swa_stride",
+        "swa_index_mapping_size",
+        "max_pages",
+    ]
+)
 def patch_decode_cuda_graph_current_pages_triton(
     cache_seqlens_ptr,
     page_table_ptr,
@@ -128,9 +170,9 @@ def patch_decode_cuda_graph_current_pages_triton(
     out_cache_loc_stride,
     out_cache_loc_swa_stride,
     swa_index_mapping_size,
+    max_pages,
     PAGE_SIZE: tl.constexpr,
     FILL_VALUE: tl.constexpr,
-    MAX_PAGES: tl.constexpr,
     HAS_SWA: tl.constexpr,
     HAS_OUT_CACHE_LOC_SWA: tl.constexpr,
     BLOCK_PAGES: tl.constexpr,
@@ -145,11 +187,11 @@ def patch_decode_cuda_graph_current_pages_triton(
     valid = (cache_len != FILL_VALUE) | (out_cache_loc != 0)
     logical_page = tl.minimum(
         tl.maximum((cache_len - 1) // PAGE_SIZE, 0),
-        MAX_PAGES - 1,
+        max_pages - 1,
     )
 
     page_offsets = page_block_idx * BLOCK_PAGES + tl.arange(0, BLOCK_PAGES)
-    page_mask = page_offsets < MAX_PAGES
+    page_mask = page_offsets < max_pages
     invalid_page_mask = page_mask & ~valid
     tl.store(
         page_table_ptr + req_idx * page_table_row_stride + page_offsets,
@@ -191,7 +233,14 @@ def patch_decode_cuda_graph_current_pages_triton(
             )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "req_to_token_row_stride",
+        "req_to_token_numel",
+        "page_table_row_stride",
+        "max_pages",
+    ]
+)
 def build_decode_graph_page_table_full_triton(
     req_to_token_ptr,
     req_pool_indices_ptr,
@@ -199,8 +248,8 @@ def build_decode_graph_page_table_full_triton(
     req_to_token_row_stride,
     req_to_token_numel,
     page_table_row_stride,
+    max_pages,
     PAGE_SIZE: tl.constexpr,
-    MAX_PAGES: tl.constexpr,
     BLOCK_PAGES: tl.constexpr,
 ):
     req_idx = tl.program_id(axis=0)
@@ -208,7 +257,7 @@ def build_decode_graph_page_table_full_triton(
 
     req_pool_idx = tl.load(req_pool_indices_ptr + req_idx).to(tl.int64)
     page_offsets = page_block_idx * BLOCK_PAGES + tl.arange(0, BLOCK_PAGES)
-    page_mask = page_offsets < MAX_PAGES
+    page_mask = page_offsets < max_pages
     flat_token_offsets = (
         req_pool_idx * req_to_token_row_stride + page_offsets.to(tl.int64) * PAGE_SIZE
     )
@@ -226,7 +275,14 @@ def build_decode_graph_page_table_full_triton(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "max_chunks_per_req",
+        "block_valid_capacity",
+        "lut_size",
+        "batch",
+    ]
+)
 def update_decode_graph_metadata_fused_triton(
     cache_seqlens_ptr,
     request_indices_ptr,
@@ -241,15 +297,15 @@ def update_decode_graph_metadata_fused_triton(
     max_chunks_per_req,
     block_valid_capacity,
     lut_size,
+    batch,
     PAGE_SIZE: tl.constexpr,
     WINDOW_PAGE_SPAN: tl.constexpr,
     WINDOW_LEFT: tl.constexpr,
-    BATCH: tl.constexpr,
     BLOCK_BATCH: tl.constexpr,
     BLOCK_WORK_ITEMS: tl.constexpr,
 ):
     batch_offsets = tl.arange(0, BLOCK_BATCH)
-    batch_mask = batch_offsets < BATCH
+    batch_mask = batch_offsets < batch
     cache_len = tl.load(cache_seqlens_ptr + batch_offsets, mask=batch_mask, other=0).to(
         tl.int32
     )
@@ -299,16 +355,22 @@ def update_decode_graph_metadata_fused_triton(
     )
     tl.store(kv_chunk_size_ptr, chunk_pages * PAGE_SIZE)
 
-    work_offsets = tl.arange(0, BLOCK_WORK_ITEMS)
-    block_valid_mask = work_offsets < block_valid_capacity
-    tl.store(
-        block_valid_mask_ptr + work_offsets,
-        tl.zeros((BLOCK_WORK_ITEMS,), tl.int32),
-        mask=block_valid_mask,
-    )
+    zeros = tl.zeros((BLOCK_WORK_ITEMS,), tl.int32)
+    for base in range(0, block_valid_capacity, BLOCK_WORK_ITEMS):
+        work_offsets = base + tl.arange(0, BLOCK_WORK_ITEMS)
+        tl.store(
+            block_valid_mask_ptr + work_offsets,
+            zeros,
+            mask=work_offsets < block_valid_capacity,
+        )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "total_q_capacity",
+        "block_valid_capacity",
+    ]
+)
 def build_msa_prefill_union_metadata_triton(
     q2k_indices_ptr,
     cache_seqlens_ptr,
@@ -410,7 +472,14 @@ def build_msa_prefill_union_metadata_triton(
     tl.store(union_counts_ptr + union_count_offset, union_count, mask=work_valid)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "work_items_capacity",
+        "block_valid_capacity",
+        "batch",
+        "max_q_tiles_per_req",
+    ]
+)
 def update_decode_graph_compact_work_metadata_triton(
     request_indices_ptr,
     qo_tile_indices_ptr,
@@ -419,8 +488,8 @@ def update_decode_graph_compact_work_metadata_triton(
     block_valid_mask_ptr,
     work_items_capacity,
     block_valid_capacity,
-    BATCH: tl.constexpr,
-    MAX_Q_TILES_PER_REQ: tl.constexpr,
+    batch,
+    max_q_tiles_per_req,
     BLOCK_CHUNKS: tl.constexpr,
 ):
     req_idx = tl.program_id(axis=0)
@@ -429,11 +498,11 @@ def update_decode_graph_compact_work_metadata_triton(
     req_start = tl.load(o_indptr_ptr + req_idx).to(tl.int32)
     req_end = tl.load(o_indptr_ptr + req_idx + 1).to(tl.int32)
     num_chunks = req_end - req_start
-    num_work_items = num_chunks * MAX_Q_TILES_PER_REQ
+    num_work_items = num_chunks * max_q_tiles_per_req
     qo_tile_idx = chunk_offsets // num_chunks
     kv_tile_idx = chunk_offsets - qo_tile_idx * num_chunks
-    work_offsets = req_start * MAX_Q_TILES_PER_REQ + chunk_offsets
-    active = (req_idx < BATCH) & (chunk_offsets < num_work_items)
+    work_offsets = req_start * max_q_tiles_per_req + chunk_offsets
+    active = (req_idx < batch) & (chunk_offsets < num_work_items)
     work_mask = active & (work_offsets < work_items_capacity)
     valid_mask = work_mask & (work_offsets < block_valid_capacity)
     tl.store(request_indices_ptr + work_offsets, req_idx, mask=work_mask)
@@ -444,7 +513,13 @@ def update_decode_graph_compact_work_metadata_triton(
     tl.store(block_valid_mask_ptr + work_offsets, 1, mask=valid_mask)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "kv_chunk_size",
+        "block_valid_capacity",
+        "batch",
+    ]
+)
 def update_msa_decode_graph_metadata_fused_triton(
     cache_seqlens_ptr,
     merge_indptr_ptr,
@@ -454,14 +529,14 @@ def update_msa_decode_graph_metadata_fused_triton(
     kv_window_start_tokens_ptr,
     kv_chunk_size,
     block_valid_capacity,
+    batch,
     PAGE_SIZE: tl.constexpr,
     PAGES_PER_BLOCK: tl.constexpr,
-    BATCH: tl.constexpr,
     BLOCK_BATCH: tl.constexpr,
     BLOCK_WORK_ITEMS: tl.constexpr,
 ):
     batch_offsets = tl.arange(0, BLOCK_BATCH)
-    batch_mask = batch_offsets < BATCH
+    batch_mask = batch_offsets < batch
     cache_len = tl.load(cache_seqlens_ptr + batch_offsets, mask=batch_mask, other=0).to(
         tl.int32
     )
@@ -491,15 +566,23 @@ def update_msa_decode_graph_metadata_fused_triton(
     )
     tl.store(kv_chunk_size_ptr, kv_chunk_size)
 
-    work_offsets = tl.arange(0, BLOCK_WORK_ITEMS)
-    tl.store(
-        block_valid_mask_ptr + work_offsets,
-        tl.zeros((BLOCK_WORK_ITEMS,), tl.int32),
-        mask=work_offsets < block_valid_capacity,
-    )
+    zeros = tl.zeros((BLOCK_WORK_ITEMS,), tl.int32)
+    for base in range(0, block_valid_capacity, BLOCK_WORK_ITEMS):
+        work_offsets = base + tl.arange(0, BLOCK_WORK_ITEMS)
+        tl.store(
+            block_valid_mask_ptr + work_offsets,
+            zeros,
+            mask=work_offsets < block_valid_capacity,
+        )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "lut_size",
+        "batch",
+        "fixed_kv_chunk_size",
+    ]
+)
 def update_regular_decode_graph_metadata_fused_triton(
     cache_seqlens_ptr,
     merge_indptr_ptr,
@@ -509,17 +592,17 @@ def update_regular_decode_graph_metadata_fused_triton(
     decode_chunk_pages_lut_ptr,
     kv_chunk_size_tensor_ptr,
     lut_size,
+    batch,
+    fixed_kv_chunk_size,
     PAGE_SIZE: tl.constexpr,
     WINDOW_PAGE_SPAN: tl.constexpr,
     WINDOW_LEFT: tl.constexpr,
-    BATCH: tl.constexpr,
     BLOCK_BATCH: tl.constexpr,
     USE_LUT: tl.constexpr,
     HAS_KV_CHUNK_SIZE_TENSOR: tl.constexpr,
-    FIXED_KV_CHUNK_SIZE: tl.constexpr,
 ):
     batch_offsets = tl.arange(0, BLOCK_BATCH)
-    batch_mask = batch_offsets < BATCH
+    batch_mask = batch_offsets < batch
     cache_len = tl.load(cache_seqlens_ptr + batch_offsets, mask=batch_mask, other=0).to(
         tl.int32
     )
@@ -540,7 +623,7 @@ def update_regular_decode_graph_metadata_fused_triton(
     elif HAS_KV_CHUNK_SIZE_TENSOR:
         kv_chunk_size = tl.load(kv_chunk_size_tensor_ptr).to(tl.int32)
     else:
-        kv_chunk_size = tl.full((), FIXED_KV_CHUNK_SIZE, tl.int32)
+        kv_chunk_size = tl.zeros((), tl.int32) + fixed_kv_chunk_size
 
     effective_tokens = effective_pages * PAGE_SIZE
     num_chunks = tl.maximum((effective_tokens + kv_chunk_size - 1) // kv_chunk_size, 1)
@@ -566,17 +649,17 @@ def update_regular_decode_graph_metadata_fused_triton(
     tl.store(kv_chunk_size_ptr, kv_chunk_size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch"])
 def update_decode_graph_window_start_tokens_triton(
     cache_seqlens_ptr,
     kv_window_start_tokens_ptr,
+    batch,
     PAGE_SIZE: tl.constexpr,
     WINDOW_LEFT: tl.constexpr,
-    BATCH: tl.constexpr,
     BLOCK_BATCH: tl.constexpr,
 ):
     batch_offsets = tl.arange(0, BLOCK_BATCH)
-    batch_mask = batch_offsets < BATCH
+    batch_mask = batch_offsets < batch
     cache_len = tl.load(cache_seqlens_ptr + batch_offsets, mask=batch_mask, other=0).to(
         tl.int32
     )
@@ -589,7 +672,16 @@ def update_decode_graph_window_start_tokens_triton(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "work_items_capacity",
+        "block_valid_capacity",
+        "batch",
+        "max_q_tiles_per_req",
+        "max_chunks_per_q_tile",
+        "fixed_kv_chunk_size",
+    ]
+)
 def update_prefill_graph_work_metadata_triton(
     cache_seqlens_ptr,
     cu_seqlens_q_ptr,
@@ -600,11 +692,12 @@ def update_prefill_graph_work_metadata_triton(
     block_valid_mask_ptr,
     kv_chunk_size_ptr,
     kv_window_start_tokens_ptr,
-    work_items_capacity: tl.constexpr,
-    block_valid_capacity: tl.constexpr,
-    BATCH: tl.constexpr,
-    MAX_Q_TILES_PER_REQ: tl.constexpr,
-    MAX_CHUNKS_PER_Q_TILE: tl.constexpr,
+    work_items_capacity,
+    block_valid_capacity,
+    batch,
+    max_q_tiles_per_req,
+    max_chunks_per_q_tile,
+    fixed_kv_chunk_size,
     CTA_TILE_Q: tl.constexpr,
     GQA_GROUP_SIZE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -612,21 +705,21 @@ def update_prefill_graph_work_metadata_triton(
     SPLIT_KV: tl.constexpr,
     ADAPTIVE_CHUNKING: tl.constexpr,
     MSA_BLOCK_SPARSE: tl.constexpr,
-    FIXED_KV_CHUNK_SIZE: tl.constexpr,
+    HAS_FIXED_KV_CHUNK_SIZE: tl.constexpr,
     BLOCK_BATCH: tl.constexpr,
     BLOCK_WORK_ITEMS: tl.constexpr,
 ):
     block_idx = tl.program_id(axis=0)
     offsets = block_idx * BLOCK_WORK_ITEMS + tl.arange(0, BLOCK_WORK_ITEMS)
-    slots_per_req = MAX_Q_TILES_PER_REQ * MAX_CHUNKS_PER_Q_TILE
+    slots_per_req = max_q_tiles_per_req * max_chunks_per_q_tile
     req_idx = offsets // slots_per_req
     req_local = offsets - req_idx * slots_per_req
-    q_tile_idx = req_local // MAX_CHUNKS_PER_Q_TILE
-    kv_tile_idx = req_local - q_tile_idx * MAX_CHUNKS_PER_Q_TILE
+    q_tile_idx = req_local // max_chunks_per_q_tile
+    kv_tile_idx = req_local - q_tile_idx * max_chunks_per_q_tile
 
     in_block_capacity = offsets < block_valid_capacity
     in_work_capacity = offsets < work_items_capacity
-    in_batch = req_idx < BATCH
+    in_batch = req_idx < batch
     usable = in_block_capacity & in_work_capacity & in_batch
 
     q_start = tl.load(cu_seqlens_q_ptr + req_idx, mask=usable, other=0).to(tl.int32)
@@ -650,7 +743,7 @@ def update_prefill_graph_work_metadata_triton(
 
     if ADAPTIVE_CHUNKING:
         batch_offsets = tl.arange(0, BLOCK_BATCH)
-        batch_mask = batch_offsets < BATCH
+        batch_mask = batch_offsets < batch
         policy_cache_len = tl.load(
             cache_seqlens_ptr + batch_offsets,
             mask=batch_mask,
@@ -668,7 +761,7 @@ def update_prefill_graph_work_metadata_triton(
             axis=0,
         )
         adaptive_chunk_pages = tl.maximum(
-            (policy_pages + MAX_CHUNKS_PER_Q_TILE - 1) // MAX_CHUNKS_PER_Q_TILE,
+            (policy_pages + max_chunks_per_q_tile - 1) // max_chunks_per_q_tile,
             1,
         )
         kv_chunk_size = adaptive_chunk_pages * PAGE_SIZE
@@ -677,8 +770,8 @@ def update_prefill_graph_work_metadata_triton(
             kv_chunk_size,
             mask=offsets == 0,
         )
-    elif FIXED_KV_CHUNK_SIZE > 0:
-        kv_chunk_size = tl.full((), FIXED_KV_CHUNK_SIZE, tl.int32)
+    elif HAS_FIXED_KV_CHUNK_SIZE:
+        kv_chunk_size = tl.zeros((), tl.int32) + fixed_kv_chunk_size
         tl.store(kv_chunk_size_ptr + offsets, kv_chunk_size, mask=offsets == 0)
     else:
         kv_chunk_size = tl.load(kv_chunk_size_ptr).to(tl.int32)
@@ -967,14 +1060,14 @@ def update_prefill_graph_compact_split_work_metadata_triton(
     tl.store(kv_tile_indices_ptr + offsets, kv_tile_idx, mask=in_work_capacity)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch"])
 def prefix_prefill_graph_o_indptr_triton(
     o_indptr_ptr,
-    BATCH: tl.constexpr,
+    batch,
     BLOCK_BATCH: tl.constexpr,
 ):
     batch_offsets = tl.arange(0, BLOCK_BATCH)
-    batch_mask = batch_offsets < BATCH
+    batch_mask = batch_offsets < batch
     counts = tl.load(
         o_indptr_ptr + batch_offsets + 1,
         mask=batch_mask,
@@ -994,8 +1087,6 @@ def update_prefill_graph_row_indptr_triton(
     cu_seqlens_q_ptr,
     o_indptr_ptr,
     merge_indptr_ptr,
-    BATCH: tl.constexpr,
-    MAX_Q_ROWS_PER_REQ: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
 ):
     req_idx = tl.program_id(axis=0)
@@ -1018,8 +1109,7 @@ def update_prefill_graph_row_indptr_triton(
         request_partial_start + (rows + 1) * num_chunks,
         mask=row_mask,
     )
-    if BATCH > 0:
-        tl.store(merge_indptr_ptr, 0, mask=(req_idx == 0) & (row_block_idx == 0))
+    tl.store(merge_indptr_ptr, 0, mask=(req_idx == 0) & (row_block_idx == 0))
 
 
 def make_decode_chunk_pages_lut_tensor(
@@ -1203,28 +1293,31 @@ def stage_decode_cuda_graph_metadata(
             raise ValueError("swa_index_mapping must be non-empty")
 
     page_blocks = triton.cdiv(max_pages, _DECODE_BLOCK_PAGES)
-    stage_decode_cuda_graph_metadata_triton[(bs, page_blocks)](
-        req_to_token,
-        req_pool_indices,
-        seq_lens,
-        cache_seqlens,
-        cu_seqlens_q,
-        page_table,
-        page_table if swa_page_table is None else swa_page_table,
-        req_to_token if swa_index_mapping is None else swa_index_mapping,
-        req_to_token.stride(0),
-        req_to_token.numel(),
-        page_table.stride(0),
-        page_table.stride(0) if swa_page_table is None else swa_page_table.stride(0),
-        req_pool_indices.stride(0),
-        seq_lens.stride(0),
-        1 if swa_index_mapping is None else swa_index_mapping.numel(),
-        PAGE_SIZE=page_size,
-        BATCH=bs,
-        MAX_PAGES=max_pages,
-        HAS_SWA=has_swa,
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(device):
+        stage_decode_cuda_graph_metadata_triton[(bs, page_blocks)](
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            cache_seqlens,
+            cu_seqlens_q,
+            page_table,
+            page_table if swa_page_table is None else swa_page_table,
+            req_to_token if swa_index_mapping is None else swa_index_mapping,
+            req_to_token.stride(0),
+            req_to_token.numel(),
+            page_table.stride(0),
+            page_table.stride(0)
+            if swa_page_table is None
+            else swa_page_table.stride(0),
+            req_pool_indices.stride(0),
+            seq_lens.stride(0),
+            1 if swa_index_mapping is None else swa_index_mapping.numel(),
+            bs,
+            max_pages,
+            PAGE_SIZE=page_size,
+            HAS_SWA=has_swa,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
 
 
 def patch_decode_cuda_graph_current_pages(
@@ -1284,27 +1377,30 @@ def patch_decode_cuda_graph_current_pages(
                 raise ValueError("swa_index_mapping must be non-empty")
 
     page_blocks = triton.cdiv(max_pages, _DECODE_BLOCK_PAGES)
-    patch_decode_cuda_graph_current_pages_triton[(bs, page_blocks)](
-        cache_seqlens,
-        page_table,
-        page_table if swa_page_table is None else swa_page_table,
-        out_cache_loc,
-        out_cache_loc if out_cache_loc_swa is None else out_cache_loc_swa,
-        page_table if swa_index_mapping is None else swa_index_mapping,
-        page_table.stride(0),
-        page_table.stride(0) if swa_page_table is None else swa_page_table.stride(0),
-        out_cache_loc.stride(0),
-        out_cache_loc.stride(0)
-        if out_cache_loc_swa is None
-        else out_cache_loc_swa.stride(0),
-        1 if swa_index_mapping is None else swa_index_mapping.numel(),
-        PAGE_SIZE=page_size,
-        FILL_VALUE=int(fill_value),
-        MAX_PAGES=max_pages,
-        HAS_SWA=has_swa,
-        HAS_OUT_CACHE_LOC_SWA=has_out_cache_loc_swa,
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(device):
+        patch_decode_cuda_graph_current_pages_triton[(bs, page_blocks)](
+            cache_seqlens,
+            page_table,
+            page_table if swa_page_table is None else swa_page_table,
+            out_cache_loc,
+            out_cache_loc if out_cache_loc_swa is None else out_cache_loc_swa,
+            page_table if swa_index_mapping is None else swa_index_mapping,
+            page_table.stride(0),
+            page_table.stride(0)
+            if swa_page_table is None
+            else swa_page_table.stride(0),
+            out_cache_loc.stride(0),
+            out_cache_loc.stride(0)
+            if out_cache_loc_swa is None
+            else out_cache_loc_swa.stride(0),
+            1 if swa_index_mapping is None else swa_index_mapping.numel(),
+            max_pages,
+            PAGE_SIZE=page_size,
+            FILL_VALUE=int(fill_value),
+            HAS_SWA=has_swa,
+            HAS_OUT_CACHE_LOC_SWA=has_out_cache_loc_swa,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
 
 
 def update_decode_graph_chunk_metadata_fused(
@@ -1412,17 +1508,15 @@ def update_decode_graph_chunk_metadata_fused(
             decode_chunk_pages_lut,
             max_chunks_per_req,
             block_valid_capacity,
-            decode_chunk_pages_lut.shape[0],
+            int(decode_chunk_pages_lut.shape[0]),
+            bs,
         ),
         {
             "PAGE_SIZE": page_size,
             "WINDOW_PAGE_SPAN": int(window_page_span),
             "WINDOW_LEFT": int(window_left),
-            "BATCH": bs,
-            "BLOCK_BATCH": triton.next_power_of_2(bs),
-            "BLOCK_WORK_ITEMS": triton.next_power_of_2(
-                max(work_items_capacity, block_valid_capacity)
-            ),
+            "BLOCK_BATCH": _block_batch(bs),
+            "BLOCK_WORK_ITEMS": _DECODE_BLOCK_WORK_ITEMS,
         },
     )
     _metadata_launch(
@@ -1438,10 +1532,10 @@ def update_decode_graph_chunk_metadata_fused(
             block_valid_mask,
             work_items_capacity,
             block_valid_capacity,
+            bs,
+            max_q_tiles_per_req,
         ),
         {
-            "BATCH": bs,
-            "MAX_Q_TILES_PER_REQ": max_q_tiles_per_req,
             "BLOCK_CHUNKS": _DECODE_BLOCK_CHUNKS,
         },
     )
@@ -1517,17 +1611,18 @@ def update_decode_graph_replay_metadata(
         )
 
     page_blocks = triton.cdiv(int(page_table.shape[1]), _DECODE_BLOCK_PAGES)
-    build_decode_graph_page_table_full_triton[(bs, page_blocks)](
-        req_to_token,
-        req_pool_indices,
-        page_table,
-        req_to_token.stride(0),
-        req_to_token.numel(),
-        page_table.stride(0),
-        PAGE_SIZE=page_size,
-        MAX_PAGES=int(page_table.shape[1]),
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(page_table.device):
+        build_decode_graph_page_table_full_triton[(bs, page_blocks)](
+            req_to_token,
+            req_pool_indices,
+            page_table,
+            req_to_token.stride(0),
+            req_to_token.numel(),
+            page_table.stride(0),
+            int(page_table.shape[1]),
+            PAGE_SIZE=page_size,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
 
     update_decode_graph_chunk_metadata_fused(
         cache_seqlens=cache_seqlens,
@@ -1640,15 +1735,13 @@ def update_msa_decode_graph_chunk_metadata(
             kv_window_start_tokens,
             kv_chunk_size,
             block_valid_capacity,
+            bs,
         ),
         {
             "PAGE_SIZE": page_size,
             "PAGES_PER_BLOCK": 128 // int(page_size),
-            "BATCH": bs,
-            "BLOCK_BATCH": triton.next_power_of_2(bs),
-            "BLOCK_WORK_ITEMS": triton.next_power_of_2(
-                max(work_items_capacity, block_valid_capacity)
-            ),
+            "BLOCK_BATCH": _block_batch(bs),
+            "BLOCK_WORK_ITEMS": _DECODE_BLOCK_WORK_ITEMS,
         },
     )
     _metadata_launch(
@@ -1664,8 +1757,10 @@ def update_msa_decode_graph_chunk_metadata(
             block_valid_mask,
             work_items_capacity,
             block_valid_capacity,
+            bs,
+            1,
         ),
-        {"BATCH": bs, "MAX_Q_TILES_PER_REQ": 1, "BLOCK_CHUNKS": _DECODE_BLOCK_CHUNKS},
+        {"BLOCK_CHUNKS": _DECODE_BLOCK_CHUNKS},
     )
 
 
@@ -1704,17 +1799,18 @@ def update_msa_decode_graph_replay_metadata(
         raise ValueError("req_pool_indices shape must match cache_seqlens batch")
 
     page_blocks = triton.cdiv(int(page_table.shape[1]), _DECODE_BLOCK_PAGES)
-    build_decode_graph_page_table_full_triton[(bs, page_blocks)](
-        req_to_token,
-        req_pool_indices,
-        page_table,
-        req_to_token.stride(0),
-        req_to_token.numel(),
-        page_table.stride(0),
-        PAGE_SIZE=page_size,
-        MAX_PAGES=int(page_table.shape[1]),
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(page_table.device):
+        build_decode_graph_page_table_full_triton[(bs, page_blocks)](
+            req_to_token,
+            req_pool_indices,
+            page_table,
+            req_to_token.stride(0),
+            req_to_token.numel(),
+            page_table.stride(0),
+            int(page_table.shape[1]),
+            PAGE_SIZE=page_size,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
     update_msa_decode_graph_chunk_metadata(
         cache_seqlens=cache_seqlens,
         request_indices=request_indices,
@@ -1765,17 +1861,18 @@ def update_regular_decode_graph_replay_metadata(
         raise ValueError("req_pool_indices shape must match cache_seqlens batch")
 
     page_blocks = triton.cdiv(int(page_table.shape[1]), _DECODE_BLOCK_PAGES)
-    build_decode_graph_page_table_full_triton[(bs, page_blocks)](
-        req_to_token,
-        req_pool_indices,
-        page_table,
-        req_to_token.stride(0),
-        req_to_token.numel(),
-        page_table.stride(0),
-        PAGE_SIZE=page_size,
-        MAX_PAGES=int(page_table.shape[1]),
-        BLOCK_PAGES=_DECODE_BLOCK_PAGES,
-    )
+    with cuda_device_context(page_table.device):
+        build_decode_graph_page_table_full_triton[(bs, page_blocks)](
+            req_to_token,
+            req_pool_indices,
+            page_table,
+            req_to_token.stride(0),
+            req_to_token.numel(),
+            page_table.stride(0),
+            int(page_table.shape[1]),
+            PAGE_SIZE=page_size,
+            BLOCK_PAGES=_DECODE_BLOCK_PAGES,
+        )
 
     update_regular_decode_graph_chunk_metadata_from_lut(
         cache_seqlens=cache_seqlens,
@@ -1862,16 +1959,16 @@ def _launch_regular_decode_graph_metadata_fused(
             decode_chunk_pages_lut,
             kv_chunk_size_tensor,
             lut_size,
+            bs,
+            fixed_kv_chunk_size,
         ),
         {
             "PAGE_SIZE": page_size,
             "WINDOW_PAGE_SPAN": int(window_page_span),
             "WINDOW_LEFT": int(window_left),
-            "BATCH": bs,
-            "BLOCK_BATCH": triton.next_power_of_2(bs),
+            "BLOCK_BATCH": _block_batch(bs),
             "USE_LUT": use_lut,
             "HAS_KV_CHUNK_SIZE_TENSOR": has_kv_chunk_size_tensor,
-            "FIXED_KV_CHUNK_SIZE": fixed_kv_chunk_size,
         },
     )
 
@@ -1905,12 +2002,11 @@ def update_decode_graph_window_start_tokens(
         "decode_window_start",
         _prepared,
         (1,),
-        (cache_seqlens, kv_window_start_tokens),
+        (cache_seqlens, kv_window_start_tokens, bs),
         {
             "PAGE_SIZE": page_size,
             "WINDOW_LEFT": int(window_left),
-            "BATCH": bs,
-            "BLOCK_BATCH": triton.next_power_of_2(bs),
+            "BLOCK_BATCH": _block_batch(bs),
         },
     )
 
@@ -2237,8 +2333,6 @@ def update_prefill_graph_chunk_metadata(
             (bs, row_blocks),
             (cu_seqlens_q, o_indptr, merge_indptr),
             {
-                "BATCH": bs,
-                "MAX_Q_ROWS_PER_REQ": max_total_q,
                 "BLOCK_ROWS": _PREFILL_BLOCK_ROWS,
             },
         )
@@ -2261,6 +2355,9 @@ def update_prefill_graph_chunk_metadata(
         )
 
     work_blocks = triton.cdiv(block_valid_capacity, _PREFILL_BLOCK_WORK_ITEMS)
+    has_fixed_kv_chunk_size = (not bool(adaptive_chunking)) and (
+        int(fixed_kv_chunk_size) > 0
+    )
     _metadata_launch(
         update_prefill_graph_work_metadata_triton,
         "prefill_work",
@@ -2278,11 +2375,12 @@ def update_prefill_graph_chunk_metadata(
             kv_window_start_tokens,
             work_items_capacity,
             block_valid_capacity,
+            bs,
+            int(max_q_tiles_per_req),
+            int(max_chunks_per_q_tile),
+            int(fixed_kv_chunk_size),
         ),
         {
-            "BATCH": bs,
-            "MAX_Q_TILES_PER_REQ": int(max_q_tiles_per_req),
-            "MAX_CHUNKS_PER_Q_TILE": int(max_chunks_per_q_tile),
             "CTA_TILE_Q": int(cta_tile_q),
             "GQA_GROUP_SIZE": int(gqa_group_size),
             "PAGE_SIZE": int(page_size),
@@ -2290,8 +2388,8 @@ def update_prefill_graph_chunk_metadata(
             "SPLIT_KV": bool(split_kv),
             "ADAPTIVE_CHUNKING": bool(adaptive_chunking),
             "MSA_BLOCK_SPARSE": bool(msa_block_sparse),
-            "FIXED_KV_CHUNK_SIZE": int(fixed_kv_chunk_size),
-            "BLOCK_BATCH": triton.next_power_of_2(bs),
+            "HAS_FIXED_KV_CHUNK_SIZE": has_fixed_kv_chunk_size,
+            "BLOCK_BATCH": _block_batch(bs) if adaptive_chunking else _MIN_BLOCK_BATCH,
             "BLOCK_WORK_ITEMS": _PREFILL_BLOCK_WORK_ITEMS,
         },
     )
@@ -2300,8 +2398,8 @@ def update_prefill_graph_chunk_metadata(
         "prefill_prefix",
         _prepared,
         (1,),
-        (o_indptr,),
-        {"BATCH": bs, "BLOCK_BATCH": triton.next_power_of_2(bs)},
+        (o_indptr, bs),
+        {"BLOCK_BATCH": _block_batch(bs)},
     )
     total_num_rows_ptr[:1].copy_(cu_seqlens_q[bs : bs + 1])
 
@@ -2313,8 +2411,6 @@ def update_prefill_graph_chunk_metadata(
         (bs, row_blocks),
         (cu_seqlens_q, o_indptr, merge_indptr),
         {
-            "BATCH": bs,
-            "MAX_Q_ROWS_PER_REQ": int(max_q_rows_per_req),
             "BLOCK_ROWS": _PREFILL_BLOCK_ROWS,
         },
     )
@@ -2373,7 +2469,8 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
         args: tuple[object, ...],
         **constexprs: object,
     ) -> None:
-        programs[key] = launch_triton(kernel, grid, *args, **constexprs)
+        with cuda_device_context(_launch_device(args)):
+            programs[key] = launch_triton(kernel, grid, *args, **constexprs)
 
     if getattr(plan, "msa_union_tile", False):
         q2k_indices = binding.q2k_indices
@@ -2416,11 +2513,10 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
                     "decode_window_start",
                     update_decode_graph_window_start_tokens_triton,
                     (1,),
-                    (cache_seqlens, kv_window_start_tokens),
+                    (cache_seqlens, kv_window_start_tokens, batch),
                     PAGE_SIZE=int(scratch.page_size),
                     WINDOW_LEFT=int(plan.window_left),
-                    BATCH=batch,
-                    BLOCK_BATCH=triton.next_power_of_2(batch),
+                    BLOCK_BATCH=_block_batch(batch),
                 )
             return programs
         window_page_span = (
@@ -2447,14 +2543,12 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
                     kv_window_start_tokens,
                     int(plan.kv_chunk_size),
                     valid_capacity,
+                    batch,
                 ),
                 PAGE_SIZE=int(scratch.page_size),
                 PAGES_PER_BLOCK=128 // int(scratch.page_size),
-                BATCH=batch,
-                BLOCK_BATCH=triton.next_power_of_2(batch),
-                BLOCK_WORK_ITEMS=triton.next_power_of_2(
-                    max(work_capacity, valid_capacity)
-                ),
+                BLOCK_BATCH=_block_batch(batch),
+                BLOCK_WORK_ITEMS=_DECODE_BLOCK_WORK_ITEMS,
             )
             warm(
                 "decode_compact",
@@ -2468,9 +2562,9 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
                     block_valid_mask,
                     work_capacity,
                     valid_capacity,
+                    batch,
+                    1,
                 ),
-                BATCH=batch,
-                MAX_Q_TILES_PER_REQ=1,
                 BLOCK_CHUNKS=_DECODE_BLOCK_CHUNKS,
             )
         elif scratch._use_regular_decode_graph_replay:
@@ -2488,15 +2582,15 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
                     lut,
                     kv_chunk_size_ptr,
                     int(lut.shape[0]),
+                    batch,
+                    1,
                 ),
                 PAGE_SIZE=int(scratch.page_size),
                 WINDOW_PAGE_SPAN=window_page_span,
                 WINDOW_LEFT=int(plan.window_left),
-                BATCH=batch,
-                BLOCK_BATCH=triton.next_power_of_2(batch),
+                BLOCK_BATCH=_block_batch(batch),
                 USE_LUT=True,
                 HAS_KV_CHUNK_SIZE_TENSOR=False,
-                FIXED_KV_CHUNK_SIZE=1,
             )
         else:
             lut = require("_decode_graph_chunk_pages_lut")
@@ -2524,15 +2618,13 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
                     max_chunks,
                     valid_capacity,
                     int(lut.shape[0]),
+                    batch,
                 ),
                 PAGE_SIZE=int(scratch.page_size),
                 WINDOW_PAGE_SPAN=window_page_span,
                 WINDOW_LEFT=int(plan.window_left),
-                BATCH=batch,
-                BLOCK_BATCH=triton.next_power_of_2(batch),
-                BLOCK_WORK_ITEMS=triton.next_power_of_2(
-                    max(work_capacity, valid_capacity)
-                ),
+                BLOCK_BATCH=_block_batch(batch),
+                BLOCK_WORK_ITEMS=_DECODE_BLOCK_WORK_ITEMS,
             )
             warm(
                 "decode_compact",
@@ -2546,9 +2638,9 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
                     block_valid_mask,
                     work_capacity,
                     valid_capacity,
+                    batch,
+                    max_q_tiles,
                 ),
-                BATCH=batch,
-                MAX_Q_TILES_PER_REQ=max_q_tiles,
                 BLOCK_CHUNKS=_DECODE_BLOCK_CHUNKS,
             )
         return programs
@@ -2621,11 +2713,12 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
             update_prefill_graph_row_indptr_triton,
             (batch, triton.cdiv(max_total_q, _PREFILL_BLOCK_ROWS)),
             (cu_seqlens_q, o_indptr, merge_indptr),
-            BATCH=batch,
-            MAX_Q_ROWS_PER_REQ=max_total_q,
             BLOCK_ROWS=_PREFILL_BLOCK_ROWS,
         )
         return programs
+    adaptive = adaptive_verify_chunking(scratch.mode, plan)
+    fixed_kv_chunk_size = int(plan.kv_chunk_size)
+    has_fixed_kv_chunk_size = (not adaptive) and (fixed_kv_chunk_size > 0)
     warm(
         "prefill_work",
         update_prefill_graph_work_metadata_triton,
@@ -2640,38 +2733,36 @@ def compile_graph_replay(binding: object) -> Mapping[str, object]:
             block_valid_mask,
             kv_chunk_size_ptr,
             kv_window_start_tokens,
+            work_capacity,
+            valid_capacity,
+            batch,
+            max_q_tiles,
+            max_chunks,
+            fixed_kv_chunk_size,
         ),
-        work_items_capacity=work_capacity,
-        block_valid_capacity=valid_capacity,
-        BATCH=batch,
-        MAX_Q_TILES_PER_REQ=max_q_tiles,
-        MAX_CHUNKS_PER_Q_TILE=max_chunks,
         CTA_TILE_Q=int(plan.cta_tile_q),
         GQA_GROUP_SIZE=int(plan.gqa_group_size),
         PAGE_SIZE=int(scratch.page_size),
         WINDOW_LEFT=int(plan.window_left),
         SPLIT_KV=True,
-        ADAPTIVE_CHUNKING=adaptive_verify_chunking(scratch.mode, plan),
+        ADAPTIVE_CHUNKING=adaptive,
         MSA_BLOCK_SPARSE=bool(plan.msa_block_sparse),
-        FIXED_KV_CHUNK_SIZE=int(plan.kv_chunk_size),
-        BLOCK_BATCH=triton.next_power_of_2(batch),
+        HAS_FIXED_KV_CHUNK_SIZE=has_fixed_kv_chunk_size,
+        BLOCK_BATCH=_block_batch(batch) if adaptive else _MIN_BLOCK_BATCH,
         BLOCK_WORK_ITEMS=_PREFILL_BLOCK_WORK_ITEMS,
     )
     warm(
         "prefill_prefix",
         prefix_prefill_graph_o_indptr_triton,
         (1,),
-        (o_indptr,),
-        BATCH=batch,
-        BLOCK_BATCH=triton.next_power_of_2(batch),
+        (o_indptr, batch),
+        BLOCK_BATCH=_block_batch(batch),
     )
     warm(
         "prefill_rows",
         update_prefill_graph_row_indptr_triton,
         (batch, triton.cdiv(max_rows, _PREFILL_BLOCK_ROWS)),
         (cu_seqlens_q, o_indptr, merge_indptr),
-        BATCH=batch,
-        MAX_Q_ROWS_PER_REQ=max_rows,
         BLOCK_ROWS=_PREFILL_BLOCK_ROWS,
     )
     return programs

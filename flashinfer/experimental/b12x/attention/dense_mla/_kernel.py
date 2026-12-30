@@ -15,9 +15,11 @@ from cutlass.cute.runtime import from_dlpack
 from b12x._lib.compiler import (
     DimKey,
     KernelCompileSpec,
+    KeyField,
     compile as compile_cute,
     key_field,
     run_compiled,
+    tensor_compile_fact,
     tensor_key,
 )
 from b12x._lib.compile_plan import compile_only_launches_enabled
@@ -38,6 +40,14 @@ register_program_cache(_FORWARD_CACHE, lock=_LOCK)
 register_program_cache(_MERGE_CACHE, lock=_LOCK)
 
 
+def _leading_dim(tensor: torch.Tensor) -> int | None:
+    """Return the innermost unit-stride axis for CuTe dynamic-layout binding."""
+    for index in range(tensor.ndim - 1, -1, -1):
+        if int(tensor.stride(index)) == 1:
+            return index
+    return None
+
+
 def _to_cute(
     tensor: torch.Tensor,
     dtype,
@@ -48,10 +58,7 @@ def _to_cute(
     if compile_only_launches_enabled() and hasattr(tensor, "fake_mode"):
         from cutlass.cute.runtime import make_fake_tensor
 
-        leading_dim = next(
-            (index for index, stride in enumerate(tensor.stride()) if int(stride) == 1),
-            None,
-        )
+        leading_dim = _leading_dim(tensor)
         if dynamic_layout and tensor.ndim and leading_dim is not None:
             shape = tuple(cutlass.cute.sym_int(32) for _ in tensor.shape)
             strides = tuple(
@@ -65,10 +72,7 @@ def _to_cute(
     converted = from_dlpack(raw, assumed_align=align)
     converted.element_type = dtype
     if dynamic_layout and tensor.ndim:
-        leading_dim = next(
-            (index for index, stride in enumerate(tensor.stride()) if int(stride) == 1),
-            None,
-        )
+        leading_dim = _leading_dim(tensor)
         if leading_dim is not None:
             converted = converted.mark_layout_dynamic(leading_dim=leading_dim)
     return converted
@@ -85,6 +89,51 @@ def _byte_base_pointer(tensor: torch.Tensor) -> torch.Tensor:
     raw = tensor.detach() if tensor.requires_grad else tensor
     byte_view = raw.view(torch.uint8)
     return torch.as_strided(byte_view, size=(1,), stride=(1,))
+
+
+def _forward_cache_key(binding: Binding) -> tuple[object, ...]:
+    scratch = binding.scratch
+    device = binding.q.device
+    device_index = (
+        int(device.index)
+        if device.index is not None
+        else int(torch.cuda.current_device())
+    )
+    return (
+        device_index,
+        str(binding.q.dtype),
+        scratch.num_q_heads,
+        scratch.page_size,
+        scratch.query_tile,
+        scratch.num_splits > 1,
+        scratch.physical_record_width,
+        scratch.head_dim,
+        scratch.v_head_dim,
+        scratch.window_size,
+        scratch.causal,
+        str(scratch.partial_dtype),
+        tuple(int(value) for value in binding.q.stride()),
+        tuple(int(value) for value in binding.kv_cache.stride()),
+        tuple(int(value) for value in binding.output.stride()),
+    )
+
+
+def _merge_cache_key(binding: Binding) -> tuple[object, ...]:
+    scratch = binding.scratch
+    device = binding.q.device
+    device_index = (
+        int(device.index)
+        if device.index is not None
+        else int(torch.cuda.current_device())
+    )
+    return (
+        device_index,
+        scratch.num_q_heads,
+        scratch.v_head_dim,
+        scratch.merge_weight_capacity,
+        str(scratch.partial_dtype),
+        tuple(int(value) for value in binding.output.stride()),
+    )
 
 
 def _signature(binding: Binding) -> tuple[object, ...]:
@@ -248,9 +297,14 @@ def _forward_launch_args(binding: Binding) -> tuple[object, ...]:
             align=16,
             dynamic_layout=True,
         ),
-        _to_cute(final_lse, cutlass.Float32, align=4),
-        _to_cute(partial_output, _partial_cute_dtype(scratch), align=16),
-        _to_cute(partial_lse, cutlass.Float32, align=4),
+        _to_cute(final_lse, cutlass.Float32, align=4, dynamic_layout=True),
+        _to_cute(
+            partial_output,
+            _partial_cute_dtype(scratch),
+            align=16,
+            dynamic_layout=True,
+        ),
+        _to_cute(partial_lse, cutlass.Float32, align=4, dynamic_layout=True),
         _to_cute(kv_scale, cutlass.Float32, align=4),
         _to_cute(q_scale, cutlass.Float32, align=4),
         Float32(float(binding.sm_scale) * _LOG2_E),
@@ -274,12 +328,13 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         fp8=fp8,
         qk_dim=scratch.head_dim,
     )
+    split_kv = scratch.num_splits > 1
     entry = DenseMlaForwardKernel(
         layout=layout,
         page_size=scratch.page_size,
         num_heads=scratch.num_q_heads,
-        num_splits=scratch.num_splits,
-        chunks_per_split=scratch.chunks_per_split,
+        num_splits=2 if split_kv else 1,
+        chunks_per_split=1,
         query_tile=scratch.query_tile,
         fp8=fp8,
         qk_dim=scratch.head_dim,
@@ -291,15 +346,12 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
     args = _forward_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.forward",
-        16,
+        18,
         key_field("dtype", "fp8" if fp8 else "bf16"),
         key_field("heads", scratch.num_q_heads),
         key_field("page_size", scratch.page_size),
-        key_field("max_total_q", scratch.max_total_q),
-        key_field("max_batch", scratch.max_batch),
         key_field("query_tile", scratch.query_tile),
-        key_field("num_splits", scratch.num_splits),
-        key_field("chunks_per_split", scratch.chunks_per_split),
+        key_field("split_kv", split_kv),
         key_field("physical_record_width", scratch.physical_record_width),
         key_field("head_dim", scratch.head_dim),
         key_field("v_head_dim", scratch.v_head_dim),
@@ -348,15 +400,21 @@ def _merge_launch_args(binding: Binding) -> tuple[object, ...]:
             scratch.partial_output,
             _partial_cute_dtype(scratch),
             align=16,
+            dynamic_layout=True,
         ),
-        _to_cute(scratch.partial_lse, cutlass.Float32, align=4),
+        _to_cute(
+            scratch.partial_lse,
+            cutlass.Float32,
+            align=4,
+            dynamic_layout=True,
+        ),
         _to_cute(
             binding.output,
             cutlass.BFloat16,
             align=16,
             dynamic_layout=True,
         ),
-        _to_cute(scratch.final_lse, cutlass.Float32, align=4),
+        _to_cute(scratch.final_lse, cutlass.Float32, align=4, dynamic_layout=True),
         Int32(binding.active_splits),
         stream,
     )
@@ -369,26 +427,35 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
     assert scratch.partial_output is not None
     assert scratch.partial_lse is not None
     entry = DenseMlaMergeKernel(
-        scratch.num_splits,
+        scratch.merge_weight_capacity,
         scratch.v_head_dim,
         partial_fp32=_partial_fp32(scratch),
     )
     args = _merge_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.merge",
-        6,
-        key_field("num_splits", scratch.num_splits),
+        9,
+        key_field("weight_capacity", scratch.merge_weight_capacity),
         key_field("heads", scratch.num_q_heads),
         key_field("v_head_dim", scratch.v_head_dim),
         *_partial_key_fields(scratch),
-        tensor_key(
+        KeyField(
             "partial_output",
-            scratch.partial_output,
-            dims=(
-                DimKey.capacity(scratch.max_total_q),
-                DimKey.exact(scratch.num_q_heads),
-                DimKey.exact(scratch.num_splits),
-                DimKey.exact(scratch.v_head_dim),
+            tensor_compile_fact(
+                "partial_output",
+                scratch.partial_output,
+                dims=(
+                    DimKey.dynamic(),
+                    DimKey.exact(scratch.num_q_heads),
+                    DimKey.dynamic(),
+                    DimKey.exact(scratch.v_head_dim),
+                ),
+                strides=(
+                    DimKey.dynamic(),
+                    DimKey.dynamic(),
+                    DimKey.exact(scratch.v_head_dim),
+                    DimKey.exact(1),
+                ),
             ),
         ),
         tensor_key(
@@ -405,10 +472,13 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
 
 
 def _compile_entries(binding: Binding) -> tuple[object, object | None]:
-    signature = _signature(binding)
+    forward_key = _forward_cache_key(binding)
+    merge_key = _merge_cache_key(binding)
     with _LOCK:
-        compiled_forward = _FORWARD_CACHE.get(signature)
-        compiled_merge = _MERGE_CACHE.get(signature)
+        compiled_forward = _FORWARD_CACHE.get(forward_key)
+        compiled_merge = (
+            _MERGE_CACHE.get(merge_key) if binding.scratch.num_splits > 1 else None
+        )
     with torch.cuda.device(binding.q.device):
         if compiled_forward is None:
             launch = _forward_launch(binding)
@@ -418,7 +488,7 @@ def _compile_entries(binding: Binding) -> tuple[object, object | None]:
                 compile_spec=launch.spec,
             )
             with _LOCK:
-                _FORWARD_CACHE[signature] = compiled_forward
+                _FORWARD_CACHE[forward_key] = compiled_forward
         if binding.scratch.num_splits > 1 and compiled_merge is None:
             launch = _merge_launch(binding)
             assert launch is not None
@@ -428,7 +498,7 @@ def _compile_entries(binding: Binding) -> tuple[object, object | None]:
                 compile_spec=launch.spec,
             )
             with _LOCK:
-                _MERGE_CACHE[signature] = compiled_merge
+                _MERGE_CACHE[merge_key] = compiled_merge
     return compiled_forward, compiled_merge
 
 
@@ -523,10 +593,13 @@ def run_dense_mla(
     from ._scratch import revalidate_binding
 
     revalidate_binding(binding)
-    signature = _signature(binding)
+    forward_key = _forward_cache_key(binding)
+    merge_key = _merge_cache_key(binding)
     with _LOCK:
-        compiled_forward = _FORWARD_CACHE.get(signature)
-        compiled_merge = _MERGE_CACHE.get(signature)
+        compiled_forward = _FORWARD_CACHE.get(forward_key)
+        compiled_merge = (
+            _MERGE_CACHE.get(merge_key) if binding.scratch.num_splits > 1 else None
+        )
     if compiled_forward is None or (
         binding.scratch.num_splits > 1 and compiled_merge is None
     ):
@@ -535,9 +608,9 @@ def run_dense_mla(
         )
     compiled_quant = None
     if binding.query_quant is not None:
-        quant_sig = static_fp8_quant._signature(binding.query_quant)
+        quant_key = static_fp8_quant._cache_key(binding.query_quant)
         with static_fp8_quant._LOCK:
-            compiled_quant = static_fp8_quant._CACHE.get(quant_sig)
+            compiled_quant = static_fp8_quant._CACHE.get(quant_key)
         if compiled_quant is None:
             raise RuntimeError(
                 "static FP8 quantizer is not prepared; prepare its execution before run"

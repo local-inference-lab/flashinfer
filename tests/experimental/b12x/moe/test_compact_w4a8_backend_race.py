@@ -105,11 +105,14 @@ def test_large_prefill_w4a8_guard_prunes_default_and_preserves_audit(device, tok
 
 
 def test_off_effort_selects_m128_inline_or_phase2_by_density():
-    # On SM121, M >= 1024 compact-N64 silu promotes to M128 and keeps full
-    # inline CSF while routed_rows <= 128 * num_experts (E=384, k=6, M=3072 ->
-    # r/e=48). Above 128 rows/expert at M >= 3072 (E=128, k=8, M=3072 ->
-    # r/e=192), it enables phase-2 inline CSF. SM120 keeps M >= 3072 full-inline
-    # suppression with phase-2 inline CSF.
+    # On SM121 (24 MiB L2), M >= 1024 compact-N64 silu promotes to M128.
+    # L2-spilling scale footprints (> 24 MiB) keep full inline CSF through
+    # 256 rows/expert (E=384, k=6, M=3072 -> r/e=48; E=128, k=8, M=3072 ->
+    # 33.75 MiB, r/e=192) and switch to Phase-2 inline CSF above 256 rows/expert
+    # (E=128, k=8, M=6144 -> r/e=384). L2-resident scale footprints (<= 24 MiB,
+    # e.g. E=64, H=5120, I=576 -> 16.875 MiB) switch to Phase-2 inline CSF above
+    # 128 rows/expert (k=4, M=3072 -> r/e=192). SM120 keeps M >= 3072 full-inline
+    # suppression with Phase-2 inline CSF.
     gb10_inline = TUNING.configure(
         _query(3072, "off"), device=GB10, search=False
     ).default
@@ -117,7 +120,7 @@ def test_off_effort_selects_m128_inline_or_phase2_by_density():
     assert gb10_inline.csf_inline_scales is True
     assert gb10_inline.csf_inline_phase2 is False
 
-    gb10_high_re = TUNING.configure(
+    gb10_spill_mid_re = TUNING.configure(
         _query(
             3072,
             "off",
@@ -129,9 +132,41 @@ def test_off_effort_selects_m128_inline_or_phase2_by_density():
         device=GB10,
         search=False,
     ).default
-    assert gb10_high_re.dynamic_tile_m == 128
-    assert gb10_high_re.csf_inline_scales is False
-    assert gb10_high_re.csf_inline_phase2 is True
+    assert gb10_spill_mid_re.dynamic_tile_m == 128
+    assert gb10_spill_mid_re.csf_inline_scales is True
+    assert gb10_spill_mid_re.csf_inline_phase2 is False
+
+    gb10_spill_high_re = TUNING.configure(
+        _query(
+            6144,
+            "off",
+            num_experts=128,
+            route_num_experts=128,
+            top_k=8,
+            routed_rows=6144 * 8,
+        ),
+        device=GB10,
+        search=False,
+    ).default
+    assert gb10_spill_high_re.dynamic_tile_m == 128
+    assert gb10_spill_high_re.csf_inline_scales is False
+    assert gb10_spill_high_re.csf_inline_phase2 is True
+
+    gb10_resident_high_re = TUNING.configure(
+        _query(
+            3072,
+            "off",
+            num_experts=64,
+            route_num_experts=64,
+            top_k=4,
+            routed_rows=3072 * 4,
+        ),
+        device=GB10,
+        search=False,
+    ).default
+    assert gb10_resident_high_re.dynamic_tile_m == 128
+    assert gb10_resident_high_re.csf_inline_scales is False
+    assert gb10_resident_high_re.csf_inline_phase2 is True
 
     rtx_suppressed = TUNING.configure(
         _query(3072, "off"), device=RTX, search=False

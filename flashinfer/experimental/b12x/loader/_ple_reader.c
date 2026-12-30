@@ -16,7 +16,7 @@ typedef struct {
 
 struct ple_reader {
   ple_plan_t plan;
-  bool poisoned;
+  bool poisoned, unsafe;
   pthread_mutex_t api_mutex;
   unsigned slots_count;
   ple_slot_t* slots;
@@ -65,14 +65,20 @@ static bool ple_scatter(ple_reader_t* reader, size_t index, char* buffer, int re
 
 static void ple_release(ple_reader_t* reader) {
   if (!reader) return;
-  if (reader->ring_ready) io_uring_queue_exit(&reader->ring);
+  if (reader->ring_ready) {
+    io_uring_queue_exit(&reader->ring);
+    reader->ring_ready = false;
+  }
+  reader->files_registered = false;
   free(reader->iovecs);
   free(reader->free_slots);
   free(reader->registered_fds);
   for (size_t i = 0; i < reader->plan.file_count; i++) close(reader->plan.files[i].fd);
   free(reader->plan.files);
   free(reader->plan.sources);
-  free(reader->buffers);
+  /* Never return DMA target buffers to the allocator if in-flight
+     READ_FIXED completion could not be proven. */
+  if (!reader->unsafe) free(reader->buffers);
   free(reader->slots);
   free(reader->plan.fragments);
   free(reader->plan.jobs);
@@ -179,6 +185,7 @@ static int ple_register_files(ple_plan_t* plan, void* owner) {
   (void)plan;
   ple_reader_t* reader = owner;
 #ifdef B12X_HAVE_LIBURING
+  if (reader->poisoned || !reader->ring_ready) return -EIO;
   int* fds = realloc(reader->registered_fds, reader->plan.file_count * sizeof(*fds));
   if (!fds) return -ENOMEM;
   reader->registered_fds = fds;
@@ -216,8 +223,19 @@ static PyObject* py_ple_reader_add(PyObject* self, PyObject* args) {
   int error;
   Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&reader->api_mutex);
   reader->plan.failure.message[0] = 0;
-  error =
-      ple_add_source(&reader->plan, shard, path, offset, scale != 0, ple_register_files, reader);
+  if (reader->poisoned
+#ifdef B12X_HAVE_LIBURING
+      || !reader->ring_ready
+#endif
+  ) {
+    snprintf(reader->plan.failure.message, sizeof(reader->plan.failure.message),
+             "PLE io_uring reader is unusable after a submission/completion failure; create a new "
+             "reader");
+    error = EIO;
+  } else {
+    error =
+        ple_add_source(&reader->plan, shard, path, offset, scale != 0, ple_register_files, reader);
+  }
   failure = reader->plan.failure;
   pthread_mutex_unlock(&reader->api_mutex);
   Py_END_ALLOW_THREADS if (error == EINVAL) return PyErr_Format(
@@ -283,6 +301,8 @@ static void ple_uring_run(ple_reader_t* reader) {
       if (result != -EINTR && result != -EAGAIN) {
         ple_error(reader, "io_uring completion wait", -result);
         reader->poisoned = true;
+        reader->unsafe = true;
+        break;
       }
       continue;
     }
@@ -302,8 +322,11 @@ static void ple_uring_run(ple_reader_t* reader) {
       ple_submit_wave(reader, free_count, &next, &outstanding);
   }
   if (reader->poisoned) {
-    io_uring_queue_exit(&reader->ring);
-    reader->ring_ready = false;
+    if (reader->ring_ready) {
+      io_uring_queue_exit(&reader->ring);
+      reader->ring_ready = false;
+    }
+    reader->files_registered = false;
   }
 }
 #endif
@@ -360,7 +383,11 @@ static PyObject* py_ple_reader_run(PyObject* self, PyObject* args) {
   reader->plan.requested_bytes = reader->plan.read_bytes = reader->plan.read_calls = 0;
   reader->plan.unique_blocks = reader->plan.coalesced_reads = reader->plan.submit_calls = 0;
   reader->plan.planning_seconds = 0;
-  if (reader->poisoned)
+  if (reader->poisoned
+#ifdef B12X_HAVE_LIBURING
+      || !reader->ring_ready
+#endif
+  )
     snprintf(reader->plan.failure.message, sizeof(reader->plan.failure.message),
              "PLE io_uring reader is unusable after a submission/completion failure; create a new "
              "reader");

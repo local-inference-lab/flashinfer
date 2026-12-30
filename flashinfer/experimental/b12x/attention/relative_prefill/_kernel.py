@@ -39,10 +39,10 @@ from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
     create_l2_evict_normal_policy,
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
-    ld_global_v4_f32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m16n16x1_trans_b8,
@@ -734,7 +734,6 @@ class RelativePrefillKernel:
         bn_sub: int = 32,
         num_stages: int = 3,
         split_kv: bool = False,
-        min_stages_per_split: int = 8,
         reverse_q_tiles: bool = True,
         q_in_smem: bool = False,
     ):
@@ -746,8 +745,6 @@ class RelativePrefillKernel:
             raise ValueError("rel_extent must be positive")
         if num_stages < 1:
             raise ValueError("num_stages must be >= 1")
-        if min_stages_per_split < 1:
-            raise ValueError("min_stages_per_split must be >= 1")
         if q_tile_tokens < 16 or q_tile_tokens % 16 != 0:
             raise ValueError("q_tile_tokens must be a positive multiple of 16")
         if (
@@ -786,7 +783,6 @@ class RelativePrefillKernel:
         self.n_sub = int(bn_sub // 16)
         self.num_stages = int(num_stages)
         self.split_kv = bool(split_kv)
-        self.min_stages_per_split = int(min_stages_per_split)
         self.reverse_q_tiles = bool(reverse_q_tiles)
         self.q_in_smem = bool(q_in_smem)
         self.ncw = int(ncw)
@@ -831,6 +827,7 @@ class RelativePrefillKernel:
         mOPart: cute.Tensor,  # [T, Hq, S, 128] f32
         mLsePart: cute.Tensor,  # [T, Hq, S] f32
         sm_scale: Float32,
+        min_stages_per_split: Int32,
         stream: cuda.CUstream,
     ):
         mQ = _assume_tensor_aligned(mQ)
@@ -917,6 +914,7 @@ class RelativePrefillKernel:
             sm_scale,
             num_q_tiles,
             num_splits,
+            min_stages_per_split,
         ).launch(
             grid=launch_grid,
             block=[32, self.num_warps, 1],
@@ -944,6 +942,7 @@ class RelativePrefillKernel:
         sm_scale: Float32,
         num_q_tiles: Int32,
         num_splits: Int32,
+        min_stages_per_split: Int32,
     ):
         STAGE = self.stage_rows
         BN_SUB = self.bn_sub
@@ -1121,8 +1120,8 @@ class RelativePrefillKernel:
         if const_expr(self.split_kv):
             tiles_per_split = (total_tiles_all + num_splits - Int32(1)) // num_splits
             tiles_per_split = cutlass.select_(
-                tiles_per_split < Int32(self.min_stages_per_split),
-                Int32(self.min_stages_per_split),
+                tiles_per_split < min_stages_per_split,
+                min_stages_per_split,
                 tiles_per_split,
             )
             active_splits = (
@@ -1849,10 +1848,15 @@ def _add_partial(
     acc3: Float32,
 ):
     w = cute.arch.shuffle_sync(w_lane, sp)
-    o0, o1, o2, o3 = ld_global_v4_f32(
+    r0, r1, r2, r3 = ld_global_cs_v4_u32(
         get_ptr_as_int64(partials, row_base + Int64(sp) * split_stride)
     )
-    return acc0 + w * o0, acc1 + w * o1, acc2 + w * o2, acc3 + w * o3
+    return (
+        acc0 + w * u32_as_f32(r0),
+        acc1 + w * u32_as_f32(r1),
+        acc2 + w * u32_as_f32(r2),
+        acc3 + w * u32_as_f32(r3),
+    )
 
 
 class RelativePrefillMergeKernel:
@@ -1864,13 +1868,11 @@ class RelativePrefillMergeKernel:
         num_q_heads: int = 24,
         q_tile_tokens: int = 64,
         stage_rows: int = 64,
-        min_stages_per_split: int = 8,
         warps_per_cta: int = 8,
     ):
         self.num_q_heads = int(num_q_heads)
         self.q_tile_tokens = int(q_tile_tokens)
         self.stage_rows = int(stage_rows)
-        self.min_stages_per_split = int(min_stages_per_split)
         self.warps_per_cta = int(warps_per_cta)
 
     @cute.jit
@@ -1883,6 +1885,7 @@ class RelativePrefillMergeKernel:
         mGate: cute.Tensor,  # [T, Hq, 128] bf16
         mSink: cute.Tensor,  # [1|T, Hq] bf16
         mGated: cute.Tensor,  # [T, Hq, 128] bf16
+        min_stages_per_split: Int32,
         stream: cuda.CUstream,
     ):
         total_cap = mGated.shape[0]
@@ -1890,7 +1893,14 @@ class RelativePrefillMergeKernel:
             self.warps_per_cta
         )
         self.kernel(
-            mOPart, mLsePart, mLengths, mCuSeqlensQ, mGate, mSink, mGated
+            mOPart,
+            mLsePart,
+            mLengths,
+            mCuSeqlensQ,
+            mGate,
+            mSink,
+            mGated,
+            min_stages_per_split,
         ).launch(
             grid=(grid_x, self.num_q_heads, 1),
             block=[32, self.warps_per_cta, 1],
@@ -1907,6 +1917,7 @@ class RelativePrefillMergeKernel:
         mGate: cute.Tensor,
         mSink: cute.Tensor,
         mGated: cute.Tensor,
+        min_stages_per_split: Int32,
     ):
         lane, warp_y, _ = cute.arch.thread_idx()
         bx, head, _ = cute.arch.block_idx()
@@ -1959,8 +1970,8 @@ class RelativePrefillMergeKernel:
         num_splits = mLsePart.shape[2]
         tiles_per_split = (tile_end + num_splits - Int32(1)) // num_splits
         tiles_per_split = cutlass.select_(
-            tiles_per_split < Int32(self.min_stages_per_split),
-            Int32(self.min_stages_per_split),
+            tiles_per_split < min_stages_per_split,
+            min_stages_per_split,
             tiles_per_split,
         )
         active = (tile_end + tiles_per_split - Int32(1)) // tiles_per_split

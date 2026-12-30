@@ -644,3 +644,134 @@ def test_route_pack_rejects_int64_ids_that_wrap_to_local_experts(capacity, mappe
     test_prepared_route_pack_uses_live_bounds_with_fixed_geometry(
         capacity, False, torch.int64, mapped, wide_invalid=True
     )
+
+
+def test_route_pack_kernels_do_not_specialize_runtime_capacity_bounds() -> None:
+    sorted_params = {
+        p.name: p for p in route_pack_module._pack_topk_routes_sorted_kernel.params
+    }
+    for name in ("live_numel", "max_packed_routes", "max_route_blocks"):
+        assert name in sorted_params
+        assert not sorted_params[name].is_constexpr
+        assert sorted_params[name].do_not_specialize
+    assert sorted_params["NUMEL_CAPACITY"].is_constexpr
+
+    small_params = {
+        p.name: p
+        for p in route_pack_module._pack_topk_routes_small_prefix_kernel.params
+    }
+    for name in (
+        "live_numel",
+        "numel_capacity",
+        "max_packed_routes",
+        "max_route_blocks",
+    ):
+        assert name in small_params
+        assert not small_params[name].is_constexpr
+        assert small_params[name].do_not_specialize
+
+    post_params = {
+        p.name: p for p in route_pack_module._pack_topk_routes_post_prefix_kernel.params
+    }
+    for name in ("live_numel", "max_packed_routes", "max_route_blocks"):
+        assert name in post_params
+        assert not post_params[name].is_constexpr
+        assert post_params[name].do_not_specialize
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_route_pack_reuses_single_cubin_across_capacities() -> None:
+    ordinal = torch.cuda.current_device()
+
+    # Large-prefill post_prefix shares ONE compiled program across all token capacities.
+    prefill_launches = [
+        route_pack_module.compile_w4a16_route_pack_launches(
+            tokens=t,
+            topk=8,
+            block_size=8,
+            num_experts=128,
+            ordinal=ordinal,
+            bucket_tokens=False,
+        )
+        for t in (1024, 2048, 4096, 8192)
+    ]
+    assert all(not launch.use_small_prefix for launch in prefill_launches)
+    post_keys = {
+        launch.programs[("post_prefix", torch.int32, False)].hash
+        for launch in prefill_launches
+    }
+    assert len(post_keys) == 1
+
+    # Small-prefix capacities sharing (BLOCK_ROUTE_INIT=4096, BLOCK_M=512) with distinct
+    # (numel_capacity, max_packed_routes, max_route_blocks) share ONE compiled program.
+    small_launches = [
+        route_pack_module.compile_w4a16_route_pack_launches(
+            tokens=t,
+            topk=8,
+            block_size=8,
+            num_experts=64,
+            ordinal=ordinal,
+            bucket_tokens=False,
+        )
+        for t in (250, 300, 360, 420)
+    ]
+    assert all(launch.use_small_prefix for launch in small_launches)
+    assert len({launch.numel_capacity for launch in small_launches}) == 4
+    small_keys = {
+        launch.programs[("small_prefix", torch.int32, False)].hash
+        for launch in small_launches
+    }
+    assert len(small_keys) == 1
+
+    # Sorted-pack capacities sharing (NUMEL_CAPACITY, BLOCK_ROUTE_INIT, BLOCK_M) with
+    # different (max_packed_routes, max_route_blocks) share ONE compiled program.
+    with torch.cuda.device(ordinal):
+        sorted_a = route_pack_module._pack_topk_routes_sorted_kernel.warmup(
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            3,
+            NUMEL_CAPACITY=128,
+            BLOCK_SIZE=8,
+            NUM_EXPERTS=64,
+            max_packed_routes=600,
+            max_route_blocks=75,
+            HAS_EXPERT_MAP=False,
+            BLOCK_E=64,
+            BLOCK_T=256,
+            BLOCK_ROUTE_INIT=1024,
+            BLOCK_M=128,
+            SEARCH_STEPS=7,
+            COUNTS_ALIAS_PACKED=False,
+            num_warps=1,
+            grid=(1, 1, 1),
+        )
+        sorted_b = route_pack_module._pack_topk_routes_sorted_kernel.warmup(
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            torch.int32,
+            3,
+            NUMEL_CAPACITY=128,
+            BLOCK_SIZE=8,
+            NUM_EXPERTS=64,
+            max_packed_routes=640,
+            max_route_blocks=80,
+            HAS_EXPERT_MAP=False,
+            BLOCK_E=64,
+            BLOCK_T=256,
+            BLOCK_ROUTE_INIT=1024,
+            BLOCK_M=128,
+            SEARCH_STEPS=7,
+            COUNTS_ALIAS_PACKED=False,
+            num_warps=1,
+            grid=(1, 1, 1),
+        )
+    assert sorted_a.hash == sorted_b.hash

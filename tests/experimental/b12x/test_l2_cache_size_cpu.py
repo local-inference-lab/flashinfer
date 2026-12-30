@@ -1163,3 +1163,47 @@ assert get_l2_cache_size(None) == (48 << 20), get_l2_cache_size(None)
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_offline_arch_key_capability_fallback_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline compile workers fall back to _DEVICE_ARCH_KEYS capability when CUDA is unavailable or properties raise."""
+    from b12x._lib import compiler
+    from b12x._lib.utils import l2 as l2_mod
+
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", 0)
+    monkeypatch.setattr(
+        compiler,
+        "_DEVICE_ARCH_KEYS",
+        {0: ("sm_121a", (12, 1)), 1: ("sm_120a", (12, 0))},
+    )
+
+    assert l2_mod._offline_arch_key_capability(None) == (12, 1)
+    assert l2_mod._offline_arch_key_capability(0) == (12, 1)
+    assert l2_mod._offline_arch_key_capability(1) == (12, 0)
+    assert l2_mod._offline_arch_key_capability(2) is None
+
+    # CUDA unavailable -> uses offline arch key capability (SM121 -> 24 MiB, SM120 -> 96 MiB).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert resolve_l2_cache_bytes(0) == 24 * _MIB
+    assert resolve_l2_cache_bytes(1) == 96 * _MIB
+    assert resolve_l2_cache_bytes(None) == 24 * _MIB
+
+    # CUDA available but get_device_properties raises -> still uses offline arch key capability.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+
+    def _raise_props(_idx: int):
+        raise RuntimeError("offline worker without device properties")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _raise_props)
+    assert resolve_l2_cache_bytes(0) == 24 * _MIB
+    assert resolve_l2_cache_bytes(1) == 96 * _MIB
+    assert resolve_l2_cache_bytes(None) == 24 * _MIB
+
+    # Without an offline compile ordinal, _offline_arch_key_capability returns None.
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+    monkeypatch.delenv("B12X_OFFLINE_COMPILE_DEVICE_ORDINAL", raising=False)
+    assert l2_mod._offline_arch_key_capability(0) is None
+    assert resolve_l2_cache_bytes(0) == 96 * _MIB

@@ -22,7 +22,7 @@ from .._fused_moe_combine_norm import (
 from . import META
 from ._ops import fused_moe_combine_residual_norm_op
 from ._preparation import make_plan
-from ._tuning import FusedMoeCombineNormQuery
+from ._tuning import FusedMoeCombineNormConfig, FusedMoeCombineNormQuery
 
 SUPPORTS_FUSED_MOE_COMBINE_NORM = True
 
@@ -34,6 +34,7 @@ class Caps:
     device: torch.device | str
     hidden_size: int
     top_k: int
+    max_rows: int | None = None
     has_shared_expert: bool = False
     has_residual: bool = False
     norm_dtype: str | None = "fp32"

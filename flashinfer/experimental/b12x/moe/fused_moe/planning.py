@@ -405,6 +405,24 @@ def _prepared_format(
     )
 
 
+def _ungated_mxfp4_a8_csf_eligible(
+    *,
+    nonlinearity: str,
+    source_format: str,
+    mode: ActivationMode,
+    intermediate_size: int,
+    a16_max_tokens: int = 0,
+    allowed_nonlinearities: tuple[str, ...] = ("relu2", "clamped_relu2"),
+) -> bool:
+    return bool(
+        nonlinearity in allowed_nonlinearities
+        and source_format == "fp4_e8m0_k32"
+        and mode is ActivationMode.A8
+        and not a16_max_tokens
+        and intermediate_size % 128 == 0
+    )
+
+
 def plan_weights(
     *,
     source: WeightSource,
@@ -439,12 +457,12 @@ def plan_weights(
                 and activation.mode is ActivationMode.A4
                 and not activation.a16_max_tokens
             )
-            or (
-                activation.nonlinearity in {"relu2", "clamped_relu2"}
-                and source.format.value == "fp4_e8m0_k32"
-                and activation.mode is ActivationMode.A8
-                and not activation.a16_max_tokens
-                and geometry.intermediate_size % 128 == 0
+            or _ungated_mxfp4_a8_csf_eligible(
+                nonlinearity=activation.nonlinearity,
+                source_format=source.format.value,
+                mode=activation.mode,
+                intermediate_size=geometry.intermediate_size,
+                a16_max_tokens=activation.a16_max_tokens,
             )
         )
         and (

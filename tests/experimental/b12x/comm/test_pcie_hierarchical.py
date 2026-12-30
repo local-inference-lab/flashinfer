@@ -160,6 +160,65 @@ def test_allreduce_uses_bounded_degree_path_for_large_worlds(
     assert _algorithm_for_world_size(world_size) == "hierarchical"
 
 
+def test_tp9_qualify_direct_auto_respects_hierarchical_override_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import pcie_allreduce as mod
+    from b12x.comm.pcie.pcie_oneshot import DirectMappingUnavailable
+
+    monkeypatch.delenv("B12X_PCIE_ALLREDUCE_ALGORITHM", raising=False)
+    monkeypatch.setattr(mod.dist, "get_world_size", lambda group=None: 9)
+    exchange_group = object()
+    direct_rt = SimpleNamespace(rank=0, world_size=9, device=torch.device("cuda:0"))
+    hier_rt = SimpleNamespace(rank=0, world_size=9, device=torch.device("cuda:0"))
+
+    # 1. single_channel=True, algorithm_override="auto": qualifies direct oneshot.
+    oneshot_mock = MagicMock(return_value=direct_rt)
+    hier_mock = MagicMock(return_value=hier_rt)
+    monkeypatch.setattr(
+        mod.PCIeOneshotAllReducePool, "from_exchange_group", oneshot_mock
+    )
+    monkeypatch.setattr(mod, "PCIeHierarchicalAllReduce", hier_mock)
+    monkeypatch.setattr(
+        mod.PCIeAllReduce, "_maybe_island_rs", classmethod(lambda cls, **kw: None)
+    )
+    monkeypatch.setattr(mod, "_bf16_twoshot_supported", lambda **kw: False)
+    ar = mod.PCIeAllReduce.from_exchange_group(
+        exchange_group=exchange_group,
+        device="cuda:0",
+        single_channel=True,
+        algorithm_override="auto",
+    )
+    assert ar.algorithm == "oneshot"
+    assert oneshot_mock.call_count == 1
+    assert hier_mock.call_count == 0
+
+    # 2. algorithm_override="hierarchical": bypasses direct oneshot completely.
+    oneshot_mock.reset_mock()
+    hier_mock.reset_mock()
+    ar_h = mod.PCIeAllReduce.from_exchange_group(
+        exchange_group=exchange_group,
+        device="cuda:0",
+        single_channel=True,
+        algorithm_override="hierarchical",
+    )
+    assert ar_h.algorithm == "hierarchical"
+    assert oneshot_mock.call_count == 0
+    assert hier_mock.call_count == 1
+
+    # 3. DirectMappingUnavailable under auto falls back cleanly to hierarchical.
+    oneshot_mock.side_effect = DirectMappingUnavailable("no direct peer map")
+    hier_mock.reset_mock()
+    ar_fb = mod.PCIeAllReduce.from_exchange_group(
+        exchange_group=exchange_group,
+        device="cuda:0",
+        single_channel=True,
+        algorithm_override="auto",
+    )
+    assert ar_fb.algorithm == "hierarchical"
+    assert hier_mock.call_count == 1
+
+
 def test_allreduce_factory_keeps_tp16_equal_quarter_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -352,6 +411,8 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
         assert runtime._remote_ptrs == []
         events.append(("free", ptr))
 
+    from b12x.comm.pcie import pcie_oneshot as pcie_oneshot_mod
+
     monkeypatch.setattr(
         torch.cuda,
         "synchronize",
@@ -360,7 +421,12 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
     monkeypatch.setattr(
         pcie_island_rs.dist,
         "barrier",
-        lambda *, group: events.append(("barrier", group)),
+        lambda *, group, device_ids=None: events.append(("barrier", group)),
+    )
+    monkeypatch.setattr(
+        pcie_oneshot_mod,
+        "_broadcast_gather_object",
+        lambda local_obj, group: [local_obj],
     )
     runtime._ipc.cudaIpcCloseMemHandle.side_effect = close_remote
     runtime._ipc.cudaFree.side_effect = free_local
@@ -368,8 +434,8 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
     runtime.close()
     runtime.close()
 
-    assert events == [
-        ("synchronize", runtime.device),
+    assert events[0] == ("synchronize", runtime.device)
+    assert [ev for ev in events if ev[0] != "synchronize"] == [
         ("barrier", runtime.group),
         ("close", 101),
         ("close", 102),
@@ -378,6 +444,7 @@ def test_island_close_coordinates_ipc_teardown_and_is_idempotent(
         ("barrier", runtime.group),
     ]
     assert runtime._closed
+    assert runtime._coordinated_close_complete
     assert runtime._slab_ptrs == ()
     assert runtime._remote_ptrs == []
     assert runtime._local_ptr == 0

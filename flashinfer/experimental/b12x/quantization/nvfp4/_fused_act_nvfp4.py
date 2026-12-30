@@ -77,7 +77,7 @@ from b12x._lib.intrinsics.math import (
     rcp_approx_ftz,
 )
 from b12x._lib.intrinsics.memory import (
-    ld_global_v4_u32,
+    ld_global_cs_v4_u32,
     st_global_f32,
     st_global_u8,
     st_global_u32,
@@ -592,13 +592,13 @@ class FusedActNvfp4Kernel:
         swiglu_beta: Float32,
         y_vals,
     ) -> Float32:
-        g0, g1, g2, g3 = ld_global_v4_u32(gate_addr)
-        g4, g5, g6, g7 = ld_global_v4_u32(gate_addr + Int64(16))
+        g0, g1, g2, g3 = ld_global_cs_v4_u32(gate_addr)
+        g4, g5, g6, g7 = ld_global_cs_v4_u32(gate_addr + Int64(16))
         gs_vec = (g0, g1, g2, g3, g4, g5, g6, g7)
         blk_amax = Float32(0.0)
         if cutlass.const_expr(self.is_gated):
-            u0, u1, u2, u3 = ld_global_v4_u32(up_addr)
-            u4, u5, u6, u7 = ld_global_v4_u32(up_addr + Int64(16))
+            u0, u1, u2, u3 = ld_global_cs_v4_u32(up_addr)
+            u4, u5, u6, u7 = ld_global_cs_v4_u32(up_addr + Int64(16))
             us_vec = (u0, u1, u2, u3, u4, u5, u6, u7)
             for i in cutlass.range_constexpr(8):
                 vg0, vg1 = bfloat2_to_float2_scaled(gs_vec[i], Float32(1.0))
@@ -1145,7 +1145,7 @@ def compile_fused_act_nvfp4(
             )
             compile_spec = KernelCompileSpec.from_key(
                 "quantization.fused_act_nvfp4",
-                2,
+                3,
                 spec_key,
                 labels=(
                     "intermediate_size",

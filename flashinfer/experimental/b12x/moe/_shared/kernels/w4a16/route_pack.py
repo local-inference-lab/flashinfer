@@ -31,7 +31,7 @@ def _route_group_start_maximum(a, b):
     return tl.maximum(a, b)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["live_numel", "max_packed_routes", "max_route_blocks"])
 def _pack_topk_routes_sorted_kernel(
     topk_ids,
     expert_map,
@@ -44,8 +44,8 @@ def _pack_topk_routes_sorted_kernel(
     NUMEL_CAPACITY: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
-    MAX_PACKED_ROUTES: tl.constexpr,
-    MAX_ROUTE_BLOCKS: tl.constexpr,
+    max_packed_routes: tl.int32,
+    max_route_blocks: tl.int32,
     HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -93,10 +93,10 @@ def _pack_topk_routes_sorted_kernel(
     tl.store(
         packed_route_indices + init_routes,
         live_numel,
-        mask=init_routes < MAX_PACKED_ROUTES,
+        mask=init_routes < max_packed_routes,
     )
     init_blocks = tl.arange(0, BLOCK_M)
-    tl.store(block_expert_ids + init_blocks, -1, mask=init_blocks < MAX_ROUTE_BLOCKS)
+    tl.store(block_expert_ids + init_blocks, -1, mask=init_blocks < max_route_blocks)
     tl.debug_barrier()
     tl.store(packed_route_indices + slots, sorted_routes, mask=live)
     tl.store(
@@ -189,7 +189,12 @@ def _workspace_slice(
 ) -> torch.Tensor:
     elements = int(elements)
     if tensor is None:
-        if torch.cuda.is_current_stream_capturing():
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                capturing = torch.cuda.is_current_stream_capturing()
+        else:
+            capturing = False
+        if capturing:
             raise RuntimeError(
                 f"{name} is not initialized for CUDA graph capture; "
                 "provide a preallocated W4A16 route-packing workspace"
@@ -208,7 +213,7 @@ def _workspace_slice(
     return tensor[:elements]
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["live_numel", "max_packed_routes", "max_route_blocks"])
 def _pack_topk_routes_post_prefix_kernel(
     packed_route_indices,
     block_expert_ids,
@@ -216,8 +221,8 @@ def _pack_topk_routes_post_prefix_kernel(
     live_numel,
     BLOCK_SIZE: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
-    MAX_PACKED_ROUTES: tl.constexpr,
-    MAX_ROUTE_BLOCKS: tl.constexpr,
+    max_packed_routes: tl.int32,
+    max_route_blocks: tl.int32,
     BLOCK_T: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,
 ):
@@ -232,12 +237,12 @@ def _pack_topk_routes_post_prefix_kernel(
     tl.store(
         packed_route_indices + offsets,
         live_numel,
-        mask=offsets < MAX_PACKED_ROUTES,
+        mask=offsets < max_packed_routes,
     )
 
     total = tl.load(expert_offsets + NUM_EXPERTS)
     block_rows = offsets * BLOCK_SIZE
-    valid_blocks = (offsets < MAX_ROUTE_BLOCKS) & (block_rows < total)
+    valid_blocks = (offsets < max_route_blocks) & (block_rows < total)
     low = tl.zeros((BLOCK_T,), dtype=tl.int32)
     high = tl.full((BLOCK_T,), NUM_EXPERTS, dtype=tl.int32)
     for _ in tl.static_range(0, SEARCH_STEPS):
@@ -250,11 +255,18 @@ def _pack_topk_routes_post_prefix_kernel(
     tl.store(
         block_expert_ids + offsets,
         block_experts,
-        mask=offsets < MAX_ROUTE_BLOCKS,
+        mask=offsets < max_route_blocks,
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "live_numel",
+        "numel_capacity",
+        "max_packed_routes",
+        "max_route_blocks",
+    ]
+)
 def _pack_topk_routes_small_prefix_kernel(
     topk_ids,
     expert_map,
@@ -264,11 +276,11 @@ def _pack_topk_routes_small_prefix_kernel(
     expert_offsets,
     expert_counts,
     live_numel,
-    NUMEL_CAPACITY: tl.constexpr,
+    numel_capacity: tl.int32,
     BLOCK_SIZE: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
-    MAX_PACKED_ROUTES: tl.constexpr,
-    MAX_ROUTE_BLOCKS: tl.constexpr,
+    max_packed_routes: tl.int32,
+    max_route_blocks: tl.int32,
     HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -290,7 +302,7 @@ def _pack_topk_routes_small_prefix_kernel(
     tl.debug_barrier()
 
     route_offsets = tl.arange(0, BLOCK_T)
-    for start in tl.range(0, NUMEL_CAPACITY, BLOCK_T):
+    for start in tl.range(0, numel_capacity, BLOCK_T):
         offsets = start + route_offsets
         raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
         valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
@@ -322,7 +334,7 @@ def _pack_topk_routes_small_prefix_kernel(
     tl.store(
         packed_route_indices + route_init_offsets,
         live_numel,
-        mask=route_init_offsets < MAX_PACKED_ROUTES,
+        mask=route_init_offsets < max_packed_routes,
     )
     tl.debug_barrier()
 
@@ -331,7 +343,7 @@ def _pack_topk_routes_small_prefix_kernel(
     # unique expert owning the block's padded segment.
     block_offsets = tl.arange(0, BLOCK_M)
     block_rows = block_offsets * BLOCK_SIZE
-    valid_blocks = (block_offsets < MAX_ROUTE_BLOCKS) & (block_rows < total)
+    valid_blocks = (block_offsets < max_route_blocks) & (block_rows < total)
     low = tl.zeros((BLOCK_M,), dtype=tl.int32)
     high = tl.full((BLOCK_M,), NUM_EXPERTS, dtype=tl.int32)
     for _ in tl.static_range(0, SEARCH_STEPS):
@@ -344,7 +356,7 @@ def _pack_topk_routes_small_prefix_kernel(
     tl.store(
         block_expert_ids + block_offsets,
         block_experts,
-        mask=block_offsets < MAX_ROUTE_BLOCKS,
+        mask=block_offsets < max_route_blocks,
     )
 
 
@@ -446,6 +458,11 @@ def compile_w4a16_route_pack_launches(
                 key = (ids_dtype, has_expert_map)
                 expert_map_dtype = torch.int32 if has_expert_map else ids_dtype
                 if use_small_prefix:
+                    capacity_kw = (
+                        {"NUMEL_CAPACITY": int(numel_capacity)}
+                        if numel_capacity <= _SORTED_PACK_MAX_ROUTES
+                        else {"numel_capacity": int(numel_capacity)}
+                    )
                     programs[("small_prefix", *key)] = prefix_kernel.warmup(
                         ids_dtype,
                         expert_map_dtype,
@@ -455,11 +472,11 @@ def compile_w4a16_route_pack_launches(
                         torch.int32,
                         torch.int32,
                         live_numel,
-                        NUMEL_CAPACITY=int(numel_capacity),
+                        **capacity_kw,
                         BLOCK_SIZE=int(block_size),
                         NUM_EXPERTS=int(num_experts),
-                        MAX_PACKED_ROUTES=max_packed_routes,
-                        MAX_ROUTE_BLOCKS=max_route_blocks,
+                        max_packed_routes=max_packed_routes,
+                        max_route_blocks=max_route_blocks,
                         HAS_EXPERT_MAP=has_expert_map,
                         BLOCK_E=block_e,
                         BLOCK_T=_COUNT_BLOCK_T,
@@ -527,8 +544,8 @@ def compile_w4a16_route_pack_launches(
                     live_numel,
                     BLOCK_SIZE=int(block_size),
                     NUM_EXPERTS=int(num_experts),
-                    MAX_PACKED_ROUTES=max_packed_routes,
-                    MAX_ROUTE_BLOCKS=max_route_blocks,
+                    max_packed_routes=max_packed_routes,
+                    max_route_blocks=max_route_blocks,
                     BLOCK_T=_POST_PREFIX_BLOCK_T,
                     SEARCH_STEPS=block_e.bit_length(),
                     num_warps=4,
@@ -733,6 +750,11 @@ def pack_topk_routes_by_expert(
                 device=topk_ids.device,
             )
         if launches is None:
+            capacity_kw = (
+                {"NUMEL_CAPACITY": numel_capacity}
+                if numel_capacity <= _SORTED_PACK_MAX_ROUTES
+                else {"numel_capacity": numel_capacity}
+            )
             launch_triton(
                 (
                     _pack_topk_routes_sorted_kernel
@@ -748,11 +770,11 @@ def pack_topk_routes_by_expert(
                 expert_offsets,
                 expert_counts,
                 numel,
-                NUMEL_CAPACITY=numel_capacity,
+                **capacity_kw,
                 BLOCK_SIZE=int(block_size),
                 NUM_EXPERTS=int(num_experts),
-                MAX_PACKED_ROUTES=max_packed_routes,
-                MAX_ROUTE_BLOCKS=max_route_blocks,
+                max_packed_routes=max_packed_routes,
+                max_route_blocks=max_route_blocks,
                 HAS_EXPERT_MAP=expert_map is not None,
                 BLOCK_E=block_e,
                 BLOCK_T=_COUNT_BLOCK_T,
@@ -874,8 +896,8 @@ def pack_topk_routes_by_expert(
                 numel,
                 BLOCK_SIZE=int(block_size),
                 NUM_EXPERTS=int(num_experts),
-                MAX_PACKED_ROUTES=max_packed_routes,
-                MAX_ROUTE_BLOCKS=max_route_blocks,
+                max_packed_routes=max_packed_routes,
+                max_route_blocks=max_route_blocks,
                 BLOCK_T=_POST_PREFIX_BLOCK_T,
                 SEARCH_STEPS=block_e.bit_length(),
                 num_warps=4,

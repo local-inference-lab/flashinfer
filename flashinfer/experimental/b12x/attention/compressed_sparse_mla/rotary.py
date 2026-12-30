@@ -25,7 +25,10 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
-from b12x._lib.utils.pdl import sm120_small_grid_pdl_enabled
+from b12x._lib.utils.pdl import (
+    _SM120_SMALL_GRID_PDL_MAX_TOKENS,
+    sm120_small_grid_pdl_enabled,
+)
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import (
     FrozenMapping,
@@ -343,6 +346,18 @@ class _Rotate:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+def _compile_query_payload(query: Query) -> FrozenMapping:
+    payload = dict(TUNING.encode_query(query))
+    # compile_rotation depends on max_rows only through the SM120 small-grid
+    # PDL threshold (<= _SM120_SMALL_GRID_PDL_MAX_TOKENS vs larger grids).
+    payload["max_rows"] = (
+        1
+        if query.max_rows <= _SM120_SMALL_GRID_PDL_MAX_TOKENS
+        else _SM120_SMALL_GRID_PDL_MAX_TOKENS + 1
+    )
+    return FrozenMapping(payload)
+
+
 def _rotation_pdl_key(payload, ordinal):
     query = Query(**dict(payload))
     return (sm120_small_grid_pdl_enabled(ordinal, num_tokens=query.max_rows),)
@@ -464,18 +479,19 @@ class _State:
 def plan(query: Query, *, device, invocation=FrozenMapping(), override=None) -> Plan:
     if invocation:
         raise ValueError("rotary invocation is fully described by Query")
+    compile_payload = _compile_query_payload(query)
 
     def jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.attention.compressed_sparse_mla.rotary:compile_rotation",
-                TUNING.encode_query(query),
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, detected):
-        program = compile_rotation(TUNING.encode_query(query), detected.ordinal)
+        program = compile_rotation(compile_payload, detected.ordinal)
         load_programs(program)
         return attach_programs(
             _State(query, torch.device("cuda", detected.ordinal), program), program

@@ -117,6 +117,39 @@ def require_qwen_cute_tensors(**tensors: torch.Tensor) -> None:
         )
 
 
+_DEFAULT_TILE_N = 16
+_DEFAULT_STAGES = 3
+
+
+def select_prefill_tile_config(
+    rows: int, output_columns: int
+) -> tuple[int, int, int, int, int, int]:
+    """Select (tile_m, tile_n, stages, warp_m, warp_n, swizzle_group_m)."""
+    if rows >= 1024 and rows % 128 == 0 and output_columns % 128 == 0:
+        return (128, 128, 3, 4, 2, 4)
+    if rows >= 256 and rows % 128 == 0 and output_columns % 64 == 0:
+        return (128, 64, 3, 4, 2, 4)
+    if rows >= 64 and rows % 64 == 0 and output_columns % 64 == 0:
+        return (64, 64, 3, 2, 2, 4)
+    tile_m = next(
+        (candidate for candidate in (128, 64, 32, 16) if rows % candidate == 0),
+        None,
+    )
+    if tile_m is None:
+        raise ValueError(
+            f"MTP CuTe rows must be a multiple of 16 and at least 16, got {rows}"
+        )
+    swizzle_group_m = 4 if rows >= 1024 else 1
+    return (
+        tile_m,
+        _DEFAULT_TILE_N,
+        _DEFAULT_STAGES,
+        tile_m // 16,
+        1,
+        swizzle_group_m,
+    )
+
+
 __all__ = [
     "MAX_MTP_TOKENS",
     "PROJECTION_ROW_ALIGNMENT",
@@ -127,6 +160,7 @@ __all__ = [
     "is_qwen_projection_contract",
     "projection_capacity_rows",
     "require_qwen_cute_tensors",
+    "select_prefill_tile_config",
     "supports_prefill",
     "tensors_support_prefill",
 ]

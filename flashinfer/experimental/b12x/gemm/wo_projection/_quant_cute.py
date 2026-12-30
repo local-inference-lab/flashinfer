@@ -26,7 +26,12 @@ from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_u32
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    _normalize_cuda_device,
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
@@ -353,7 +358,17 @@ def _get_compiled_wo_quant(
     rope_dim: int,
     positions_dtype: torch.dtype,
     cos_sin_dtype: torch.dtype,
+    device_ordinal: int | None = None,
 ) -> Callable:
+    if device_ordinal is not None:
+        if (
+            isinstance(device_ordinal, bool)
+            or not isinstance(device_ordinal, int)
+            or device_ordinal < 0
+        ):
+            raise ValueError(
+                f"WO CuTe quantizer device_ordinal must be a non-negative int, got {device_ordinal!r}"
+            )
     source_type = _cutlass_source_type(source_dtype)
     positions_type = _cutlass_positions_type(positions_dtype)
     cos_sin_type = _cutlass_cos_sin_type(cos_sin_dtype)
@@ -386,26 +401,30 @@ def _get_compiled_wo_quant(
     raise_if_kernel_resolution_frozen(
         "cute.compile",
         target=launch,
-        cache_key=cache_key,
+        cache_key=(device_ordinal, *cache_key),
     )
-    raw = b12x_compile(
-        launch,
-        make_ptr(source_type, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(positions_type, 16, cute.AddressSpace.gmem, assumed_align=8),
-        make_ptr(cos_sin_type, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "gemm.wo_quant_cute",
-            2,
-            cache_key,
-        ),
+    target_device = (
+        torch.device("cuda", device_ordinal) if device_ordinal is not None else None
     )
+    with cuda_device_context(device_ordinal):
+        raw = b12x_compile(
+            launch,
+            make_ptr(source_type, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(positions_type, 16, cute.AddressSpace.gmem, assumed_align=8),
+            make_ptr(cos_sin_type, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "gemm.wo_quant_cute",
+                2,
+                cache_key,
+            ),
+        )
 
     def launch_tensors(
         source: torch.Tensor,
@@ -416,54 +435,71 @@ def _get_compiled_wo_quant(
         scale_mma: torch.Tensor,
         m: int,
     ) -> None:
+        operands = (source, positions, cos_sin, values, scale_rows, scale_mma)
+        if source.device.type != "cuda":
+            raise ValueError(
+                f"WO CuTe quantizer requires CUDA tensors, got {source.device}"
+            )
+        if target_device is not None and source.device != target_device:
+            raise ValueError(
+                f"WO CuTe quantizer source must be on {target_device}, got {source.device}"
+            )
+        for tensor in operands[1:]:
+            t_dev = getattr(tensor, "device", None)
+            if t_dev is not None and t_dev != source.device:
+                raise ValueError("all WO CuTe quantizer tensors must be on one device")
         groups_per_warp_tile = 4
         total_tasks = m * (total_k // 32 // groups_per_warp_tile)
         warps_per_cta = _THREADS // 32
         natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        sm_count = int(get_active_sm_count(source.device))
-        grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
-        raw(
-            make_ptr(
-                source_type,
-                source.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                positions_type,
-                positions.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=8,
-            ),
-            make_ptr(
-                cos_sin_type,
-                cos_sin.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                cutlass.Uint32,
-                values.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                scale_rows.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            make_ptr(
-                cutlass.Uint8,
-                scale_mma.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            ),
-            int(m),
-            int(cos_sin.numel()),
-            grid_x,
-            current_cuda_stream(),
+        launch_ordinal = (
+            device_ordinal if device_ordinal is not None else source.device.index
         )
+        with cuda_device_context(launch_ordinal):
+            sm_count = int(get_active_sm_count(source.device))
+            grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
+            raw(
+                make_ptr(
+                    source_type,
+                    source.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    positions_type,
+                    positions.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                make_ptr(
+                    cos_sin_type,
+                    cos_sin.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    cutlass.Uint32,
+                    values.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    scale_rows.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    cutlass.Uint8,
+                    scale_mma.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                int(m),
+                int(cos_sin.numel()),
+                grid_x,
+                current_cuda_stream(),
+            )
 
     return attach_programs(launch_tensors, raw)
 
@@ -486,6 +522,11 @@ def quantize_wo_grouped_rows_cute(
     """Quantize flat `[m, groups*group_width]` rows into the grouped WO-A
     MXFP8 operand, optionally applying inverse RoPE first."""
 
+    norm_device, ordinal = _normalize_cuda_device(source_flat.device)
+    if norm_device is None or norm_device.type != "cuda":
+        raise ValueError(
+            f"WO CuTe quantizer requires CUDA tensors, got {source_flat.device}"
+        )
     inv_rope = positions is not None
     if inv_rope:
         assert cos_sin_cache is not None
@@ -505,6 +546,7 @@ def quantize_wo_grouped_rows_cute(
         rope_dim if inv_rope else 0,
         pos_t.dtype if inv_rope else torch.int64,
         cs_t.dtype if inv_rope else torch.bfloat16,
+        device_ordinal=ordinal,
     )(source_flat, pos_t, cs_t, values, scale_rows, scale_mma, m)
 
 
@@ -521,6 +563,11 @@ def quantize_wo_group_major_rows_cute(
     """Quantize the WO-A output (physical `[groups, m, rank]`) as group-major
     flat `[m, groups*rank]` MXFP8 rows for WO-B."""
 
+    norm_device, ordinal = _normalize_cuda_device(source_gmr.device)
+    if norm_device is None or norm_device.type != "cuda":
+        raise ValueError(
+            f"WO CuTe quantizer requires CUDA tensors, got {source_gmr.device}"
+        )
     _get_compiled_wo_quant(
         "group_major",
         groups * rank,
@@ -532,6 +579,7 @@ def quantize_wo_group_major_rows_cute(
         0,
         torch.int64,
         torch.bfloat16,
+        device_ordinal=ordinal,
     )(source_gmr, source_gmr, source_gmr, values, scale_rows, scale_mma, m)
 
 

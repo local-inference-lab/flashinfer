@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from types import MappingProxyType
 
@@ -428,6 +428,30 @@ def _query(
     )
 
 
+def _compile_query_payload(query: EpMoeQuery) -> FrozenMapping:
+    """Canonicalize compile-inert EP MoE capacity and search-policy query fields."""
+    canonical = replace(
+        query,
+        max_tokens=int(query.num_tokens),
+        trellis_decode_table=_effective_trellis_decode_table(
+            weight_layout=query.weight_layout,
+            requested=query.trellis_decode_table,
+        ),
+        small_m_occupancy_env=None,
+        autotune_effort="default",
+    )
+    return FrozenMapping(TUNING.encode_query(canonical))
+
+
+def _compile_config_payload(query: EpMoeQuery, config: EpMoeConfig) -> FrozenMapping:
+    """Canonicalize defaulted route block size into a hashable compile payload."""
+    canonical = replace(
+        config,
+        block_size_m=_resolve_block_size_m(query, config.block_size_m),
+    )
+    return FrozenMapping(TUNING.encode_config(canonical))
+
+
 def plan(
     caps: EPMoEScratchCaps,
     *,
@@ -454,10 +478,12 @@ def plan(
     counts = tuple(sorted({caps.max_tokens, *(int(value) for value in requested)}))
     if any(count <= 0 or count > caps.max_tokens for count in counts):
         raise ValueError("EP token_counts must be positive and within capacity")
-    weights = _weight_payload_placeholder(caps)
+    weights = FrozenMapping(_weight_payload_placeholder(caps))
+    compile_invocation = FrozenMapping()
 
     def child(tokens):
         query = _query(caps, expert_map, tokens, invocation)
+        compile_query = _compile_query_payload(query)
 
         def compile_jobs(config, device):
             sm_count = (
@@ -468,9 +494,9 @@ def plan(
             return (
                 CompileJob.create(
                     "b12x.moe.ep_moe._preparation:compile_ep_moe",
-                    TUNING.encode_query(query),
-                    TUNING.encode_config(config),
-                    invocation.to_dict(),
+                    compile_query,
+                    _compile_config_payload(query, config),
+                    compile_invocation,
                     weights,
                     CompileJob.DEVICE_ORDINAL,
                     sm_count,
@@ -517,9 +543,9 @@ def plan(
                 else int(device.identity.sm_count)
             )
             programs = compile_ep_moe(
-                TUNING.encode_query(query),
-                TUNING.encode_config(config),
-                invocation.to_dict(),
+                compile_query,
+                _compile_config_payload(query, config),
+                compile_invocation,
                 weights,
                 device.ordinal,
                 sm_count,

@@ -39,6 +39,60 @@ def _copy_rows(
         tl.store(destination + dst, low, valid)
 
 
+@triton.jit(
+    do_not_specialize=["row_bytes", "rows", "source_stride", "destination_stride"]
+)
+def _copy_rows_aligned16(
+    source,
+    destination,
+    row_bytes,
+    rows,
+    source_stride,
+    destination_stride,
+    EXPAND: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Vectorized fast path for aligned checkpoint row copies and BF16 expansion.
+
+    Caller alignment contract enforced in C before launch:
+    - ``EXPAND=False``: ``source`` (``uint32*``), ``destination`` (``uint32*``),
+      ``row_bytes`` (>= 16), ``source_stride``, and ``destination_stride`` are
+      all 16-byte aligned; each CTA transfers ``BLOCK`` ``uint32`` words (4096 B).
+    - ``EXPAND=True``: ``source`` (``uint16*``), ``destination`` (``uint32*``),
+      and ``destination_stride`` are 16-byte aligned; ``row_bytes`` (>= 8) and
+      ``source_stride`` are 8-byte aligned; each CTA expands ``BLOCK``
+      BF16 values (2048 B -> 4096 B).
+    """
+    vec_idx = tl.program_id(0).to(tl.int64) * (BLOCK // 4) + tl.arange(
+        0, BLOCK // 4
+    ).to(tl.int64)
+    lane = tl.arange(0, 4).to(tl.int64)
+    if EXPAND:
+        width_vec = row_bytes >> 3
+        src_stride_el = tl.multiple_of(source_stride >> 1, 4)
+        dst_stride_el = tl.multiple_of(destination_stride >> 2, 4)
+        row = vec_idx // width_vec
+        col_base = (vec_idx % width_vec) * 4
+        valid = row[:, None] < rows
+        src_off = row[:, None] * src_stride_el + col_base[:, None] + lane[None, :]
+        dst_off = row[:, None] * dst_stride_el + col_base[:, None] + lane[None, :]
+        # GDS scratch bounce buffers are overwritten on the next read; stream loads
+        # with evict_first so checkpoint copies avoid thrashing L2.
+        val = tl.load(source + src_off, valid, 0, eviction_policy="evict_first")
+        tl.store(destination + dst_off, val.to(tl.uint32) << 16, valid)
+    else:
+        width_vec = row_bytes >> 4
+        src_stride_el = tl.multiple_of(source_stride >> 2, 4)
+        dst_stride_el = tl.multiple_of(destination_stride >> 2, 4)
+        row = vec_idx // width_vec
+        col_base = (vec_idx % width_vec) * 4
+        valid = row[:, None] < rows
+        src_off = row[:, None] * src_stride_el + col_base[:, None] + lane[None, :]
+        dst_off = row[:, None] * dst_stride_el + col_base[:, None] + lane[None, :]
+        val = tl.load(source + src_off, valid, 0, eviction_policy="evict_first")
+        tl.store(destination + dst_off, val, valid)
+
+
 @dataclass(frozen=True)
 class _BytePointer:
     dtype: torch.dtype = torch.uint8
@@ -47,12 +101,21 @@ class _BytePointer:
         return 1
 
 
+@dataclass(frozen=True)
+class _AlignedPointer:
+    dtype: torch.dtype
+    align: int = 16
+
+    def data_ptr(self):
+        return self.align
+
+
 def compile_copies(device):
     with torch.cuda.device(device):
         pointer = _BytePointer()
         # Force 64-bit runtime scalars without specializing on a live file range.
         scalar = 1 << 32
-        programs = tuple(
+        unaligned = tuple(
             _copy_rows.warmup(
                 pointer,
                 pointer,
@@ -67,6 +130,33 @@ def compile_copies(device):
             )
             for expand in (False, True)
         )
+        aligned = (
+            _copy_rows_aligned16.warmup(
+                _AlignedPointer(torch.uint32, 16),
+                _AlignedPointer(torch.uint32, 16),
+                scalar,
+                scalar,
+                scalar,
+                scalar,
+                EXPAND=False,
+                BLOCK=1024,
+                num_warps=4,
+                grid=(1,),
+            ),
+            _copy_rows_aligned16.warmup(
+                _AlignedPointer(torch.uint16, 16),
+                _AlignedPointer(torch.uint32, 16),
+                scalar,
+                scalar,
+                scalar,
+                scalar,
+                EXPAND=True,
+                BLOCK=1024,
+                num_warps=4,
+                grid=(1,),
+            ),
+        )
+        programs = (*unaligned, *aligned)
         for program in programs:
             program._init_handles()
             m = program.metadata

@@ -487,3 +487,79 @@ def test_limit_active_sm_count_40_tuning_and_frozen_graph_replay(tmp_path):
                 args["conv_state"], expected_state, rtol=0.0, atol=0.0
             )
             graph.reset()
+
+
+@pytest.mark.parametrize(
+    "block_c,block_t,num_warps",
+    [(128, 64, 8), (256, 32, 8), (128, 32, 4)],
+)
+def test_short_conv_tiled_ept32_boundary_sass_zero_spills(block_c, block_t, num_warps):
+    import os
+    import re
+    import subprocess
+    import tempfile
+    import triton
+    from b12x.sequence import _short_conv as sc
+    from tests.experimental.b12x.test_sm120_decode_pdl import _find_cuobjdump
+
+    device = require_b12x()
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SASS check requires Triton JIT compiler")
+    cuobjdump = _find_cuobjdump()
+    if cuobjdump is None:
+        pytest.skip("cuobjdump not available")
+
+    tokens, channels, kernel_size = 256, 10240, 4
+    state_len = kernel_size - 1
+    x = torch.zeros((tokens, channels), dtype=torch.bfloat16, device=device)
+    gstate = torch.zeros((1, channels, state_len), dtype=torch.bfloat16, device=device)
+    weight = torch.zeros((channels, kernel_size), dtype=torch.bfloat16, device=device)
+    qsl = torch.tensor([0, tokens], dtype=torch.int32, device=device)
+    rids = torch.zeros((tokens,), dtype=torch.int32, device=device)
+    sids = torch.zeros((1,), dtype=torch.int64, device=device)
+    ntok = torch.tensor([tokens], dtype=torch.int32, device=device)
+    out = torch.empty((tokens, channels), dtype=torch.bfloat16, device=device)
+    grid = (triton.cdiv(tokens, block_t), triton.cdiv(channels, block_c))
+    compiled = sc._short_conv_tiled_kernel[grid](
+        x,
+        gstate,
+        weight,
+        qsl,
+        rids,
+        sids,
+        ntok,
+        out,
+        CHANNELS=channels,
+        STATE_LENGTH=state_len,
+        KERNEL_SIZE=kernel_size,
+        DILATION=1,
+        BLOCK_C=block_c,
+        INPUT_ROW_STRIDE=channels,
+        BLOCK_T=block_t,
+        max_tokens=tokens,
+        conv_bias_ptr=None,
+        ROUND_CONV=True,
+        num_warps=num_warps,
+    )
+    torch.cuda.synchronize(device)
+    with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+        f.write(compiled.asm["cubin"])
+        f.flush()
+        ru = subprocess.run(
+            [str(cuobjdump), "--dump-resource-usage", f.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        sass = subprocess.run(
+            [str(cuobjdump), "--dump-sass", f.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    m_stk = re.search(r"STACK:(\d+)", ru)
+    assert m_stk is not None and int(m_stk.group(1)) == 0, ru
+    ops = re.findall(r"\*/\s*(?:@!?U?P\d+\s+|@!?U?PT\s+)?([A-Z0-9_.]+)", sass)
+    assert ops, sass
+    assert sum(1 for o in ops if o.startswith("LDL")) == 0
+    assert sum(1 for o in ops if o.startswith("STL")) == 0

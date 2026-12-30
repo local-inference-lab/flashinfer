@@ -166,8 +166,8 @@ def test_supports_reduce_norm_and_prepare_cache_key_parity(monkeypatch):
     captured.clear()
     assert rn.prepare_reduce_norm(proj_rope, norm_rope) is True
     assert len(captured) == 1
+    assert captured[0][7] is True
     assert captured[0][8] is True
-    assert captured[0][9] is True
 
 
 def test_device_scoping_across_materialize_state_run_swa_quant_and_reduce_norm(
@@ -799,3 +799,168 @@ def test_prepared_swa_only_run_under_no_grad_with_none_optional_outputs():
     assert (
         _dequant_swa_rows(kv_swa_out) - _dequant_swa_rows(swa_ref)
     ).abs().max().item() <= 5e-2
+
+
+def test_reduce_norm_program_key_dedups_across_rows_within_trim_regime(monkeypatch):
+    @contextmanager
+    def spy_cuda_device(_target):
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", spy_cuda_device)
+
+    total_param = next(
+        p for p in rn.reduce_norm_mxfp8_kernel.params if p.name == "total"
+    )
+    assert not total_param.is_constexpr
+    assert "total" not in rn.reduce_norm_mxfp8_kernel.do_not_specialize
+    assert "ROWS" not in rn.reduce_norm_mxfp8_kernel.do_not_specialize
+
+    keys: list[tuple[object, ...]] = []
+    monkeypatch.setattr(rn, "_program", lambda *args: keys.append(args))
+
+    small_rows = (1, 4, 8, 16, 64, 96)
+    large_rows = (97, 128, 256, 1024)
+    for rows in small_rows + large_rows:
+        proj, norm = _mock_projection_and_norm()
+        norm = SimpleNamespace(
+            query=mla_norm_mxfp8.Query(
+                rows=rows,
+                query_weight_dtype="bfloat16",
+                kv_weight_dtype="bfloat16",
+            ),
+            programmatic_serialization=False,
+        )
+        assert rn.prepare_reduce_norm(proj, norm) is True
+
+    small_keys = keys[: len(small_rows)]
+    large_keys = keys[len(small_rows) :]
+    assert len(set(small_keys)) == 1
+    assert len(set(large_keys)) == 1
+    assert small_keys[0] != large_keys[0]
+    assert small_keys[0][-1] is True
+    assert large_keys[0][-1] is False
+
+
+def test_reduce_norm_partials_shared_cubin_across_rows_matches_reference():
+    from b12x._lib.compiler import clear_compile_cache
+    from b12x.testing.reference.helpers import require_b12x
+
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(1501)
+
+    clear_compile_cache()
+    rn._program.cache_clear()
+    try:
+        qw = torch.randn(1280, device=device, dtype=torch.bfloat16) * 0.5 + 1.0
+        kw = torch.randn(512, device=device, dtype=torch.bfloat16) * 0.5 + 1.0
+        row_buckets = (1, 7, 16, 96, 97, 128)
+        max_rows = max(row_buckets)
+        partials_all = (
+            torch.randn(4, max_rows, 1792, device=device, dtype=torch.float32) * 0.25
+        )
+        theta_all = torch.randn(max_rows, 32, device=device, dtype=torch.float32)
+        cos_all = torch.cos(theta_all).contiguous()
+        sin_all = torch.sin(theta_all).contiguous()
+        angles_all = torch.cat([cos_all, sin_all], dim=-1).contiguous()
+
+        for rows in row_buckets:
+            partials = partials_all[:, :rows, :].contiguous()
+            angles = angles_all[:rows].contiguous()
+            projected = torch.full(
+                (rows, 1792), float("nan"), device=device, dtype=torch.bfloat16
+            )
+            query_low = torch.full(
+                (rows, 1280), float("nan"), device=device, dtype=torch.bfloat16
+            )
+            kv = torch.full(
+                (rows, 512), float("nan"), device=device, dtype=torch.bfloat16
+            )
+            v_shape, sr_shape, sm_shape = mxfp8.dense_rows_storage_shapes(rows, 1280)
+            encoded = torch.empty(v_shape, device=device, dtype=torch.float8_e4m3fn)
+            encoded.view(torch.uint8).fill_(0x7F)
+            scale_rows = torch.full(sr_shape, 0xAA, device=device, dtype=torch.uint8)
+            scale_mma = torch.full(sm_shape, 0xAA, device=device, dtype=torch.uint8)
+
+            rn.reduce_norm_partials(
+                partials,
+                qw,
+                kw,
+                projected,
+                query_low,
+                kv,
+                encoded,
+                scale_rows,
+                scale_mma,
+                angles=angles,
+                write_projected=True,
+                write_qbf=True,
+                write_kv=True,
+            )
+            torch.cuda.synchronize(device)
+
+            summed = partials.sum(dim=0).to(torch.bfloat16)
+            torch.testing.assert_close(projected, summed, rtol=1e-2, atol=1e-2)
+            q_ref = _ref_rmsnorm(summed[:, :1280], qw)
+            kv_ref = _ref_apply_kv_rope_tail64(
+                _ref_rmsnorm(summed[:, 1280:], kw),
+                cos_all[:rows],
+                sin_all[:rows],
+            )
+            torch.testing.assert_close(query_low, q_ref, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(kv, kv_ref, rtol=2e-2, atol=2e-2)
+
+        # 6 row counts span only 2 trim_q regimes (<=96 and >96) -> 2 cached programs.
+        assert len(rn._program._values) == 2
+
+        # Verify CUDA graph capture + replay on shared cubin.
+        rows = 16
+        partials = partials_all[:, :rows, :].contiguous()
+        angles = angles_all[:rows].contiguous()
+        projected = torch.empty((rows, 1792), device=device, dtype=torch.bfloat16)
+        query_low = torch.empty((rows, 1280), device=device, dtype=torch.bfloat16)
+        kv = torch.empty((rows, 512), device=device, dtype=torch.bfloat16)
+        v_shape, sr_shape, sm_shape = mxfp8.dense_rows_storage_shapes(rows, 1280)
+        encoded = torch.empty(v_shape, device=device, dtype=torch.float8_e4m3fn)
+        scale_rows = torch.empty(sr_shape, device=device, dtype=torch.uint8)
+        scale_mma = torch.empty(sm_shape, device=device, dtype=torch.uint8)
+
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                rn.reduce_norm_partials(
+                    partials,
+                    qw,
+                    kw,
+                    projected,
+                    query_low,
+                    kv,
+                    encoded,
+                    scale_rows,
+                    scale_mma,
+                    angles=angles,
+                    write_projected=True,
+                )
+            query_low.fill_(float("nan"))
+            kv.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            summed = partials.sum(dim=0).to(torch.bfloat16)
+            torch.testing.assert_close(
+                query_low, _ref_rmsnorm(summed[:, :1280], qw), rtol=2e-2, atol=2e-2
+            )
+            torch.testing.assert_close(
+                kv,
+                _ref_apply_kv_rope_tail64(
+                    _ref_rmsnorm(summed[:, 1280:], kw),
+                    cos_all[:rows],
+                    sin_all[:rows],
+                ),
+                rtol=2e-2,
+                atol=2e-2,
+            )
+        finally:
+            graph.reset()
+    finally:
+        rn._program.cache_clear()
+        clear_compile_cache()

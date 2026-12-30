@@ -562,7 +562,7 @@ def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
         )
     assert tracker["min_compute_sms"] == 188
 
-    # With reserve_sms=28 -> 376 - 56 = 320 CTAs -> 160 SMs.
+    # With reserve_sms=28 -> 376 - 56 = 320 CTAs -> 160 active SMs + 28 reserved = 188 floor.
     with track_capture_min_compute_sms() as tracker:
         assert (
             dyn_mod.require_dynamic_min_compute_sms(
@@ -574,7 +574,23 @@ def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
             )
             == 160
         )
-    assert tracker["min_compute_sms"] == 160
+    assert tracker["min_compute_sms"] == 188
+
+    # Live SM check accounts for both active (160) and reserved (28) SMs.
+    state["sms"] = 170
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"MoEDynamicKernelBackend requires 188 co-resident SMs.*160 active \+ 28 reserved.*exposes 170",
+        ):
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_2cta,
+                max_active_clusters=376,
+                reserve_sms=28,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+    assert tracker["min_compute_sms"] == 0
 
     state["sms"] = 110
     with pytest.raises(
@@ -609,6 +625,7 @@ def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
     assert tracker["min_compute_sms"] == 180
 
     # Negative reserve_sms (-1) disables the -8 fallback (host already applied reservation).
+    # Passing reserved_sms forwards the host-reserved SM count to require_min_compute_sms.
     with track_capture_min_compute_sms() as tracker:
         assert (
             dyn_mod.require_dynamic_min_compute_sms(
@@ -621,6 +638,37 @@ def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
             == 160
         )
     assert tracker["min_compute_sms"] == 160
+
+    state["sms"] = 48
+    with track_capture_min_compute_sms() as tracker:
+        assert (
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_ext_fc1,
+                max_active_clusters=44,
+                reserve_sms=-1,
+                reserved_sms=4,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+            == 44
+        )
+    assert tracker["min_compute_sms"] == 48
+
+    state["sms"] = 44
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"MoEDynamicKernelBackend requires 48 co-resident SMs.*44 active \+ 4 reserved.*exposes 44",
+        ):
+            dyn_mod.require_dynamic_min_compute_sms(
+                h_ext_fc1,
+                max_active_clusters=44,
+                reserve_sms=-1,
+                reserved_sms=4,
+                device=torch.device("cuda", 0),
+                stream=0,
+            )
+    assert tracker["min_compute_sms"] == 0
 
     # 4. Non-cooperative dynamic arms (external_full_route_plan, split_phase_launch=2, P8 non-coop)
     #    return 0 and do not enforce or record min_compute_sms.
@@ -678,7 +726,9 @@ def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
     )
     monkeypatch.setattr(fused_impl, "make_ptr", lambda _dt, ptr, *_a, **_kw: ptr)
 
-    def _call_dynamic_flat():
+    def _call_dynamic_flat(
+        *, policy_max_active_clusters: int = 0, reserve_sms: int = 0
+    ):
         z_i32 = torch.zeros((4,), dtype=torch.int32)
         z_u8 = torch.zeros((256,), dtype=torch.uint8)
         z_u32 = torch.zeros((64,), dtype=torch.uint32)
@@ -752,12 +802,12 @@ def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
             swiglu_alpha=1.0,
             swiglu_beta=0.0,
             external_route_plan_requested=False,
-            policy_max_active_clusters=0,
+            policy_max_active_clusters=policy_max_active_clusters,
             volatile_launch_state=True,
             planned_tile_m=128,
             planned_direct_routing=False,
             planned_num_tokens=1,
-            reserve_sms=0,
+            reserve_sms=reserve_sms,
         )
 
     state["sms"] = 188
@@ -781,6 +831,36 @@ def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
     assert tracker["min_compute_sms"] == 0
     assert flat_launches == []
     assert zero_calls == []
+
+    # When unreserved_mac (32) is already below active_sms - reserve_sms (48 - 8 = 40),
+    # _resolve_dynamic_launch_cluster_args emits launch_reserve_sms=-1;
+    # _launch_dynamic_flat still forwards reserve_sms as reserved_sms.
+    monkeypatch.setattr(
+        fused_impl,
+        "_get_dynamic_kernel",
+        lambda *a, mac_override=None, **kw: (fake_dyn_handle, int(mac_override)),
+    )
+    monkeypatch.setattr(fused_impl, "_get_impl_mac", lambda *a, **kw: 32)
+    monkeypatch.setattr(fused_impl, "get_active_sm_count", lambda _dev: 48)
+    state["sms"] = 48
+    flat_launches.clear()
+    zero_calls.clear()
+    with track_capture_min_compute_sms() as tracker:
+        _call_dynamic_flat(reserve_sms=8)
+    assert tracker["min_compute_sms"] == 40
+    assert len(flat_launches) == 1
+
+    state["sms"] = 36
+    flat_launches.clear()
+    zero_calls.clear()
+    with track_capture_min_compute_sms() as tracker:
+        with pytest.raises(
+            ValueError,
+            match=r"MoEDynamicKernelBackend requires 40 co-resident SMs.*32 active \+ 8 reserved.*exposes 36",
+        ):
+            _call_dynamic_flat(reserve_sms=8)
+    assert tracker["min_compute_sms"] == 0
+    assert flat_launches == []
 
 
 def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(

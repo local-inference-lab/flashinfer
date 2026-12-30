@@ -30,16 +30,21 @@ from ._scales import (
     _validate_packed_aligned,
 )
 from ._tuning import (
+    DECODE_MAX_TOKENS,
+    SMEM_LIMIT_BYTES,
     TUNING,
     SituMoeConfig,
     SituMoeQuery,
+    decode_mxfp8_smem_layout,
+    decode_nvfp4_smem_layout,
+    small_route_pack_smem_bytes,
     use_small_prefill_build_tasks,
     validate_config,
     validate_query,
 )
 from .api import Binding, Caps
 
-_COMPILE_VERSION = 6
+_COMPILE_VERSION = 7
 
 _NVFP4_WEIGHT_DTYPES = tuple(
     d for d in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None)) if d is not None
@@ -94,13 +99,79 @@ def _situ_pdl_enabled(
     )
 
 
+def _decode_token_chunk(weight_format: str, k_dim: int, max_tokens: int) -> int:
+    if weight_format == "nvfp4":
+        return decode_nvfp4_smem_layout(k_dim, max_tokens)[2]
+    return decode_mxfp8_smem_layout(k_dim, max_tokens)[1]
+
+
+def _canonical_decode_max_tokens(
+    weight_format: str, k_dim: int, max_tokens: int
+) -> int:
+    """Collapse all multi-chunk decode capacities to ``token_chunk + 1``.
+
+    Decode FC1/FC2 kernels use ``max_tokens`` only to size ``token_chunk`` and
+    to check ``max_tokens > token_chunk`` for L2 cache-policy selection.
+    """
+    chunk = _decode_token_chunk(weight_format, k_dim, max_tokens)
+    return min(int(max_tokens), chunk + 1)
+
+
+def _decode_small_pack_routes(query: SituMoeQuery) -> int:
+    """Use one shared decode-cap SMEM buffer for ``SituSmallRoutePackKernel`` when it fits."""
+    cap_routes = DECODE_MAX_TOKENS * query.top_k
+    if (
+        query.max_routes <= cap_routes
+        and small_route_pack_smem_bytes(query.num_experts, cap_routes)
+        <= SMEM_LIMIT_BYTES
+    ):
+        return cap_routes
+    return query.max_routes
+
+
+def _compile_query_payload(query: SituMoeQuery, config: SituMoeConfig) -> FrozenMapping:
+    """Canonicalize query fields that do not change compiled kernel cubins."""
+    payload = TUNING.encode_query(query)
+    payload["sm_count"] = 1
+    payload["autotune_effort"] = "default"
+    payload["deterministic_output"] = False
+    if config.use_decode_kernel:
+        cap_routes = DECODE_MAX_TOKENS * query.top_k
+        if (
+            query.max_routes <= cap_routes
+            and small_route_pack_smem_bytes(query.num_experts, cap_routes)
+            <= SMEM_LIMIT_BYTES
+        ):
+            fc1_max = _canonical_decode_max_tokens(
+                query.weight_format, query.hidden, query.max_tokens
+            )
+            fc2_max = _canonical_decode_max_tokens(
+                query.weight_format, query.intermediate, query.max_tokens
+            )
+            payload["max_tokens"] = max(fc1_max, fc2_max)
+    return FrozenMapping(payload)
+
+
 def _compile_key(
     query: SituMoeQuery, config: SituMoeConfig, *, use_pdl: bool = False
 ) -> tuple:
     fields = {**TUNING.encode_query(query), **config.to_dict(), "use_pdl": int(use_pdl)}
-    excluded = {"sm_count", "autotune_effort"}
+    excluded = {"sm_count", "autotune_effort", "deterministic_output"}
     if config.use_decode_kernel:
         excluded.add("prefill_tile_m")
+        cap_routes = DECODE_MAX_TOKENS * query.top_k
+        if (
+            query.max_routes <= cap_routes
+            and small_route_pack_smem_bytes(query.num_experts, cap_routes)
+            <= SMEM_LIMIT_BYTES
+        ):
+            fc1_max = _canonical_decode_max_tokens(
+                query.weight_format, query.hidden, query.max_tokens
+            )
+            fc2_max = _canonical_decode_max_tokens(
+                query.weight_format, query.intermediate, query.max_tokens
+            )
+            fields["max_tokens"] = max(fc1_max, fc2_max)
     else:
         excluded.add("max_tokens")
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
@@ -141,7 +212,14 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
 
     with torch.cuda.device(ordinal):
         stream = current_cuda_stream()
-        # 1. Input & intermediate quantizers
+        # 1. Input & intermediate quantizers (capacity-independent)
+        quant_fc1_key = (query.weight_format, query.hidden, int(use_pdl))
+        quant_fc2_key = (
+            query.weight_format,
+            query.intermediate,
+            int(use_pdl),
+            int(fc2_pdl),
+        )
         if is_nvfp4:
             q1_args = (
                 _fake_operand(cutlass.BFloat16, 2, 16),
@@ -156,7 +234,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 *q1_args,
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    "moe.situ_moe.quant_nvfp4_fc1", _COMPILE_VERSION, key
+                    "moe.situ_moe.quant_nvfp4_fc1", _COMPILE_VERSION, quant_fc1_key
                 ),
             )
             programs["quant_fc2"] = b12x_compile(
@@ -166,7 +244,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 *q1_args,
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    "moe.situ_moe.quant_nvfp4_fc2", _COMPILE_VERSION, key
+                    "moe.situ_moe.quant_nvfp4_fc2", _COMPILE_VERSION, quant_fc2_key
                 ),
             )
         else:
@@ -182,7 +260,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 *q_args,
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    "moe.situ_moe.quant_mxfp8_fc1", _COMPILE_VERSION, key
+                    "moe.situ_moe.quant_mxfp8_fc1", _COMPILE_VERSION, quant_fc1_key
                 ),
             )
             programs["quant_fc2"] = b12x_compile(
@@ -192,7 +270,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 *q_args,
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    "moe.situ_moe.quant_mxfp8_fc2", _COMPILE_VERSION, key
+                    "moe.situ_moe.quant_mxfp8_fc2", _COMPILE_VERSION, quant_fc2_key
                 ),
             )
 
@@ -207,16 +285,44 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 _fake_operand(cutlass.BFloat16, 2, 16),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    "moe.situ_moe.route_sum", _COMPILE_VERSION, key
+                    "moe.situ_moe.route_sum",
+                    _COMPILE_VERSION,
+                    (query.hidden, query.top_k, query.num_experts, int(fc2_pdl)),
                 ),
             )
 
         # 3. Route grouping + FC1/FC2 compute kernels
         if config.use_decode_kernel:
+            pack_routes = _decode_small_pack_routes(query)
+            fc1_max_tokens = _canonical_decode_max_tokens(
+                query.weight_format, query.hidden, query.max_tokens
+            )
+            fc2_max_tokens = _canonical_decode_max_tokens(
+                query.weight_format, query.intermediate, query.max_tokens
+            )
+            decode_fc1_key = (
+                query.weight_format,
+                query.hidden,
+                query.intermediate,
+                query.num_experts,
+                query.top_k,
+                fc1_max_tokens,
+                bool(query.has_csf),
+                int(use_pdl),
+            )
+            decode_fc2_key = (
+                query.weight_format,
+                query.hidden,
+                query.intermediate,
+                query.num_experts,
+                fc2_max_tokens,
+                bool(query.has_csf),
+                int(fc2_pdl),
+            )
             programs["small_pack"] = b12x_compile(
                 SituSmallRoutePackKernel(
                     query.num_experts,
-                    query.max_routes,
+                    pack_routes,
                     use_pdl=use_pdl,
                     release_dependents=use_pdl,
                 ),
@@ -224,10 +330,12 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                 _fake_operand(cutlass.Int32, 1, 4),
                 _fake_operand(cutlass.Int32, 1, 4),
                 _fake_operand(cutlass.Int32, 2, 4),
-                cutlass.Int32(query.max_routes),
+                cutlass.Int32(pack_routes),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    "moe.situ_moe.small_pack", _COMPILE_VERSION, key
+                    "moe.situ_moe.small_pack",
+                    _COMPILE_VERSION,
+                    (query.num_experts, pack_routes, int(use_pdl)),
                 ),
             )
             if is_nvfp4:
@@ -252,7 +360,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                         intermediate=query.intermediate,
                         num_experts=query.num_experts,
                         top_k=query.top_k,
-                        max_tokens=query.max_tokens,
+                        max_tokens=fc1_max_tokens,
                         has_csf=query.has_csf,
                         use_pdl=use_pdl,
                         release_dependents=use_pdl,
@@ -260,7 +368,9 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                     *fc1_args,
                     stream,
                     compile_spec=KernelCompileSpec.from_key(
-                        "moe.situ_moe.decode_fc1_nvfp4", _COMPILE_VERSION, key
+                        "moe.situ_moe.decode_fc1_nvfp4",
+                        _COMPILE_VERSION,
+                        decode_fc1_key,
                     ),
                 )
                 fc2_args = (
@@ -282,7 +392,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                         hidden=query.hidden,
                         intermediate=query.intermediate,
                         num_experts=query.num_experts,
-                        max_tokens=query.max_tokens,
+                        max_tokens=fc2_max_tokens,
                         has_csf=query.has_csf,
                         use_pdl=fc2_pdl,
                         release_dependents=fc2_pdl,
@@ -290,7 +400,9 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                     *fc2_args,
                     stream,
                     compile_spec=KernelCompileSpec.from_key(
-                        "moe.situ_moe.decode_fc2_nvfp4", _COMPILE_VERSION, key
+                        "moe.situ_moe.decode_fc2_nvfp4",
+                        _COMPILE_VERSION,
+                        decode_fc2_key,
                     ),
                 )
             else:
@@ -311,14 +423,16 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                         intermediate=query.intermediate,
                         num_experts=query.num_experts,
                         top_k=query.top_k,
-                        max_tokens=query.max_tokens,
+                        max_tokens=fc1_max_tokens,
                         use_pdl=use_pdl,
                         release_dependents=use_pdl,
                     ),
                     *fc1_args,
                     stream,
                     compile_spec=KernelCompileSpec.from_key(
-                        "moe.situ_moe.decode_fc1_mxfp8", _COMPILE_VERSION, key
+                        "moe.situ_moe.decode_fc1_mxfp8",
+                        _COMPILE_VERSION,
+                        decode_fc1_key,
                     ),
                 )
                 fc2_args = (
@@ -336,14 +450,16 @@ def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = Fal
                         hidden=query.hidden,
                         intermediate=query.intermediate,
                         num_experts=query.num_experts,
-                        max_tokens=query.max_tokens,
+                        max_tokens=fc2_max_tokens,
                         use_pdl=fc2_pdl,
                         release_dependents=fc2_pdl,
                     ),
                     *fc2_args,
                     stream,
                     compile_spec=KernelCompileSpec.from_key(
-                        "moe.situ_moe.decode_fc2_mxfp8", _COMPILE_VERSION, key
+                        "moe.situ_moe.decode_fc2_mxfp8",
+                        _COMPILE_VERSION,
+                        decode_fc2_key,
                     ),
                 )
         else:
@@ -1283,8 +1399,8 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         return (
             CompileJob.create(
                 "b12x.moe.situ_moe._preparation:compile_situ_moe",
-                TUNING.encode_query(query),
-                config.to_dict(),
+                _compile_query_payload(query, config),
+                FrozenMapping(config.to_dict()),
                 CompileJob.DEVICE_ORDINAL,
                 use_pdl,
             ),
@@ -1299,7 +1415,10 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         dev = torch.device("cuda", detected.ordinal)
         use_pdl = _situ_pdl_enabled(dev, cfg)
         programs = compile_situ_moe(
-            TUNING.encode_query(query), cfg.to_dict(), detected.ordinal, use_pdl
+            _compile_query_payload(query, cfg),
+            FrozenMapping(cfg.to_dict()),
+            detected.ordinal,
+            use_pdl,
         )
         load_programs(programs)
         state = PreparedSituMoe(

@@ -102,7 +102,7 @@ def _build() -> Path:
         )
         + json.dumps(identity, sort_keys=True).encode()
     ).hexdigest()[:24]
-    root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    root = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
     cache = root / "b12x" / "loader" / digest
     cache.mkdir(parents=True, exist_ok=True)
     target = cache / ("_b12x_loader_storage" + sysconfig.get_config_var("EXT_SUFFIX"))

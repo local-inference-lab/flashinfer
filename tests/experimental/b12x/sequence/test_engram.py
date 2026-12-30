@@ -126,6 +126,368 @@ def test_disk_lookup_transaction_recovers_after_read_failure(
         engram.run_lookup(binding, token_count=2, clear_tail=False)
 
 
+@pytest.mark.parametrize("resident_scales", [False, True])
+@pytest.mark.parametrize(
+    ("shard_start", "shard_end", "shard_rows"),
+    [(100, 100, 64), (100, 100, 100), (64, 64, 64), (37, 37, 16)],
+)
+def test_disk_empty_tp_shard_range_require_complete_and_freeze(
+    resident_scales,
+    shard_start,
+    shard_end,
+    shard_rows,
+):
+    """Empty TP shard ranges (aligned or unaligned to shard_rows) require no shards."""
+    import threading
+    from b12x.sequence._shared.disk_table import DiskRowCache
+    from b12x.sequence.engram._disk import DiskTable
+
+    cache = object.__new__(DiskRowCache)
+    cache._closed = False
+    cache._frozen = False
+    cache._lock = threading.RLock()
+    cache._sources = set()
+    cache.table_rows = 100
+    cache.shard_start = shard_start
+    cache.shard_end = shard_end
+    cache.shard_rows = shard_rows
+    cache.scale_row_bytes = 0 if resident_scales else 8
+    cache.require_complete()
+    cache.freeze()
+    assert cache._frozen
+
+    table = object.__new__(DiskTable)
+    table._closed = False
+    table.resident_scales = resident_scales
+    table._scale_sources = set()
+    table._scale_owner = None
+    table._cache = cache
+    table.require_complete()
+    table.freeze()
+
+    # Non-empty shard range still rejects missing weight/scale shards.
+    non_empty = object.__new__(DiskRowCache)
+    non_empty._closed = False
+    non_empty._frozen = False
+    non_empty._lock = threading.RLock()
+    non_empty._sources = set()
+    non_empty.table_rows = 100
+    non_empty.shard_start = 64
+    non_empty.shard_end = 100
+    non_empty.shard_rows = 64
+    non_empty.scale_row_bytes = 0 if resident_scales else 8
+    with pytest.raises(ValueError, match="missing disk weight shard 1"):
+        non_empty.require_complete()
+
+    if resident_scales:
+        non_empty._sources.add((False, 1))
+        non_empty.require_complete()
+        table_non_empty = object.__new__(DiskTable)
+        table_non_empty._closed = False
+        table_non_empty.resident_scales = True
+        table_non_empty._scale_sources = set()
+        table_non_empty._scale_owner = None
+        table_non_empty._cache = non_empty
+        with pytest.raises(ValueError, match="missing resident scale shard 1"):
+            table_non_empty.require_complete()
+
+
+def test_disk_table_init_closes_cache_when_resident_scale_allocation_fails(monkeypatch):
+    """DiskTable.__init__ must close DiskRowCache if MappedHostAllocation raises."""
+    from types import SimpleNamespace
+    from b12x.sequence._shared import disk_table
+    from b12x.sequence.engram import _disk
+
+    closed = []
+
+    class FakeCache:
+        def __init__(self, **kwargs):
+            self.weight = torch.zeros((72, 256), dtype=torch.uint8)
+            self.scale = None
+
+        def close(self):
+            closed.append(True)
+
+    def fail_alloc(*args, **kwargs):
+        raise RuntimeError("injected host alloc failure")
+
+    monkeypatch.setattr(disk_table, "DiskRowCache", FakeCache)
+    monkeypatch.setattr(disk_table, "MappedHostAllocation", fail_alloc)
+    monkeypatch.setattr(_disk, "_require_disk_eager", lambda _: None)
+    state = object.__new__(_impl._State)
+    for name, value in dict(
+        caps=SimpleNamespace(device=torch.device("cuda:0"), max_tokens=3),
+        table_rows=6,
+        shard_start=0,
+        shard_end=6,
+        shard_rows=6,
+        compact_rows=True,
+        resident_scales=True,
+    ).items():
+        object.__setattr__(state, name, value)
+
+    with pytest.raises(RuntimeError, match="injected host alloc failure"):
+        engram.DiskTable(state, resident_scales=True)
+    assert closed == [True]
+
+
+def test_run_lookups_lock_order_duplicate_fallback_and_worker_drain(monkeypatch):
+    """Verify canonical lock ordering, duplicate-table fallback, and BaseException drain."""
+    import sys
+    import threading
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    events: list[tuple[str, str]] = []
+
+    class FakeCache:
+        def __init__(self, name: str):
+            self.name = name
+            self._lock = threading.RLock()
+            self.active = False
+            self.staged_counts: list[int] = []
+            self.read_hook = None
+            self.read_done = False
+
+        @contextmanager
+        def transaction(self):
+            with self._lock:
+                assert not self.active, f"nested transaction on {self.name}"
+                self.active = True
+                events.append(("enter", self.name))
+                try:
+                    yield self
+                finally:
+                    events.append(("exit", self.name))
+                    self.active = False
+
+        def _stage_ids(self, ids, count):
+            assert self.active
+            self.staged_counts.append(count)
+
+        def _read_staged(self, count):
+            assert self.active
+            if self.read_hook is not None:
+                self.read_hook(self, count)
+            self.read_done = True
+
+        def read_rows(self, ids, count):
+            self._stage_ids(ids, count)
+            self._read_staged(count)
+
+    class FakeTable:
+        def __init__(self, name: str):
+            self._cache = FakeCache(name)
+            self._closed = False
+
+        def _require_open(self):
+            if self._closed:
+                raise RuntimeError("disk Engram table is closed")
+
+    def make_binding(table, seed: int):
+        return engram.LookupBinding(
+            plan=SimpleNamespace(handle=seed),
+            _state=None,
+            disk_table=table,
+            weight=torch.zeros((1,), dtype=torch.uint8),
+            scale_bytes=torch.zeros((1,), dtype=torch.uint8),
+            hash_ids=torch.full((2, 24), seed, dtype=torch.int64),
+            num_tokens=torch.tensor([2], dtype=torch.int32),
+            out=torch.zeros((2,), dtype=torch.int64),
+        )
+
+    lookup_calls: list[int] = []
+
+    def fake_lookup(
+        handle, weight, scales, hash_ids, num_tokens, out, count, clear_tail
+    ):
+        lookup_calls.append(handle)
+        out[:count].fill_(handle)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.sequence.engram._kernels",
+        SimpleNamespace(lookup_op=fake_lookup),
+    )
+
+    t_a, t_b = FakeTable("A"), FakeTable("B")
+    b_a, b_b = make_binding(t_a, 10), make_binding(t_b, 20)
+
+    # 1. Duplicate DiskTable falls back sequentially without nested transaction error.
+    outs = engram.run_lookups([b_a, b_a], [1, 2])
+    assert len(outs) == 2 and lookup_calls == [10, 10]
+    assert events == [("enter", "A"), ("exit", "A"), ("enter", "A"), ("exit", "A")]
+
+    # 2. Distinct tables always enter transactions in canonical id(cache) order.
+    expected_order = [
+        t._cache.name for t in sorted((t_a, t_b), key=lambda t: id(t._cache))
+    ]
+    for pair in ([b_a, b_b], [b_b, b_a]):
+        events.clear()
+        engram.run_lookups(pair, [2, 2])
+        entered = [name for kind, name in events if kind == "enter"]
+        assert entered == expected_order
+
+    # 3. Concurrent opposite-order run_lookups([A, B]) and run_lookups([B, A]) never deadlock.
+    barrier = threading.Barrier(2)
+    thread_errors: list[BaseException] = []
+
+    def worker(pair):
+        try:
+            barrier.wait(timeout=5.0)
+            for _ in range(25):
+                engram.run_lookups(pair, [2, 2])
+        except BaseException as exc:
+            thread_errors.append(exc)
+
+    th1 = threading.Thread(target=worker, args=([b_a, b_b],))
+    th2 = threading.Thread(target=worker, args=([b_b, b_a],))
+    th1.start()
+    th2.start()
+    th1.join(timeout=10.0)
+    th2.join(timeout=10.0)
+    assert not th1.is_alive() and not th2.is_alive()
+    assert thread_errors == []
+
+    # 4. Primary read failure still waits for in-flight worker read before exiting transactions.
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    worker_saw_active = []
+
+    def slow_worker(cache, _count):
+        worker_started.set()
+        assert release_worker.wait(timeout=5.0)
+        worker_saw_active.append(cache.active)
+
+    def failing_primary(_cache, _count):
+        assert worker_started.wait(timeout=5.0)
+        threading.Timer(0.05, release_worker.set).start()
+        raise OSError("primary read failed")
+
+    t_a._cache.read_hook = failing_primary
+    t_b._cache.read_hook = slow_worker
+    with pytest.raises(OSError, match="primary read failed"):
+        engram.run_lookups([b_a, b_b], [2, 2])
+    assert worker_saw_active == [True]
+    assert not t_a._cache.active and not t_b._cache.active
+
+    # 5. BaseException (KeyboardInterrupt) during drain still waits for worker before exit.
+    from concurrent.futures import Future
+
+    worker_started.clear()
+    release_worker.clear()
+    worker_saw_active.clear()
+    t_a._cache.read_hook = lambda _c, _n: (
+        worker_started.wait(timeout=5.0),
+        threading.Timer(0.05, release_worker.set).start(),
+    )
+    t_b._cache.read_hook = slow_worker
+    orig_exception = Future.exception
+    interrupted = [False]
+
+    def interrupting_exception(self, timeout=None):
+        if not interrupted[0]:
+            interrupted[0] = True
+            raise KeyboardInterrupt("injected interrupt during drain")
+        return orig_exception(self, timeout=timeout)
+
+    monkeypatch.setattr(Future, "exception", interrupting_exception)
+    with pytest.raises(KeyboardInterrupt, match="injected interrupt"):
+        engram.run_lookups([b_a, b_b], [2, 2])
+    assert worker_saw_active == [True]
+    assert not t_a._cache.active and not t_b._cache.active
+
+    # 6. Submit failure partway through drains already-submitted workers and never hangs.
+    monkeypatch.setattr(Future, "exception", orig_exception)
+    worker_started.clear()
+    release_worker.clear()
+    worker_saw_active.clear()
+    t_a._cache.read_hook = None
+    t_b._cache.read_hook = slow_worker
+    t_c = FakeTable("C")
+    b_c = make_binding(t_c, 30)
+    submit_count = [0]
+    spawned: list[threading.Thread] = []
+
+    class FailingPool:
+        def submit(self, fn, *args):
+            submit_count[0] += 1
+            if submit_count[0] == 2:
+                assert worker_started.wait(timeout=5.0)
+                threading.Timer(0.05, release_worker.set).start()
+                raise RuntimeError("injected submit failure")
+            thread = threading.Thread(target=fn, args=args)
+            spawned.append(thread)
+            thread.start()
+
+    monkeypatch.setattr(_impl, "_READ_POOL", FailingPool())
+    with pytest.raises(RuntimeError, match="injected submit failure"):
+        engram.run_lookups([b_a, b_b, b_c], [2, 2, 2])
+    for thread in spawned:
+        thread.join(timeout=5.0)
+    assert worker_saw_active == [True]
+    assert not t_a._cache.active and not t_b._cache.active and not t_c._cache.active
+
+    # 6b. Post-enqueue submit failures (CPython enqueues _WorkItem before _adjust_thread_count):
+    # (i) if a worker already started the failing submission, run_lookups drains it before exit;
+    # (ii) if the failing submission is still queued, run_lookups cancels it so later dequeue is a no-op.
+    worker_started.clear()
+    release_worker.clear()
+    worker_saw_active.clear()
+    spawned.clear()
+
+    class StartedThenFailPool:
+        def submit(self, fn, *args):
+            thread = threading.Thread(target=fn, args=args)
+            spawned.append(thread)
+            thread.start()
+            assert worker_started.wait(timeout=5.0)
+            threading.Timer(0.05, release_worker.set).start()
+            raise RuntimeError("post-enqueue worker-started failure")
+
+    monkeypatch.setattr(_impl, "_READ_POOL", StartedThenFailPool())
+    with pytest.raises(RuntimeError, match="post-enqueue worker-started failure"):
+        engram.run_lookups([b_a, b_b], [2, 2])
+    for thread in spawned:
+        thread.join(timeout=5.0)
+    assert worker_saw_active == [True]
+    assert not t_a._cache.active and not t_b._cache.active
+
+    queued_items: list[tuple] = []
+    late_read_called = [False]
+    t_b._cache.read_hook = lambda _c, _n: late_read_called.__setitem__(0, True)
+
+    class QueuedThenFailPool:
+        def submit(self, fn, *args):
+            queued_items.append((fn, args))
+            raise RuntimeError("post-enqueue queued failure")
+
+    monkeypatch.setattr(_impl, "_READ_POOL", QueuedThenFailPool())
+    with pytest.raises(RuntimeError, match="post-enqueue queued failure"):
+        engram.run_lookups([b_a, b_b], [2, 2])
+    assert len(queued_items) == 1
+    assert not t_a._cache.active and not t_b._cache.active
+    # Dequeuing the stale _WorkItem later must exit without touching the closed transaction.
+    queued_fn, queued_args = queued_items[0]
+    queued_fn(*queued_args)
+    assert not late_read_called[0]
+
+    # 7. Worker read exception propagates and closes all transactions cleanly.
+    monkeypatch.undo()
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.sequence.engram._kernels",
+        SimpleNamespace(lookup_op=fake_lookup),
+    )
+    t_a._cache.read_hook = None
+    t_b._cache.read_hook = lambda _c, _n: (_ for _ in ()).throw(
+        OSError("worker read failed")
+    )
+    with pytest.raises(OSError, match="worker read failed"):
+        engram.run_lookups([b_a, b_b], [2, 2])
+    assert not t_a._cache.active and not t_b._cache.active
+
+
 def _declaration(device, *, tokens=7, rank=0, tp=2, base=101, invocation=None):
     geometry = engram.build_geometry(base_table_size=base, compressed_vocab_size=32)
     return engram.plan(

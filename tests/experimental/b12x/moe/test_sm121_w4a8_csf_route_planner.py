@@ -150,7 +150,6 @@ def test_sm121_csf_w4a8_large_m_default_in_choices_and_internal_reachable() -> N
         ("situ", 384, 5120, 576, 6),
         ("silu", 256, 7168, 2048, 8),
     ):
-        is_compact_n64 = intermediate_size % 128 == 64
         for num_tokens in (4096, 8192):
             q = _make_query(
                 num_tokens=num_tokens,
@@ -166,12 +165,10 @@ def test_sm121_csf_w4a8_large_m_default_in_choices_and_internal_reachable() -> N
             default_choices = [c for _, c in tuning.TUNING.choices(q, dev)]
             assert default_cfg in default_choices
             default_planners = {c.route_planner for c in default_choices}
-            if is_compact_n64:
-                assert {"internal", "triton"} <= default_planners
-            else:
-                # Non-compact prequantized w4a8_mx applies prequant_triton_lock under
-                # effort="default" once default_config selects route_planner="triton".
-                assert default_planners == {"triton"}
+            # Both compact-N64 and non-compact prequantized wide-prefill
+            # w4a8_mx CSF queries lock effort="default" to route_planner="triton"
+            # once default_config selects it, while audit keeps internal reachable.
+            assert default_planners == {"triton"}
 
             audit_choices = [
                 c

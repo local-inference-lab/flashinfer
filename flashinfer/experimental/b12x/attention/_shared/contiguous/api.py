@@ -25,7 +25,8 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
+from b12x._lib.utils.l2 import get_l2_cache_size
 from b12x._lib.utils.pointers import make_ptr
 from b12x.attention._shared.contiguous.forward import (
     ContiguousAttentionForwardKernel,
@@ -192,11 +193,12 @@ _ATTENTION_SINK_PLACEHOLDER_NAME = "contiguous_attention.sink_placeholder"
 def _attention_sink_placeholder(device_index: int) -> torch.Tensor:
     from b12x._lib.device_constants import get_device_constant
 
-    return get_device_constant(
-        _ATTENTION_SINK_PLACEHOLDER_NAME,
-        torch.device("cuda", device_index),
-        lambda dev, alloc: alloc((1,), dtype=torch.float32, device=dev).zero_(),
-    )
+    with cuda_device_context(device_index):
+        return get_device_constant(
+            _ATTENTION_SINK_PLACEHOLDER_NAME,
+            torch.device("cuda", device_index),
+            lambda dev, alloc: alloc((1,), dtype=torch.float32, device=dev).zero_(),
+        )
 
 
 def _attention_sink_placeholder_resident(device_index: int) -> torch.Tensor | None:
@@ -965,6 +967,7 @@ class _VarlenAttentionForwardLaunch:
         q_stride: tuple[int, ...] | None = None,
         k_stride: tuple[int, ...] | None = None,
         v_stride: tuple[int, ...] | None = None,
+        l2_cache_size: int | None = None,
     ):
         self._block_sparse = bool(block_sparse)
         self._per_segment_tiles = bool(per_segment_tiles)
@@ -1050,6 +1053,7 @@ class _VarlenAttentionForwardLaunch:
             tile_n=tile_n,
             is_block_sparse=block_sparse,
             per_segment_tiles=per_segment_tiles,
+            l2_cache_size=l2_cache_size,
         )
         assert head_dim == head_dim_k
 
@@ -1158,7 +1162,19 @@ class _VarlenAttentionForwardLaunch:
         )
 
 
-@program_cache
+def _compile_device_context_key(
+    *_args,
+    device_index: int | None = None,
+    **_kwargs,
+) -> int | None:
+    if device_index is not None:
+        if isinstance(device_index, bool) or not isinstance(device_index, int):
+            return None
+        return device_index
+    return int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+
+
+@program_cache(context_key=_compile_device_context_key)
 def _compile_attention(
     q_shape: tuple[int, ...],
     k_shape: tuple[int, ...],
@@ -1170,7 +1186,18 @@ def _compile_attention(
     has_attention_sink_bias: bool,
     tile_m: int,
     tile_n: int,
+    *,
+    device_index: int | None = None,
 ):
+    if device_index is not None:
+        if (
+            isinstance(device_index, bool)
+            or not isinstance(device_index, int)
+            or device_index < 0
+        ):
+            raise ValueError(
+                f"expected non-negative integer device_index, got {device_index!r}"
+            )
     cutlass_dtype = _torch_to_cutlass_dtype(dtype)
     launch = _AttentionForwardLaunch(
         q_shape=q_shape,
@@ -1184,36 +1211,37 @@ def _compile_attention(
         tile_m=tile_m,
         tile_n=tile_n,
     )
-    return b12x_compile(
-        launch,
-        make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        1.0,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "attention.contiguous.forward",
-            4,
-            (
-                q_shape,
-                k_shape,
-                v_shape,
-                dtype,
-                causal,
-                window_size_left,
-                window_size_right,
-                has_attention_sink_bias,
-                tile_m,
-                tile_n,
+    with cuda_device_context(device_index):
+        return b12x_compile(
+            launch,
+            make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            1.0,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "attention.contiguous.forward",
+                4,
+                (
+                    q_shape,
+                    k_shape,
+                    v_shape,
+                    dtype,
+                    causal,
+                    window_size_left,
+                    window_size_right,
+                    has_attention_sink_bias,
+                    tile_m,
+                    tile_n,
+                ),
             ),
-        ),
-    )
+        )
 
 
-@program_cache
+@program_cache(context_key=_compile_device_context_key)
 def _compile_varlen_attention(
     q_shape: tuple[int, ...],
     k_shape: tuple[int, ...],
@@ -1236,7 +1264,31 @@ def _compile_varlen_attention(
     q_stride: tuple[int, ...] | None = None,
     k_stride: tuple[int, ...] | None = None,
     v_stride: tuple[int, ...] | None = None,
+    l2_cache_size: int | None = None,
+    *,
+    device_index: int | None = None,
 ):
+    if device_index is not None:
+        if (
+            isinstance(device_index, bool)
+            or not isinstance(device_index, int)
+            or device_index < 0
+        ):
+            raise ValueError(
+                f"expected non-negative integer device_index, got {device_index!r}"
+            )
+    if l2_cache_size is None:
+        resolved_l2_cache_size = int(get_l2_cache_size(device_index))
+    else:
+        if (
+            isinstance(l2_cache_size, bool)
+            or not isinstance(l2_cache_size, int)
+            or l2_cache_size <= 0
+        ):
+            raise ValueError(
+                f"l2_cache_size must be a positive integer or None, got {l2_cache_size!r}"
+            )
+        resolved_l2_cache_size = int(l2_cache_size)
     cutlass_dtype = _torch_to_cutlass_dtype(dtype)
     launch = _VarlenAttentionForwardLaunch(
         q_shape=q_shape,
@@ -1260,52 +1312,55 @@ def _compile_varlen_attention(
         q_stride=q_stride,
         k_stride=k_stride,
         v_stride=v_stride,
+        l2_cache_size=resolved_l2_cache_size,
     )
-    return b12x_compile(
-        launch,
-        make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        1.0,
-        Int32(q_shape[0]),
-        Int32(k_shape[0]),
-        Int32(cu_seqlens_q_shape[0] - 1),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "attention.contiguous.varlen_forward",
-            6,
-            (
-                q_shape,
-                k_shape,
-                v_shape,
-                cu_seqlens_q_shape,
-                cu_seqlens_k_shape,
-                dtype,
-                causal,
-                window_size_left,
-                window_size_right,
-                has_attention_sink_bias,
-                max_seqlen_q,
-                max_seqlen_k,
-                tile_m,
-                tile_n,
-                block_sparse,
-                num_q_tiles,
-                total_blocks_cap,
-                per_segment_tiles,
-                q_stride,
-                k_stride,
-                v_stride,
+    with cuda_device_context(device_index):
+        return b12x_compile(
+            launch,
+            make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            1.0,
+            Int32(q_shape[0]),
+            Int32(k_shape[0]),
+            Int32(cu_seqlens_q_shape[0] - 1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "attention.contiguous.varlen_forward",
+                7,
+                (
+                    q_shape,
+                    k_shape,
+                    v_shape,
+                    cu_seqlens_q_shape,
+                    cu_seqlens_k_shape,
+                    dtype,
+                    causal,
+                    window_size_left,
+                    window_size_right,
+                    has_attention_sink_bias,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    tile_m,
+                    tile_n,
+                    block_sparse,
+                    num_q_tiles,
+                    total_blocks_cap,
+                    per_segment_tiles,
+                    q_stride,
+                    k_stride,
+                    v_stride,
+                    resolved_l2_cache_size,
+                ),
             ),
-        ),
-    )
+        )
 
 
 @program_cache
@@ -1365,6 +1420,7 @@ def _get_attention_plan(
             has_attention_sink_bias,
             tile_m,
             tile_n,
+            device_index=device_index,
         ),
         cutlass_dtype=_torch_to_cutlass_dtype(dtype),
     )
@@ -1466,6 +1522,8 @@ def _get_varlen_attention_plan(
             q_stride=q_stride,
             k_stride=k_stride,
             v_stride=v_stride,
+            l2_cache_size=get_l2_cache_size(device_index),
+            device_index=device_index,
         ),
         cutlass_dtype=_torch_to_cutlass_dtype(dtype),
     )
@@ -2363,43 +2421,44 @@ def b12x_attention_forward(
     _validate_attention_output_lse(output=output, lse=lse, plan=resolved_plan)
     if softmax_scale is None:
         softmax_scale = _seq_dims(q_shape)[-1] ** -0.5
-    resolved_plan.compiled(
-        make_ptr(
-            resolved_plan.cutlass_dtype,
-            q.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            resolved_plan.cutlass_dtype,
-            k.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            resolved_plan.cutlass_dtype,
-            v.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            resolved_plan.cutlass_dtype,
-            output.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Float32, lse.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-        ),
-        make_ptr(
-            cutlass.Float32,
-            attention_sink_bias.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        float(softmax_scale),
-        current_cuda_stream(),
-    )
+    with cuda_device_context(device):
+        resolved_plan.compiled(
+            make_ptr(
+                resolved_plan.cutlass_dtype,
+                q.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                resolved_plan.cutlass_dtype,
+                k.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                resolved_plan.cutlass_dtype,
+                v.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                resolved_plan.cutlass_dtype,
+                output.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32, lse.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(
+                cutlass.Float32,
+                attention_sink_bias.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            float(softmax_scale),
+            current_cuda_stream(),
+        )
     return output, lse
 
 
@@ -2535,70 +2594,71 @@ def b12x_varlen_attention_forward(
     _validate_attention_output_lse(output=output, lse=lse, plan=resolved_plan)
     if softmax_scale is None:
         softmax_scale = q_shape[-1] ** -0.5
-    resolved_plan.compiled(
-        make_ptr(
-            resolved_plan.cutlass_dtype,
-            q.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            resolved_plan.cutlass_dtype,
-            k.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            resolved_plan.cutlass_dtype,
-            v.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            resolved_plan.cutlass_dtype,
-            output.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Float32, lse.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-        ),
-        make_ptr(
-            cutlass.Int32,
-            cu_seqlens_q.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Int32,
-            cu_seqlens_k.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Int32,
-            (cu_seqlens_k if block_indices is None else block_indices).data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Int32,
-            (cu_seqlens_k if block_offsets is None else block_offsets).data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Float32,
-            attention_sink_bias.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        float(softmax_scale),
-        Int32(q_shape[0]),
-        Int32(k_shape[0]),
-        Int32(cu_q_shape[0] - 1),
-        current_cuda_stream(),
-    )
+    with cuda_device_context(device):
+        resolved_plan.compiled(
+            make_ptr(
+                resolved_plan.cutlass_dtype,
+                q.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                resolved_plan.cutlass_dtype,
+                k.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                resolved_plan.cutlass_dtype,
+                v.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                resolved_plan.cutlass_dtype,
+                output.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32, lse.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(
+                cutlass.Int32,
+                cu_seqlens_q.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                cu_seqlens_k.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                (cu_seqlens_k if block_indices is None else block_indices).data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                (cu_seqlens_k if block_offsets is None else block_offsets).data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                attention_sink_bias.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            float(softmax_scale),
+            Int32(q_shape[0]),
+            Int32(k_shape[0]),
+            Int32(cu_q_shape[0] - 1),
+            current_cuda_stream(),
+        )
     return output[: q_shape[0]], lse[:, : q_shape[0]]
 
 

@@ -44,6 +44,7 @@ from typing import Dict, Tuple
 import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
+import torch
 from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64, Uint32
 
@@ -72,7 +73,11 @@ from b12x._lib.fp6 import (
     quantize_block_fp8_e4m3_bytes,
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import (
+    _normalize_cuda_device,
+    cuda_device_context,
+    current_cuda_stream,
+)
 from b12x._lib.utils.pointers import make_ptr
 from .bf16_to_fp6_tma import moe_mxfp6_store_bytes_u64_global
 
@@ -331,7 +336,12 @@ class SmallMQuantKernel:
 
 
 def compile_bf16_to_fp6_small_m(
-    m: int, k: int, fmt: str = "e3m2", per_row: bool = False
+    m: int,
+    k: int,
+    fmt: str = "e3m2",
+    per_row: bool = False,
+    *,
+    device: torch.device | int | str | None = None,
 ):
     """Compile the small-M BF16->MX-FP6 bytes quantizer for ``(m, k)``.
 
@@ -354,7 +364,11 @@ def compile_bf16_to_fp6_small_m(
     )
     assert k % 128 == 0, f"K must be a multiple of 128, got {k}"
     assert fmt in ("e3m2", "e2m3", "e4m3"), f"unsupported act fmt: {fmt}"
-    cache_key = (m, k, fmt, per_row)
+    norm_device, ordinal = _normalize_cuda_device(device)
+    if device is not None and (norm_device is None or norm_device.type != "cuda"):
+        raise ValueError(f"CUDA device required, got {device!r}")
+    spec_key = (m, k, fmt, per_row)
+    cache_key = (ordinal, *spec_key)
     cached = _KERNEL_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -382,34 +396,56 @@ def compile_bf16_to_fp6_small_m(
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
-    raw = b12x_compile(
-        kernel,
-        bf16_fake,
-        wgs_fake,
-        codes_fake,
-        sfa_fake,
-        alpha_fake,
-        inv_gs_fake,
-        grid,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "quantization.bf16_to_fp6_small_m",
-            6,
-            cache_key,
-        ),
-    )
+    target_device = torch.device("cuda", ordinal) if ordinal is not None else None
+    with cuda_device_context(ordinal):
+        raw = b12x_compile(
+            kernel,
+            bf16_fake,
+            wgs_fake,
+            codes_fake,
+            sfa_fake,
+            alpha_fake,
+            inv_gs_fake,
+            grid,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "quantization.bf16_to_fp6_small_m",
+                6,
+                spec_key,
+            ),
+        )
 
     def launch(bf16_input, w_gscale, codes_flat, scale_flat, alpha_out, inv_gs_out):
-        sfa_p = make_ptr(sf, scale_flat.data_ptr(), AddressSpace.gmem, assumed_align=16)
-        raw(
+        operands = (
             bf16_input,
             w_gscale,
-            codes_flat[: m * k],
-            sfa_p,
+            codes_flat,
+            scale_flat,
             alpha_out,
-            inv_gs_out[:m],
-            current_cuda_stream(),
+            inv_gs_out,
         )
+        if bf16_input.device.type != "cuda":
+            raise ValueError(
+                f"bf16_input must be a CUDA tensor, got {bf16_input.device}"
+            )
+        if target_device is not None and bf16_input.device != target_device:
+            raise ValueError(
+                f"bf16_input must be on {target_device}, got {bf16_input.device}"
+            )
+        if any(tensor.device != bf16_input.device for tensor in operands[1:]):
+            raise ValueError("all small-M quantizer tensors must be on one device")
+        launch_ordinal = ordinal if ordinal is not None else bf16_input.device.index
+        sfa_p = make_ptr(sf, scale_flat.data_ptr(), AddressSpace.gmem, assumed_align=16)
+        with cuda_device_context(launch_ordinal):
+            raw(
+                bf16_input,
+                w_gscale,
+                codes_flat[: m * k],
+                sfa_p,
+                alpha_out,
+                inv_gs_out[:m],
+                current_cuda_stream(),
+            )
 
     launch = attach_programs(launch, raw)
     _KERNEL_CACHE[cache_key] = launch

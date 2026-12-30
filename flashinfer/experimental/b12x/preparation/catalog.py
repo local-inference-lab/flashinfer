@@ -108,6 +108,11 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="moe.combine_norm",
+        contract_ref="b12x.moe.combine_norm._tuning:TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
         op_qualname="moe.fused_moe",
         contract_ref="b12x.moe.fused_moe._tuning:TUNING",
         variant="default",
@@ -145,6 +150,11 @@ TUNING_COMPONENTS = (
         op_qualname="sequence.gdn_decode",
         contract_ref="b12x.sequence.gdn_decode._tuning:TUNING",
         variant="default",
+    ),
+    KernelTuningRegistration(
+        op_qualname="sequence.gdn_decode",
+        contract_ref="b12x.sequence.gdn_decode._tuning:FUSED_VERIFY_TUNING",
+        variant="fused_verify",
     ),
     KernelTuningRegistration(
         op_qualname="sequence.gdp_decode",

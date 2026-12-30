@@ -1825,8 +1825,7 @@ def test_mhc_finalize_gram_kernel_rejects_zero_single_cta_threads_cpu() -> None:
 def test_mhc_l2_size_bytes_and_default_res_cs_store_device_aware_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SM121 uses a 24 MiB L2 threshold for fused .cs stores; SM120/SM103/None keep 96 MiB."""
-    from b12x._lib.intrinsics import arch
+    """mhc_l2_size_bytes resolves device L2 capacity with 24 MiB SM121 / 96 MiB fallback."""
     from b12x.norm.mhc import _fused_tf32
 
     sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10")
@@ -1886,23 +1885,50 @@ def test_mhc_l2_size_bytes_and_default_res_cs_store_device_aware_cpu(
             is True
         )
 
-    # Direct torch.device("cuda:0") resolution routes through get_sm_version.
-    monkeypatch.setattr(arch, "get_sm_version", lambda _ordinal=None: 121)
-    assert _tuning.mhc_l2_size_bytes(torch.device("cuda:0")) == (24 << 20)
-    assert (
-        _fused_tf32.mhc_default_res_cs_store(
-            2048 * 4 * 5120 * 2, is_decode=False, device=torch.device("cuda:0")
+    # Device-reported L2 sizes on DetectedDevice / descriptors override fallbacks.
+    for l2_mib in (24, 32, 48, 64, 96, 128):
+        dev = SimpleNamespace(identity=_SM120, l2_cache_size=l2_mib << 20)
+        assert _tuning.mhc_l2_size_bytes(dev) == (l2_mib << 20)
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(
+                l2_mib << 20, is_decode=False, device=dev
+            )
+            is False
         )
-        is True
-    )
-    monkeypatch.setattr(arch, "get_sm_version", lambda _ordinal=None: 120)
-    assert _tuning.mhc_l2_size_bytes(torch.device("cuda:0")) == (96 << 20)
-    assert (
-        _fused_tf32.mhc_default_res_cs_store(
-            2048 * 4 * 5120 * 2, is_decode=False, device=torch.device("cuda:0")
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(
+                (l2_mib << 20) + 1, is_decode=False, device=dev
+            )
+            is True
         )
-        is False
-    )
+
+    # Direct torch.device("cuda:0") resolution routes through resolve_l2_cache_bytes.
+    from b12x._lib.utils import l2 as l2_utils
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for major, minor, l2_mib, expected_cs_at_80m in (
+        (12, 1, 24, True),
+        (12, 0, 48, True),
+        (12, 0, 64, True),
+        (12, 0, 96, False),
+        (12, 0, 128, False),
+    ):
+        monkeypatch.setattr(l2_utils, "_CUDA_L2_CACHE", {})
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _idx, _maj=major, _min=minor, _l2=l2_mib: SimpleNamespace(
+                major=_maj, minor=_min, L2_cache_size=_l2 << 20
+            ),
+        )
+        assert _tuning.mhc_l2_size_bytes(torch.device("cuda:0")) == (l2_mib << 20)
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(
+                2048 * 4 * 5120 * 2, is_decode=False, device=torch.device("cuda:0")
+            )
+            is expected_cs_at_80m
+        )
+    assert _tuning.mhc_l2_size_bytes(None) == (96 << 20)
 
 
 def test_mhc_lower_native_resolves_sm121_res_cs_store_cpu() -> None:
@@ -1941,7 +1967,7 @@ def test_mhc_lower_native_resolves_sm121_res_cs_store_cpu() -> None:
                 is True
             )
 
-    # SM120/SM103 keep 96 MiB auto threshold unchanged.
+    # SM120/SM103 without explicit l2_cache_size keep 96 MiB auto threshold unchanged.
     for dev in (_SM120, _SM103):
         fake_dev = SimpleNamespace(identity=dev)
         q2048 = _query(tokens=2048, hidden=5120, lagged_mix=True)
@@ -1949,6 +1975,43 @@ def test_mhc_lower_native_resolves_sm121_res_cs_store_cpu() -> None:
         assert _lower_native(q2048, cfg2048, fake_dev).fused_res_cs_store is False
         q3072 = _query(tokens=3072, hidden=5120, lagged_mix=True)
         assert _lower_native(q3072, cfg2048, fake_dev).fused_res_cs_store is True
+
+    # DetectedDevice.l2_cache_size overrides capability fallback in both _lower_native
+    # and plan._compile_jobs (without stale cache hits when DeviceIdentity is reused).
+    from b12x.norm import mhc
+    from b12x.preparation import DetectedDevice, FrozenMapping
+
+    q2048 = _query(tokens=2048, hidden=5120, lagged_mix=True)  # 80 MiB residual
+    q3072 = _query(tokens=3072, hidden=5120, lagged_mix=True)  # 120 MiB residual
+    cfg_auto = replace(_fused_m64(10), fused_res_cs_store=-1)
+    dev_48m = DetectedDevice(0, _SM120, l2_cache_size=48 << 20)
+    dev_96m = DetectedDevice(0, _SM120, l2_cache_size=96 << 20)
+    dev_128m = DetectedDevice(0, _SM120, l2_cache_size=128 << 20)
+    assert _lower_native(q2048, cfg_auto, dev_48m).fused_res_cs_store is True
+    assert _lower_native(q2048, cfg_auto, dev_96m).fused_res_cs_store is False
+    assert _lower_native(q3072, cfg_auto, dev_128m).fused_res_cs_store is False
+
+    plan2048 = mhc.plan(
+        mhc.Caps(
+            device="cpu",
+            max_tokens=2048,
+            hidden_size=5120,
+            dtype=torch.bfloat16,
+        ),
+        invocation=FrozenMapping(
+            {
+                "operation": "pre",
+                "lagged_mix": True,
+                "rms_eps": 1e-6,
+                "hc_eps": 1e-6,
+                "sinkhorn_iters": 20,
+            }
+        ),
+    )
+    jobs_48m = plan2048._compile_jobs(cfg_auto, dev_48m)
+    jobs_96m = plan2048._compile_jobs(cfg_auto, dev_96m)
+    assert jobs_48m[0].args[2]["fused_res_cs_store"] is True
+    assert jobs_96m[0].args[2]["fused_res_cs_store"] is False
 
 
 def test_mhc_sm121_default_res_cs_store_graph_parity_gpu() -> None:

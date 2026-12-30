@@ -659,3 +659,83 @@ def test_selection_cache_flush_exception_restore_preserves_overwrite_precedence(
     cache.flush()
     reloaded = SelectionCache(tmp_path, identity)
     assert reloaded.get("shared")["assignment"]["width"] == 2
+
+
+def test_selection_cache_flush_unlocks_and_fsyncs_directory(
+    cache_device, tmp_path, monkeypatch
+):
+    from b12x.preparation import _cache as cache_mod
+
+    identity = cache_identity({"model": "flush-lock-fsync"}, 0)
+    cache = SelectionCache(tmp_path, identity)
+    events: list[tuple[str, object]] = []
+    real_lock = cache_mod.filelock.lock
+    real_unlock = cache_mod.filelock.unlock
+    real_fsync_dir = cache_mod._fsync_directory
+
+    def _record_lock(fd):
+        events.append(("lock", fd))
+        return real_lock(fd)
+
+    def _record_unlock(fd):
+        events.append(("unlock", fd))
+        return real_unlock(fd)
+
+    def _record_fsync_dir(path):
+        events.append(("fsync_dir", path))
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(cache_mod.filelock, "lock", _record_lock)
+    monkeypatch.setattr(cache_mod.filelock, "unlock", _record_unlock)
+    monkeypatch.setattr(cache_mod, "_fsync_directory", _record_fsync_dir)
+
+    # 1. Changing disk state acquires lock, fsyncs parent directory, and unlocks the same FD.
+    cache.save(
+        "k1",
+        assignment={"width": 1},
+        config={"width": 1},
+        coverage={"measured_count": 1},
+        programs=(),
+        overwrite=True,
+    )
+    assert [name for name, _ in events] == ["lock", "fsync_dir", "unlock"]
+    assert events[0][1] == events[2][1]
+    assert events[1][1] == cache.path.parent
+
+    # 2. No-op flush unlocks explicitly without rewriting or fsyncing the directory.
+    events.clear()
+    cache.save(
+        "k1",
+        assignment={"width": 1},
+        config={"width": 1},
+        coverage={"measured_count": 1},
+        programs=(),
+        overwrite=True,
+    )
+    assert [name for name, _ in events] == ["lock", "unlock"]
+    assert events[0][1] == events[1][1]
+
+    # 3. Failure during atomic replace still unlocks explicitly and restores pending entries.
+    events.clear()
+    cache.deferred = True
+    cache.save(
+        "k2",
+        assignment={"width": 2},
+        config={"width": 2},
+        coverage={"measured_count": 1},
+        programs=(),
+        overwrite=True,
+    )
+
+    def _fail_replace(_src, _dst):
+        raise OSError("simulated replace error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", _fail_replace)
+        with pytest.raises(OSError, match="simulated replace error"):
+            cache.flush()
+
+    assert [name for name, _ in events] == ["lock", "unlock"]
+    assert events[0][1] == events[1][1]
+    assert "k2" in cache._pending
+    assert list(cache.path.parent.glob("*.tmp")) == []

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 import torch
 
@@ -14,11 +14,12 @@ from b12x.sequence.ple_hash._preparation import (
     _CompilePointer,
     _HashState,
     _alignment,
+    _compile_query_payload as _hash_compile_query_payload,
     compile_hash,
     query_from_geometry,
     invocation_from_tensors as hash_invocation_from_tensors,
 )
-from b12x.sequence.ple_hash._tuning import PleHashQuery, TUNING as HASH_TUNING
+from b12x.sequence.ple_hash._tuning import TUNING as HASH_TUNING
 from b12x.sequence.ple_hash.geometry import _GeometryInputs
 from ._contracts import _bind, storage_layout
 from ._tuning import PleEmbeddingConfig, PleEmbeddingQuery, TUNING
@@ -52,23 +53,31 @@ def invocation_from_tensors(
     return FrozenMapping(invocation)
 
 
-def _hash_query(query):
-    return PleHashQuery(
-        **{field.name: getattr(query, field.name) for field in fields(PleHashQuery)}
+def _compile_query_payload(query: PleEmbeddingQuery) -> FrozenMapping:
+    """Return only query fields that specialize compiled PLE embedding cubins."""
+    return FrozenMapping(
+        {
+            **dict(_hash_compile_query_payload(query)),
+            "quant_mode": query.quant_mode,
+            "compact_rows": query.table_memory == "io_uring",
+            "output_dtype": query.output_dtype,
+            "embedding_dim": query.embedding_dim,
+            "lookup_alignments": query.lookup_alignments,
+        }
     )
 
 
-def _lookup_constants(query):
+def _lookup_args(query: PleEmbeddingQuery) -> tuple[object, ...]:
     sizes, offsets, _, padded = query.geometry
     shard_size = padded // query.tp_size
     return (
         query.max_tokens,
-        query.head_count,
-        query.head_dim,
-        query.embedding_dim,
         offsets[-1] + sizes[-1],
         query.tp_rank * shard_size,
         (query.tp_rank + 1) * shard_size,
+        query.head_count,
+        query.head_dim,
+        query.embedding_dim,
         128,
         query.table_memory == "io_uring",
     )
@@ -78,37 +87,77 @@ def _lookup_constants(query):
 def compile_embedding(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
 
-    query = PleEmbeddingQuery(**dict(query_payload))
+    payload = dict(query_payload)
     TUNING.validate_config(
-        query, PleEmbeddingConfig.from_config(FrozenMapping(config_payload)), None
+        None, PleEmbeddingConfig.from_config(FrozenMapping(config_payload)), None
     )
-    hash_query = _hash_query(query)
+    max_order = payload["max_order"]
+    heads_per_order = payload["heads_per_order"]
+    input_alignments = tuple(payload["input_alignments"])
+    quant_mode = payload["quant_mode"]
+    compact_rows = (
+        payload["compact_rows"]
+        if "compact_rows" in payload
+        else payload["table_memory"] == "io_uring"
+    )
+    output_dtype = payload["output_dtype"]
+    embedding_dim = payload["embedding_dim"]
+    lookup_alignments = tuple(payload["lookup_alignments"])
+    if quant_mode not in {"bf16", "fp8_e4m3_per_tensor", "nvfp4_group16"}:
+        raise ValueError("unsupported PLE table quantization")
+    if type(compact_rows) is not bool:
+        raise ValueError("PLE compact_rows must be boolean")
+    if output_dtype != "bfloat16":
+        raise ValueError("PLE embedding output must be BF16")
+    if len(lookup_alignments) != 4 or any(
+        type(value) is not int or value not in (1, 2, 4, 8, 16)
+        for value in lookup_alignments
+    ):
+        raise ValueError("invalid PLE lookup pointer alignment")
     hash_programs = compile_hash(
-        HASH_TUNING.encode_query(hash_query), {"backend": "triton"}, ordinal
+        FrozenMapping(
+            {
+                "max_order": max_order,
+                "heads_per_order": heads_per_order,
+                "input_alignments": input_alignments,
+            }
+        ),
+        FrozenMapping({"backend": "triton"}),
+        ordinal,
     )
+    head_count = (max_order - 1) * heads_per_order
+    if (
+        type(embedding_dim) is not int
+        or embedding_dim <= 0
+        or embedding_dim % head_count
+    ):
+        raise ValueError("embedding_dim must be positive and divisible by head_count")
+    head_dim = embedding_dim // head_count
+    if quant_mode == "nvfp4_group16" and head_dim % 16:
+        raise ValueError("NVFP4 table head_dim must be divisible by 16")
     weight_dtype = {
         "bf16": torch.bfloat16,
         "fp8_e4m3_per_tensor": torch.float8_e4m3fn,
         "nvfp4_group16": torch.uint8,
-    }[query.quant_mode]
+    }[quant_mode]
     dtypes = (
         weight_dtype,
-        torch.float8_e4m3fn if query.quant_mode == "nvfp4_group16" else torch.bfloat16,
+        torch.float8_e4m3fn if quant_mode == "nvfp4_group16" else torch.bfloat16,
         torch.float32,
         torch.bfloat16,
     )
     pointers = tuple(
         _CompilePointer(dtype, alignment)
-        for dtype, alignment in zip(dtypes, query.lookup_alignments)
+        for dtype, alignment in zip(dtypes, lookup_alignments)
     )
-    ids = _CompilePointer(torch.int64, query.input_alignments[8])
-    num_tokens = _CompilePointer(torch.int32, query.input_alignments[4])
-    if query.quant_mode == "bf16":
+    ids = _CompilePointer(torch.int64, input_alignments[8])
+    num_tokens = _CompilePointer(torch.int32, input_alignments[4])
+    if quant_mode == "bf16":
         kernel, operands = (
             kernels._bf16_lookup_kernel,
             (pointers[0], ids, num_tokens, pointers[3]),
         )
-    elif query.quant_mode == "fp8_e4m3_per_tensor":
+    elif quant_mode == "fp8_e4m3_per_tensor":
         kernel, operands = (
             kernels._fp8_lookup_kernel,
             (pointers[0], pointers[1], ids, num_tokens, pointers[3]),
@@ -121,12 +170,20 @@ def compile_embedding(query_payload, config_payload, ordinal):
     with torch.cuda.device(ordinal):
         lookup = kernel.warmup(
             *operands,
-            *_lookup_constants(query),
-            grid=(query.max_tokens, query.head_count, (query.head_dim + 127) // 128),
+            1,
+            1,
+            0,
+            1,
+            HEAD_COUNT=head_count,
+            HEAD_DIM=head_dim,
+            EMBEDDING_DIM=embedding_dim,
+            BLOCK_D=128,
+            COMPACT_ROWS=compact_rows,
+            grid=(1, head_count, (head_dim + 127) // 128),
             num_warps=4,
         )
     gather = None
-    if query.table_memory == "io_uring":
+    if compact_rows:
         from .._shared._gds import compile_gather
 
         gather = compile_gather(ordinal)
@@ -139,7 +196,7 @@ class _EmbeddingState:
     layout: object
     hash_state: _HashState
     lookup: object
-    lookup_constants: tuple
+    lookup_args: tuple
     grid_tail: tuple[int, int]
     disk_gather: object
 
@@ -190,9 +247,7 @@ class _EmbeddingState:
         else:
             operands = (weight, weight_scale, weight_scale_2, ids, num_tokens, out)
         with torch.cuda.device(self.layout.caps.device):
-            self.lookup[(token_count, *self.grid_tail)](
-                *operands, *self.lookup_constants
-            )
+            self.lookup[(token_count, *self.grid_tail)](*operands, *self.lookup_args)
 
     def run_tensors(
         self,
@@ -302,12 +357,14 @@ def make_plan(
         lookup_alignments=invocation.get("lookup_alignments", (16, 16, 16, 16)),
     )
 
+    compile_payload = _compile_query_payload(query)
+
     def compile_jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.sequence.ple_embedding._preparation:compile_embedding",
-                TUNING.encode_query(query),
-                config.to_dict(),
+                compile_payload,
+                FrozenMapping(config.to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -319,7 +376,7 @@ def make_plan(
 
     def materialize(selection, device):
         hash_programs, lookup, gather = compile_embedding(
-            TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
+            compile_payload, FrozenMapping(selection.config.to_dict()), device.ordinal
         )
         load_programs((hash_programs, lookup, gather))
         hash_state = _HashState(
@@ -333,7 +390,7 @@ def make_plan(
             layout,
             hash_state,
             lookup,
-            _lookup_constants(query),
+            _lookup_args(query),
             (query.head_count, (query.head_dim + 127) // 128),
             gather,
         )

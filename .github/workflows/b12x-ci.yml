@@ -376,7 +376,6 @@ jobs:
             --ignore=tests/experimental/b12x/preparation/test_memory_envelope.py \
             --ignore=tests/experimental/b12x/preparation/test_moe_grid_traversal.py \
             --ignore=tests/experimental/b12x/preparation/test_mxfp8_precision_search.py \
-            --ignore=tests/experimental/b12x/preparation/test_op_boundary.py \
             --ignore=tests/experimental/b12x/preparation/test_precision_choices.py \
             --ignore=tests/experimental/b12x/preparation/test_progress_display.py \
             --ignore=tests/experimental/b12x/preparation/test_static_gather.py \

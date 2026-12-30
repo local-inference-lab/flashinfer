@@ -35,6 +35,7 @@ from ._tuning import (
     TUNING,
     PagedNVFP4Config,
     PagedNVFP4Query,
+    default_min_tiles_per_split,
     validate_config,
     validate_query,
 )
@@ -42,7 +43,7 @@ from ._tuning import (
 _PREFILL_ID = "attention.paged_nvfp4.prefill"
 _MERGE_ID = "attention.paged_nvfp4.split_merge"
 _MSA_UNION_ID = "attention.paged_nvfp4.msa_union"
-_COMPILE_VERSION = 13
+_COMPILE_VERSION = 15
 _MAX_CUDA_DEVICE_INDEX = 127
 _FP32_MAX = float(torch.finfo(torch.float32).max)
 
@@ -797,6 +798,7 @@ def _compile_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
         "caller_owned_placeholders",
         "work_slots",
         "partial_rows_capacity",
+        "min_tiles_per_split",
     }
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
 
@@ -804,7 +806,7 @@ def _compile_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
 def _compile_config(
     query: PagedNVFP4Query, config: PagedNVFP4Config
 ) -> PagedNVFP4Config:
-    """Canonicalize runtime-only split extents so CompileJob deduplicates across wave factors."""
+    """Canonicalize runtime-only split knobs so CompileJob deduplicates across runtime trials."""
     if not config.split_kv:
         return config
     _, q_tokens_per_cta, _ = prefill_grid_geometry(
@@ -820,6 +822,9 @@ def _compile_config(
         config,
         work_slots=min_work_slots,
         partial_rows_capacity=query.max_total_q,
+        min_tiles_per_split=default_min_tiles_per_split(
+            query.page_size, config.stage_rows
+        ),
     )
 
 
@@ -880,6 +885,7 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                 Int32(1),
                 Int32(max(config.work_slots, 1)),
                 Int32(max(config.partial_rows_capacity, 1)),
+                Int32(max(config.min_tiles_per_split, 1)),
                 Float32(1.0),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -920,14 +926,12 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                 ("group_size", query.group_size),
                 ("head_dim_qk", query.head_dim_qk),
                 ("head_dim_vo", query.head_dim_vo),
-                ("page_size", query.page_size),
                 ("stage_rows", config.stage_rows),
                 ("window_left", query.window_left),
             )
             merge_kernel = PagedNVFP4SplitMergeKernel(
                 group_size=query.group_size,
                 window_left=query.window_left,
-                page_size=query.page_size,
                 stage_rows=config.stage_rows,
                 head_dim_qk=query.head_dim_qk,
                 head_dim_vo=query.head_dim_vo,
@@ -937,6 +941,7 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                 *merge_args,
                 Int32(max(config.work_slots, 1)),
                 Int32(max(config.partial_rows_capacity, 1)),
+                Int32(max(config.min_tiles_per_split, 1)),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
                     _MERGE_ID, _COMPILE_VERSION, merge_key
@@ -1850,6 +1855,7 @@ class PreparedPagedNVFP4:
             )
             work_slots = Int32(max(self.config.work_slots, 1))
             partial_rows_cap = Int32(max(self.config.partial_rows_capacity, 1))
+            min_tiles = Int32(max(self.config.min_tiles_per_split, 1))
             run_compiled(
                 self.programs["forward"],
                 (
@@ -1861,6 +1867,7 @@ class PreparedPagedNVFP4:
                     Int32(max_q),
                     work_slots,
                     partial_rows_cap,
+                    min_tiles,
                     Float32(binding.softmax_scale),
                     stream,
                 ),
@@ -1881,7 +1888,7 @@ class PreparedPagedNVFP4:
                 merge_args = _pack_operands(_MERGE_OPERANDS, merge_tensors)
                 run_compiled(
                     self.programs["merge"],
-                    (*merge_args, work_slots, partial_rows_cap, stream),
+                    (*merge_args, work_slots, partial_rows_cap, min_tiles, stream),
                 )
                 _bump_version(binding.output)
         return binding.output
@@ -1915,7 +1922,22 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         caller_owned_placeholders=caps.caller_owned_placeholders,
     )
     validate_query(query)
-    compile_query = replace(query, autotune_effort="default")
+
+    def _compile_query(config: PagedNVFP4Config) -> PagedNVFP4Query:
+        canonical_q = (
+            1
+            if not config.split_kv
+            or query.window_left < 0
+            or (query.window_left + 1) > query.page_size
+            else (query.page_size - query.window_left + 1)
+        )
+        return replace(
+            query,
+            max_batch=1,
+            max_q_per_req=canonical_q,
+            caller_owned_placeholders=False,
+            autotune_effort="default",
+        )
 
     def _validated_detected_ordinal(detected) -> int:
         ordinal = _resolve_cuda_ordinal(getattr(detected, "ordinal", None))
@@ -1926,11 +1948,12 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         return ordinal
 
     def jobs(config, detected):
+        compile_query = _compile_query(config)
         return (
             CompileJob.create(
                 "b12x.attention.paged_nvfp4._preparation:compile_paged_nvfp4",
-                TUNING.encode_query(compile_query),
-                _compile_config(compile_query, config).to_dict(),
+                FrozenMapping(TUNING.encode_query(compile_query)),
+                FrozenMapping(_compile_config(compile_query, config).to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -1945,11 +1968,12 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     def materialize(selection, detected):
         ordinal = _validated_detected_ordinal(detected)
         cfg = selection.config
+        compile_query = _compile_query(cfg)
         dev = torch.device("cuda", ordinal)
         with torch.cuda.device(ordinal):
             programs = compile_paged_nvfp4(
-                TUNING.encode_query(compile_query),
-                _compile_config(compile_query, cfg).to_dict(),
+                FrozenMapping(TUNING.encode_query(compile_query)),
+                FrozenMapping(_compile_config(compile_query, cfg).to_dict()),
                 ordinal,
             )
             load_programs(programs)

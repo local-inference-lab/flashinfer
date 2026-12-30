@@ -594,3 +594,193 @@ def test_mla_query_projection_executes_on_non_current_cuda_device(
             )
             stream.synchronize()
             torch.testing.assert_close(out, expected, rtol=0.03, atol=0.03)
+
+
+def test_bf16_compile_jobs_and_cache_dedup_by_block_m(monkeypatch):
+    from b12x.preparation import DeviceIdentity
+
+    assert "m" in bf16_mod._mla_query_projection_bf16_kernel.do_not_specialize
+    assert (
+        "q_stride_h" not in bf16_mod._mla_query_projection_bf16_kernel.do_not_specialize
+    )
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    for output_dtype in ("bfloat16", "float8_e4m3fn"):
+        small_plans = [
+            mla_query_projection.plan(
+                ProjectionQuery(
+                    heads=16,
+                    max_rows=rows,
+                    weight_format="bf16",
+                    output_dtype=output_dtype,
+                    b_major="n",
+                    sf_axis="n",
+                )
+            )
+            for rows in (1, 2, 4, 8, 12, 16)
+        ]
+        small_jobs = [p._compile_jobs(None, sm121) for p in small_plans]
+        assert len(set(small_jobs)) == 1
+        assert small_jobs[0][0].args[0]["max_rows"] == 16
+
+        large_plans = [
+            mla_query_projection.plan(
+                ProjectionQuery(
+                    heads=16,
+                    max_rows=rows,
+                    weight_format="bf16",
+                    output_dtype=output_dtype,
+                    b_major="n",
+                    sf_axis="n",
+                )
+            )
+            for rows in (17, 20, 24, 32)
+        ]
+        large_jobs = [p._compile_jobs(None, sm121) for p in large_plans]
+        assert len(set(large_jobs)) == 1
+        assert large_jobs[0][0].args[0]["max_rows"] == 32
+        assert small_jobs[0] != large_jobs[0]
+
+    # MXFP8 plans preserve exact max_rows in CompileJob.
+    mx_jobs = [
+        mla_query_projection.plan(
+            ProjectionQuery(
+                heads=16,
+                max_rows=rows,
+                weight_format="mxfp8",
+                output_dtype="bfloat16",
+                b_major="n",
+                sf_axis="n",
+            )
+        )._compile_jobs(None, sm121)
+        for rows in (1, 4, 16, 32)
+    ]
+    assert len(set(mx_jobs)) == 4
+    assert [jobs[0].args[0]["max_rows"] for jobs in mx_jobs] == [1, 4, 16, 32]
+
+    # materialize passes canonical max_rows to compile_bf16 while preserving exact query.max_rows.
+    compile_calls: list[dict] = []
+    monkeypatch.setattr(torch.cuda, "device", lambda _target: nullcontext())
+    monkeypatch.setattr(
+        prep,
+        "compile_bf16",
+        lambda payload, ordinal: compile_calls.append(dict(payload)) or "bf16-prog",
+    )
+    monkeypatch.setattr(prep, "load_programs", lambda _prog: None)
+
+    p4 = mla_query_projection.plan(
+        ProjectionQuery(
+            heads=16,
+            max_rows=4,
+            weight_format="bf16",
+            output_dtype="bfloat16",
+            b_major="n",
+            sf_axis="n",
+        )
+    )
+    p20 = mla_query_projection.plan(
+        ProjectionQuery(
+            heads=16,
+            max_rows=20,
+            weight_format="bf16",
+            output_dtype="bfloat16",
+            b_major="n",
+            sf_axis="n",
+        )
+    )
+    s4 = p4._materialize(None, SimpleNamespace(ordinal=0))
+    s20 = p20._materialize(None, SimpleNamespace(ordinal=0))
+    assert [c["max_rows"] for c in compile_calls] == [16, 32]
+    assert (s4.query.max_rows, s20.query.max_rows) == (4, 20)
+
+
+@pytest.mark.parametrize("output_dtype_name", ["bfloat16", "float8_e4m3fn"])
+def test_bf16_shared_cubin_across_m_buckets_matches_reference(output_dtype_name: str):
+    require_b12x()
+    output_dtype = getattr(torch, output_dtype_name)
+    heads = 16
+    small_rows = (1, 4, 8, 16)
+    large_rows = (17, 24, 32)
+    all_rows = small_rows + large_rows
+
+    q_nope_all, weight, q_pe_all, q_scale = _inputs(
+        heads=heads, m=max(all_rows), weight_format="bf16", seed=123
+    )
+    effective_scale = q_scale if output_dtype == torch.float8_e4m3fn else None
+    plans = [
+        mla_query_projection.plan(
+            ProjectionQuery(
+                heads=heads,
+                max_rows=rows,
+                weight_format="bf16",
+                output_dtype=output_dtype_name,
+                b_major="n",
+                sf_axis="n",
+            )
+        )
+        for rows in all_rows
+    ]
+    states = []
+
+    def _capture_state(state):
+        states.append(state)
+        return PreparedCall(run=lambda: None)
+
+    prep.compile_bf16.cache_clear()
+    with PreparationSession(autotune=False, prime=False, compile_workers=1) as session:
+        with session.prepare(
+            tuple(
+                p.request(name=f"mla_bf16_dedup_{rows}", prepare_call=_capture_state)
+                for p, rows in zip(plans, all_rows)
+            )
+        ):
+            session.freeze()
+            assert len(states) == len(all_rows)
+            small_launch = states[0].launch
+            large_launch = states[len(small_rows)].launch
+            assert all(s.launch is small_launch for s in states[: len(small_rows)])
+            assert all(s.launch is large_launch for s in states[len(small_rows) :])
+            assert small_launch is not large_launch
+
+            for p, rows in zip(plans, all_rows):
+                q_nope = q_nope_all[:, :rows, :].contiguous()
+                q_pe = q_pe_all[:rows].contiguous()
+                out = torch.empty(rows, heads, 576, device="cuda", dtype=output_dtype)
+                mla_query_projection.run(
+                    q_nope, weight, q_pe, out, plan=p, q_scale=effective_scale
+                )
+                torch.cuda.synchronize()
+                expected = _reference(q_nope, weight, q_pe)
+                if output_dtype == torch.bfloat16:
+                    torch.testing.assert_close(out, expected, rtol=0.03, atol=0.03)
+                else:
+                    expected_fp8 = (
+                        (expected.float() / q_scale).clamp(-448, 448).to(output_dtype)
+                    )
+                    got_u8 = out.view(torch.uint8)
+                    exp_u8 = expected_fp8.view(torch.uint8)
+                    mismatches = got_u8 != exp_u8
+                    assert int(mismatches.sum()) <= max(1, out.numel() // 1000)
+                    if mismatches.any():
+                        ulp_diff = (
+                            got_u8[mismatches].int() - exp_u8[mismatches].int()
+                        ).abs()
+                        val_diff = (
+                            out.float()[mismatches] - expected_fp8.float()[mismatches]
+                        ).abs()
+                        assert bool(((ulp_diff <= 1) | (val_diff <= 1.0 / 256.0)).all())
+
+            # Exact M contract is still enforced per plan even on a shared cubin.
+            bad_q_nope = q_nope_all[:, :8, :].contiguous()
+            bad_q_pe = q_pe_all[:8].contiguous()
+            bad_out = torch.empty(8, heads, 576, device="cuda", dtype=output_dtype)
+            with pytest.raises(ValueError, match="device, heads, or exact M"):
+                mla_query_projection.run(
+                    bad_q_nope,
+                    weight,
+                    bad_q_pe,
+                    bad_out,
+                    plan=plans[1],
+                    q_scale=effective_scale,
+                )

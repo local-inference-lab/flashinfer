@@ -26,22 +26,28 @@ def query_from_call(weight, ids, *, out, num_rows=None):
     )
 
 
+def _compile_query_payload(query: EmbeddingQuery) -> FrozenMapping:
+    """Canonicalize runtime capacity and table-geometry fields ignored by ``compile_embedding``."""
+    payload = TUNING.encode_query(query)
+    payload["max_rows"] = 1
+    payload["table_rows"] = 1
+    payload["row_stride"] = (
+        query.width // 32 * 34 if query.weight_dtype == "uint8" else query.width
+    )
+    payload["device_count"] = False
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_lookup(payload, ordinal):
     from ._kernel import compile_embedding
 
     query = EmbeddingQuery(**dict(payload))
-    compiled = compile_embedding(
+    return compile_embedding(
         query.width,
         getattr(torch, query.weight_dtype),
         getattr(torch, query.id_dtype),
         ordinal,
-    )
-    return attach_programs(
-        _EmbeddingState(
-            query, torch.device("cuda", ordinal), compiled.raw, compiled.types
-        ),
-        compiled.raw,
     )
 
 
@@ -80,19 +86,29 @@ def plan(query: EmbeddingQuery, *, device, invocation=FrozenMapping(), override=
     if invocation:
         raise ValueError("embedding invocation is fully described by EmbeddingQuery")
 
+    compile_payload = _compile_query_payload(query)
+
     def jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.sequence.embedding._preparation:compile_lookup",
-                TUNING.encode_query(query),
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, detected):
-        state = compile_lookup(TUNING.encode_query(query), detected.ordinal)
-        load_programs(state)
-        return state
+        compiled = compile_lookup(compile_payload, detected.ordinal)
+        load_programs(compiled)
+        return attach_programs(
+            _EmbeddingState(
+                query,
+                torch.device("cuda", detected.ordinal),
+                compiled.raw,
+                compiled.types,
+            ),
+            compiled,
+        )
 
     return Plan(
         contract=TUNING,

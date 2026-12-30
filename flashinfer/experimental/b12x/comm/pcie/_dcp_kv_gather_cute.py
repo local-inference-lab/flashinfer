@@ -23,12 +23,13 @@ from collections.abc import Callable, Sequence
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint8, Uint32
+from cutlass import Int32, Int64, Uint8, Uint32, Uint64
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_u32,
+    ld_global_nc_u64,
     ld_global_nc_v4_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
@@ -38,7 +39,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import block_pair_barrier, pad_ptrs
@@ -380,7 +385,11 @@ class _DCPKVGatherLaunch:
             signal15,
         )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = (
+            cutlass.memory.SmemAllocator()
+            if hasattr(cutlass, "memory")
+            else cutlass.utils.SmemAllocator()
+        )
         s_chunk_counts = smem.allocate_tensor(
             element_type=Int32,
             layout=cute.make_layout((self._world_size * self._n_chunks,)),
@@ -723,7 +732,6 @@ def _get_compiled_kv_gather(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one Contiguous Per-Rank Packed DCP NVFP4 KV gather launcher."""
-    del device_index  # keep device-local program handles distinct in @program_cache
     launch = _DCPKVGatherLaunch(
         world_size=world_size,
         rank=rank,
@@ -749,41 +757,42 @@ def _get_compiled_kv_gather(
     )
     u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
     u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
-    raw = b12x_compile(
-        launch,
-        u32_ptr,
-        u8_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        *(u8_ptr for _ in range(_MAX_PEERS)),
-        *(u32_ptr for _ in range(_MAX_PEERS)),
-        1,
-        16,
-        128,
-        1,
-        1,
-        1,
-        128 * record_bytes,
-        1,
-        1,
-        0,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_gather.sender_push",
-            4,
-            key,
-            labels=(
-                "world_size",
-                "rank",
-                "topk",
-                "record_bytes",
-                "threads",
-                "has_request_ids",
-                "write_scratch_indices",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u32_ptr,
+            u8_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            1,
+            16,
+            128,
+            1,
+            1,
+            1,
+            128 * record_bytes,
+            1,
+            1,
+            0,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_gather.sender_push",
+                4,
+                key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "topk",
+                    "record_bytes",
+                    "threads",
+                    "has_request_ids",
+                    "write_scratch_indices",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         global_indices_ptr: int,
@@ -815,64 +824,699 @@ def _get_compiled_kv_gather(
             )
         dsts = pad_ptrs(dst_ptrs, world_size, max_peers=_MAX_PEERS)
         signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe dcp_kv_gather.sender_push",
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe dcp_kv_gather.sender_push",
+            )
+            raw(
+                make_ptr(
+                    Uint32,
+                    int(global_indices_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint8,
+                    int(latent_cache_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(page_table_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    16 if request_ids_ptr is None else int(request_ids_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    16 if scratch_indices_ptr is None else int(scratch_indices_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                *(
+                    make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
+                    for ptr in dsts
+                ),
+                *(
+                    make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
+                    for ptr in signals
+                ),
+                int(rows),
+                int(group_records),
+                int(local_page_records),
+                int(page_rows),
+                int(page_width),
+                int(page_row_stride),
+                int(page_stride_bytes),
+                int(num_pages),
+                int(blocks),
+                int(bool(wait_for_prior_consumer)),
+                launch_stream,
+            )
+
+    return attach_programs(run, raw)
+
+
+class _DCPKVGatherDedupLaunch:
+    """CuTe DSL Zero-Scatter Deduplicated Sender-Push NVFP4 KV gather kernel.
+
+    Each rank reads ONLY its rank-contiguous slice
+    ``unique_keys[rank_offsets[rank] : rank_offsets[rank + 1]]`` directly from
+    device memory (zero host-device synchronization, fixed CUDA-graph launch
+    grid), decodes each canonical ``int64`` physical key
+    ``(owner[62:58], oob[57], phys_page[56:10], off_in_page[9:0])``, stages
+    rank-local ``latent_cache`` records (or deterministic 288 B zero records
+    when ``oob == 1`` or out of bounds) into SMEM, blasts 128 B-coalesced
+    ``st.global.v4.u32`` stores to every peer and local destination at
+    ``dst[peer] + (dst_slot_offset + u_start + tile_base) * record_bytes``, and
+    synchronizes every CTA uniformly via ``block_pair_barrier``.
+    """
+
+    def __init__(
+        self,
+        world_size: int,
+        rank: int,
+        record_bytes: int = 288,
+        threads: int = 128,
+        dst_offset_from_device: bool = False,
+        dst_offset_is_i64: bool = False,
+        wait_flag_from_device: bool = False,
+    ) -> None:
+        if world_size < 2 or world_size > _MAX_PEERS:
+            raise ValueError(
+                f"world_size must be in [2, {_MAX_PEERS}], got {world_size}"
+            )
+        if not 0 <= rank < world_size:
+            raise ValueError(f"invalid rank {rank} for world_size {world_size}")
+        if record_bytes <= 0 or record_bytes % 16 != 0:
+            raise ValueError(
+                f"record_bytes must be a positive multiple of 16, got {record_bytes}"
+            )
+        if threads < 32 or threads > 512 or threads % 32 != 0:
+            raise ValueError(
+                f"threads must be a multiple of 32 in [32, 512], got {threads}"
+            )
+        self._world_size = int(world_size)
+        self._rank = int(rank)
+        self._record_bytes = int(record_bytes)
+        self._vec16_per_record = self._record_bytes // 16
+        self._threads = int(threads)
+        target_tile_bytes = 9216 if self._threads >= 256 else 4608
+        max_tile_recs = 32 if self._threads >= 256 else 16
+        self._tile_recs = max(
+            1, min(max_tile_recs, target_tile_bytes // self._record_bytes)
         )
-        raw(
-            make_ptr(
-                Uint32, int(global_indices_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint8, int(latent_cache_ptr), cute.AddressSpace.gmem, assumed_align=16
-            ),
-            make_ptr(
-                Uint32, int(page_table_ptr), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Uint32,
-                16 if request_ids_ptr is None else int(request_ids_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                Uint32,
-                16 if scratch_indices_ptr is None else int(scratch_indices_ptr),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            *(
-                make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
-                for ptr in dsts
-            ),
-            *(
-                make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
-                for ptr in signals
-            ),
-            int(rows),
-            int(group_records),
-            int(local_page_records),
-            int(page_rows),
-            int(page_width),
-            int(page_row_stride),
-            int(page_stride_bytes),
-            int(num_pages),
-            int(blocks),
-            int(bool(wait_for_prior_consumer)),
-            launch_stream,
+        smem_bytes = (
+            self._tile_recs * 8
+            + self._tile_recs * 4
+            + self._tile_recs * self._record_bytes
+            + 3 * 16
         )
+        if smem_bytes > _MAX_STATIC_SMEM_BYTES:
+            raise ValueError(
+                f"DCP KV gather dedup SMEM requirement ({smem_bytes} B) exceeds "
+                f"default static SMEM limit ({_MAX_STATIC_SMEM_BYTES} B) for "
+                f"record_bytes={self._record_bytes}"
+            )
+        self._dst_offset_from_device = bool(dst_offset_from_device)
+        self._dst_offset_is_i64 = (
+            bool(dst_offset_is_i64) and self._dst_offset_from_device
+        )
+        self._wait_flag_from_device = bool(wait_flag_from_device)
+
+    @cute.jit
+    def __call__(
+        self,
+        unique_keys: cute.Pointer,
+        rank_offsets: cute.Pointer,
+        unique_count: cute.Pointer,
+        latent_cache: cute.Pointer,
+        dst_slot_offset_ptr: cute.Pointer,
+        wait_flag_ptr: cute.Pointer,
+        dst0: cute.Pointer,
+        dst1: cute.Pointer,
+        dst2: cute.Pointer,
+        dst3: cute.Pointer,
+        dst4: cute.Pointer,
+        dst5: cute.Pointer,
+        dst6: cute.Pointer,
+        dst7: cute.Pointer,
+        dst8: cute.Pointer,
+        dst9: cute.Pointer,
+        dst10: cute.Pointer,
+        dst11: cute.Pointer,
+        dst12: cute.Pointer,
+        dst13: cute.Pointer,
+        dst14: cute.Pointer,
+        dst15: cute.Pointer,
+        signal0: cute.Pointer,
+        signal1: cute.Pointer,
+        signal2: cute.Pointer,
+        signal3: cute.Pointer,
+        signal4: cute.Pointer,
+        signal5: cute.Pointer,
+        signal6: cute.Pointer,
+        signal7: cute.Pointer,
+        signal8: cute.Pointer,
+        signal9: cute.Pointer,
+        signal10: cute.Pointer,
+        signal11: cute.Pointer,
+        signal12: cute.Pointer,
+        signal13: cute.Pointer,
+        signal14: cute.Pointer,
+        signal15: cute.Pointer,
+        max_unique: Int64,
+        dst_slot_offset: Int64,
+        dst_capacity_records: Int64,
+        page_stride_bytes: Int64,
+        num_pages: Int64,
+        max_records_per_page: Int64,
+        grid_x: Int32,
+        wait_for_prior_consumer: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            unique_keys,
+            rank_offsets,
+            unique_count,
+            latent_cache,
+            dst_slot_offset_ptr,
+            wait_flag_ptr,
+            dst0,
+            dst1,
+            dst2,
+            dst3,
+            dst4,
+            dst5,
+            dst6,
+            dst7,
+            dst8,
+            dst9,
+            dst10,
+            dst11,
+            dst12,
+            dst13,
+            dst14,
+            dst15,
+            signal0,
+            signal1,
+            signal2,
+            signal3,
+            signal4,
+            signal5,
+            signal6,
+            signal7,
+            signal8,
+            signal9,
+            signal10,
+            signal11,
+            signal12,
+            signal13,
+            signal14,
+            signal15,
+            max_unique,
+            dst_slot_offset,
+            dst_capacity_records,
+            page_stride_bytes,
+            num_pages,
+            max_records_per_page,
+            wait_for_prior_consumer,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(self._threads, 1, 1),
+            cluster=(1, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        unique_keys: cute.Pointer,
+        rank_offsets: cute.Pointer,
+        unique_count: cute.Pointer,
+        latent_cache: cute.Pointer,
+        dst_slot_offset_ptr: cute.Pointer,
+        wait_flag_ptr: cute.Pointer,
+        dst0: cute.Pointer,
+        dst1: cute.Pointer,
+        dst2: cute.Pointer,
+        dst3: cute.Pointer,
+        dst4: cute.Pointer,
+        dst5: cute.Pointer,
+        dst6: cute.Pointer,
+        dst7: cute.Pointer,
+        dst8: cute.Pointer,
+        dst9: cute.Pointer,
+        dst10: cute.Pointer,
+        dst11: cute.Pointer,
+        dst12: cute.Pointer,
+        dst13: cute.Pointer,
+        dst14: cute.Pointer,
+        dst15: cute.Pointer,
+        signal0: cute.Pointer,
+        signal1: cute.Pointer,
+        signal2: cute.Pointer,
+        signal3: cute.Pointer,
+        signal4: cute.Pointer,
+        signal5: cute.Pointer,
+        signal6: cute.Pointer,
+        signal7: cute.Pointer,
+        signal8: cute.Pointer,
+        signal9: cute.Pointer,
+        signal10: cute.Pointer,
+        signal11: cute.Pointer,
+        signal12: cute.Pointer,
+        signal13: cute.Pointer,
+        signal14: cute.Pointer,
+        signal15: cute.Pointer,
+        max_unique: Int64,
+        dst_slot_offset: Int64,
+        dst_capacity_records: Int64,
+        page_stride_bytes: Int64,
+        num_pages: Int64,
+        max_records_per_page: Int64,
+        wait_for_prior_consumer: Int32,
+    ) -> None:
+        dsts = (
+            dst0,
+            dst1,
+            dst2,
+            dst3,
+            dst4,
+            dst5,
+            dst6,
+            dst7,
+            dst8,
+            dst9,
+            dst10,
+            dst11,
+            dst12,
+            dst13,
+            dst14,
+            dst15,
+        )
+        signals = (
+            signal0,
+            signal1,
+            signal2,
+            signal3,
+            signal4,
+            signal5,
+            signal6,
+            signal7,
+            signal8,
+            signal9,
+            signal10,
+            signal11,
+            signal12,
+            signal13,
+            signal14,
+            signal15,
+        )
+
+        smem = (
+            cutlass.memory.SmemAllocator()
+            if hasattr(cutlass, "memory")
+            else cutlass.utils.SmemAllocator()
+        )
+        s_tile_src = smem.allocate_tensor(
+            element_type=Int64,
+            layout=cute.make_layout((self._tile_recs,)),
+            byte_alignment=16,
+        )
+        s_tile_valid = smem.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((self._tile_recs,)),
+            byte_alignment=16,
+        )
+        s_tile = smem.allocate_tensor(
+            element_type=Uint32,
+            layout=cute.make_layout((self._tile_recs * self._vec16_per_record * 4,)),
+            byte_alignment=16,
+        )
+        s_tile_addr = shared_ptr_to_u32(s_tile.iterator)
+
+        tidx_u, _, _ = cute.arch.thread_idx()
+        bidx_u, _, _ = cute.arch.block_idx()
+        gdim_u, _, _ = cute.arch.grid_dim()
+        tidx = Int32(tidx_u)
+        bidx = Int64(bidx_u)
+        gdim = Int64(gdim_u)
+
+        entry_wait = wait_for_prior_consumer
+        if cutlass.const_expr(self._wait_flag_from_device):
+            entry_wait = Int32(ld_global_nc_u32(Int64(wait_flag_ptr.toint())))
+        if entry_wait != Int32(0):
+            block_pair_barrier(
+                signals,
+                self_signal=signals[self._rank],
+                rank=self._rank,
+                world_size=self._world_size,
+                max_blocks=_MAX_BLOCKS,
+            )
+
+        rank_offsets_base = Int64(rank_offsets.toint())
+        unique_keys_base = Int64(unique_keys.toint())
+        cache_base = Int64(latent_cache.toint())
+
+        u_start = Int64(
+            Int32(ld_global_nc_u32(rank_offsets_base + Int64(self._rank) * Int64(4)))
+        )
+        u_end = Int64(
+            Int32(
+                ld_global_nc_u32(rank_offsets_base + Int64(self._rank + 1) * Int64(4))
+            )
+        )
+        u_total = Int64(Int32(ld_global_nc_u32(Int64(unique_count.toint()))))
+
+        if u_total < Int64(0):
+            u_total = Int64(0)
+        if u_total > max_unique:
+            u_total = max_unique
+        if u_start < Int64(0):
+            u_start = Int64(0)
+        if u_start > u_total:
+            u_start = u_total
+        if u_end < u_start:
+            u_end = u_start
+        if u_end > u_total:
+            u_end = u_total
+
+        dst_off = dst_slot_offset
+        if cutlass.const_expr(self._dst_offset_from_device):
+            if cutlass.const_expr(self._dst_offset_is_i64):
+                dst_off = ld_global_nc_u64(Int64(dst_slot_offset_ptr.toint())).to(Int64)
+            else:
+                dst_off = Int64(
+                    Int32(ld_global_nc_u32(Int64(dst_slot_offset_ptr.toint())))
+                )
+        if dst_off < Int64(0):
+            dst_off = Int64(0)
+        if dst_off >= dst_capacity_records:
+            u_end = u_start
+        else:
+            max_end = dst_capacity_records - dst_off
+            if u_end > max_end:
+                u_end = max_end
+            if u_start > u_end:
+                u_start = u_end
+
+        n_self = u_end - u_start
+
+        # Partition [0, n_self) across all gdim CTAs in 4-record (1,152 B = 9 x 128 B)
+        # aligned chunks; idle CTAs (and ranks with u_end == u_start) skip directly
+        # to the unconditional final block_pair_barrier so peers never deadlock.
+        ord_start = Int64(0)
+        ord_end = Int64(0)
+        if n_self > Int64(0):
+            per_cta_raw = (n_self + gdim - Int64(1)) // gdim
+            per_cta = ((per_cta_raw + Int64(3)) // Int64(4)) * Int64(4)
+            ord_start = bidx * per_cta
+            ord_end = ord_start + per_cta
+            if ord_start > n_self:
+                ord_start = n_self
+            if ord_end > n_self:
+                ord_end = n_self
+
+        tile_base = ord_start
+        while tile_base < ord_end:
+            rem_recs = ord_end - tile_base
+            tile_recs = (
+                Int32(self._tile_recs)
+                if rem_recs > Int64(self._tile_recs)
+                else Int32(rem_recs)
+            )
+            tile_vec16 = tile_recs * Int32(self._vec16_per_record)
+
+            # Warp 0 decodes canonical physical keys in parallel:
+            #   bits [62:58] owner, bit 57 oob, bits [56:10] phys_page, bits [9:0] off_in_page
+            if tidx < tile_recs:
+                u_idx = u_start + tile_base + Int64(tidx)
+                key_u64 = ld_global_nc_u64(unique_keys_base + (u_idx << Int64(3)))
+                src_addr = Int64(0)
+                is_valid = Int32(0)
+                if key_u64 < Uint64(0x7FFF_FFFF_FFFF_FFFF):
+                    owner_u64 = (key_u64 >> Uint64(58)) & Uint64(0x1F)
+                    oob_u64 = (key_u64 >> Uint64(57)) & Uint64(1)
+                    if (owner_u64 == Uint64(self._rank)) & (oob_u64 == Uint64(0)):
+                        phys_page = Int64(
+                            (key_u64 >> Uint64(10)) & Uint64(0x7FFF_FFFF_FFFF)
+                        )
+                        off_in_page = Int64(key_u64 & Uint64(0x3FF))
+                        if (
+                            (phys_page >= Int64(0))
+                            & (phys_page < num_pages)
+                            & (off_in_page >= Int64(0))
+                            & (off_in_page < max_records_per_page)
+                        ):
+                            src_addr = (
+                                cache_base
+                                + phys_page * page_stride_bytes
+                                + off_in_page * Int64(self._record_bytes)
+                            )
+                            is_valid = Int32(1)
+                s_tile_src[tidx] = src_addr
+                s_tile_valid[tidx] = is_valid
+            cute.arch.sync_threads()
+
+            # Stage A: full-warp 32/32 load from rank-local cache into SMEM tile
+            # (or deterministic 288 B zero record when oob == 1 or out of bounds).
+            vec_idx = tidx
+            while vec_idx < tile_vec16:
+                rec_in_tile = vec_idx // Int32(self._vec16_per_record)
+                v_in_rec = vec_idx - rec_in_tile * Int32(self._vec16_per_record)
+                v0 = Uint32(0)
+                v1 = Uint32(0)
+                v2 = Uint32(0)
+                v3 = Uint32(0)
+                if s_tile_valid[rec_in_tile] != Int32(0):
+                    v0, v1, v2, v3 = ld_global_nc_v4_u32(
+                        s_tile_src[rec_in_tile] + (Int64(v_in_rec) << Int64(4))
+                    )
+                st_shared_v4_u32(
+                    s_tile_addr + (vec_idx << Int32(4)),
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                )
+                vec_idx += Int32(self._threads)
+            cute.arch.sync_threads()
+
+            # Stage B: full-warp 32/32 128 B-coalesced P2P burst per peer + local rank.
+            tile_dst_base = (dst_off + u_start + tile_base) * Int64(self._record_bytes)
+            _flush_tile_all_peers(
+                dsts,
+                tile_dst_base,
+                s_tile_addr,
+                tile_vec16,
+                tidx,
+                threads=self._threads,
+                rank=self._rank,
+                world_size=self._world_size,
+            )
+            cute.arch.sync_threads()
+
+            tile_base += Int64(tile_recs)
+
+        block_pair_barrier(
+            signals,
+            self_signal=signals[self._rank],
+            rank=self._rank,
+            world_size=self._world_size,
+            max_blocks=_MAX_BLOCKS,
+        )
+
+
+@program_cache
+def _get_compiled_kv_gather_dedup(
+    world_size: int,
+    rank: int,
+    record_bytes: int = 288,
+    threads: int = 128,
+    dst_offset_from_device: bool = False,
+    dst_offset_is_i64: bool = False,
+    wait_flag_from_device: bool = False,
+    device_index: int = 0,
+) -> Callable:
+    """Compile and retain one zero-scatter deduplicated DCP NVFP4 KV gather launcher."""
+    eff_dst_i64 = bool(dst_offset_is_i64) and bool(dst_offset_from_device)
+    launch = _DCPKVGatherDedupLaunch(
+        world_size=world_size,
+        rank=rank,
+        record_bytes=record_bytes,
+        threads=threads,
+        dst_offset_from_device=dst_offset_from_device,
+        dst_offset_is_i64=eff_dst_i64,
+        wait_flag_from_device=wait_flag_from_device,
+    )
+    key = (
+        int(world_size),
+        int(rank),
+        int(record_bytes),
+        int(threads),
+        bool(dst_offset_from_device),
+        eff_dst_i64,
+        bool(wait_flag_from_device),
+    )
+    raise_if_kernel_resolution_frozen(
+        "cute.compile",
+        target=launch,
+        cache_key=key,
+    )
+    u64_ptr = make_ptr(Uint64, 16, cute.AddressSpace.gmem, assumed_align=8)
+    u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            u64_ptr,
+            u32_ptr,
+            u32_ptr,
+            u8_ptr,
+            u64_ptr if eff_dst_i64 else u32_ptr,
+            u32_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            1,
+            0,
+            1,
+            128 * record_bytes,
+            1,
+            128,
+            1,
+            0,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_gather.dedup_sender_push",
+                2,
+                key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "record_bytes",
+                    "threads",
+                    "dst_offset_from_device",
+                    "dst_offset_is_i64",
+                    "wait_flag_from_device",
+                ),
+            ),
+        )
+
+    def run(
+        unique_keys_ptr: int,
+        rank_offsets_ptr: int,
+        unique_count_ptr: int,
+        latent_cache_ptr: int,
+        dst_slot_offset_ptr: int | None,
+        wait_flag_ptr: int | None,
+        dst_ptrs: Sequence[int],
+        signal_ptrs: Sequence[int],
+        *,
+        max_unique: int,
+        dst_slot_offset: int,
+        dst_capacity_records: int,
+        page_stride_bytes: int,
+        num_pages: int,
+        max_records_per_page: int,
+        blocks: int,
+        wait_for_prior_consumer: bool,
+    ) -> None:
+        if dst_offset_from_device != (dst_slot_offset_ptr is not None):
+            raise ValueError(
+                "dst_slot_offset pointer mode differs from compiled dedup KV gather mode"
+            )
+        if wait_flag_from_device != (wait_flag_ptr is not None):
+            raise ValueError(
+                "wait_for_prior_consumer pointer mode differs from compiled dedup KV gather mode"
+            )
+        dsts = pad_ptrs(dst_ptrs, world_size, max_peers=_MAX_PEERS)
+        signals = pad_ptrs(signal_ptrs, world_size, max_peers=_MAX_PEERS)
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe dcp_kv_gather.dedup_sender_push",
+            )
+            raw(
+                make_ptr(
+                    Uint64,
+                    int(unique_keys_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(rank_offsets_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint32,
+                    int(unique_count_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                make_ptr(
+                    Uint8,
+                    int(latent_cache_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                make_ptr(
+                    Uint64 if eff_dst_i64 else Uint32,
+                    16 if dst_slot_offset_ptr is None else int(dst_slot_offset_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=8 if eff_dst_i64 else 4,
+                ),
+                make_ptr(
+                    Uint32,
+                    16 if wait_flag_ptr is None else int(wait_flag_ptr),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                *(
+                    make_ptr(Uint8, ptr, cute.AddressSpace.gmem, assumed_align=16)
+                    for ptr in dsts
+                ),
+                *(
+                    make_ptr(Uint32, ptr, cute.AddressSpace.gmem, assumed_align=4)
+                    for ptr in signals
+                ),
+                int(max_unique),
+                int(dst_slot_offset),
+                int(dst_capacity_records),
+                int(page_stride_bytes),
+                int(num_pages),
+                int(max_records_per_page),
+                int(blocks),
+                int(bool(wait_for_prior_consumer)),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 
 
 __all__ = [
+    "_DCPKVGatherDedupLaunch",
     "_DCPKVGatherLaunch",
     "_MAX_BLOCKS",
     "_MAX_PEERS",
     "_MAX_STATIC_SMEM_BYTES",
     "_flush_tile_all_peers",
     "_get_compiled_kv_gather",
+    "_get_compiled_kv_gather_dedup",
     "_store_tile_to_dst",
 ]

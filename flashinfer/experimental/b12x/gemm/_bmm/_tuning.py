@@ -5,6 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from b12x._lib.utils.l2 import (
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    l2_working_set_threshold_bytes,
+    resolve_l2_cache_bytes,
+)
 from b12x.gemm._shared._mxfp8_bmm_policy import (
     ALL_SCHEDULES,
     PREFILL_MIN_M,
@@ -31,7 +36,9 @@ _SM121_COMPUTE_CAPABILITY = (12, 1)
 _SM121_TINY_MULTI_TILE_MIN_M = 33
 _SM121_SINGLE_TILE_128_MAX_M = 128
 _SM121_TWO_TILE_128_TAIL_MAX_M = 192
-_SM121_ROW_TILE_128_L2_CAP_BYTES = 16 * 1024 * 1024
+_SM121_ROW_TILE_128_L2_CAP_BYTES = l2_working_set_threshold_bytes(
+    DEFAULT_SM121_L2_CACHE_BYTES
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -155,8 +162,11 @@ def _default_schedule(
         return base
     # For M >= 129, prefill_64x128 (128 threads, ~34 KiB SMEM -> 2 CTAs/SM on
     # SM121 100 KiB SMEM) avoids 25-50% padded rows in 129 <= M <= 192 and
-    # keeps per-row-tile traffic inside SM121 24 MiB L2 when a 128-row tile
-    # across all groups reaches 16 MiB.
+    # keeps per-row-tile traffic inside two-thirds of SM121 L2 (16 MiB on
+    # 24 MiB GB10) when a 128-row tile across all groups reaches that cap.
+    row_tile_128_l2_cap_bytes = l2_working_set_threshold_bytes(
+        resolve_l2_cache_bytes(device, compute_capability=_SM121_COMPUTE_CAPABILITY)
+    )
     if m > _SM121_SINGLE_TILE_128_MAX_M and (
         m <= _SM121_TWO_TILE_128_TAIL_MAX_M
         or _row_tile_128_working_set_bytes(
@@ -164,7 +174,7 @@ def _default_schedule(
             in_features=query.in_features,
             out_features=query.out_features,
         )
-        >= _SM121_ROW_TILE_128_L2_CAP_BYTES
+        >= row_tile_128_l2_cap_bytes
     ):
         return "prefill_64x128"
     return base

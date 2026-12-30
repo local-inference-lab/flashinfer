@@ -50,6 +50,7 @@ from . import (
     _twoshot_cute,
     _varlen_cute,
 )
+from . import _proxy as _default_proxy_backend
 from ._oneshot_cute import PACK_BYTES, get_launcher
 from ._proxy import MAX_LANES, Layout, Proxy, load as _load_proxy_library
 from ._routes import MAX_RAILS, local_endpoints, plan_routes, relay_plan
@@ -398,11 +399,13 @@ def _resolve_hcas_and_gids(
     gid_indices: Optional[Sequence[int]] = None,
     *,
     root: Optional[Path] = None,
+    use_env: bool = True,
 ) -> tuple[tuple[str, ...], tuple[int, ...]]:
     """Resolve HCA names and aligned per-HCA GID indices for a RoCE runtime.
 
     Precedence for GID selection: explicit ``gid_indices`` > explicit ``gid_index``
-    > ``B12X_ROCE_GID_INDEX`` > ``NCCL_IB_GID_INDEX`` > per-HCA RoCE v2 IPv4 scan.
+    > ``B12X_ROCE_GID_INDEX`` > ``NCCL_IB_GID_INDEX`` (when ``use_env=True``)
+    > per-HCA RoCE v2 IPv4 scan.
     """
     sysfs_root = _INFINIBAND_ROOT if root is None else root
     if hca_names is not None and isinstance(hca_names, (str, bytes)):
@@ -420,14 +423,14 @@ def _resolve_hcas_and_gids(
         explicit_gid = (
             _validate_gid_index(gid_index, source="gid_index")
             if gid_index is not None
-            else _env_gid_index()
+            else (_env_gid_index() if use_env else None)
         )
 
     if hca_names:
         resolved_names = tuple(_validate_hca_name(n) for n in hca_names)[:MAX_HCAS]
         discovered_gids: Optional[tuple[int, ...]] = None
     else:
-        explicit_hcas = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA")
+        explicit_hcas = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA") if use_env else ()
         if explicit_hcas:
             resolved_names = tuple(_validate_hca_name(n) for n in explicit_hcas)[
                 :MAX_HCAS
@@ -471,30 +474,34 @@ def _resolve_hcas_and_gids(
     return resolved_names, per_hca_gids
 
 
-def default_gid_index() -> int:
-    """``B12X_ROCE_GID_INDEX``, else ``NCCL_IB_GID_INDEX``, else the first selected HCA's RoCE v2 IPv4 GID index (falling back to 3).
+def default_gid_index(*, use_env: bool = True) -> int:
+    """``B12X_ROCE_GID_INDEX``, else ``NCCL_IB_GID_INDEX`` (when ``use_env=True``), else the first selected HCA's RoCE v2 IPv4 GID index (falling back to 3).
 
     When multiple HCAs hold RoCE v2 IPv4 GIDs at different indices, this returns
     the first HCA's index; ``RoceOneshotAllReduce`` resolves a per-HCA tuple.
     """
 
-    explicit_gid = _env_gid_index()
-    if explicit_gid is not None:
-        return explicit_gid
-    explicit_hcas = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA")
-    if explicit_hcas:
-        validated = tuple(_validate_hca_name(n) for n in explicit_hcas)[:MAX_HCAS]
-        selected = _select_rocev2_ipv4_gid_index(_INFINIBAND_ROOT / validated[0])
-        return selected if selected is not None else DEFAULT_GID_INDEX
+    if use_env:
+        explicit_gid = _env_gid_index()
+        if explicit_gid is not None:
+            return explicit_gid
+        explicit_hcas = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA")
+        if explicit_hcas:
+            validated = tuple(_validate_hca_name(n) for n in explicit_hcas)[:MAX_HCAS]
+            selected = _select_rocev2_ipv4_gid_index(_INFINIBAND_ROOT / validated[0])
+            return selected if selected is not None else DEFAULT_GID_INDEX
     discovered = _discover_hcas_with_gids()
     return discovered[0][1] if discovered else DEFAULT_GID_INDEX
 
 
-def discover_hcas(gid_index: Optional[int] = None) -> tuple[str, ...]:
+def discover_hcas(
+    gid_index: Optional[int] = None, *, use_env: bool = True
+) -> tuple[str, ...]:
     """Return the RDMA devices to open, at most four.
 
-    ``B12X_ROCE_HCA`` (or NCCL's ``NCCL_IB_HCA``) selects explicitly. Otherwise,
-    when ``gid_index`` (or ``B12X_ROCE_GID_INDEX`` / ``NCCL_IB_GID_INDEX``) is
+    When ``use_env=True``, ``B12X_ROCE_HCA`` (or NCCL's ``NCCL_IB_HCA``)
+    selects explicitly. Otherwise, when ``gid_index`` (or
+    ``B12X_ROCE_GID_INDEX`` / ``NCCL_IB_GID_INDEX`` when ``use_env=True``) is
     specified, every active device with a populated GID at that index is used;
     when none is specified, each active device selects its RoCE v2 IPv4-mapped
     GID (preferring ``DEFAULT_GID_INDEX``, else its lowest matching index),
@@ -504,11 +511,11 @@ def discover_hcas(gid_index: Optional[int] = None) -> tuple[str, ...]:
     """
 
     explicit_gid = (
-        _env_gid_index()
+        (_env_gid_index() if use_env else None)
         if gid_index is None
         else _validate_gid_index(gid_index, source="gid_index")
     )
-    explicit = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA")
+    explicit = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA") if use_env else ()
     if explicit:
         return tuple(_validate_hca_name(n) for n in explicit)[:MAX_HCAS]
     return tuple(name for name, _ in _discover_hcas_with_gids(gid_index=explicit_gid))
@@ -625,6 +632,11 @@ class RoceOneshotAllReduce:
         ring_rsag_allreduce: bool = False,
         lanes: Optional[int] = None,
         relay: Optional[bool] = None,
+        spin_limit: Optional[int] = None,
+        traffic_class: Optional[int] = None,
+        proxy_backend: Optional[Any] = None,
+        use_env: bool = True,
+        resource_scope: Optional[Callable[[], Any]] = None,
     ) -> None:
         """Allocate the pinned region, build and connect the proxy, and start it.
 
@@ -742,16 +754,38 @@ class RoceOneshotAllReduce:
         self._ring_ag_min_bytes = DEFAULT_RING_AG_MIN_BYTES
         self._ring_chunk_packs = DEFAULT_RING_CHUNK_BYTES // PACK_BYTES
         self.ring_rsag_allreduce = bool(ring_rsag_allreduce and self.ring_rs_ag)
-        self.spin_limit = _env_int("B12X_ROCE_SPIN_LIMIT", default=DEFAULT_SPIN_LIMIT)
+        self._proxy_backend = (
+            _default_proxy_backend if proxy_backend is None else proxy_backend
+        )
+        self._resource_scope = resource_scope
+        backend_max_lanes = int(getattr(self._proxy_backend, "MAX_LANES", MAX_LANES))
+        self.spin_limit = (
+            (
+                _env_int("B12X_ROCE_SPIN_LIMIT", default=DEFAULT_SPIN_LIMIT)
+                if use_env
+                else DEFAULT_SPIN_LIMIT
+            )
+            if spin_limit is None
+            else int(spin_limit)
+        )
+        self.traffic_class: Optional[int] = (
+            (0 if not use_env else None)
+            if traffic_class is None
+            else int(traffic_class)
+        )
         self.lanes = (
-            _env_int("B12X_ROCE_LANES", default=DEFAULT_LANES)
+            (
+                _env_int("B12X_ROCE_LANES", default=DEFAULT_LANES)
+                if use_env
+                else DEFAULT_LANES
+            )
             if lanes is None
             else int(lanes)
         )
-        if not 1 <= self.lanes <= MAX_LANES:
-            raise ValueError(f"lanes must be 1..{MAX_LANES}, got {self.lanes}")
+        if not 1 <= self.lanes <= backend_max_lanes:
+            raise ValueError(f"lanes must be 1..{backend_max_lanes}, got {self.lanes}")
         self.relay = (
-            _env_int("B12X_ROCE_RELAY", default=1) != 0
+            (_env_int("B12X_ROCE_RELAY", default=1) != 0 if use_env else True)
             if relay is None
             else bool(relay)
         )
@@ -767,7 +801,8 @@ class RoceOneshotAllReduce:
         slot_bytes = _align_up(
             max(self.max_size, self.max_gather_bytes), _SLOT_ALIGNMENT
         )
-        self._layout = Layout(
+        layout_cls = Layout if proxy_backend is None else self._proxy_backend.Layout
+        self._layout = layout_cls(
             self.world_size,
             slot_bytes,
             _align_up(self.pipe_bytes, _SLOT_ALIGNMENT),
@@ -825,13 +860,17 @@ class RoceOneshotAllReduce:
                 device=self.device,
             )
             self._counters_u64 = self._counters[:32].view(torch.uint64)
-        host_ptr = self._region.data_ptr()
-        device_ptr = self._device_pointer(host_ptr)
-        if device_ptr != host_ptr:
-            raise RuntimeError(
-                "RoCE all-reduce needs host pointers that are directly device "
-                "accessible (integrated GPU with unified addressing)"
-            )
+            host_ptr = self._region.data_ptr()
+            if host_ptr % 8 != 0 or self._region.storage_offset() % 8 != 0:
+                raise ValueError(
+                    "RoCE region must be 8-byte aligned for ABI 15 64-bit control words"
+                )
+            device_ptr = self._device_pointer(host_ptr)
+            if device_ptr != host_ptr:
+                raise RuntimeError(
+                    "RoCE all-reduce needs host pointers that are directly device "
+                    "accessible (integrated GPU with unified addressing)"
+                )
         self._recv_base = host_ptr + self._layout.recv_off
         self._flag_base = host_ptr + self._layout.flag_off
         self._send_base = host_ptr + self._layout.send_off
@@ -846,6 +885,10 @@ class RoceOneshotAllReduce:
         self._ctrl_u32_np = self._ctrl_u32.numpy()
         self._epoch_address = self._counters.data_ptr()
         self._poison_address = self._epoch_address + 8
+        # Collectives execute one at a time in strict sequence order on this
+        # runtime, so oneshot and ring2 step-1 safely share the monotonic u64
+        # block-wake word at byte 16.
+        self._oneshot_ready_address = self._epoch_address + 16
         self._ring2_step1_ready_address = self._epoch_address + 16
         self._ring2_step2_ready_address = self._epoch_address + 24
         self._pipe_counter_address = (
@@ -859,14 +902,19 @@ class RoceOneshotAllReduce:
         )
 
         error: Optional[str] = None
+        proxy_cls = Proxy if proxy_backend is None else self._proxy_backend.Proxy
+        load_proxy_library = (
+            _load_proxy_library if proxy_backend is None else self._proxy_backend.load
+        )
         try:
             self.hca_names, self.gid_indices = _resolve_hcas_and_gids(
                 hca_names=hca_names,
                 gid_index=gid_index,
                 gid_indices=gid_indices,
+                use_env=use_env,
             )
             self.gid_index = self.gid_indices[0]
-            self._proxy = Proxy(
+            proxy_kwargs: dict[str, Any] = dict(
                 world_size=self.world_size,
                 rank=self.rank,
                 hca_names=self.hca_names,
@@ -880,6 +928,10 @@ class RoceOneshotAllReduce:
                 ring_open=self.ring_open,
                 lanes=self.lanes,
             )
+            if self.traffic_class is not None:
+                proxy_kwargs["traffic_class"] = self.traffic_class
+            self._proxy = proxy_cls(**proxy_kwargs)
+            self.traffic_class = int(self._proxy.traffic_class)
             blob = self._proxy.local_blob()
             endpoints = local_endpoints(
                 self.hca_names, self.gid_indices, root=_INFINIBAND_ROOT
@@ -892,7 +944,7 @@ class RoceOneshotAllReduce:
         # ranks must agree exactly, and all of them see the same verdict.
         config = {
             "api_version": API_VERSION,
-            "proxy_abi": _load_proxy_library().roce_abi_version()
+            "proxy_abi": load_proxy_library().roce_abi_version()
             if error is None
             else None,
             "world_size": self.world_size,
@@ -987,11 +1039,20 @@ class RoceOneshotAllReduce:
         )
 
     @staticmethod
-    def _device_pointer(host_ptr: int) -> int:
+    def _device_pointer(
+        host_ptr: int,
+        device: Optional[torch.device | int | str] = None,
+    ) -> int:
         """Device address of pinned host memory (``cudaHostGetDevicePointer``)."""
         from cuda.bindings import runtime as cudart
 
-        err, ptr = cudart.cudaHostGetDevicePointer(host_ptr, 0)
+        ctx = (
+            torch.cuda.device(device)
+            if device is not None
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            err, ptr = cudart.cudaHostGetDevicePointer(host_ptr, 0)
         if err != cudart.cudaError_t.cudaSuccess:
             raise RuntimeError(f"cudaHostGetDevicePointer failed: {err}")
         return int(ptr)
@@ -1120,6 +1181,12 @@ class RoceOneshotAllReduce:
             and dtype == torch.bfloat16
             and 0 < nbytes <= self._slot_bytes
             and nbytes % (2 * PACK_BYTES) == 0
+        )
+
+    def _uses_ring2(self, dtype: torch.dtype, nbytes: int) -> bool:
+        """True when an all-reduce of ``dtype`` and ``nbytes`` takes the 2-step ring path."""
+        return self._can_use_ring2(dtype, nbytes) and not self._uses_pipe(
+            nbytes, ring2_eligible=True
         )
 
     def _pipe_geometry(self, nbytes: int) -> tuple[int, int]:
@@ -1454,6 +1521,7 @@ class RoceOneshotAllReduce:
                         self._epoch_address,
                         stage_counter,
                         tail_counter,
+                        self._oneshot_ready_address,
                         self._poison_address,
                         self.spin_limit,
                         grid_blocks,
@@ -1721,10 +1789,10 @@ class RoceOneshotAllReduce:
                     if self._uses_ring_rs_ag(nbytes, ring_op)
                     else None
                 )
+                launch_kwargs = {"col_row_packs": col_row_packs}
+                if addend is not None:
+                    launch_kwargs["addend"] = addend
                 if ring_launcher is not None:
-                    launch_kwargs = {"col_row_packs": col_row_packs}
-                    if addend is not None:
-                        launch_kwargs["addend"] = addend
                     self._launch_pipelined(
                         ring_launcher,
                         inp,
@@ -1742,9 +1810,6 @@ class RoceOneshotAllReduce:
                         raise ValueError(
                             f"RoCE {operation} of {inp.dtype} was not prepared"
                         )
-                    launch_kwargs = {"col_row_packs": col_row_packs}
-                    if addend is not None:
-                        launch_kwargs["addend"] = addend
                     self._launch_pipelined(
                         launcher,
                         inp,
@@ -1897,8 +1962,9 @@ class RoceOneshotAllReduce:
         verified; a restoring host must expose the same devices.  The proxy
         ABI pins the region layout and the doorbell protocol.  The kernel's
         64-bit error word is ``ctrl_offset + 8`` in the 8192-byte control page.
-        Device counters begin with four u64 words (epoch, poison, ring step-1
-        ready, ring step-2 ready), followed by u32 arrival counters at byte 32.
+        Device counters begin with four u64 words (epoch, poison, block-wake /
+        ring step-1 ready, ring step-2 ready), followed by u32 arrival counters
+        at byte 32.
 
         ``ring`` and ``ring_open`` record the neighbor transport mode. A
         restoring runtime must call ``roce_enable_ring`` (ring) or
@@ -1915,8 +1981,14 @@ class RoceOneshotAllReduce:
         if self._proxy is None:
             raise RuntimeError("RoCE runtime is closed")
         layout = self._layout
+        load_proxy_library = (
+            _load_proxy_library
+            if getattr(self, "_proxy_backend", None) is None
+            or self._proxy_backend is _default_proxy_backend
+            else self._proxy_backend.load
+        )
         return {
-            "proxy_abi": _load_proxy_library().roce_abi_version(),
+            "proxy_abi": load_proxy_library().roce_abi_version(),
             "world_size": self.world_size,
             "rank": self.rank,
             "ring": self.ring,

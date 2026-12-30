@@ -1543,3 +1543,208 @@ def test_sm121_varlen_new_regimes_cudagraph_and_reference_parity(
         torch.testing.assert_close(
             out_def[:live_rows], out_base[:live_rows], atol=tol, rtol=tol
         )
+
+
+@pytest.mark.cpu_only
+def test_varlen_scheduler_l2_cache_size_plumbing_and_compile_spec(monkeypatch) -> None:
+    import cutlass
+
+    from b12x.attention._shared.contiguous import api as contiguous_api
+    from b12x.attention._shared.contiguous import forward as contiguous_forward
+
+    # ContiguousAttentionForwardKernel validates explicit l2_cache_size and
+    # falls back to get_l2_cache_size() when omitted.
+    monkeypatch.setattr(contiguous_forward, "get_l2_cache_size", lambda: 24 << 20)
+    k_default = contiguous_forward.ContiguousAttentionForwardKernel(
+        cutlass.BFloat16, 128, is_causal=True
+    )
+    assert k_default.l2_cache_size == 24 << 20
+    k_explicit = contiguous_forward.ContiguousAttentionForwardKernel(
+        cutlass.BFloat16, 128, is_causal=True, l2_cache_size=48 << 20
+    )
+    assert k_explicit.l2_cache_size == 48 << 20
+    for bad in (0, -1, True, 24.5):
+        with pytest.raises(ValueError, match="l2_cache_size"):
+            contiguous_forward.ContiguousAttentionForwardKernel(
+                cutlass.BFloat16, 128, l2_cache_size=bad
+            )
+        with pytest.raises(ValueError, match="l2_cache_size"):
+            contiguous_api._compile_varlen_attention(
+                q_shape=(1024, 16, 128),
+                k_shape=(1024, 8, 128),
+                v_shape=(1024, 8, 128),
+                cu_seqlens_q_shape=(2,),
+                cu_seqlens_k_shape=(2,),
+                dtype=torch.bfloat16,
+                causal=True,
+                window_size_left=-1,
+                window_size_right=-1,
+                has_attention_sink_bias=False,
+                max_seqlen_q=1024,
+                max_seqlen_k=1024,
+                tile_m=128,
+                tile_n=128,
+                l2_cache_size=bad,
+            )
+
+    # _compile_varlen_attention passes l2_cache_size into the kernel and keys
+    # KernelCompileSpec by resolved_l2_cache_size so different L2 sizes never
+    # collide in the disk cache.
+    seen: list[tuple[int, object]] = []
+
+    def _fake_compile(launch, *args, **kwargs):
+        seen.append((launch._kernel.l2_cache_size, kwargs["compile_spec"]))
+        return object()
+
+    monkeypatch.setattr(contiguous_api, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(contiguous_api, "attach_programs", lambda obj, *deps: obj)
+    monkeypatch.setattr(contiguous_api, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(contiguous_api, "make_ptr", lambda *a, **kw: None)
+    contiguous_api.clear_attention_caches()
+    try:
+        common = dict(
+            q_shape=(1024, 16, 128),
+            k_shape=(1024, 8, 128),
+            v_shape=(1024, 8, 128),
+            cu_seqlens_q_shape=(2,),
+            cu_seqlens_k_shape=(2,),
+            dtype=torch.bfloat16,
+            causal=True,
+            window_size_left=-1,
+            window_size_right=-1,
+            has_attention_sink_bias=False,
+            max_seqlen_q=1024,
+            max_seqlen_k=1024,
+            tile_m=128,
+            tile_n=128,
+            q_stride=(16 * 128, 128, 1),
+            k_stride=(8 * 128, 128, 1),
+            v_stride=(8 * 128, 128, 1),
+        )
+        contiguous_api._compile_varlen_attention(**common, l2_cache_size=24 << 20)
+        contiguous_api._compile_varlen_attention(**common, l2_cache_size=96 << 20)
+        assert len(seen) == 2
+        assert seen[0][0] == 24 << 20
+        assert seen[1][0] == 96 << 20
+        assert seen[0][1].kernel_id == "attention.contiguous.varlen_forward"
+        assert seen[0][1].version == 7
+        assert seen[0][1].hash_key != seen[1][1].hash_key
+
+        # _get_varlen_attention_plan resolves get_l2_cache_size(device_index)
+        # and forwards the identical KernelCompileSpec hash as direct compilation.
+        monkeypatch.setattr(
+            contiguous_api, "get_l2_cache_size", lambda dev=None: 24 << 20
+        )
+        contiguous_api._get_varlen_attention_plan(
+            common["q_shape"],
+            common["k_shape"],
+            common["v_shape"],
+            common["cu_seqlens_q_shape"],
+            common["cu_seqlens_k_shape"],
+            0,
+            common["dtype"],
+            common["causal"],
+            common["window_size_left"],
+            common["window_size_right"],
+            common["has_attention_sink_bias"],
+            common["max_seqlen_q"],
+            common["max_seqlen_k"],
+            common["tile_m"],
+            common["tile_n"],
+        )
+        assert seen[-1][0] == 24 << 20
+        assert seen[-1][1].hash_key == seen[0][1].hash_key
+    finally:
+        contiguous_api.clear_attention_caches()
+
+
+@pytest.mark.cpu_only
+def test_varlen_scheduler_offline_compile_keys_track_device_l2_size() -> None:
+    import json
+    import subprocess
+    import sys
+
+    pytest.importorskip("cutlass")
+
+    probe = """
+import json, multiprocessing, os
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+from b12x._lib import compile_pool
+compile_pool._initialize_worker(
+    {ordinal}, {cc!r}, "synthetic-uuid", "synthetic GPU", {sms}, 101376, 101376,
+    multiprocessing.get_context("spawn").Array("q", (0, 0)),
+    l2_cache_size={l2_bytes},
+)
+from b12x._lib.compile_pool import CompileJob, describe_compilation
+from b12x.attention.varlen._tuning import TUNING, VarlenAttentionConfig, VarlenAttentionQuery
+
+query = VarlenAttentionQuery(
+    variant="varlen",
+    dtype="bfloat16",
+    causal=True,
+    batch_size=1,
+    q_heads=16,
+    kv_heads=8,
+    q_head_dim=128,
+    v_head_dim=128,
+    query_rows=8192,
+    kv_rows=8192,
+    max_seqlen_q=8192,
+    max_seqlen_k=8192,
+)
+invocation = {{
+    "q_shape": (8192, 16, 128),
+    "k_shape": (8192, 8, 128),
+    "v_shape": (8192, 8, 128),
+    "cu_seqlens_q_shape": (2,),
+    "cu_seqlens_k_shape": (2,),
+    "q_stride": (16 * 128, 128, 1),
+    "k_stride": (8 * 128, 128, 1),
+    "v_stride": (8 * 128, 128, 1),
+    "dtype": "bfloat16",
+    "causal": True,
+    "window_size_left": -1,
+    "window_size_right": -1,
+    "has_attention_sink_bias": False,
+    "max_seqlen_q": 8192,
+    "max_seqlen_k": 8192,
+    "block_sparse": False,
+    "num_q_tiles": 0,
+    "total_blocks_cap": 0,
+    "per_segment_tiles": False,
+}}
+cfg = VarlenAttentionConfig(tile_m=128, tile_n=128)
+job = CompileJob.create(
+    "b12x.attention.varlen._preparation:compile_varlen_attention",
+    TUNING.encode_query(query),
+    invocation,
+    TUNING.encode_config(cfg),
+    {ordinal},
+)
+print(json.dumps(sorted([p.dialect, p.name, p.key] for p in describe_compilation(job).programs)))
+"""
+
+    def _run(ordinal: int, cc: tuple[int, int], sms: int, l2_bytes: int):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                probe.format(ordinal=ordinal, cc=cc, sms=sms, l2_bytes=l2_bytes),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        assert proc.returncode == 0, (
+            f"probe failed\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    gb10_dev0 = _run(0, (12, 1), 48, 24 << 20)
+    gb10_dev1 = _run(1, (12, 1), 48, 24 << 20)
+    sm120_96m = _run(0, (12, 0), 170, 96 << 20)
+    sm120_48m = _run(0, (12, 0), 84, 48 << 20)
+    assert gb10_dev0 and gb10_dev0 == gb10_dev1
+    assert gb10_dev0 != sm120_96m
+    assert sm120_48m != sm120_96m

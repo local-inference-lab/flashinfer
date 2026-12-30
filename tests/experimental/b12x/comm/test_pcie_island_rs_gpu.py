@@ -16,6 +16,7 @@ from b12x.comm.pcie.pcie_allreduce import (
 )
 from b12x.comm.pcie.pcie_dcp_a2a import PCIeDCPA2APool
 from b12x.comm.pcie._island_rs_cute import HEADER_BYTES, island_rs_peers
+from b12x.comm.pcie._island_slab_layout import island_slab_layout
 
 
 pytestmark = pytest.mark.skipif(
@@ -124,11 +125,14 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         assert runtime._island_rs.mapped_peer_count == 6
         assert runtime._island_rs.mapped_peers == island_rs_peers(rank, world_size)
         quarter_capacity = runtime._island_rs.quarter_capacity
-        vector_bytes = quarter_capacity * 4 * 4
-        expected_slab_bytes = (
-            (runtime._island_rs.final_offset + 2 * vector_bytes + 255) // 256 * 256
-        )
+        expected_layout = island_slab_layout(quarter_capacity)
+        expected_slab_bytes = expected_layout.slab_bytes
         assert runtime._island_rs.stage_offset == (HEADER_BYTES + 255) // 256 * 256
+        assert runtime._island_rs.stage_offset == expected_layout.stage_offset
+        assert runtime._island_rs.part_offset == expected_layout.part_offset
+        assert runtime._island_rs.final_offset == expected_layout.final_offset
+        assert runtime._island_rs.ro_offset == expected_layout.ro_offset
+        assert runtime._island_rs.ws_offset == expected_layout.ws_offset
         assert runtime._island_rs.slab_bytes == expected_slab_bytes
 
         inputs: list[torch.Tensor] = []

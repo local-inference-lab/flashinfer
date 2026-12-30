@@ -1182,3 +1182,566 @@ int main(void) {
     assert proc.returncode == 0, proc.stderr
     run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
     assert run.stdout.strip() == "OK"
+
+
+def test_roce_enable_ring_rolls_back_on_partial_mr_failure(tmp_path):
+    """Partial ibv_reg_mr failure in roce_enable_ring rolls back MRs and clears c->ring."""
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _proxy
+
+    try:
+        compiler = _proxy._compiler()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    proxy_src = Path(_proxy.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_ring_mr_rollback.c"
+    binary = tmp_path / "check_ring_mr_rollback"
+    harness.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <infiniband/verbs.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static struct ibv_mr fake_ring_mrs[4];
+static int reg_calls = 0;
+static int dereg_calls = 0;
+static int fail_on_call = 2;
+
+static struct ibv_mr* test_ibv_reg_mr(struct ibv_pd* pd, void* addr, size_t length, int access) {
+  (void)pd;
+  (void)addr;
+  (void)length;
+  (void)access;
+  reg_calls++;
+  if (reg_calls == fail_on_call) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  int idx = (reg_calls - 1) & 3;
+  fake_ring_mrs[idx].rkey = (uint32_t)(0x4000u + reg_calls);
+  fake_ring_mrs[idx].lkey = (uint32_t)(0x5000u + reg_calls);
+  return &fake_ring_mrs[idx];
+}
+
+static int test_ibv_dereg_mr(struct ibv_mr* mr) {
+  if (mr != NULL) dereg_calls++;
+  return 0;
+}
+
+#undef ibv_reg_mr
+#define ibv_reg_mr(pd, addr, length, access) test_ibv_reg_mr((pd), (addr), (length), (access))
+#undef ibv_dereg_mr
+#define ibv_dereg_mr(mr) test_ibv_dereg_mr((mr))
+
+#include ROCE_PROXY_SOURCE
+#undef NDEBUG
+#include <assert.h>
+
+int main(void) {
+  uint8_t region[4096] = {0};
+  struct ibv_mr region_mr[2] = {{0}, {0}};
+  struct ibv_qp peer_qp[2] = {{0}, {0}};
+  region_mr[0].rkey = 0x1111u;
+  region_mr[1].rkey = 0x1112u;
+  peer_qp[0].qp_num = 0x2221u;
+  peer_qp[1].qp_num = 0x2222u;
+
+  roce_ctx_t ctx = {0};
+  ctx.world = 2;
+  ctx.rank = 0;
+  ctx.n_hca = 2;
+  ctx.n_lane = 1;
+  ctx.region = region;
+  for (int h = 0; h < 2; h++) {
+    ctx.hca[h].mr = &region_mr[h];
+    ctx.hca[h].lid = (uint16_t)(7 + h);
+    ctx.hca[h].mtu = IBV_MTU_4096;
+    ctx.hca[h].qp[1][0] = &peer_qp[h];
+  }
+
+  // Fail ibv_reg_mr on HCA 1 after HCA 0 succeeds.
+  assert(roce_enable_ring(&ctx) == -1);
+  assert(strstr(ctx.err, "register ring mailboxes") != NULL);
+  assert(ctx.ring == NULL);
+  assert(ctx.ring_mr[0] == NULL);
+  assert(ctx.ring_mr[1] == NULL);
+  assert(reg_calls == 2);
+  assert(dereg_calls == 1);
+
+  // Fallback to non-ring roce_local_blob must not dereference NULL ring_mr.
+  roce_blob_t blob;
+  assert(roce_local_blob(&ctx, &blob, sizeof(blob)) == 0);
+  assert(blob.ring_addr == 0);
+  assert(blob.ring_window == 0);
+  assert(blob.ring_bytes == 0);
+  assert(blob.ring_rkey[0] == 0);
+  assert(blob.ring_rkey[1] == 0);
+
+  // Subsequent retry succeeds cleanly once registration succeeds on both HCAs.
+  fail_on_call = 0;
+  assert(roce_enable_ring(&ctx) == 0);
+  assert(ctx.ring != NULL);
+  assert(ctx.ring_mr[0] != NULL);
+  assert(ctx.ring_mr[1] != NULL);
+  assert(roce_local_blob(&ctx, &blob, sizeof(blob)) == 0);
+  assert(blob.ring_addr == (uint64_t)(uintptr_t)ctx.ring);
+  assert(blob.ring_rkey[0] == ctx.ring_mr[0]->rkey);
+  assert(blob.ring_rkey[1] == ctx.ring_mr[1]->rkey);
+
+  for (int h = 0; h < 2; h++) {
+    ibv_dereg_mr(ctx.ring_mr[h]);
+    ctx.ring_mr[h] = NULL;
+  }
+  free(ctx.ring);
+  ctx.ring = NULL;
+  assert(dereg_calls == 3);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"
+
+
+def test_roce_build_cleans_up_temp_so_on_failure(tmp_path, monkeypatch):
+    """_build() removes its temporary .so when compilation or atomic replace fails."""
+    import os
+    import subprocess
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from b12x.comm.roce import _proxy
+
+    monkeypatch.setattr(_proxy, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(_proxy, "_compiler", lambda: "cc")
+
+    def _run_failing_compiler(cmd, **_kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_bytes(b"partial-elf")
+        return SimpleNamespace(returncode=1, stderr="simulated compile error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", _run_failing_compiler)
+        with pytest.raises(RuntimeError, match="simulated compile error"):
+            _proxy._build()
+    assert list(tmp_path.iterdir()) == []
+
+    def _run_succeeding_compiler(cmd, **_kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_bytes(b"compiled-elf")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    def _fail_replace(_src, _dst):
+        raise OSError("simulated replace error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", _run_succeeding_compiler)
+        patch.setattr(os, "replace", _fail_replace)
+        with pytest.raises(OSError, match="simulated replace error"):
+            _proxy._build()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_roce_proxy_methods_reject_closed_instance():
+    """Calling Proxy methods after close() raises RuntimeError instead of passing NULL."""
+    import ctypes
+    from types import SimpleNamespace
+
+    from b12x.comm.roce import _proxy
+
+    destroyed: list[object] = []
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("C proxy ABI must not be called after close()")
+
+    lib = SimpleNamespace(
+        roce_destroy=lambda ctx: destroyed.append(ctx),
+        roce_blob_bytes=_forbid,
+        roce_local_blob=_forbid,
+        roce_connect=_forbid,
+        roce_set_relay=_forbid,
+        roce_start=_forbid,
+        roce_stop=_forbid,
+        roce_failed=_forbid,
+        roce_error=_forbid,
+        roce_stat=_forbid,
+        roce_hca_stat=_forbid,
+    )
+
+    proxy = _proxy.Proxy.__new__(_proxy.Proxy)
+    proxy._lib = lib
+    sentinel = ctypes.c_void_p(0x1234)
+    proxy._ctx = sentinel
+    proxy.world_size = 2
+    proxy.rank = 0
+    proxy.hca_names = ("mlx5_0",)
+    proxy.gid_indices = (0,)
+    proxy.lanes = 1
+    proxy.ring = False
+    proxy.ring_open = False
+
+    proxy.close()
+    proxy.close()
+    assert destroyed == [sentinel]
+
+    for fn in (
+        proxy.local_blob,
+        lambda: proxy.connect([], []),
+        lambda: proxy.set_relay([-1, -1, -1, -1]),
+        proxy.start,
+        proxy.stop,
+        proxy.failed,
+        proxy.error,
+        proxy.stats,
+    ):
+        with pytest.raises(RuntimeError, match="closed"):
+            fn()
+
+
+def test_roce_start_restarts_after_proxy_main_error_and_null_guards(tmp_path):
+    """roce_start joins a failed proxy_main thread before restarting and C ABI guards NULL."""
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _proxy
+
+    try:
+        compiler = _proxy._compiler()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    proxy_src = Path(_proxy.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_restart_and_null.c"
+    binary = tmp_path / "check_restart_and_null"
+    harness.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <infiniband/verbs.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include ROCE_PROXY_SOURCE
+#undef NDEBUG
+#include <assert.h>
+
+static int wait_failed(roce_ctx_t* ctx, int timeout_ms) {
+  struct timespec ts = {0, 1000000};  // 1 ms
+  for (int i = 0; i < timeout_ms; i++) {
+    if (roce_failed(ctx)) return 1;
+    nanosleep(&ts, NULL);
+  }
+  return 0;
+}
+
+int main(void) {
+  // 1. Defensive NULL guards across C ABI entry points.
+  uint8_t blob_buf[sizeof(roce_blob_t)] = {0};
+  int32_t dummy_routes[4] = {0};
+  assert(roce_enable_ring(NULL) == -1);
+  assert(roce_enable_ring_open(NULL) == -1);
+  assert(roce_local_blob(NULL, blob_buf, sizeof(blob_buf)) == -1);
+  assert(roce_connect(NULL, blob_buf, sizeof(blob_buf), dummy_routes, 1) == -1);
+  assert(roce_set_relay(NULL, dummy_routes, 4) == -1);
+  assert(roce_start(NULL) == -1);
+  roce_stop(NULL);
+  assert(roce_failed(NULL) == 0);
+  assert(strcmp(roce_error(NULL), "") == 0);
+  assert(roce_stat(NULL, 0) == 0);
+  assert(roce_hca_stat(NULL, 0, 0) == (uint64_t)-1);
+
+  // 2. proxy_main exits on unknown op kind; roce_start must join and respawn.
+  // Keep n_hca == 0 so idle drain_cqs() never dereferences a NULL ibv_cq*.
+  _Alignas(8) uint8_t region[ROCE_CTRL_BYTES] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.world = 2;
+  ctx.rank = 0;
+  ctx.region = region;
+  ctx.ctrl_off = 0;
+  ctx.slot_bytes = 4096;
+
+  assert(roce_start(&ctx) == 0);
+
+  // Trigger an unknown op kind at seq 1 so proxy_main sets failed=1 and exits.
+  volatile uint8_t* ctrl = region;
+  uint32_t slot = 1u & 1u;
+  *(ctrl_u32(ctrl, CTRL_SLOT_KIND) + slot) = 0xFFu;
+  *(ctrl_u32(ctrl, CTRL_SLOT_NBYTES) + slot) = 64u;
+  __atomic_store_n(ctrl_u64(ctrl, CTRL_SEQ), 1ull, __ATOMIC_RELEASE);
+
+  assert(wait_failed(&ctx, 2000) == 1);
+  assert(strstr(roce_error(&ctx), "unknown op kind") != NULL);
+  // Prior bug: running stayed 1, so roce_start() returned 0 without joining or
+  // respawning a new thread, leaving failed == 1.
+  assert(atomic_load(&ctx.running) == 1);
+
+  // Switch slot 1 to a distinct unknown kind and restart without calling roce_stop.
+  *(ctrl_u32(ctrl, CTRL_SLOT_KIND) + slot) = 0xFEu;
+  assert(roce_start(&ctx) == 0);
+  assert(wait_failed(&ctx, 2000) == 1);
+  assert(strstr(roce_error(&ctx), "unknown op kind 254") != NULL);
+
+  roce_stop(&ctx);
+  assert(atomic_load(&ctx.running) == 0);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"
+
+
+def test_roce_proxy_ibv_error_reporting_uses_rc_and_avoids_stale_errno(tmp_path):
+    """open_hca and drain_cq report libibverbs return codes without leaking stale errno."""
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _proxy
+
+    try:
+        compiler = _proxy._compiler()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    proxy_src = Path(_proxy.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_ibv_errors.c"
+    binary = tmp_path / "check_ibv_errors"
+    harness.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <infiniband/verbs.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static struct ibv_device fake_dev;
+static struct ibv_device* fake_list[2] = {&fake_dev, NULL};
+static struct ibv_context fake_ctx;
+static int fake_port_rc = 0;
+static int fake_port_errno = 0;
+static int fake_gid_rc = 0;
+static int fake_gid_errno = 0;
+static int fake_poll_rc = 0;
+static int fake_poll_errno = 0;
+
+static struct ibv_device** fake_ibv_get_device_list(int* num_devices) {
+  if (num_devices != NULL) *num_devices = 1;
+  return fake_list;
+}
+static const char* fake_ibv_get_device_name(struct ibv_device* dev) {
+  (void)dev;
+  return "mlx5_test0";
+}
+static void fake_ibv_free_device_list(struct ibv_device** list) { (void)list; }
+static struct ibv_context* fake_ibv_open_device(struct ibv_device* dev) {
+  (void)dev;
+  return &fake_ctx;
+}
+static int fake_ibv_query_port(struct ibv_context* ctx, uint8_t port_num,
+                               struct ibv_port_attr* port_attr) {
+  (void)ctx;
+  (void)port_num;
+  memset(port_attr, 0, sizeof(*port_attr));
+  port_attr->state = IBV_PORT_ACTIVE;
+  port_attr->lid = 1;
+  port_attr->active_mtu = IBV_MTU_4096;
+  if (fake_port_errno != 0) errno = fake_port_errno;
+  return fake_port_rc;
+}
+static int fake_ibv_query_gid(struct ibv_context* ctx, uint8_t port_num, int index,
+                              union ibv_gid* gid) {
+  (void)ctx;
+  (void)port_num;
+  (void)index;
+  memset(gid, 0, sizeof(*gid));
+  if (fake_gid_errno != 0) errno = fake_gid_errno;
+  return fake_gid_rc;
+}
+static int fake_poll_cq(struct ibv_cq* cq, int num_entries, struct ibv_wc* wc) {
+  (void)cq;
+  (void)num_entries;
+  (void)wc;
+  if (fake_poll_errno != 0) errno = fake_poll_errno;
+  return fake_poll_rc;
+}
+
+#undef ibv_query_port
+#define ibv_query_port fake_ibv_query_port
+#define ibv_query_gid fake_ibv_query_gid
+#define ibv_get_device_list fake_ibv_get_device_list
+#define ibv_get_device_name fake_ibv_get_device_name
+#define ibv_free_device_list fake_ibv_free_device_list
+#define ibv_open_device fake_ibv_open_device
+
+#include ROCE_PROXY_SOURCE
+#undef NDEBUG
+#include <assert.h>
+
+int main(void) {
+  roce_ctx_t c = {0};
+
+  // 1. ibv_query_port returns positive errno directly without touching thread errno.
+  fake_port_rc = EACCES;
+  fake_port_errno = 0;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strstr(c.err, "ibv_query_port") != NULL);
+  assert(strstr(c.err, strerror(EACCES)) != NULL);
+  assert(strstr(c.err, strerror(ENOENT)) == NULL);
+
+  // 2. ibv_query_port returns -1 without setting errno: must not report stale errno.
+  memset(&c, 0, sizeof(c));
+  fake_port_rc = -1;
+  fake_port_errno = 0;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strcmp(c.err, "ibv_query_port failed (rc=-1)") == 0);
+
+  // 3. ibv_query_gid returns positive errno directly without touching thread errno.
+  memset(&c, 0, sizeof(c));
+  fake_port_rc = 0;
+  fake_gid_rc = EINVAL;
+  fake_gid_errno = 0;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strstr(c.err, "ibv_query_gid") != NULL);
+  assert(strstr(c.err, strerror(EINVAL)) != NULL);
+  assert(strstr(c.err, strerror(ENOENT)) == NULL);
+
+  // 4. ibv_query_gid returns -1 without setting errno: must not report stale errno.
+  memset(&c, 0, sizeof(c));
+  fake_gid_rc = -1;
+  fake_gid_errno = 0;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strcmp(c.err, "ibv_query_gid failed (rc=-1)") == 0);
+
+  // 5. ibv_query_gid returns -1 and sets errno.
+  memset(&c, 0, sizeof(c));
+  fake_gid_rc = -1;
+  fake_gid_errno = ENOMEM;
+  errno = ENOENT;
+  assert(open_hca(&c, 0, "mlx5_test0", 0) == -1);
+  assert(strstr(c.err, "ibv_query_gid") != NULL);
+  assert(strstr(c.err, strerror(ENOMEM)) != NULL);
+
+  // 6. drain_cq with ibv_poll_cq returning -1 without setting errno.
+  memset(&c, 0, sizeof(c));
+  struct ibv_context cq_ctx = {0};
+  cq_ctx.ops.poll_cq = fake_poll_cq;
+  struct ibv_cq cq = {.context = &cq_ctx};
+  c.hca[0].cq = &cq;
+  fake_poll_rc = -1;
+  fake_poll_errno = 0;
+  errno = ENOENT;
+  assert(drain_cq(&c, 0) == -1);
+  assert(strcmp(c.err, "ibv_poll_cq failed (rc=-1)") == 0);
+
+  // 7. drain_cq with ibv_poll_cq returning -EIO without setting errno.
+  fake_poll_rc = -EIO;
+  fake_poll_errno = 0;
+  errno = ENOENT;
+  assert(drain_cq(&c, 0) == -1);
+  assert(strstr(c.err, "ibv_poll_cq") != NULL);
+  assert(strstr(c.err, strerror(EIO)) != NULL);
+  assert(strstr(c.err, strerror(ENOENT)) == NULL);
+
+  // 8. drain_cq with ibv_poll_cq returning -1 and setting errno = EPIPE.
+  fake_poll_rc = -1;
+  fake_poll_errno = EPIPE;
+  errno = ENOENT;
+  assert(drain_cq(&c, 0) == -1);
+  assert(strstr(c.err, "ibv_poll_cq") != NULL);
+  assert(strstr(c.err, strerror(EPIPE)) != NULL);
+
+  // 9. drain_cq with ibv_poll_cq returning INT_MIN avoids signed negation UB.
+  fake_poll_rc = INT_MIN;
+  fake_poll_errno = 0;
+  errno = 0;
+  assert(drain_cq(&c, 0) == -1);
+  assert(strstr(c.err, "ibv_poll_cq failed (rc=") != NULL);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"

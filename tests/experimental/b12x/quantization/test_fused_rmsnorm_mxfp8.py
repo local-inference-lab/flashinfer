@@ -307,25 +307,19 @@ def test_ue8m0_exact_subnormal_and_swizzle_contracts_cpu() -> None:
 
 def test_ast_pdl_x_load_is_coherent_cpu() -> None:
     tree = ast.parse(inspect.getsource(FusedRmsNormMxfp8Kernel))
-    (dispatch,) = (
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "cutlass.const_expr(self.use_pdl)"
-        and node.orelse
-    )
-    for branch, source, expected in (
-        (dispatch.body, "x_ptr", "ld_global_v2_u32"),
-        (dispatch.orelse, "x_ptr", "ld_global_nc_v2_u32"),
-        (tree.body, "residual", "ld_global_v2_u32"),
+    for source, expected in (
+        ("x_ptr", "_ld_global_cs_v2_u32"),
+        ("residual", "ld_global_v2_u32"),
     ):
         loads = [
             call.func.id
-            for stmt in branch
-            for call in ast.walk(stmt)
+            for call in ast.walk(tree)
             if isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
-            and call.func.id.startswith("ld_global")
+            and (
+                call.func.id.startswith("ld_global")
+                or call.func.id.startswith("_ld_global")
+            )
             and call.args
             and any(
                 isinstance(arg, ast.Name) and arg.id == source

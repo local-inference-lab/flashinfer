@@ -21,7 +21,7 @@ typedef struct {
   pthread_mutex_t mutex;
   pthread_cond_t ready, available, drained;
   pthread_t copier;
-  bool copier_started, stopping, poisoned;
+  bool copier_started, stopping, poisoned, unsafe;
   unsigned free_slots[BOUNCE_SLOTS], free_count;
   unsigned ready_slots[BOUNCE_SLOTS], head, tail, ready_count, copying;
   unsigned depth, max_inflight;
@@ -31,6 +31,15 @@ typedef struct {
   bool ring_ready;
 #endif
 } bounce_ring_t;
+
+static bool bounce_save_cuda_device(int* previous) {
+  *previous = -1;
+  return cudaGetDevice(previous) == cudaSuccess;
+}
+
+static void bounce_restore_cuda_device(bool had_previous, int previous, int target) {
+  if (had_previous && previous != target) (void)cudaSetDevice(previous);
+}
 
 static void bounce_release(bounce_ring_t* ring) {
   if (!ring) return;
@@ -44,16 +53,38 @@ static void bounce_release(bounce_ring_t* ring) {
 #ifdef B12X_HAVE_LIBURING
   if (ring->ring_ready) io_uring_queue_exit(&ring->ring);
 #endif
-  int previous = ring->device;
-  cudaGetDevice(&previous);
-  cudaSetDevice(ring->device);
-  if (ring->stream) {
-    cudaStreamSynchronize(ring->stream);
-    cudaStreamDestroy(ring->stream);
+  bool has_cuda = ring->stream != NULL || (ring->registered && !ring->unsafe);
+  if (has_cuda) {
+    int previous = -1;
+    bool had_previous = bounce_save_cuda_device(&previous);
+    if (cudaSetDevice(ring->device) != cudaSuccess) {
+      /* Cannot select ring->device to drain or unpin CUDA resources; retain
+         host buffers rather than unpinning/freeing underneath active DMA. */
+      ring->unsafe = true;
+    } else {
+      if (ring->stream) {
+        if (cudaStreamSynchronize(ring->stream) != cudaSuccess) {
+          ring->unsafe = true;
+        } else {
+          cudaStreamDestroy(ring->stream);
+          ring->stream = NULL;
+        }
+      }
+      if (!ring->unsafe && ring->registered) {
+        if (cudaHostUnregister(ring->buffers) == cudaSuccess)
+          ring->registered = false;
+        else
+          ring->unsafe = true;
+      }
+      bounce_restore_cuda_device(had_previous, previous, ring->device);
+    }
   }
-  if (ring->registered) cudaHostUnregister(ring->buffers);
-  free(ring->buffers);
-  cudaSetDevice(previous);
+  /* Never return DMA target buffers to the allocator if in-flight READ_FIXED
+     or CUDA H2D copy completion could not be proven. */
+  if (!ring->unsafe) {
+    free(ring->buffers);
+    ring->buffers = NULL;
+  }
   pthread_cond_destroy(&ring->ready);
   pthread_cond_destroy(&ring->available);
   pthread_cond_destroy(&ring->drained);
@@ -103,8 +134,10 @@ static void* bounce_copy_worker(void* opaque) {
                             pitch, width, slot.job.rows, cudaMemcpyHostToDevice, ring->stream),
           "copy checkpoint ring to CUDA weights", &failure);
     /* Reads into other slots remain in flight while this slot is on the GPU. */
-    cuda_ok(cudaStreamSynchronize(ring->stream), "complete checkpoint ring copy", &failure);
+    bool synced =
+        cuda_ok(cudaStreamSynchronize(ring->stream), "complete checkpoint ring copy", &failure);
     pthread_mutex_lock(&ring->mutex);
+    if (!synced) ring->unsafe = true;
     if (failure.message[0]) ring->copy_failure = failure;
     ring->bounced_bytes += slot.job.rows * slot.job.bytes;
     if (slot.job.rows > 1) ring->strided_bytes += slot.job.rows * slot.job.bytes;
@@ -161,14 +194,19 @@ static bounce_ring_t* bounce_create(int device, unsigned depth, failure_t* failu
     error = -error;
     goto failed;
   }
-  if (!cuda_ok(cudaSetDevice(device), "select ring device", failure) ||
-      !cuda_ok(cudaHostRegister(ring->buffers, BOUNCE_BYTES, cudaHostRegisterDefault),
-               "pin checkpoint ring for CUDA copies", failure))
-    goto failed;
-  ring->registered = true;
-  if (!cuda_ok(cudaStreamCreateWithFlags(&ring->stream, cudaStreamNonBlocking),
-               "create checkpoint copy stream", failure))
-    goto failed;
+  int previous = -1;
+  bool had_previous = bounce_save_cuda_device(&previous);
+  if (!cuda_ok(cudaSetDevice(device), "select ring device", failure)) goto failed;
+  bool cuda_ready =
+      cuda_ok(cudaHostRegister(ring->buffers, BOUNCE_BYTES, cudaHostRegisterDefault),
+              "pin checkpoint ring for CUDA copies", failure);
+  if (cuda_ready) {
+    ring->registered = true;
+    cuda_ready = cuda_ok(cudaStreamCreateWithFlags(&ring->stream, cudaStreamNonBlocking),
+                         "create checkpoint copy stream", failure);
+  }
+  bounce_restore_cuda_device(had_previous, previous, device);
+  if (!cuda_ready) goto failed;
   error = pthread_create(&ring->copier, NULL, bounce_copy_worker, ring);
   if (error) goto failed;
   ring->copier_started = true;
@@ -193,7 +231,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   snprintf(failure->message, sizeof(failure->message), "io_uring bounce support is unavailable");
   return false;
 #else
-  if (ring->poisoned) {
+  if (ring->poisoned || !ring->ring_ready) {
     snprintf(failure->message, sizeof(failure->message),
              "io_uring bounce executor is unusable after a submission/completion failure");
     return false;
@@ -208,6 +246,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   size_t next = 0;
   int64_t row = 0, within = 0;
   unsigned outstanding = 0;
+  bool wait_unsafe = false;
   while ((!failure->message[0] && next < count) || outstanding) {
     unsigned pending = 0;
     while (!failure->message[0] && next < count && outstanding + pending < ring->depth) {
@@ -298,6 +337,8 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
             snprintf(failure->message, sizeof(failure->message), "io_uring bounce wait: %s",
                      strerror(-status));
           ring->poisoned = true;
+          wait_unsafe = true;
+          break;
         }
         continue;
       }
@@ -328,15 +369,20 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   }
   pthread_mutex_lock(&ring->mutex);
   while (ring->copying) pthread_cond_wait(&ring->drained, &ring->mutex);
+  if (wait_unsafe) ring->unsafe = true;
   if (ring->copy_failure.message[0]) {
     if (!failure->message[0]) *failure = ring->copy_failure;
     ring->poisoned = true;
   }
   pthread_mutex_unlock(&ring->mutex);
-  if (!cuda_ok(cudaStreamSynchronize(ring->stream), "complete checkpoint metadata copies", failure))
+  if (!cuda_ok(cudaStreamSynchronize(ring->stream), "complete checkpoint metadata copies",
+               failure)) {
     ring->poisoned = true;
-  if (ring->poisoned) {
-    /* Drain submitted reads above; never submit SQEs left by a failed submit. */
+    ring->unsafe = true;
+  }
+  if (ring->poisoned && ring->ring_ready) {
+    /* Retire the ring without submitting SQEs left by a failed submit; if
+       outstanding reads could not be drained, bounce_release retains buffers. */
     io_uring_queue_exit(&ring->ring);
     ring->ring_ready = false;
   }

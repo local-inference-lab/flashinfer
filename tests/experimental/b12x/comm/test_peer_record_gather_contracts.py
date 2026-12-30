@@ -178,17 +178,25 @@ def test_materialize_validates_ordinal_and_scopes_load_programs(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "device", _TrackedDevice)
     monkeypatch.setattr(
-        gather_prep, "compile_gather", lambda payload, ordinal: ("gather", ordinal)
+        gather_prep,
+        "compile_gather_program",
+        lambda payload, ordinal: gather_prep._CompiledGather(("gather", ordinal), 1, 8),
     )
     monkeypatch.setattr(
-        stage_mod, "compile_stage", lambda payload, tile, ordinal: ("stage", ordinal)
+        stage_mod,
+        "compile_stage_program",
+        lambda payload, tile, ordinal: ("stage", ordinal),
     )
     monkeypatch.setattr(
-        gather_prep, "load_programs", lambda state: events.append(("load", state[1]))
+        gather_prep,
+        "load_programs",
+        lambda compiled: events.append(("load", compiled.launcher[1])),
     )
     monkeypatch.setattr(
-        stage_mod, "load_programs", lambda state: events.append(("load", state[1]))
+        stage_mod, "load_programs", lambda launch: events.append(("load", launch[1]))
     )
+    monkeypatch.setattr(gather_prep, "attach_programs", lambda state, _launcher: state)
+    monkeypatch.setattr(stage_mod, "attach_programs", lambda state, _launch: state)
 
     p_g = peer_record_gather.plan(q_g, device="cuda:1")
     p_s = peer_record_gather.plan_interleaved_stage(q_s, device="cuda:1")
@@ -206,11 +214,15 @@ def test_materialize_validates_ordinal_and_scopes_load_programs(monkeypatch):
             p_s._materialize(sel_s, bad_detected)
 
     events.clear()
-    assert p_g._materialize(None, SimpleNamespace(ordinal=1)) == ("gather", 1)
+    g_state = p_g._materialize(None, SimpleNamespace(ordinal=1))
+    assert g_state.query == q_g
+    assert g_state.launcher == ("gather", 1)
     assert events == [("enter", 1), ("load", 1), ("exit", 1)]
 
     events.clear()
-    assert p_s._materialize(sel_s, SimpleNamespace(ordinal=1)) == ("stage", 1)
+    s_state = p_s._materialize(sel_s, SimpleNamespace(ordinal=1))
+    assert s_state.query == q_s
+    assert s_state.launch == ("stage", 1)
     assert events == [("enter", 1), ("load", 1), ("exit", 1)]
 
 
@@ -279,7 +291,7 @@ def test_bounded_byte_and_chunked_word_launch_geometry(monkeypatch):
 
     assert warmup_calls[0][0] == "byte"
     assert warmup_calls[0][1][-1] == gather_prep._BYTE_CHUNK
-    assert warmup_calls[0][2] == (6, 257, 1)
+    assert warmup_calls[0][2] == (3, 257, 1)
 
     assert warmup_calls[1][0] == "byte"
     assert warmup_calls[1][1][-1] == gather_prep._BYTE_CHUNK
@@ -1082,9 +1094,9 @@ def test_offline_sm120_compilation_bounds_and_no_pointer_div16():
                 "slots": "*i32",
                 "counts": "*i32",
                 "out": "*i32",
+                "total": "i32",
             },
             {
-                "TOTAL": 16,
                 "TOPK": 4,
                 "WORLD": 4,
                 "PEER_RECORDS": 16,
@@ -1123,15 +1135,15 @@ def test_offline_sm120_compilation_bounds_and_no_pointer_div16():
                 "Counts": "*i32",
                 "Out": "*i32",
                 "first": "i32",
+                "rows": "i32",
+                "capacity": "i32",
             },
             {
-                "ROWS": 2,
                 "TOPK": 4,
                 "WORLD": 3,
                 "PAGE": 4,
                 "COLUMNS": 3,
                 "PEER_PAGES": 4,
-                "CAPACITY": 12,
                 "WORDS": 9,
                 "TILE": 8,
                 "BLOCK": 16,
@@ -1826,3 +1838,230 @@ def test_cuda_compiled_fresh_plan_and_deferred_symbolic_checks():
         torch.cuda.synchronize(device)
         assert p_g3._prepared is not None
         assert torch.equal(g3_out[0, 0].cpu(), g_src[0, 0].cpu())
+
+
+def test_compile_jobs_dedup_across_rows_and_capacity():
+    pytest.importorskip("triton")
+    from b12x.comm.peer_record_gather import _kernel as gather_kernel
+
+    assert "total" in gather_kernel._gather_records_words.do_not_specialize
+    assert {"first", "rows", "capacity"} <= set(
+        gather_kernel._stage_interleaved.do_not_specialize
+    )
+
+    # Gather: all 3 modes (word, chunked word, byte) dedup across rows.
+    for record_bytes in (576, 8192, 65):
+        gather_jobs = [
+            peer_record_gather.plan(
+                _make_gather_query(rows=rows, topk=8, record_bytes=record_bytes),
+                device="cuda:0",
+            )._compile_jobs(None, None)
+            for rows in (1, 2, 8, 32, 128)
+        ]
+        assert len(set(gather_jobs)) == 1
+        assert gather_jobs[0][0].args[0]["rows"] == 1
+
+    # Stage: dedup across both rows and capacity for a given tile config.
+    cfg = stage_mod._Config(8)
+    stage_jobs = [
+        peer_record_gather.plan_interleaved_stage(
+            _make_stage_query(rows=rows, topk=8, capacity=cap),
+            device="cuda:0",
+            override=cfg,
+        )._compile_jobs(cfg, None)
+        for rows, cap in ((1, 8), (2, 16), (4, 64), (16, 256), (32, 512))
+    ]
+    assert len(set(stage_jobs)) == 1
+    assert stage_jobs[0][0].args[0]["rows"] == 1
+    assert stage_jobs[0][0].args[0]["capacity"] == 8
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_shared_cubin_across_rows_and_capacity_matches_reference():
+    device = torch.device("cuda", 0)
+    torch.manual_seed(1401)
+
+    # 1. Gather word mode: 4 distinct row counts share 1 CompiledKernel and match reference.
+    world_size, peer_records, topk, record_bytes = 4, 32, 8, 64
+    row_buckets = (1, 3, 16, 37)
+    g_src = torch.randint(
+        0,
+        256,
+        (world_size, peer_records, record_bytes),
+        dtype=torch.uint8,
+        device=device,
+    )
+    g_bases = torch.tensor(
+        [g_src[w].data_ptr() for w in range(world_size)],
+        dtype=torch.int64,
+        device=device,
+    )
+    g_plans = [
+        peer_record_gather.plan(
+            _make_gather_query(
+                rows=r,
+                topk=topk,
+                world_size=world_size,
+                peer_records=peer_records,
+                record_bytes=record_bytes,
+            ),
+            device=device,
+        )
+        for r in row_buckets
+    ]
+    g_states = []
+    gather_prep.compile_gather_program.cache_clear()
+    with PreparationSession(
+        device=device, autotune=False, prime=False, compile_workers=1
+    ) as session:
+        with session.prepare(
+            tuple(
+                p.request(
+                    name=f"gather_dedup_{r}",
+                    prepare_call=lambda st: (
+                        g_states.append(st) or PreparedCall(run=lambda: None)
+                    ),
+                )
+                for p, r in zip(g_plans, row_buckets)
+            )
+        ):
+            session.freeze()
+            assert len(g_states) == len(row_buckets)
+            first_launcher = g_states[0].launcher
+            assert all(st.launcher is first_launcher for st in g_states)
+
+            for p, r in zip(g_plans, row_buckets):
+                owners = torch.randint(
+                    -1, world_size + 1, (r, topk), dtype=torch.int32, device=device
+                )
+                slots = torch.randint(
+                    -1, peer_records + 1, (r, topk), dtype=torch.int32, device=device
+                )
+                counts = torch.randint(
+                    0, topk + 1, (r,), dtype=torch.int32, device=device
+                )
+                out = torch.full(
+                    (r, topk, record_bytes), 0xAB, dtype=torch.uint8, device=device
+                )
+                peer_record_gather.gather(p, g_bases, owners, slots, counts, out)
+                torch.cuda.synchronize(device)
+                ref = torch.zeros((r, topk, record_bytes), dtype=torch.uint8)
+                src_cpu = g_src.cpu()
+                for row_i in range(r):
+                    cnt = int(counts[row_i].item())
+                    for col_i in range(cnt):
+                        own = int(owners[row_i, col_i].item())
+                        slt = int(slots[row_i, col_i].item())
+                        if 0 <= own < world_size and 0 <= slt < peer_records:
+                            ref[row_i, col_i] = src_cpu[own, slt]
+                assert torch.equal(out.cpu(), ref)
+
+    # 2. Interleaved stage: distinct (rows, capacity) buckets share 1 CompiledKernel
+    #    and match both prefix (end <= capacity) and direct selection (end > capacity).
+    page_size, table_columns, peer_pages = 4, 4, 4
+    stage_cases = ((1, 8), (2, 24), (5, 48))
+    s_src = torch.randint(
+        0,
+        256,
+        (world_size, peer_pages * page_size, record_bytes),
+        dtype=torch.uint8,
+        device=device,
+    )
+    s_peers = torch.tensor(
+        [s_src[w].data_ptr() for w in range(world_size)],
+        dtype=torch.int64,
+        device=device,
+    )
+    s_table = torch.tensor([2, 0, 3, 1], dtype=torch.int32, device=device)
+    cfg = stage_mod._Config(8)
+    s_plans = [
+        peer_record_gather.plan_interleaved_stage(
+            _make_stage_query(
+                rows=r,
+                topk=topk,
+                world_size=world_size,
+                page_size=page_size,
+                table_columns=table_columns,
+                peer_pages=peer_pages,
+                capacity=cap,
+                record_bytes=record_bytes,
+            ),
+            device=device,
+            override=cfg,
+        )
+        for r, cap in stage_cases
+    ]
+    s_states = []
+    stage_mod.compile_stage_program.cache_clear()
+    with PreparationSession(
+        device=device, autotune=False, prime=False, compile_workers=1
+    ) as session:
+        with session.prepare(
+            tuple(
+                p.request(
+                    name=f"stage_dedup_{r}_{cap}",
+                    prepare_call=lambda st: (
+                        s_states.append(st) or PreparedCall(run=lambda: None)
+                    ),
+                )
+                for p, (r, cap) in zip(s_plans, stage_cases)
+            )
+        ):
+            session.freeze()
+            assert len(s_states) == len(stage_cases)
+            first_stage = s_states[0].launch
+            assert all(st.launch is first_stage for st in s_states)
+
+            for p, (r, cap) in zip(s_plans, stage_cases):
+                tokens = torch.randint(
+                    -1, cap + 16, (r, topk), dtype=torch.int32, device=device
+                )
+                slots = torch.randint(
+                    -1,
+                    peer_pages * page_size + 1,
+                    (r, topk),
+                    dtype=torch.int32,
+                    device=device,
+                )
+                counts = torch.randint(
+                    0, topk + 1, (r,), dtype=torch.int32, device=device
+                )
+                out = torch.empty((cap, record_bytes), dtype=torch.uint8, device=device)
+                for end_val in (cap - 2, cap, cap + 5):
+                    out.fill_(0xCD)
+                    before = out.cpu().clone()
+                    end = torch.tensor([end_val], dtype=torch.int64, device=device)
+                    peer_record_gather.stage_interleaved_records(
+                        p, s_peers, s_table, end, tokens, slots, counts, out, first=True
+                    )
+                    torch.cuda.synchronize(device)
+                    expected = before.clone()
+                    if end_val <= cap:
+                        for pos in range(max(end_val, 0)):
+                            owner = pos % world_size
+                            local = pos // world_size
+                            col = local // page_size
+                            if col < table_columns:
+                                page = int(s_table[col].item())
+                                slot = page * page_size + local % page_size
+                                if 0 <= slot < peer_pages * page_size:
+                                    expected[pos] = s_src[owner, slot].cpu()
+                                else:
+                                    expected[pos].zero_()
+                            else:
+                                expected[pos].zero_()
+                    else:
+                        expected[: r * topk].zero_()
+                        for row_i in range(r):
+                            cnt = int(counts[row_i].item())
+                            for col_i in range(cnt):
+                                pos = int(tokens[row_i, col_i].item())
+                                slot = int(slots[row_i, col_i].item())
+                                if (
+                                    0 <= pos < end_val
+                                    and 0 <= slot < peer_pages * page_size
+                                ):
+                                    expected[row_i * topk + col_i] = s_src[
+                                        pos % world_size, slot
+                                    ].cpu()
+                    assert torch.equal(out.cpu(), expected)

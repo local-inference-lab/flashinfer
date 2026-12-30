@@ -80,11 +80,15 @@ def _dcp_kv_reconstruct_multigpu_worker(rank: int, world_size: int, port: int) -
             block_limit=32,
         )
         for bounds_i64 in (False, True):
-            for planar in (False, True):
+            for planar in (False, True, 2):
                 channel.prepare_kernel(bounds_i64=bounds_i64, planar_index=planar)
 
         # Deterministic per-rank data so every rank can compute the exact reference locally.
-        for planar, lp, gb in ((False, kv_lp, kv_gb), (True, idx_lp, idx_gb)):
+        for planar, lp, gb in (
+            (False, kv_lp, kv_gb),
+            (True, idx_lp, idx_gb),
+            (2, 64 * 132, 132),
+        ):
             rank_caches_cpu = []
             rank_pts_cpu = []
             for r in range(world_size):
@@ -111,33 +115,35 @@ def _dcp_kv_reconstruct_multigpu_worker(rank: int, world_size: int, port: int) -
             for bounds_dtype in (torch.int32, torch.int64):
                 # Eager parity across empty, single-chunk, multi-chunk, offset, and clamped windows.
                 for s_val, e_val in ((0, 0), (0, 2), (0, 8), (4, 9), (-2, max_sp + 3)):
-                    dst_dev = sentinel_cpu.to(device)
-                    s_dev = torch.tensor([s_val], dtype=bounds_dtype, device=device)
-                    e_dev = torch.tensor([e_val], dtype=bounds_dtype, device=device)
-                    channel.reconstruct(
-                        cache_dev,
-                        pt_dev,
-                        dst_dev,
-                        s_dev,
-                        e_dev,
-                        max_superpages=max_sp,
-                        local_page_bytes=lp,
-                        group_bytes=gb,
-                        planar_index=planar,
-                    )
-                    torch.cuda.synchronize(device)
-                    expected = dcp_kv_reconstruct_reference(
-                        rank_caches_cpu,
-                        rank_pts_cpu,
-                        start_sp=s_val,
-                        end_sp=e_val,
-                        max_superpages=max_sp,
-                        local_page_bytes=lp,
-                        group_bytes=gb,
-                        initial_dst=sentinel_cpu,
-                        planar_index=planar,
-                    ).reshape(-1)
-                    assert torch.equal(dst_dev.cpu(), expected)
+                    for blk in (None, 16):
+                        dst_dev = sentinel_cpu.to(device)
+                        s_dev = torch.tensor([s_val], dtype=bounds_dtype, device=device)
+                        e_dev = torch.tensor([e_val], dtype=bounds_dtype, device=device)
+                        channel.reconstruct(
+                            cache_dev,
+                            pt_dev,
+                            dst_dev,
+                            s_dev,
+                            e_dev,
+                            max_superpages=max_sp,
+                            local_page_bytes=lp,
+                            group_bytes=gb,
+                            planar_index=planar,
+                            blocks=blk,
+                        )
+                        torch.cuda.synchronize(device)
+                        expected = dcp_kv_reconstruct_reference(
+                            rank_caches_cpu,
+                            rank_pts_cpu,
+                            start_sp=s_val,
+                            end_sp=e_val,
+                            max_superpages=max_sp,
+                            local_page_bytes=lp,
+                            group_bytes=gb,
+                            initial_dst=sentinel_cpu,
+                            planar_index=planar,
+                        ).reshape(-1)
+                        assert torch.equal(dst_dev.cpu(), expected)
 
                 # Dedicated-stream CUDA graph capture + dynamic bounds replay parity + zero memcpy nodes.
                 comm_stream = torch.cuda.Stream(device=device)

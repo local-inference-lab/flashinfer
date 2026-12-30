@@ -883,12 +883,15 @@ def test_glm_h8_native_env_keying_and_compile_job_isolation(monkeypatch) -> None
     assert TUNING.encode_query(decl_default.query) == TUNING.encode_query(decl_on.query)
     assert TUNING.encode_query(decl_on.query) != TUNING.encode_query(decl_off.query)
 
-    (job_on,) = decl_on._compile_jobs(cfg, detected)
-    (job_off,) = decl_off._compile_jobs(cfg, detected)
-    assert job_on != job_off
-    assert pickle.dumps(job_on) != pickle.dumps(job_off)
-    assert job_on.args[-4:] == (4, None, True, False)
-    assert job_off.args[-4:] == (4, None, False, False)
+    grid_on, merge_on = decl_on._compile_jobs(cfg, detected)
+    grid_off, merge_off = decl_off._compile_jobs(cfg, detected)
+    assert grid_on != grid_off
+    assert merge_on != merge_off
+    assert pickle.dumps(grid_on) != pickle.dumps(grid_off)
+    assert grid_on.args[-3:] == (None, True, False)
+    assert grid_off.args[-3:] == (None, False, False)
+    assert merge_on.args[-4:] == (4, None, True, False)
+    assert merge_off.args[-4:] == (4, None, False, False)
 
     # prepare_unified_decode_launch respects explicit native_glm_h8_override
     # regardless of current environment variable state.
@@ -1145,12 +1148,16 @@ def test_compile_jobs_pdl_key_and_offline_pickle_safety(monkeypatch) -> None:
     cfg_a = SparseMlaConfig(num_splits=2, dsv4_heads_per_block=8)
     cfg_b = SparseMlaConfig(num_splits=4, dsv4_heads_per_block=16)
 
-    (job_a,) = decl._compile_jobs(cfg_a, detected)
-    (job_b,) = decl._compile_jobs(cfg_b, detected)
-    assert job_a != job_b
-    assert job_a.args[-4:] == (2, 8, None, False)
-    assert job_b.args[-4:] == (4, 16, None, False)
-    assert pickle.loads(pickle.dumps(job_a)) == job_a
+    grid_a, merge_a = decl._compile_jobs(cfg_a, detected)
+    grid_b, merge_b = decl._compile_jobs(cfg_b, detected)
+    assert grid_a != grid_b
+    assert merge_a != merge_b
+    assert grid_a.args[-3:] == (8, None, False)
+    assert grid_b.args[-3:] == (16, None, False)
+    assert merge_a.args[-4:] == (2, 8, None, False)
+    assert merge_b.args[-4:] == (4, 16, None, False)
+    assert pickle.loads(pickle.dumps(grid_a)) == grid_a
+    assert pickle.loads(pickle.dumps(merge_a)) == merge_a
     assert decl._memory_requirements(cfg_a, detected) == decl._memory_requirements(
         cfg_b, detected
     )
@@ -1744,8 +1751,9 @@ def test_dual_bank_decode_tuning_contract_and_env_isolation(monkeypatch) -> None
     cfg_env = TUNING.configure(decl_env.query, device=SM120_188).default
     assert cfg_env == SparseMlaConfig(num_splits=3, dsv4_heads_per_block=None)
     assert [cfg for _, cfg in TUNING.choices(decl_env.query, SM120_188)] == [cfg_env]
-    (job_env,) = decl_env._compile_jobs(cfg_env, detected)
-    assert job_env.args[-4:] == (3, None, None, False)
+    grid_env, merge_env = decl_env._compile_jobs(cfg_env, detected)
+    assert grid_env.args[-3:] == (None, None, False)
+    assert merge_env.args[-4:] == (3, None, None, False)
 
     # Dual-bank GLM_NSA heads=8 captures B12X_MLA_SM120_GLM_H8_NATIVE in query and CompileJob.
     monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
@@ -1760,10 +1768,10 @@ def test_dual_bank_decode_tuning_contract_and_env_isolation(monkeypatch) -> None
         decl_h8_off.query
     )
     cfg_h8 = TUNING.configure(decl_h8_on.query, device=SM120_188).default
-    (job_h8_on,) = decl_h8_on._compile_jobs(cfg_h8, detected)
-    (job_h8_off,) = decl_h8_off._compile_jobs(cfg_h8, detected)
-    assert job_h8_on.args[-4:] == (cfg_h8.num_splits, None, True, False)
-    assert job_h8_off.args[-4:] == (cfg_h8.num_splits, None, False, False)
+    jobs_h8_on = decl_h8_on._compile_jobs(cfg_h8, detected)
+    jobs_h8_off = decl_h8_off._compile_jobs(cfg_h8, detected)
+    assert jobs_h8_on[-1].args[-4:] == (cfg_h8.num_splits, None, True, False)
+    assert jobs_h8_off[-1].args[-4:] == (cfg_h8.num_splits, None, False, False)
 
     # Dual-bank extend with heads=16 remains a non-decode singleton while distinguishing max_extra_width.
     extend_128 = sparse_mla.plan(replace(caps_128, mode="extend"))

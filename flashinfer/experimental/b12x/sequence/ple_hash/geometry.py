@@ -132,7 +132,7 @@ def allocate_geometry(geometry: Geometry, *, device, allocate=None) -> GeometryT
         if allocate is None:
             return torch.tensor(value, dtype=torch.int64, device=device)
         result = allocate((len(value),), dtype=torch.int64, device=device)
-        result.copy_(torch.tensor(value, dtype=torch.int64))
+        result.copy_(torch.tensor(value, dtype=torch.int64, device="cpu"))
         return result
 
     tensors = tuple(
@@ -200,7 +200,6 @@ class _GeometryInputs:
         self.sources = sources
         self.key = ("ple.geometry", object())
         self._storage = None
-        self._validated = False
 
     def memory(self, device):
         cached = None if self._storage is None else self._storage()
@@ -217,7 +216,7 @@ class _GeometryInputs:
         return PersistentMemory(self.key, self.geometry.nbytes, resident)
 
     def materialize(self, device):
-        if not self._validated:
+        if any(source is not None for source in self.sources):
             values = tuple(
                 expected if source is None else source
                 for source, expected in zip(
@@ -239,7 +238,6 @@ class _GeometryInputs:
                 raise ValueError(
                     "checkpoint tensors disagree with declared PLE geometry"
                 )
-            self._validated = True
         cached = None if self._storage is None else self._storage()
         if cached is not None and cached.prime_sizes.device == device:
             return cached
@@ -249,7 +247,7 @@ class _GeometryInputs:
             else copy_to_device_constant(
                 source
                 if source is not None
-                else torch.tensor(values, dtype=torch.int64),
+                else torch.tensor(values, dtype=torch.int64, device="cpu"),
                 device,
             )
             for source, values in zip(

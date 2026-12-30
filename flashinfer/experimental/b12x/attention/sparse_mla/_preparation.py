@@ -18,6 +18,7 @@ from b12x._lib.compile_plan import (
 )
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import cuda_device_context
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation.types import (
     FrozenMapping,
@@ -99,8 +100,28 @@ def _sparse_mla_pdl_key(
     )
 
 
-@program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
-def compile_sparse_mla(
+def _can_split_decode_compile_jobs(caps: Caps, config: SparseMlaConfig) -> bool:
+    """Return True when multi-split decode compiles split-invariant grid + merge jobs."""
+    if config.use_prefill_mg:
+        return False
+    if caps.mode != "decode" and caps.model_type != ModelType.GLM_NSA:
+        return False
+    if config.num_splits is None or int(config.num_splits) < 2:
+        return False
+    # H24 decode uses compile-time split bounds; keep it on the monolithic job.
+    if caps.model_type == ModelType.DSV41 and caps.num_q_heads == 24:
+        return False
+    # Fail closed if DSV4 H8/H16 auto-selection could depend on num_splits.
+    if (
+        caps.model_type == ModelType.DSV4
+        and config.dsv4_heads_per_block is None
+        and caps.num_q_heads % 16 == 0
+    ):
+        return False
+    return True
+
+
+def _compile_sparse_mla_impl(
     caps,
     ordinal,
     prefill_mg_enabled=True,
@@ -109,6 +130,8 @@ def compile_sparse_mla(
     dsv4_heads_per_block=None,
     native_glm_h8_override=None,
     use_prefill_mg=None,
+    *,
+    compile_stage: str = "all",
 ):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -140,10 +163,7 @@ def compile_sparse_mla(
         use_prefill_mg=resolved_use_prefill_mg,
     )
     layout = _layout_for_config(caps, config).layout
-    device_ctx = (
-        torch.cuda.device(device) if torch.cuda.is_available() else nullcontext()
-    )
-    with device_ctx, FakeTensorMode(), compile_only_launches():
+    with cuda_device_context(device), FakeTensorMode(), compile_only_launches():
 
         def empty(shape, dtype):
             return torch.empty(shape, dtype=dtype, device=device)
@@ -229,12 +249,125 @@ def compile_sparse_mla(
                 if caps.has_attention_sink
                 else None
             ),
+            compile_stage=compile_stage,
         )
     if state.prepared is None:
         raise RuntimeError(
             "sparse MLA compile factory did not retain its decode launchers"
         )
     return state.prepared
+
+
+@program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
+def compile_sparse_mla(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=None,
+):
+    """Extract real decode or prefill native programs from FakeTensor metadata."""
+    return _compile_sparse_mla_impl(
+        caps,
+        ordinal,
+        prefill_mg_enabled=prefill_mg_enabled,
+        sm_count=sm_count,
+        num_splits=num_splits,
+        dsv4_heads_per_block=dsv4_heads_per_block,
+        native_glm_h8_override=native_glm_h8_override,
+        use_prefill_mg=use_prefill_mg,
+        compile_stage="all",
+    )
+
+
+def _sparse_mla_grid_pdl_key(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=None,
+):
+    del caps, prefill_mg_enabled, sm_count, dsv4_heads_per_block
+    del native_glm_h8_override, use_prefill_mg
+    return (
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=False
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_sparse_mla_grid_pdl_key)
+def compile_sparse_mla_decode_grid(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=False,
+):
+    """Compile the split-count-invariant UnifiedDecodeKernel grid once across split counts >= 2."""
+    return _compile_sparse_mla_impl(
+        caps,
+        ordinal,
+        prefill_mg_enabled=prefill_mg_enabled,
+        sm_count=sm_count,
+        num_splits=2,
+        dsv4_heads_per_block=dsv4_heads_per_block,
+        native_glm_h8_override=native_glm_h8_override,
+        use_prefill_mg=use_prefill_mg,
+        compile_stage="grid",
+    )
+
+
+def _sparse_mla_merge_pdl_key(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=None,
+):
+    del caps, prefill_mg_enabled, sm_count, num_splits
+    del dsv4_heads_per_block, native_glm_h8_override, use_prefill_mg
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL", default=True),
+    )
+
+
+@program_cache(scope="preparation", context_key=_sparse_mla_merge_pdl_key)
+def compile_sparse_mla_decode_merge(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=False,
+):
+    """Compile only the split-merge (and optional final-LSE) kernels for one split count."""
+    return _compile_sparse_mla_impl(
+        caps,
+        ordinal,
+        prefill_mg_enabled=prefill_mg_enabled,
+        sm_count=sm_count,
+        num_splits=num_splits,
+        dsv4_heads_per_block=dsv4_heads_per_block,
+        native_glm_h8_override=native_glm_h8_override,
+        use_prefill_mg=use_prefill_mg,
+        compile_stage="merge",
+    )
 
 
 def _glm_next_writer_pdl_key(payload, ordinal):
@@ -252,7 +385,7 @@ def compile_cache_writer(payload, ordinal):
     from b12x.attention._shared.mla import kv_cache as writer
 
     device = torch.device("cuda", ordinal)
-    with FakeTensorMode(), compile_only_launches():
+    with cuda_device_context(device), FakeTensorMode(), compile_only_launches():
 
         def empty(shape, dtype):
             return torch.empty(shape, dtype=dtype, device=device)
@@ -292,7 +425,7 @@ def compile_glm_nsa_cache_writer(payload, ordinal):
     from b12x.attention._shared.mla import kv_cache as writer
 
     device = torch.device("cuda", ordinal)
-    with FakeTensorMode(), compile_only_launches():
+    with cuda_device_context(device), FakeTensorMode(), compile_only_launches():
 
         def empty(shape, dtype):
             return torch.empty(shape, dtype=dtype, device=device)
@@ -580,6 +713,7 @@ class _SparseMlaState:
         extra_kv_cache=None,
         attention_sink=None,
         q_alignment=None,
+        compile_stage: str = "all",
     ):
         """Resolve every declared launcher from this state's exact live ABI."""
         resolved_extra_kv = self._resolve_extra_kv_cache(binding, extra_kv_cache)
@@ -624,6 +758,7 @@ class _SparseMlaState:
                 )
                 prepared = compile_unified_decode_launch(
                     prepared=prepared,
+                    compile_stage=compile_stage,
                     q_all=binding.q,
                     swa_k_cache=kv_cache,
                     swa_indices=binding.selected_indices,
@@ -1129,50 +1264,77 @@ def plan(
     def materialize(selection, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
-        config = selection.config
-        state_layout = _layout_for_config(caps, config)
-        sm_count = resolve_active_sm_count(device)
-        compiled = compile_sparse_mla(
-            caps,
-            device.ordinal,
-            query.prefill_mg_enabled,
-            sm_count,
-            config.num_splits,
-            config.dsv4_heads_per_block,
-            query.glm_h8_native_env,
-            config.use_prefill_mg,
-        )
-        load_programs(compiled)
-        split_arrive = None
-        if bool(getattr(compiled, "unified_fused_merge", False)):
-            from b12x.attention._shared.mla.kernel import (
-                shared_unified_split_arrive,
+        target_device = torch.device("cuda", device.ordinal)
+        with cuda_device_context(target_device):
+            config = selection.config
+            state_layout = _layout_for_config(caps, config)
+            sm_count = resolve_active_sm_count(device)
+            compiled = compile_sparse_mla(
+                caps,
+                device.ordinal,
+                query.prefill_mg_enabled,
+                sm_count,
+                config.num_splits,
+                config.dsv4_heads_per_block,
+                query.glm_h8_native_env,
+                config.use_prefill_mg,
             )
+            load_programs(compiled)
+            split_arrive = None
+            if bool(getattr(compiled, "unified_fused_merge", False)):
+                from b12x.attention._shared.mla.kernel import (
+                    shared_unified_split_arrive,
+                )
 
-            split_arrive = shared_unified_split_arrive(
-                torch.device("cuda", device.ordinal),
-                min_slots=caps.max_q_rows * int(getattr(compiled, "h_blocks", 1)),
+                split_arrive = shared_unified_split_arrive(
+                    target_device,
+                    min_slots=caps.max_q_rows * int(getattr(compiled, "h_blocks", 1)),
+                )
+            return _SparseMlaState(
+                caps,
+                state_layout,
+                query,
+                sm_count if sm_count is not None else device.identity.sm_count,
+                config=config,
+                _compiled=compiled,
+                _split_arrive=split_arrive,
             )
-        return _SparseMlaState(
-            caps,
-            state_layout,
-            query,
-            sm_count if sm_count is not None else device.identity.sm_count,
-            config=config,
-            _compiled=compiled,
-            _split_arrive=split_arrive,
-        )
 
     def compile_jobs(config, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
+        sm_count = resolve_active_sm_count(device)
+        if _can_split_decode_compile_jobs(caps, config):
+            return (
+                CompileJob.create(
+                    "b12x.attention.sparse_mla._preparation:compile_sparse_mla_decode_grid",
+                    caps,
+                    CompileJob.DEVICE_ORDINAL,
+                    query.prefill_mg_enabled,
+                    sm_count,
+                    config.dsv4_heads_per_block,
+                    query.glm_h8_native_env,
+                    config.use_prefill_mg,
+                ),
+                CompileJob.create(
+                    "b12x.attention.sparse_mla._preparation:compile_sparse_mla_decode_merge",
+                    caps,
+                    CompileJob.DEVICE_ORDINAL,
+                    query.prefill_mg_enabled,
+                    sm_count,
+                    config.num_splits,
+                    config.dsv4_heads_per_block,
+                    query.glm_h8_native_env,
+                    config.use_prefill_mg,
+                ),
+            )
         return (
             CompileJob.create(
                 "b12x.attention.sparse_mla._preparation:compile_sparse_mla",
                 caps,
                 CompileJob.DEVICE_ORDINAL,
                 query.prefill_mg_enabled,
-                resolve_active_sm_count(device),
+                sm_count,
                 config.num_splits,
                 config.dsv4_heads_per_block,
                 query.glm_h8_native_env,
@@ -1316,11 +1478,12 @@ class _WriterState:
             raise ValueError("cache-writer page size differs from preparation")
         if slot_mapping.dtype != self.slot_mapping.dtype:
             raise ValueError("cache-writer slot dtype differs from preparation")
-        if self.nvfp4:
-            args = writer._nvfp4_mla_writer_args(kv_c, kv_c, kv_cache, slot_mapping)
-        else:
-            args = writer._glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
-        writer.run_compiled(self.compiled, args)
+        with cuda_device_context(kv_cache.device):
+            if self.nvfp4:
+                args = writer._nvfp4_mla_writer_args(kv_c, kv_c, kv_cache, slot_mapping)
+            else:
+                args = writer._glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
+            writer.run_compiled(self.compiled, args)
 
 
 def plan_cache_writer(
@@ -1388,22 +1551,28 @@ def plan_cache_writer(
     }
 
     def materialize(selection, device):
-        if record_bytes == 304:
-            compiled = writer._compile_nvfp4_mla_writer(
-                kv_c,
-                kv_c,
-                kv_cache,
-                slot_mapping,
-                True,
-                False,
-                max_tokens=int(slot_mapping.shape[0]),
-            )
-        else:
-            compiled = writer._compile_glm_next_mla_cache_writer(
-                kv_c, kv_cache, slot_mapping, max_tokens=int(slot_mapping.shape[0])
-            )
-        load_programs(compiled)
-        return _WriterState(kv_cache, slot_mapping, compiled, record_bytes == 304)
+        target_device = (
+            torch.device("cuda", device.ordinal)
+            if hasattr(device, "ordinal")
+            else kv_c.device
+        )
+        with cuda_device_context(target_device):
+            if record_bytes == 304:
+                compiled = writer._compile_nvfp4_mla_writer(
+                    kv_c,
+                    kv_c,
+                    kv_cache,
+                    slot_mapping,
+                    True,
+                    False,
+                    max_tokens=int(slot_mapping.shape[0]),
+                )
+            else:
+                compiled = writer._compile_glm_next_mla_cache_writer(
+                    kv_c, kv_cache, slot_mapping, max_tokens=int(slot_mapping.shape[0])
+                )
+            load_programs(compiled)
+            return _WriterState(kv_cache, slot_mapping, compiled, record_bytes == 304)
 
     return Plan(
         contract=TUNING,
@@ -1445,8 +1614,9 @@ class _GlmNsaWriterState:
             raise ValueError("cache-writer slot dtype differs from preparation")
         if int(slot_mapping.shape[0]) == 0:
             return
-        args = writer._glm_nsa_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
-        writer.run_compiled(self.compiled, args)
+        with cuda_device_context(kv_cache.device):
+            args = writer._glm_nsa_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
+            writer.run_compiled(self.compiled, args)
 
 
 def plan_glm_nsa_cache_writer(
@@ -1508,12 +1678,22 @@ def plan_glm_nsa_cache_writer(
     }
 
     def materialize(selection, device):
-        del selection, device
-        compiled = writer._compile_glm_nsa_mla_cache_writer(
-            kv_c, k_pe, kv_cache, slot_mapping, max_tokens=int(slot_mapping.shape[0])
+        del selection
+        target_device = (
+            torch.device("cuda", device.ordinal)
+            if hasattr(device, "ordinal")
+            else kv_c.device
         )
-        load_programs(compiled)
-        return _GlmNsaWriterState(kv_cache, slot_mapping, compiled)
+        with cuda_device_context(target_device):
+            compiled = writer._compile_glm_nsa_mla_cache_writer(
+                kv_c,
+                k_pe,
+                kv_cache,
+                slot_mapping,
+                max_tokens=int(slot_mapping.shape[0]),
+            )
+            load_programs(compiled)
+            return _GlmNsaWriterState(kv_cache, slot_mapping, compiled)
 
     return Plan(
         contract=TUNING,

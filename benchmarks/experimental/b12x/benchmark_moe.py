@@ -168,6 +168,7 @@ class ActivationParams:
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
     swiglu_clamp_after_silu: bool = False
+    relu2_clamp_scale: float | None = None
 
     def kwargs(self) -> dict[str, float | bool | None]:
         return {
@@ -177,6 +178,11 @@ class ActivationParams:
             **(
                 {"swiglu_clamp_after_silu": True}
                 if self.swiglu_clamp_after_silu
+                else {}
+            ),
+            **(
+                {"relu2_clamp_scale": self.relu2_clamp_scale}
+                if self.relu2_clamp_scale is not None
                 else {}
             ),
         }
@@ -361,6 +367,7 @@ class ModelProfile:
     default_swiglu_alpha: float | None = None
     default_swiglu_beta: float | None = None
     default_swiglu_clamp_after_silu: bool = False
+    default_relu2_clamp_scale: float | None = None
     default_scale_compression: str | None = None
     default_routing: str = "synthetic"
     default_scale_contract: str = "shared"
@@ -433,6 +440,24 @@ MODEL_PROFILES = {
         hf_repo_id=None,
         default_quant_mode="nvfp4",
         shape=ShapeSpec(4096, 2048, 256, 8),
+    ),
+    "mistral5-flash-shape": ModelProfile(
+        label="Mistral 5 Flash MXFP4 (shape)",
+        checkpoint_family="mistral5_flash_shape",
+        default_layer_idx=1,
+        tp_size=2,
+        hf_repo_id=None,
+        default_activation="clamped_relu2",
+        default_quant_mode="w4a8_mx",
+        default_validate="none",
+        default_relu2_clamp_scale=16.0,
+        default_scale_compression="csf",
+        shape=ShapeSpec(
+            hidden_size=4096,
+            intermediate_size=5632,
+            num_experts=512,
+            top_k=10,
+        ),
     ),
     "qwen38-flash-next": ModelProfile(
         label="Qwen3.8 Flash Next",
@@ -1293,10 +1318,12 @@ def load_expert_weights(
         "qwen38_flash_next_shape",
         "mimo26_flash_shape",
         "mimo26_flash_nvfp4_shape",
+        "mistral5_flash_shape",
     }:
         shape_source_format = (
             "fp4_e8m0_k32"
-            if checkpoint_family in {"dsv4f_shape", "mimo26_flash_shape"}
+            if checkpoint_family
+            in {"dsv4f_shape", "mimo26_flash_shape", "mistral5_flash_shape"}
             else "modelopt_nvfp4"
         )
         return make_shape_only_expert_weights(
@@ -3078,6 +3105,12 @@ W4A8_ORACLE_TOLERANCES = {
         "mean_abs": None,
         "cos_min": 0.9915,
     },
+    "clamped_relu2": {
+        "max_abs": None,
+        "rmse": None,
+        "mean_abs": None,
+        "cos_min": 0.9915,
+    },
     SWIGLUOAI_UNINTERLEAVE: {
         "max_abs": None,
         "rmse": None,
@@ -4038,6 +4071,12 @@ def bench_e2e() -> None:
         help="SwiGLU-OAI up-shift term; defaults to the model profile value.",
     )
     parser.add_argument(
+        "--relu2-clamp-scale",
+        type=float,
+        default=None,
+        help="Clamp scale for clamped_relu2 activation (required when --activation clamped_relu2).",
+    )
+    parser.add_argument(
         "--quant-mode",
         choices=["nvfp4", "w4a8_mx", "w4a8_nvfp4", "w4a16"],
         default=None,
@@ -4261,11 +4300,17 @@ def bench_e2e() -> None:
         if args.swiglu_beta is not None
         else model_profile.default_swiglu_beta
     )
+    relu2_clamp_scale = (
+        args.relu2_clamp_scale
+        if args.relu2_clamp_scale is not None
+        else model_profile.default_relu2_clamp_scale
+    )
     activation_params = ActivationParams(
         swiglu_limit=swiglu_limit,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
         swiglu_clamp_after_silu=args.swiglu_clamp_after_silu,
+        relu2_clamp_scale=relu2_clamp_scale,
     )
     args.activation_params = activation_params
     if args.validate is None:
@@ -4437,6 +4482,8 @@ def bench_e2e() -> None:
     if swiglu_limit is not None:
         print(f"SwiGLU limit: {swiglu_limit:g}")
         print(f"SwiGLU clamp after SiLU: {args.swiglu_clamp_after_silu}")
+    if relu2_clamp_scale is not None:
+        print(f"ReLU2 clamp scale: {relu2_clamp_scale:g}")
     print(f"Scale compression: {args.scale_compression or 'none'}")
     if swiglu_alpha is not None:
         print(f"SwiGLU alpha: {swiglu_alpha:g}")

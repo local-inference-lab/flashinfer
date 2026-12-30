@@ -747,7 +747,7 @@ def ld_global_cg_v4_u32(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
         "ld.global.cg.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
+        "=r,=r,=r,=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

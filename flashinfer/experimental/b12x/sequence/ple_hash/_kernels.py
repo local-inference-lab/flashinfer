@@ -5,9 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from torch.fx.experimental.symbolic_shapes import (
+    statically_known_false,
+    statically_known_true,
+)
 import triton
 import triton.language as tl
 
+from b12x.preparation._tracing import resolve_fake_plan_handle
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 if TYPE_CHECKING:
@@ -20,7 +25,6 @@ def _request_ids_kernel(
     num_seqs_ptr,
     num_tokens_ptr,
     request_ids_ptr,
-    MAX_TOKENS: tl.constexpr,
 ):
     token = tl.program_id(0)
     num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
@@ -68,7 +72,7 @@ def _source_token(
     return tl.where(from_query, query_value, history_value)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["eos_token_id"])
 def _hash_ids_kernel(
     token_ids_ptr,
     query_start_loc_ptr,
@@ -79,8 +83,7 @@ def _hash_ids_kernel(
     prime_sizes_ptr,
     table_offsets_ptr,
     out_ptr,
-    eos_token_id,
-    MAX_TOKENS: tl.constexpr,
+    eos_token_id: tl.int64,
     MAX_ORDER: tl.constexpr,
     HEADS_PER_ORDER: tl.constexpr,
     HEAD_COUNT: tl.constexpr,
@@ -183,6 +186,17 @@ def _hash_pipeline_op(
     )
 
 
+def _check_shape(cond: bool | torch.SymBool, message: str) -> None:
+    if statically_known_false(cond):
+        raise ValueError(message)
+    if not statically_known_true(cond):
+        if isinstance(cond, torch.SymBool) and cond.node.has_hint():
+            if not bool(cond):
+                raise ValueError(message)
+        else:
+            torch._check(cond, lambda: message)
+
+
 @_hash_pipeline_op.register_fake
 def _hash_pipeline_fake(
     token_ids: torch.Tensor,
@@ -197,8 +211,85 @@ def _hash_pipeline_fake(
     request_ids: torch.Tensor,
     plan_handle: int,
 ) -> None:
-    del token_ids, query_start_loc, committed_history, num_seqs, num_tokens
-    del multipliers, prime_sizes, table_offsets, out, request_ids, plan_handle
+    plan = resolve_fake_plan_handle(plan_handle, component_id="sequence.ple_hash")
+    tensors = (
+        token_ids,
+        query_start_loc,
+        committed_history,
+        num_seqs,
+        num_tokens,
+        multipliers,
+        prime_sizes,
+        table_offsets,
+        out,
+        request_ids,
+    )
+    device = token_ids.device
+    if device.type not in ("cuda", "meta") or any(t.device != device for t in tensors):
+        raise ValueError("PLE hash operands must share one CUDA or meta device")
+    if any(not t.is_contiguous() for t in tensors):
+        raise ValueError("PLE hash operands must be contiguous")
+    expected_dtypes = (
+        ("token_ids", token_ids, torch.int64, 1),
+        ("query_start_loc", query_start_loc, torch.int32, 1),
+        ("committed_history", committed_history, torch.int64, 2),
+        ("num_seqs", num_seqs, torch.int32, 1),
+        ("num_tokens", num_tokens, torch.int32, 1),
+        ("multipliers", multipliers, torch.int64, 1),
+        ("prime_sizes", prime_sizes, torch.int64, 1),
+        ("table_offsets", table_offsets, torch.int64, 1),
+        ("out", out, torch.int64, 2),
+        ("request_ids", request_ids, torch.int32, 1),
+    )
+    for name, tensor, dtype, ndim in expected_dtypes:
+        if tensor.dtype != dtype or tensor.ndim != ndim:
+            raise ValueError(f"invalid PLE hash {name} tensor contract")
+    tokens = token_ids.shape[0]
+    seqs = committed_history.shape[0]
+    max_order = multipliers.shape[0]
+    head_count = prime_sizes.shape[0]
+    _check_shape(tokens > 0, "PLE hash token count must be positive")
+    _check_shape(seqs > 0, "PLE hash sequence count must be positive")
+    _check_shape(max_order >= 2, "PLE hash max_order must be at least 2")
+    _check_shape(head_count > 0, "PLE hash head count must be positive")
+    _check_shape(
+        head_count % (max_order - 1) == 0,
+        "PLE hash head count must be divisible by max_order - 1",
+    )
+    shape_msg = "PLE hash operand shapes are inconsistent"
+    _check_shape(query_start_loc.shape[0] == seqs + 1, shape_msg)
+    _check_shape(committed_history.shape[1] == max_order - 1, shape_msg)
+    _check_shape(num_seqs.shape[0] == 1, shape_msg)
+    _check_shape(num_tokens.shape[0] == 1, shape_msg)
+    _check_shape(table_offsets.shape[0] == head_count, shape_msg)
+    _check_shape(out.shape[0] == tokens, shape_msg)
+    _check_shape(out.shape[1] == head_count, shape_msg)
+    _check_shape(request_ids.shape[0] == tokens, shape_msg)
+    if plan is not None:
+        q = plan.query
+        geom_msg = "PLE hash operands do not match prepared plan geometry"
+        _check_shape(tokens == q.max_tokens, geom_msg)
+        _check_shape(seqs == q.max_seqs, geom_msg)
+        _check_shape(max_order == q.max_order, geom_msg)
+        _check_shape(head_count == q.head_count, geom_msg)
+        if device.type == "cuda":
+            prepared = getattr(plan, "_prepared", None)
+            if prepared is not None and getattr(prepared, "device", None) is not None:
+                prepared_ordinal = getattr(prepared.device, "ordinal", None)
+                if (
+                    isinstance(prepared_ordinal, int)
+                    and device.index is not None
+                    and device.index != prepared_ordinal
+                ):
+                    raise ValueError("PLE hash operand device differs from preparation")
+            elif plan._device is not None:
+                expected_device = torch.device(plan._device)
+                if expected_device.type != "cuda" or (
+                    expected_device.index is not None
+                    and device.index is not None
+                    and device != expected_device
+                ):
+                    raise ValueError("PLE hash operand device differs from preparation")
 
 
 def run_hash_kernel(binding: Binding) -> None:

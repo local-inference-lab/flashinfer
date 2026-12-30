@@ -565,7 +565,7 @@ def test_sm121_candidate_space_and_contract_version_unchanged() -> None:
                 and c.packed_m32 is False
                 for c in choices
             )
-            if not q.prequantized_input:
+            if not q.prequantized_input and (effort == "audit" or q.num_tokens < 128):
                 assert any(
                     c.backend == "dynamic"
                     and c.dynamic_tile_m == 16

@@ -1797,37 +1797,38 @@ def launch_nvfp4_prefill_direct_pool_prepare(
         else p_cnt
     )
 
-    st = current_cuda_stream()
-    run_compiled(
-        k_zero,
-        (
-            make_ptr(Uint32, output.data_ptr(), gmem, assumed_align=4),
-            p_cnt,
-            p_wr,
-            st,
-        ),
-    )
-    run_compiled(k_cnt, (p_ids, p_wts, p_nv, p_cnt, st))
-    run_compiled(k_pfx, (p_cnt, p_base, p_pad, st))
-    run_compiled(k_tasks, (p_cnt, p_base, p_te, p_tv, p_pa, p_sc, st))
-    run_compiled(
-        k_pack,
-        (
-            make_ptr(BFloat16, a.data_ptr(), gmem, assumed_align=16),
-            p_ids,
-            p_wts,
-            p_nv,
-            make_ptr(Float32, a1_gscale.data_ptr(), gmem, assumed_align=4),
-            p_base,
-            p_pad,
-            p_wr,
-            p_tm,
-            p_tw,
-            p_pa,
-            p_sc,
-            st,
-        ),
-    )
+    with torch.cuda.device(a.device):
+        st = current_cuda_stream(a.device)
+        run_compiled(
+            k_zero,
+            (
+                make_ptr(Uint32, output.data_ptr(), gmem, assumed_align=4),
+                p_cnt,
+                p_wr,
+                st,
+            ),
+        )
+        run_compiled(k_cnt, (p_ids, p_wts, p_nv, p_cnt, st))
+        run_compiled(k_pfx, (p_cnt, p_base, p_pad, st))
+        run_compiled(k_tasks, (p_cnt, p_base, p_te, p_tv, p_pa, p_sc, st))
+        run_compiled(
+            k_pack,
+            (
+                make_ptr(BFloat16, a.data_ptr(), gmem, assumed_align=16),
+                p_ids,
+                p_wts,
+                p_nv,
+                make_ptr(Float32, a1_gscale.data_ptr(), gmem, assumed_align=4),
+                p_base,
+                p_pad,
+                p_wr,
+                p_tm,
+                p_tw,
+                p_pa,
+                p_sc,
+                st,
+            ),
+        )
 
 
 def launch_nvfp4_prefill_direct_pool_wave(
@@ -2103,52 +2104,53 @@ def launch_nvfp4_prefill_direct_pool_wave(
     p_smap = make_ptr(Int32, slot_map.data_ptr(), gmem, assumed_align=4)
     p_flag = make_ptr(Int32, active_flag.data_ptr(), gmem, assumed_align=4)
 
-    st = current_cuda_stream()
-    run_compiled(
-        k_p1,
-        (
-            p_packet,
-            p_sc,
-            p_pool_u32,
-            p_sfb1_u8,
-            p_inter,
-            p_tm,
-            p_te,
-            p_tv,
-            p_base,
-            p_smap,
-            p_flag,
-            make_ptr(Float32, w1_alphas.data_ptr(), gmem, assumed_align=4),
-            make_ptr(Float32, a2_gscale.data_ptr(), gmem, assumed_align=4),
-            Int64(off_w1),
-            Int64(0 if use_csf else off_w1s),
-            Int64(slab_bytes),
-            Int32(eff_clusters),
-            st,
-        ),
-    )
-    run_compiled(
-        k_p2,
-        (
-            p_inter,
-            p_pool_u32,
-            p_sfb2_u8,
-            make_ptr(BFloat16, output.data_ptr(), gmem, assumed_align=16),
-            p_tm,
-            p_tw,
-            p_te,
-            p_tv,
-            p_base,
-            p_smap,
-            p_flag,
-            make_ptr(Float32, w2_alphas.data_ptr(), gmem, assumed_align=4),
-            Int64(off_w2),
-            Int64(0 if use_csf else off_w2s),
-            Int64(slab_bytes),
-            Int32(eff_clusters),
-            st,
-        ),
-    )
+    with torch.cuda.device(dev):
+        st = current_cuda_stream(dev)
+        run_compiled(
+            k_p1,
+            (
+                p_packet,
+                p_sc,
+                p_pool_u32,
+                p_sfb1_u8,
+                p_inter,
+                p_tm,
+                p_te,
+                p_tv,
+                p_base,
+                p_smap,
+                p_flag,
+                make_ptr(Float32, w1_alphas.data_ptr(), gmem, assumed_align=4),
+                make_ptr(Float32, a2_gscale.data_ptr(), gmem, assumed_align=4),
+                Int64(off_w1),
+                Int64(0 if use_csf else off_w1s),
+                Int64(slab_bytes),
+                Int32(eff_clusters),
+                st,
+            ),
+        )
+        run_compiled(
+            k_p2,
+            (
+                p_inter,
+                p_pool_u32,
+                p_sfb2_u8,
+                make_ptr(BFloat16, output.data_ptr(), gmem, assumed_align=16),
+                p_tm,
+                p_tw,
+                p_te,
+                p_tv,
+                p_base,
+                p_smap,
+                p_flag,
+                make_ptr(Float32, w2_alphas.data_ptr(), gmem, assumed_align=4),
+                Int64(off_w2),
+                Int64(0 if use_csf else off_w2s),
+                Int64(slab_bytes),
+                Int32(eff_clusters),
+                st,
+            ),
+        )
 
 
 @torch.library.custom_op(

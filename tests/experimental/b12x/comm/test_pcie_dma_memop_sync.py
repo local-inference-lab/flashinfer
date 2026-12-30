@@ -375,3 +375,202 @@ def test_dma_preparation_query_uses_runtime_flag_slots() -> None:
         (pcie_dma.FLAG_SLOTS * pcie_dma.FLAG_STRIDE + counters_bytes + 255) // 256
     ) * 256
     assert query.setup["slab_nbytes"] == header_bytes + 6 * stub.shard_capacity
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_memop_ring_ag_waits_only_for_prior_rs_send_event(
+    monkeypatch: pytest.MonkeyPatch, inplace: bool
+) -> None:
+    """Verify _run_prepared_ring under use_memop waits on sent[slot(k-(world-1), p)] in AG."""
+    from contextlib import nullcontext
+
+    waited_events: list[int] = []
+    recorded_events: list[tuple[int, str]] = []
+    ops: list[tuple[str, int]] = []
+
+    class _FakeEvent:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def record(self, stream) -> None:
+            recorded_events.append((self.idx, stream.name))
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_event(self, ev) -> None:
+            if self.name == "main":
+                waited_events.append(ev.idx)
+
+        def wait_stream(self, other) -> None:
+            pass
+
+    main_stream = _FakeStream("main")
+    copy_stream = _FakeStream("copy")
+    flag_stream = _FakeStream("flag")
+    ready_ev = _FakeEvent(-1)
+    sent_evs = [_FakeEvent(i) for i in range(pcie_dma.FLAG_SLOTS)]
+    copied_evs = [_FakeEvent(1000 + i) for i in range(pcie_dma.FLAG_SLOTS)]
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: main_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+
+    ch = object.__new__(pcie_dma.PCIeDmaAllReduce)
+    ch.world_size = 4
+    ch.rank = 1
+    ch.device = torch.device("cpu")
+    ch._fp8 = ""
+    ch._fp8_stage = None
+    ch._fp8_stage_stride = 0
+    ch._pieces_override = 1
+    ch._use_memop_sync = True
+    ch._copy_stream = copy_stream
+    ch._flag_stream = flag_stream
+    ch._input_ready = ready_ev
+    ch._piece_events = [_FakeEvent(2000 + i) for i in range(pcie_dma.MAX_PIECES)]
+    ch._sent_events = sent_evs
+    ch._copied_events = copied_evs
+    ch._scratch_slots = 6
+    ch.shard_capacity = 4096
+    ch._const_one = torch.ones(1, dtype=torch.int32)
+    ch._ar_scratch_ptr = lambda owner, step: 0x100000 + owner * 0x10000 + step * 0x1000
+    ch._flag_ptr = lambda r, s: 0x200000 + r * 0x1000 + s * 128
+    ch._wait_flags = lambda slots, use_memop: ops.append(("wait_flags", slots[0]))
+    ch._finish_done_barrier = lambda *a, **k: ops.append(("done_barrier", 0))
+    ch._kernels = SimpleNamespace(
+        dma_copy=lambda dst, src, nbytes: ops.append(("copy", nbytes)),
+        dma_add=lambda dst, a, b, n, dc: ops.append(("add", n)),
+        dma_sm_copy=lambda dst, src, nbytes: ops.append(("sm_copy", nbytes)),
+        dma_quant=None,
+        dma_dequant_store=None,
+        dma_dequant_add_quant=None,
+    )
+
+    inp = torch.empty(128, dtype=torch.bfloat16)
+    out = inp if inplace else torch.empty(128, dtype=torch.bfloat16)
+    ch._run_prepared_ring(inp, out)
+
+    # World=4, pieces=1 -> RS steps k=0,1,2 (slots 0,1,2); AG steps k=3,4,5 (slots 3,4,5).
+    # Under use_memop=True, main must NOT wait on RS slots during RS, and during AG
+    # steps k=3,4,5 must wait specifically on RS send slots k-(world-1) = 0,1,2.
+    assert waited_events == [0, 1, 2]
+    assert ("done_barrier", 0) in ops
+
+
+def test_tp9_dma_fp32_ring_allocation_gated_on_memop_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default use_memop_sync=False TP9 channels do not allocate 23-slot IPC slab or _local_accum."""
+    from b12x.comm.pcie import _owner_preparation, pcie_dma, pcie_oneshot
+
+    alloc_sizes: list[int] = []
+    empty_sizes: list[tuple[int, ...]] = []
+
+    class _FakeSlab:
+        def __init__(self, nbytes: int) -> None:
+            self.local_ptr = 0x1000_0000
+            self.peer_ptrs = [0x1000_0000 + i * 0x0100_0000 for i in range(9)]
+            self.nbytes = nbytes
+
+        def close(self) -> None:
+            pass
+
+    def _fake_alloc(_group, nbytes: int, **_kwargs):
+        alloc_sizes.append(nbytes)
+        return _FakeSlab(nbytes)
+
+    orig_empty = torch.empty
+    orig_ones = torch.ones
+    orig_as_tensor = torch.as_tensor
+
+    def _fake_empty(*size, **kwargs):
+        empty_sizes.append(tuple(size))
+        kwargs = dict(kwargs)
+        kwargs["device"] = "cpu"
+        return orig_empty(*size, **kwargs)
+
+    def _fake_ones(*size, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["device"] = "cpu"
+        return orig_ones(*size, **kwargs)
+
+    def _fake_as_tensor(obj, **kwargs):
+        if isinstance(obj, pcie_dma._ScratchSlabView):
+            return orig_empty(0, dtype=torch.uint8)
+        return orig_as_tensor(obj, **kwargs)
+
+    monkeypatch.setattr(pcie_dma.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(pcie_dma.dist, "get_world_size", lambda group=None: 9)
+    monkeypatch.setattr(
+        pcie_dma.dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+    monkeypatch.setattr(pcie_dma, "supports_stream_mem_ops", lambda _dev: True)
+    monkeypatch.setattr(pcie_dma, "_load_kernels", lambda _ipc: SimpleNamespace())
+    monkeypatch.setattr(
+        pcie_dma, "_create_high_priority_stream", lambda _dev: SimpleNamespace()
+    )
+    monkeypatch.setattr(pcie_dma.torch.cuda, "Event", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        pcie_oneshot.PCIeOneshotAllReduce,
+        "_allocate_shared_buffer",
+        staticmethod(_fake_alloc),
+    )
+    monkeypatch.setattr(pcie_dma.torch, "empty", _fake_empty)
+    monkeypatch.setattr(pcie_dma.torch, "ones", _fake_ones)
+    monkeypatch.setattr(pcie_dma.torch, "as_tensor", _fake_as_tensor)
+
+    ch_default = pcie_dma.PCIeDmaAllReduce(
+        exchange_group=object(),
+        device=torch.device("cuda", 0),
+        max_bytes=9 * 4096,
+        ipc=SimpleNamespace(),
+        use_memop_sync=False,
+    )
+    assert ch_default._use_memop_sync is False
+    assert ch_default._scratch_slots == 16
+    assert ch_default._fp32_ring_tp9_ready is False
+    assert ch_default._local_accum is None
+    default_slab_bytes = alloc_sizes[-1]
+    assert empty_sizes == []
+
+    ch_memop = pcie_dma.PCIeDmaAllReduce(
+        exchange_group=object(),
+        device=torch.device("cuda", 0),
+        max_bytes=9 * 4096,
+        ipc=SimpleNamespace(),
+        use_memop_sync=True,
+    )
+    assert ch_memop._use_memop_sync is True
+    assert ch_memop._scratch_slots == 23
+    assert ch_memop._fp32_ring_tp9_ready is True
+    assert ch_memop._local_accum is not None
+    assert alloc_sizes[-1] == default_slab_bytes + 7 * ch_memop.shard_capacity
+    assert empty_sizes == [(14 * ch_memop.shard_capacity,)]
+
+    # _owner_preparation.query_from_runtime rejects non-(bool, int) planar_index with TypeError.
+    with pytest.raises(TypeError, match="planar_index must be bool or int"):
+        _owner_preparation.query_from_runtime(
+            SimpleNamespace(
+                world_size=2,
+                rank=0,
+                device=torch.device("cpu"),
+                max_rows=4,
+                max_superpages=4,
+                slab_bytes=4096,
+            ),
+            surface="DcpKvReconstruct.reconstruct",
+            call={
+                "cache": torch.empty(1, dtype=torch.uint8),
+                "page_table": torch.empty((1, 1), dtype=torch.int32),
+                "dst": torch.empty(1, dtype=torch.uint8),
+                "start_sp": torch.zeros(1, dtype=torch.int32),
+                "end_sp": torch.zeros(1, dtype=torch.int32),
+                "max_superpages": 1,
+                "local_page_bytes": 128,
+                "group_bytes": 128,
+                "planar_index": "2",
+            },
+        )

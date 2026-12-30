@@ -455,6 +455,22 @@ def test_sm121_split_cta_cap_matches_legacy_splits_under_graph_replay(
     assert capped_binding.state.config.sparse_gqa_split_cta_cap == expected_cap
     assert capped_binding.scratch.numel() < legacy_binding.scratch.numel()
 
+    from collections.abc import Mapping
+
+    def _assert_same_executables(lhs, rhs):
+        if isinstance(lhs, Mapping) and isinstance(rhs, Mapping):
+            assert set(lhs) == set(rhs)
+            for key in lhs:
+                _assert_same_executables(lhs[key], rhs[key])
+        else:
+            assert lhs is rhs
+
+    for carrier_name in ("support", "sparse", "sparse_draft", "draft"):
+        _assert_same_executables(
+            getattr(capped_binding.state.programs, carrier_name),
+            getattr(legacy_binding.state.programs, carrier_name),
+        )
+
     def _run_graph(binding):
         dynamic = _inputs(binding, start=2051, live=rows)
         binding.output.fill_(float("nan"))

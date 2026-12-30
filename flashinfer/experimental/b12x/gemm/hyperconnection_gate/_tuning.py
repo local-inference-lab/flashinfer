@@ -1,8 +1,9 @@
 """Legal fused tiles and existing projection implementations for stream gating."""
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 
 from b12x.preparation import Knob, ParameterBinding, ParameterSpace, TuningContract
+from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
 from ..bf16_gemv._tuning import GemvConfig, GemvQuery, TUNING as GEMV_TUNING
 
 
@@ -12,6 +13,12 @@ class Query:
     hidden_size: int
     streams: int
     rank: int
+    autotune_effort: str = field(default_factory=capture_autotune_effort)
+
+    def __post_init__(self):
+        object.__setattr__(
+            self, "autotune_effort", AutotuneEffort(self.autotune_effort).value
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -41,6 +48,7 @@ def projection_query(query):
         weight_aligned=True,
         output_contiguous=True,
         output_aligned=True,
+        autotune_effort=query.autotune_effort,
     )
 
 
@@ -55,7 +63,11 @@ def projection_config(config):
 def validate_query(query, device):
     if not isinstance(query, Query):
         raise TypeError("hyperconnection gate query must be Query")
-    if any(type(v) is not int or v <= 0 for v in asdict(query).values()):
+    AutotuneEffort(query.autotune_effort)
+    if any(
+        type(v) is not int or v <= 0
+        for v in (query.max_rows, query.hidden_size, query.streams, query.rank)
+    ):
         raise ValueError("hyperconnection gate dimensions must be positive integers")
     if query.streams not in (1, 2, 4, 8):
         raise ValueError("hyperconnection gate supports 1, 2, 4, or 8 streams")
@@ -212,9 +224,15 @@ def validate_config(query, config, device):
 
 
 def parameters(query, device):
-    projection_space = GEMV_TUNING.parameter_space(projection_query(query), device)
+    projection_space = GEMV_TUNING.parameter_space(
+        projection_query(replace(query, autotune_effort="audit")), device
+    )
     backends = tuple(
         dict.fromkeys(c["backend"] for c in projection_space.configurations())
+    )
+    efficient_backends = frozenset(
+        c["backend"]
+        for c in replace(projection_space, autotune_effort="default").configurations()
     )
     blocks = _valid_gate_blocks(query.hidden_size)
     fused_allowed = _fused_supported(device) and any(
@@ -224,6 +242,41 @@ def parameters(query, device):
         for tile_k in (32, 64)
         for num_stages in (2, 3)
     )
+    default_gate_block = _select_gate_block(query)
+    default_items = tuple(asdict(default_config(query, device)).items())
+    canonical_fused_items = tuple(asdict(Config()).items())
+    out_features = query.streams * query.hidden_size
+
+    def _is_efficient(c):
+        if all(c[k] == v for k, v in default_items):
+            return True
+        if c["implementation"] == "fused":
+            if all(c[k] == v for k, v in canonical_fused_items):
+                return True
+            if query.max_rows <= 16:
+                return c["tile_m"] == 16
+            if query.max_rows <= 32:
+                return c["tile_m"] in (16, 32)
+            if query.max_rows <= 128:
+                if query.streams == 8 or query.hidden_size <= 512:
+                    return True
+                return c["tile_m"] in (32, 64) and c["tile_h"] in (32, 64)
+            return c["tile_m"] in (32, 64) and (
+                query.hidden_size < 1024 or c["tile_h"] in (32, 64)
+            )
+        if c["implementation"] not in efficient_backends:
+            return False
+        if c["gate_block"] != default_gate_block:
+            return False
+        if c["implementation"] == "simt":
+            if query.max_rows >= 32 and fused_allowed:
+                return c["rows_per_tile"] == 8 and c["block_threads"] == 128
+            if query.rank < 1024 and c["block_threads"] != 128:
+                return False
+            if out_features > 256 and c["rows_per_tile"] == 1:
+                return False
+        return True
+
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -248,6 +301,8 @@ def parameters(query, device):
                 )
             ),
         ),
+        efficiency_predicates=(_is_efficient,),
+        autotune_effort=query.autotune_effort,
     )
 
 
@@ -411,7 +466,7 @@ def _raw_default_config(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.hyperconnection_gate",
-    query_schema_version=1,
+    query_schema_version=2,
     config_schema_version=1,
     query_fields=frozenset(f.name for f in fields(Query)),
     config_fields=frozenset(f.name for f in fields(Config)),
@@ -452,7 +507,7 @@ TUNING = TuningContract(
         ),
         Knob(name="gate_block", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     parameters=parameters,
     materialize=lambda q, d, c: Config(**dict(c)),
 )

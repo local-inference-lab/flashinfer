@@ -3,6 +3,11 @@
 import math
 from dataclasses import asdict, dataclass, field, fields
 
+from b12x._lib.utils.l2 import (
+    DEFAULT_L2_CACHE_BYTES,
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    resolve_l2_cache_bytes,
+)
 from b12x.preparation import (
     FrozenMapping,
     Knob,
@@ -65,8 +70,8 @@ _PREFILL_VALID_TILES = tuple(
 )
 _CUDA_MAX_GRID_Y = 65535
 _PREFILL_DEFAULT_TILE_N = 64
-_BF16_PREFILL_L2_SIZE_BYTES = 96 << 20
-_BF16_PREFILL_SM121_L2_SIZE_BYTES = 24 << 20
+_BF16_PREFILL_L2_SIZE_BYTES = DEFAULT_L2_CACHE_BYTES
+_BF16_PREFILL_SM121_L2_SIZE_BYTES = DEFAULT_SM121_L2_CACHE_BYTES
 
 
 def _prefill_tile_fits_grid_y(
@@ -251,33 +256,13 @@ def _tc_dsmem_env_disabled() -> bool:
 def bf16_prefill_l2_size_bytes(device=None) -> int:
     """Return the L2 cache byte size used for automatic BF16 prefill weight eviction.
 
-    SM121 (GB10, 24 MiB L2) uses 24 MiB; SM120, SM103, other architectures, and
-    unspecified devices keep the 96 MiB L2 size.
+    Resolves device-reported L2 capacity via ``resolve_l2_cache_bytes(device)``
+    with deterministic capability fallback (24 MiB on SM121, 96 MiB otherwise).
+    Unspecified ``device=None`` always returns 96 MiB without probing CUDA.
     """
     if device is None:
         return _BF16_PREFILL_L2_SIZE_BYTES
-    cap = _device_compute_capability(device)
-    if cap is not None:
-        return (
-            _BF16_PREFILL_SM121_L2_SIZE_BYTES
-            if cap == (12, 1)
-            else _BF16_PREFILL_L2_SIZE_BYTES
-        )
-    ordinal: int | None = None
-    if type(device) is int and device >= 0:
-        ordinal = device
-    elif getattr(device, "type", None) == "cuda":
-        idx = getattr(device, "index", None)
-        if type(idx) is int and idx >= 0:
-            ordinal = idx
-    if ordinal is None:
-        return _BF16_PREFILL_L2_SIZE_BYTES
-    from b12x._lib.compiler import _device_arch_key
-
-    arch_key = _device_arch_key(ordinal)
-    if arch_key is not None and arch_key[1] == (12, 1):
-        return _BF16_PREFILL_SM121_L2_SIZE_BYTES
-    return _BF16_PREFILL_L2_SIZE_BYTES
+    return resolve_l2_cache_bytes(device)
 
 
 def bf16_prefill_default_evict_b(
@@ -290,15 +275,15 @@ def bf16_prefill_default_evict_b(
     """Resolve automatic ``evict_b`` policy for ``Bf16PrefillKernel``.
 
     Default-tile launches (``prefill_tile is None``) preserve the 4 MiB
-    threshold. Explicit tiles use ``l2_bytes // 2`` (12 MiB) on <= 24 MiB L2
-    devices (SM121) and preserve 32 MiB on larger L2 devices (SM120, SM103) and
-    unspecified devices.
+    threshold. Explicit tiles use ``min(l2_bytes // 2, 32 MiB)`` (12 MiB on
+    24 MiB SM121, 16 MiB on 32 MiB, 24 MiB on 48 MiB, and 32 MiB on >= 64 MiB
+    L2 devices and unspecified devices).
     """
     weight_bytes = int(out_features) * int(in_features) * 2
     if prefill_tile is None:
         return weight_bytes >= (4 << 20)
     l2_bytes = bf16_prefill_l2_size_bytes(device)
-    evict_thresh = (l2_bytes // 2) if l2_bytes <= (24 << 20) else (32 << 20)
+    evict_thresh = min(l2_bytes // 2, 32 << 20)
     return weight_bytes >= evict_thresh
 
 
@@ -370,17 +355,30 @@ def _sm121_wide_lm_tc_split2(query, sm121: bool) -> bool:
     caller scratch when auto-DSMEM is active on full-device SM121 (falling back
     to split-K workspace when B12X_TC_GEMV_DSMEM_SPLIT=0 or under a partitioned
     green context) and beats cuBLAS (M=9..16) and Bf16PrefillKernel (bias-free
-    M=17..64) across measured vocab-scale heads (131072 <= N <= 1048560,
-    2048 <= K <= 4096, K % 128 == 0)."""
+    M=17..64) across measured vocab-scale and TP-sharded LM heads:
+    - Full-vocab band (131072 <= N <= 1048560, 2048 <= K <= 4096, K % 128 == 0):
+      M=9..16 (all) and bias-free M=17..64.
+    - TP-sharded / K=5120 band (32320 <= N <= 1048560, 2048 <= K <= 5120,
+      K % 128 == 0): M=9..16 (all), bias-free M=17..32 (2048 <= K <= 5120),
+      bias-free M=33..48 (K == 2048 or 4096 <= K <= 5120), and bias-free
+      M=49..64 (K == 4096)."""
     if not (sm121 and _tc_eligible(query) and query.in_features % 128 == 0):
         return False
     if (query.out_features + 15) // 16 > _CUDA_MAX_GRID_Y:
         return False
-    if not (query.out_features >= 131072 and 2048 <= query.in_features <= 4096):
+    if not (query.out_features >= 32320 and 2048 <= query.in_features <= 5120):
         return False
     if 9 <= query.max_rows <= 16:
         return True
-    return query.bias_dtype is None and 17 <= query.max_rows <= 64
+    if query.bias_dtype is not None or not (17 <= query.max_rows <= 64):
+        return False
+    if query.out_features >= 131072 and query.in_features <= 4096:
+        return True
+    if query.max_rows <= 32:
+        return True
+    if query.max_rows <= 48:
+        return query.in_features == 2048 or 4096 <= query.in_features <= 5120
+    return query.in_features == 4096
 
 
 def _sm121_dense_prefill_default(

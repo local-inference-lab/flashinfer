@@ -239,7 +239,11 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import register_program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import (
+    _normalize_cuda_device,
+    cuda_device_context,
+    current_cuda_stream,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 _FUSED_MLA_NORM_LOCK = RLock()
@@ -852,6 +856,47 @@ def _fused_mla_norm_compile_spec(spec_key: tuple[object, ...]) -> KernelCompileS
     )
 
 
+def _validate_fused_mla_norm_devices(
+    projected: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    query: torch.Tensor | None,
+    kv: torch.Tensor | None,
+    values_base: torch.Tensor,
+    scale_rows_base: torch.Tensor | None,
+    scale_mma_base: torch.Tensor,
+    *,
+    angles: torch.Tensor | None = None,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
+    kv_swa_out: torch.Tensor | None = None,
+) -> torch.device:
+    target = projected.device
+    if target.type != "cuda":
+        raise ValueError(
+            f"fused MLA norm requires CUDA operands, got projected on {target}"
+        )
+    for name, tensor in (
+        ("qw", qw),
+        ("kw", kw),
+        ("query", query),
+        ("kv", kv),
+        ("values_base", values_base),
+        ("scale_rows_base", scale_rows_base),
+        ("scale_mma_base", scale_mma_base),
+        ("angles", angles),
+        ("cos", cos),
+        ("sin", sin),
+        ("kv_swa_out", kv_swa_out),
+    ):
+        if tensor is not None and tensor.device != target:
+            raise ValueError(
+                "all fused MLA norm operands must share one CUDA device, "
+                f"got projected on {target} and {name} on {tensor.device}"
+            )
+    return target
+
+
 def compile_fused_mla_norm_mxfp8(
     *,
     q_features: int,
@@ -870,8 +915,24 @@ def compile_fused_mla_norm_mxfp8(
     quantize_swa_kv: bool = False,
     write_kv_bf16: bool = True,
     rows: int = 1,
+    device: int | torch.device | str | None = None,
 ) -> object:
     """Compile ``FusedMlaNormMxfp8Kernel`` from metadata only (offline-worker safe)."""
+    if device is not None and (
+        isinstance(device, bool)
+        or not isinstance(device, (int, torch.device, str))
+        or (isinstance(device, int) and device < 0)
+    ):
+        raise ValueError(
+            "device must be a non-negative CUDA ordinal, torch.device, device string, "
+            f"or None, got {device!r}"
+        )
+    target_device, _ = _normalize_cuda_device(device)
+    if device is not None and (target_device is None or target_device.type != "cuda"):
+        raise ValueError(
+            "device must be a CUDA device, non-negative CUDA ordinal, or None, "
+            f"got {device!r}"
+        )
     spec_key = _fused_mla_norm_spec_key(
         q_features=q_features,
         kv_features=kv_features,
@@ -908,26 +969,27 @@ def compile_fused_mla_norm_mxfp8(
     )
     qw_dt = BFloat16 if qw_is_bf16 else Float32
     kw_dt = BFloat16 if kw_is_bf16 else Float32
-    dummy_args = (
-        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(qw_dt, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(kw_dt, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
-        Int64(0),
-        Int64(0),
-        Int32(rows),
-        current_cuda_stream(),
-    )
-    spec = _fused_mla_norm_compile_spec(spec_key)
-    return compile_cute(kernel, *dummy_args, compile_spec=spec)
+    with cuda_device_context(target_device):
+        dummy_args = (
+            make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(qw_dt, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(kw_dt, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint8, 0, cute.AddressSpace.gmem, assumed_align=16),
+            Int64(0),
+            Int64(0),
+            Int32(rows),
+            current_cuda_stream(),
+        )
+        spec = _fused_mla_norm_compile_spec(spec_key)
+        return compile_cute(kernel, *dummy_args, compile_spec=spec)
 
 
 def _fused_mla_norm_runtime_args(
@@ -994,10 +1056,24 @@ def launch_fused_mla_norm_mxfp8(
     kv_swa_out: torch.Tensor | None = None,
 ) -> None:
     """Launch a pre-compiled ``FusedMlaNormMxfp8Kernel`` on live tensors."""
+    target_device = _validate_fused_mla_norm_devices(
+        projected,
+        qw,
+        kw,
+        query,
+        kv,
+        values_base,
+        scale_rows_base,
+        scale_mma_base,
+        angles=angles,
+        cos=cos,
+        sin=sin,
+        kv_swa_out=kv_swa_out,
+    )
     rows = int(projected.shape[0])
     if rows == 0:
         return
-    with torch.cuda.device(projected.device):
+    with cuda_device_context(target_device):
         args = _fused_mla_norm_runtime_args(
             projected,
             qw,
@@ -1045,12 +1121,27 @@ def mla_norm_mxfp8_fused_grid(
     write_kv_bf16: bool = True,
 ) -> None:
     """Launch ``FusedMlaNormMxfp8Kernel`` (1 CTA/token, grid=(M, 1, 1), blk=224/256)."""
+    target_device = _validate_fused_mla_norm_devices(
+        projected,
+        qw,
+        kw,
+        query,
+        kv,
+        values_base,
+        scale_rows_base,
+        scale_mma_base,
+        angles=angles,
+        cos=cos,
+        sin=sin,
+        kv_swa_out=kv_swa_out,
+    )
     rows = int(projected.shape[0])
     if rows == 0:
         return
-    device_index = projected.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
+    resolved_device, device_index = _normalize_cuda_device(target_device)
+    cache_device: int | str = (
+        device_index if device_index is not None else str(target_device)
+    )
     qw_is_bf16 = qw.dtype == torch.bfloat16
     kw_is_bf16 = kw.dtype == torch.bfloat16
     spec_key = _fused_mla_norm_spec_key(
@@ -1070,8 +1161,8 @@ def mla_norm_mxfp8_fused_grid(
         quantize_swa_kv=quantize_swa_kv,
         write_kv_bf16=write_kv_bf16,
     )
-    cache_key = (int(device_index), *spec_key)
-    with torch.cuda.device(device_index):
+    cache_key = (cache_device, *spec_key)
+    with cuda_device_context(resolved_device):
         args = _fused_mla_norm_runtime_args(
             projected,
             qw,

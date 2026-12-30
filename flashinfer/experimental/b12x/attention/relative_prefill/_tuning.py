@@ -592,17 +592,19 @@ def _tuning_parameters(
         return smem + 2048 <= SMEM_LIMIT
 
     def _default_effort(p) -> bool:
-        if p["split_kv"] and p["min_stages_per_split"] != default_min_stages:
-            return False
         q_tile = int(p["q_tile_tokens"])
         grouped = bool(p["grouped"])
         q_in_smem = bool(p["q_in_smem"])
         split_kv = bool(p["split_kv"])
         max_splits = int(p["max_splits"])
+        min_stages = p["min_stages_per_split"]
         # Race every SMEM-legal pipeline depth in (2, 3, 4) on the primary
-        # anchors (default, base, and ungrouped Q64) while keeping the rest
-        # of the tile/grouping/split neighborhood anchored at base_stages.
-        if (q_tile, grouped, q_in_smem, split_kv, max_splits) in stage_anchors:
+        # anchors (default, base, and ungrouped Q64) at default_min_stages,
+        # while racing runtime-bound min_stages_per_split in (4, 16) across
+        # the base_stages split-KV ladder at zero extra compile cost.
+        if (q_tile, grouped, q_in_smem, split_kv, max_splits) in stage_anchors and (
+            not split_kv or min_stages == default_min_stages
+        ):
             return True
         if int(p["num_stages"]) not in base_stages:
             return False
@@ -713,12 +715,12 @@ TUNING = TuningContract(
         Knob(
             name="min_stages_per_split",
             values=(4, 16),
-            binding=ParameterBinding.COMPILE,
+            binding=ParameterBinding.RUNTIME,
             when=FrozenMapping({"split_kv": True}),
             otherwise=None,
         ),
     ),
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     parameters=_tuning_parameters,
     materialize=_materialize_config,
     equivalence_key=_equivalence_key,

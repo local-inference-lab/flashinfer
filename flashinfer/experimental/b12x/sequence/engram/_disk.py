@@ -49,6 +49,12 @@ class DiskTable:
 
         from ._impl import _State
 
+        self._closed = True
+        self._teardown_complete = True
+        self._cache = None
+        self._cache_closed = False
+        self._scale_sources: set[int] = set()
+        self._scale_owner = None
         if not isinstance(state, _State):
             raise TypeError("state must be prepared Engram state")
         if state.caps.device.type != "cuda":
@@ -57,35 +63,41 @@ class DiskTable:
         if not isinstance(resident_scales, bool) or not isinstance(prefetch, bool):
             raise TypeError("resident_scales and prefetch must be bool")
         self.state = state
-        self._closed = False
         if not state.compact_rows or state.resident_scales != resident_scales:
             raise ValueError(
                 "disk row and scale layouts differ from Engram preparation"
             )
         self.resident_scales = resident_scales
-        self._scale_sources: set[int] = set()
-        self._scale_owner = None
-        self._cache = DiskRowCache(
-            device=state.caps.device,
-            max_lookups=state.caps.max_tokens * 24,
-            table_rows=state.table_rows,
-            shard_start=min(state.shard_start, state.table_rows),
-            shard_end=min(state.shard_end, state.table_rows),
-            shard_rows=state.table_rows if shard_rows is None else shard_rows,
-            weight_row_bytes=256,
-            scale_row_bytes=0 if resident_scales else 8,
-            queue_depth=queue_depth,
-        )
-        self.weight = self._cache.weight.view(torch.float8_e4m3fn)
-        self.scale_bytes = self._cache.scale
-        if resident_scales:
-            # Retain the original E8M0 bytes, not decoded/requantized scales.
-            # The caller must budget this allocation: ceil(rows/TP) * 8 bytes.
-            self._scale_owner = MappedHostAllocation(
-                state.scale_shape, torch.uint8, state.caps.device
+        self._closed = False
+        self._teardown_complete = False
+        try:
+            self._cache = DiskRowCache(
+                device=state.caps.device,
+                max_lookups=state.caps.max_tokens * 24,
+                table_rows=state.table_rows,
+                shard_start=min(state.shard_start, state.table_rows),
+                shard_end=min(state.shard_end, state.table_rows),
+                shard_rows=state.table_rows if shard_rows is None else shard_rows,
+                weight_row_bytes=256,
+                scale_row_bytes=0 if resident_scales else 8,
+                queue_depth=queue_depth,
             )
-            self._scale_owner.host_view.zero_()
-            self.scale_bytes = self._scale_owner.device_view
+            self.weight = self._cache.weight.view(torch.float8_e4m3fn)
+            self.scale_bytes = self._cache.scale
+            if resident_scales:
+                # Retain the original E8M0 bytes, not decoded/requantized scales.
+                # The caller must budget this allocation: ceil(rows/TP) * 8 bytes.
+                self._scale_owner = MappedHostAllocation(
+                    state.scale_shape, torch.uint8, state.caps.device
+                )
+                self._scale_owner.host_view.zero_()
+                self.scale_bytes = self._scale_owner.device_view
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as cleanup_exc:
+                exc.add_note(f"rollback close failed: {cleanup_exc!r}")
+            raise
 
     @property
     def prefetch_pending(self) -> bool:
@@ -99,20 +111,70 @@ class DiskTable:
         """No-op; synchronous lookup owns its entire transaction."""
 
     def close(self) -> None:
-        if getattr(self, "_closed", True):
+        if getattr(self, "_teardown_complete", getattr(self, "_closed", True)):
             return
-        self._cache.close()
-        if self._scale_owner is not None:
-            self._scale_owner.close()
-        self._closed = True
+        cache = getattr(self, "_cache", None)
+        lock = getattr(cache, "_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if getattr(self, "_teardown_complete", getattr(self, "_closed", True)):
+                return
+            if (
+                cache is not None
+                and getattr(cache, "_transaction_thread", None) is not None
+            ):
+                raise RuntimeError("cannot close a disk row cache during a transaction")
+            self._closed = True
+            primary: BaseException | None = None
+            if cache is not None and not getattr(self, "_cache_closed", False):
+                try:
+                    cache.close()
+                except BaseException as exc:
+                    primary = exc
+                    if getattr(cache, "weight", None) is None:
+                        self.weight = None
+                    if (
+                        not getattr(self, "resident_scales", False)
+                        and getattr(cache, "scale", None) is None
+                    ):
+                        self.scale_bytes = None
+                else:
+                    self._cache_closed = True
+                    self.weight = None
+                    if not getattr(self, "resident_scales", False):
+                        self.scale_bytes = None
+            scale_owner = getattr(self, "_scale_owner", None)
+            if scale_owner is not None and not (
+                cache is not None and getattr(cache, "_cache_used", False)
+            ):
+                try:
+                    scale_owner.close()
+                except BaseException as exc:
+                    if primary is None:
+                        primary = exc
+                    else:
+                        primary.add_note(
+                            f"secondary _scale_owner.close() failed: {exc!r}"
+                        )
+                else:
+                    self._scale_owner = None
+                    self.scale_bytes = None
+            if primary is not None:
+                raise primary
+            self._teardown_complete = True
+        finally:
+            if lock is not None:
+                lock.release()
 
     def _require_open(self):
         if self._closed:
             raise RuntimeError("disk Engram table is closed")
 
     def freeze(self):
-        self.require_complete()
-        self._cache.freeze()
+        with self._cache._lock:
+            self.require_complete()
+            self._cache.freeze()
 
     def __enter__(self):
         self._require_open()
@@ -137,6 +199,7 @@ class DiskTable:
             self._cache.add_shard(index, path, offset, scale=scale)
             return
         with self._cache._lock:
+            self._require_open()
             if self._cache._frozen:
                 raise RuntimeError("cannot change disk shards after binding")
             index, offset = operator.index(index), operator.index(offset)
@@ -169,25 +232,31 @@ class DiskTable:
             self._scale_sources.add(index)
 
     def require_complete(self) -> None:
-        self._require_open()
-        self._cache.require_complete()
-        if self.resident_scales:
-            first = self._cache.shard_start // self._cache.shard_rows
-            last = (
-                self._cache.shard_end + self._cache.shard_rows - 1
-            ) // self._cache.shard_rows
-            for shard in range(first, last):
-                if shard not in self._scale_sources:
-                    raise ValueError(f"missing resident scale shard {shard}")
+        with self._cache._lock:
+            self._require_open()
+            self._cache.require_complete()
+            if self.resident_scales and self._cache.shard_start < self._cache.shard_end:
+                first = self._cache.shard_start // self._cache.shard_rows
+                last = (
+                    self._cache.shard_end + self._cache.shard_rows - 1
+                ) // self._cache.shard_rows
+                for shard in range(first, last):
+                    if shard not in self._scale_sources:
+                        raise ValueError(f"missing resident scale shard {shard}")
 
     def stats(self) -> dict[str, int | float]:
         """Return shared reader counters and batch-bounded staging sizes."""
-        self._require_open()
-        result = self._cache.stats()
-        result["resident_scale_bytes"] = (
-            self._scale_owner.nbytes if self._scale_owner else 0
-        )
-        result["owned_host_bytes"] = (
-            result["owned_host_bytes"] + result["resident_scale_bytes"]
-        )
-        return result
+        cache = self._cache
+        if cache is None:
+            self._require_open()
+            raise RuntimeError("disk Engram table is closed")
+        with cache._lock:
+            self._require_open()
+            result = cache.stats()
+            result["resident_scale_bytes"] = (
+                self._scale_owner.nbytes if self._scale_owner else 0
+            )
+            result["owned_host_bytes"] = (
+                result["owned_host_bytes"] + result["resident_scale_bytes"]
+            )
+            return result

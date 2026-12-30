@@ -15,7 +15,11 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import cuda_stream_to_int
+from b12x._lib.utils.device import (
+    cuda_stream_to_int,
+    is_cuda_stream_capturing,
+    record_stream_tensors,
+)
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import require_prepared
 from .._tuning import DenseGemmConfig
@@ -160,18 +164,12 @@ def _validate_raw_cuda_stream_device(raw_stream: int, device: torch.device) -> N
 def _record_stream_tensors(
     torch_stream: torch.cuda.Stream | None, tensors: Iterable[torch.Tensor | None]
 ) -> None:
-    if torch_stream is None or (
-        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-    ):
-        return
-    seen_storages: set[int] = set()
-    for tensor in tensors:
-        if tensor is not None and tensor.is_cuda:
-            storage_ptr = int(tensor.untyped_storage().data_ptr())
-            if storage_ptr in seen_storages:
-                continue
-            seen_storages.add(storage_ptr)
-            tensor.record_stream(torch_stream)
+    record_stream_tensors(
+        tuple(tensors),
+        torch_stream,
+        device=None,
+        deduplicate_storage=True,
+    )
 
 
 @contextmanager
@@ -289,11 +287,12 @@ class _BlockFP8ExecutionState:
             _check_no_aliasing(
                 (out.values, out.scale_rows, out.scale_mma), (source_2d,)
             )
+        caller_capturing = stream is not None and is_cuda_stream_capturing(self.device)
         with _execution_context(self.device, stream) as torch_stream:
             external: tuple[torch.Tensor | None, ...] = (source_2d,)
             if out is not None:
                 external += (out.values, out.scale_rows, out.scale_mma)
-            _record_stream_tensors(torch_stream, external)
+            _record_stream_tensors(None if caller_capturing else torch_stream, external)
             return self._quantize_in_context(
                 source_2d,
                 out=out,
@@ -418,6 +417,7 @@ class _BlockFP8ExecutionState:
             binding.workspace,
             binding.bias,
         )
+        caller_capturing = stream is not None and is_cuda_stream_capturing(self.device)
         with _execution_context(self.device, stream) as torch_stream:
             return self._execute_in_context(
                 binding.source,
@@ -428,7 +428,7 @@ class _BlockFP8ExecutionState:
                 output=binding.output,
                 workspace=binding.workspace,
                 bias=binding.bias,
-                torch_stream=torch_stream,
+                torch_stream=None if caller_capturing else torch_stream,
                 stream=stream,
             )
 
@@ -438,6 +438,7 @@ class _BlockFP8ExecutionState:
                 "prepared block-FP8 plan requires caller-provided output binding"
             )
         source_2d = self._check_source(source)
+        caller_capturing = stream is not None and is_cuda_stream_capturing(self.device)
         with _execution_context(self.device, stream) as torch_stream:
             output = empty_dense_gemm_mnl_view(
                 source_2d.shape[0],
@@ -463,7 +464,7 @@ class _BlockFP8ExecutionState:
                 output=output,
                 workspace=workspace,
                 bias=bias,
-                torch_stream=torch_stream,
+                torch_stream=None if caller_capturing else torch_stream,
                 stream=stream,
             )
 

@@ -17,8 +17,8 @@ from b12x._lib.intrinsics.memory import (
     elem_offset_3d_i64,
     elem_offset_4d_i64,
     get_ptr_as_int64,
+    ld_global_cs_v4_u32,
     ld_global_f32,
-    ld_global_v4_u32,
     shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.atomics import ld_shared_f32, st_shared_f32, store_v4_bf16x2
@@ -32,7 +32,7 @@ from b12x._lib.compiler import (
     run_compiled,
     tensor_compile_fact,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 from .decode_math import _exp2_approx_ftz_f32, _u32_to_f32
@@ -502,7 +502,7 @@ def _merge_accumulate_pass(
                         tmp_output,
                         elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
                     )
-                    x0, x1, x2, x3 = ld_global_v4_u32(src)
+                    x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                     i = 0
                     for x in (x0, x1, x2, x3):
                         acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
@@ -642,7 +642,7 @@ def _merge_split_partials(
                         tmp_output,
                         elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
                     )
-                    x0, x1, x2, x3 = ld_global_v4_u32(src)
+                    x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                     i = 0
                     for x in (x0, x1, x2, x3):
                         acc[i] = acc[i] + w * _u32_to_f32(x << Uint32(16))
@@ -861,8 +861,8 @@ def _merge_split_partials_reg_direct(
                                 tmp_output, q_idx, head_idx, Int32(s), dim1
                             ),
                         )
-                        x0, x1, x2, x3 = ld_global_v4_u32(src0)
-                        y0, y1, y2, y3 = ld_global_v4_u32(src1)
+                        x0, x1, x2, x3 = ld_global_cs_v4_u32(src0)
+                        y0, y1, y2, y3 = ld_global_cs_v4_u32(src1)
                         i = 0
                         for x in (x0, x1, x2, x3):
                             acc0[i] = acc0[i] + ws * _u32_to_f32(x << Uint32(16))
@@ -1020,7 +1020,7 @@ def _merge_split_partials_reg_direct_split_d(
                                 tmp_output, q_idx, head_idx, Int32(s), dim0
                             ),
                         )
-                        x0, x1, x2, x3 = ld_global_v4_u32(src)
+                        x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                         i = 0
                         for x in (x0, x1, x2, x3):
                             acc[i] = acc[i] + ws * _u32_to_f32(x << Uint32(16))
@@ -1147,7 +1147,7 @@ def _merge_split_partials_reg_direct_c1_fast(
                                     tmp_output, q_idx, head_idx, slot, dim0
                                 ),
                             )
-                            x0, x1, x2, x3 = ld_global_v4_u32(src)
+                            x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                             i = 0
                             for x in (x0, x1, x2, x3):
                                 acc[i] = acc[i] + ws * _u32_to_f32(x << Uint32(16))
@@ -1178,7 +1178,7 @@ def _merge_split_partials_reg_direct_c1_fast(
                                     tmp_output, q_idx, head_idx, slot, dim0
                                 ),
                             )
-                            x0, x1, x2, x3 = ld_global_v4_u32(src)
+                            x0, x1, x2, x3 = ld_global_cs_v4_u32(src)
                             i = 0
                             for x in (x0, x1, x2, x3):
                                 acc[i] = acc[i] + ws * _u32_to_f32(x << Uint32(16))
@@ -1759,7 +1759,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 _to_kernel_tensor(tmp_lse, cutlass.Float32, assumed_align=4),
                 _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
                 _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
-                current_cuda_stream(),
+                current_cuda_stream(output.device),
             )
         else:
             merge_args = (
@@ -1770,9 +1770,10 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
                 _to_kernel_tensor(attn_sink, cutlass.Float32, assumed_align=4),
                 _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
-                current_cuda_stream(),
+                current_cuda_stream(output.device),
             )
-        return run_compiled(_prepared, merge_args)
+        with cuda_device_context(output.device):
+            return run_compiled(_prepared, merge_args)
     static_num_chunks_or_none = (
         int(static_num_chunks) if int(static_num_chunks) > 0 else None
     )
@@ -1797,7 +1798,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
             _to_kernel_tensor(tmp_lse, cutlass.Float32, assumed_align=4),
             _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
             _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
-            current_cuda_stream(),
+            current_cuda_stream(output.device),
         )
         merge_kernel = _build_sparse_mla_split_merge_kernel(
             static_num_chunks_or_none,
@@ -1838,7 +1839,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            14,
+            15,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -1855,12 +1856,13 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 "c1_fast_max_ctas",
             ),
         )
-        return b12x_launch(
-            merge_kernel,
-            compile_spec=merge_spec,
-            compile_args=merge_args,
-            runtime_args=merge_args,
-        )
+        with cuda_device_context(output.device):
+            return b12x_launch(
+                merge_kernel,
+                compile_spec=merge_spec,
+                compile_args=merge_args,
+                runtime_args=merge_args,
+            )
 
     merge_args = (
         _to_kernel_tensor(tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)),
@@ -1868,7 +1870,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
         _to_kernel_tensor(attn_sink, cutlass.Float32, assumed_align=4),
         _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
-        current_cuda_stream(),
+        current_cuda_stream(output.device),
     )
     merge_kernel = _build_sparse_mla_split_sink_merge_kernel(
         static_num_chunks_or_none,
@@ -1911,7 +1913,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        14,
+        15,
         merge_cache_key,
         labels=(
             "tmp_output",
@@ -1930,12 +1932,13 @@ def _sparse_mla_split_decode_merge_flat_launch(
             "c1_fast_max_ctas",
         ),
     )
-    return b12x_launch(
-        merge_kernel,
-        compile_spec=merge_spec,
-        compile_args=merge_args,
-        runtime_args=merge_args,
-    )
+    with cuda_device_context(output.device):
+        return b12x_launch(
+            merge_kernel,
+            compile_spec=merge_spec,
+            compile_args=merge_args,
+            runtime_args=merge_args,
+        )
 
 
 @torch.library.custom_op(

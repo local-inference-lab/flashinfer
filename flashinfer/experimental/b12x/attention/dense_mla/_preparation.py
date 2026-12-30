@@ -24,9 +24,12 @@ from b12x.preparation.types import (
 from ._scratch import (
     Binding,
     Caps,
+    _caps_split_capacity,
     _dense_mla_scratch_layout,
     _is_fake_tensor,
     _materialize,
+    _merge_weight_capacity,
+    _query_tile,
     _tensor_byte_offset,
     _validate_cuda_ordinal,
     plan_dense_mla_scratch,
@@ -391,6 +394,126 @@ def _caps(query: DenseMlaQuery, config: DenseMlaConfig, device: torch.device) ->
     )
 
 
+def _compile_config(config: DenseMlaConfig) -> DenseMlaConfig:
+    """Canonicalize runtime-only split count to one binary per split_kv mode."""
+    return DenseMlaConfig(max_splits=2 if config.max_splits > 1 else 1)
+
+
+def _compile_caps(
+    query: DenseMlaQuery,
+    compile_cfg: DenseMlaConfig,
+    device: torch.device,
+) -> Caps:
+    return replace(
+        _caps(query, compile_cfg, device),
+        budget=Budget(
+            max_splits=query.max_splits,
+            max_partial_rows=query.max_partial_rows,
+        ),
+    )
+
+
+def _compile_query(query: DenseMlaQuery, config: DenseMlaConfig) -> DenseMlaQuery:
+    """Canonicalize runtime-only capacities out of a dense MLA compile query.
+
+    ``DenseMlaForwardKernel``, ``DenseMlaMergeKernel``, and ``static_fp8_quant``
+    receive batch/query lengths and capacities dynamically. Preserving the
+    resolved ``query_tile``, ``merge_weight_capacity`` bucket, and static
+    ``q``/``kv_cache``/``output`` strides lets distinct batch/row/pool buckets
+    share one compiled program set and one ``CompileJob``.
+    """
+    compile_cfg = _compile_config(config)
+    probe_caps = _compile_caps(query, compile_cfg, torch.device("cpu"))
+    query_tile = _query_tile(probe_caps)
+    if query_tile == 1:
+        canon_mode, canon_q_rows = "decode", 1
+    elif query_tile == 4:
+        canon_mode, canon_q_rows = "extend", 4
+    else:
+        canon_mode, canon_q_rows = "extend", 2
+
+    if compile_cfg.max_splits > 1:
+        merge_cap = _merge_weight_capacity(max(2, _caps_split_capacity(probe_caps)))
+        canon_cache_tokens = merge_cap * 64
+        canon_max_splits = merge_cap
+    else:
+        canon_cache_tokens = 64
+        canon_max_splits = 1
+
+    canon_page_table_width = (
+        canon_cache_tokens + query.page_size - 1
+    ) // query.page_size
+    abi = query.abi
+    canon_abi = {}
+    for name in ("q", "kv_cache", "output"):
+        meta = abi[name]
+        assert isinstance(meta, FrozenMapping)
+        shape = tuple(int(v) for v in meta["shape"])
+        first_dim = 1 if name == "kv_cache" else canon_q_rows
+        strides = tuple(int(v) for v in meta["strides"])
+        if name == "q" and query.q_dtype != query.kv_dtype:
+            # Mixed-precision plans quantize BF16 q into contiguous scratch
+            # before forward, so q's row stride never affects cubin codegen;
+            # canonicalize it so a legal single-row padded-stride BF16 query
+            # stays contiguous when canon_q_rows > 1.
+            strides = (shape[1] * shape[2], shape[2], 1)
+        canon_abi[name] = {
+            "shape": (first_dim, *shape[1:]),
+            "strides": strides,
+            "dtype": str(meta["dtype"]),
+            "alignment": int(meta["alignment"]),
+        }
+    canon_abi["page_table"] = {
+        "shape": (1, canon_page_table_width),
+        "strides": (canon_page_table_width, 1),
+        "dtype": "int32",
+        "alignment": 16,
+    }
+    canon_abi["cache_seqlens"] = {
+        "shape": (1,),
+        "strides": (1,),
+        "dtype": "int32",
+        "alignment": 16,
+    }
+    canon_abi["cu_seqlens_q"] = {
+        "shape": (2,),
+        "strides": (1,),
+        "dtype": "int32",
+        "alignment": 16,
+    }
+    for name in ("kv_scale", "q_scale"):
+        meta = abi[name]
+        canon_abi[name] = (
+            None
+            if meta is None
+            else {"shape": (1,), "strides": (1,), "dtype": "float32", "alignment": 16}
+        )
+
+    return DenseMlaQuery(
+        mode=canon_mode,
+        q_dtype=query.q_dtype,
+        kv_dtype=query.kv_dtype,
+        num_q_heads=query.num_q_heads,
+        qk_head_dim=query.qk_head_dim,
+        v_head_dim=query.v_head_dim,
+        page_size=query.page_size,
+        query_rows=canon_q_rows,
+        max_batch=1,
+        cache_tokens=canon_cache_tokens,
+        physical_record_width=query.physical_record_width,
+        window_size=query.window_size,
+        causal=query.causal,
+        use_cuda_graph=False,
+        max_page_table_width=canon_page_table_width,
+        num_cache_pages=1,
+        abi=FrozenMapping(canon_abi),
+        partial_dtype=query.partial_dtype,
+        max_splits=canon_max_splits,
+        max_partial_rows=None,
+        autotune_effort="default",
+    )
+
+
 @program_cache(scope="preparation")
 def compile_dense_mla(query_payload, config_payload, ordinal):
     """Compile selected forward/merge/quantizer entries from FakeTensor metadata."""
@@ -404,9 +527,12 @@ def compile_dense_mla(query_payload, config_payload, ordinal):
     config = DenseMlaConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
-    caps = _caps(query, config, torch.device("cuda", idx))
+    compile_cfg = _compile_config(config)
+    # Preserve the query's caller split budget on caps so merge_weight_capacity
+    # matches runtime materialization across all max_splits choices.
+    caps = _compile_caps(query, compile_cfg, torch.device("cuda", idx))
     with torch.cuda.device(idx):
-        layout = _dense_mla_scratch_layout(caps, num_splits=config.max_splits)
+        layout = _dense_mla_scratch_layout(caps, num_splits=compile_cfg.max_splits)
         abi = query.abi
         with FakeTensorMode(), compile_only_launches():
 
@@ -625,6 +751,14 @@ def plan(
         )
         return MemoryRequirements(scratch=native.scratch_specs())
 
+    def _compile_payloads(
+        config: DenseMlaConfig,
+    ) -> tuple[FrozenMapping, FrozenMapping]:
+        return (
+            FrozenMapping(TUNING.encode_query(_compile_query(query, config))),
+            FrozenMapping(TUNING.encode_config(_compile_config(config))),
+        )
+
     def materialize(selection, device):
         ordinal = None if device is None else device.ordinal
         compiled = None
@@ -637,12 +771,9 @@ def plan(
                     f"target ordinal {idx}"
                 )
             target_device = torch.device("cuda", idx)
+            query_payload, config_payload = _compile_payloads(selection.config)
             with torch.cuda.device(idx):
-                compiled = compile_dense_mla(
-                    TUNING.encode_query(replace(query, autotune_effort="default")),
-                    TUNING.encode_config(selection.config),
-                    idx,
-                )
+                compiled = compile_dense_mla(query_payload, config_payload, idx)
                 load_programs(compiled)
         lowered_caps = lowered(selection.config, target_device)
         native = plan_dense_mla_scratch(
@@ -650,19 +781,24 @@ def plan(
         )
         return _DenseMlaState(lowered_caps, native, query.abi, _compiled=compiled)
 
+    def compile_jobs(config, device):
+        del device
+        query_payload, config_payload = _compile_payloads(config)
+        return (
+            CompileJob.create(
+                "b12x.attention.dense_mla._preparation:compile_dense_mla",
+                query_payload,
+                config_payload,
+                CompileJob.DEVICE_ORDINAL,
+            ),
+        )
+
     return Plan(
         contract=TUNING,
         query=query,
         invocation=invocation,
         override=override,
-        _compile_jobs=lambda config, device: (
-            CompileJob.create(
-                "b12x.attention.dense_mla._preparation:compile_dense_mla",
-                TUNING.encode_query(replace(query, autotune_effort="default")),
-                TUNING.encode_config(config),
-                CompileJob.DEVICE_ORDINAL,
-            ),
-        ),
+        _compile_jobs=compile_jobs,
         _memory_requirements=memory,
         _materialize=materialize,
         _device=caps.device,

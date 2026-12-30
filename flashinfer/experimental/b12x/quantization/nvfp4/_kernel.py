@@ -25,7 +25,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
-    ld_global_v4_u32,
+    ld_global_cs_v4_u32,
     st_global_u32,
     u32_as_f32,
 )
@@ -348,10 +348,10 @@ class Bf16ToFp4TmaKernel:
                     + Int64(kt) * Int64(128)
                     + Int64(col0)
                 )
-                w0, w1, w2, w3 = ld_global_v4_u32(
+                w0, w1, w2, w3 = ld_global_cs_v4_u32(
                     get_ptr_as_int64(mInput, in_elem_base)
                 )
-                w4, w5, w6, w7 = ld_global_v4_u32(
+                w4, w5, w6, w7 = ld_global_cs_v4_u32(
                     get_ptr_as_int64(mInput, in_elem_base + Int64(8))
                 )
                 bmax0 = fmax_f32(

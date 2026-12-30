@@ -78,7 +78,7 @@ _UE8M0_ONE_X4 = 0x7F7F7F7F
 # Grid-strided CTA cap. Safe up to FUSED_RMSNORM_MXFP8_MAX_M because both the
 # active-row and swizzled padding loops are grid-strided and ROW_TILE (128) <= _MAX_GRID_CTAS.
 _MAX_GRID_CTAS = 1024
-_COMPILE_VERSION = 1
+_COMPILE_VERSION = 2
 
 _DTYPES = {
     torch.bfloat16: BFloat16,
@@ -93,6 +93,28 @@ _DTYPES = {
 # =============================================================================
 # Pure Register PTX Bit-Level Intrinsics
 # =============================================================================
+
+
+@dsl_user_op
+def _ld_global_cs_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32]:
+    """Load 64 bits (2 x uint32) from global memory with streaming (.cs / evict-first) hint."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
 
 
 @dsl_user_op
@@ -564,11 +586,9 @@ class FusedRmsNormMxfp8Kernel:
                 col0 = Int32(it * _ELEMS_PER_ITER) + tid * Int32(4)
                 if col0 < Int32(self.k):
                     x_ptr = get_ptr_as_int64(x, row_elem_base + Int64(col0))
-                    # A PDL producer can write x while this grid is resident.
-                    if cutlass.const_expr(self.use_pdl):
-                        xw0, xw1 = ld_global_v2_u32(x_ptr)
-                    else:
-                        xw0, xw1 = ld_global_nc_v2_u32(x_ptr)
+                    # Coherent streaming load (.cs): x is read once per row into
+                    # h_reg, never aliases outputs, and remains coherent under PDL.
+                    xw0, xw1 = _ld_global_cs_v2_u32(x_ptr)
                     h0, h1, h2, h3 = _unpack_act4(xw0, xw1, self.is_act_bf16)
                     if cutlass.const_expr(self.fuse_residual):
                         # Coherent global load (not .nc) because residual may alias residual_out in-place.
@@ -1264,6 +1284,11 @@ class PreparedFusedRmsNormMxfp8:
         )
 
 
+def clear_fused_rmsnorm_mxfp8_cache() -> None:
+    """Clear the process-local compiled kernel cache for FusedRmsNormMxfp8Kernel."""
+    _compile_fused_rmsnorm_mxfp8_cached.cache_clear()
+
+
 def compile_fused_rmsnorm_mxfp8(
     ordinal: int,
     k: int,
@@ -1279,7 +1304,9 @@ def compile_fused_rmsnorm_mxfp8(
 ) -> PreparedFusedRmsNormMxfp8:
     """Compile or fetch a validated SM120 ``FusedRmsNormMxfp8Kernel`` handle."""
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_FUSED_RMSNORM_MXFP8_PDL")
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_FUSED_RMSNORM_MXFP8_PDL", default=True
+        )
         if use_pdl is None
         else bool(use_pdl)
     )
@@ -1607,6 +1634,7 @@ __all__ = [
     "FusedRmsNormMxfp8Outputs",
     "PreparedFusedRmsNormMxfp8",
     "allocate_fused_rmsnorm_mxfp8_outputs",
+    "clear_fused_rmsnorm_mxfp8_cache",
     "compile_fused_rmsnorm_mxfp8",
     "fused_rmsnorm_mxfp8",
     "is_supported",

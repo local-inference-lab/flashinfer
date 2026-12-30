@@ -38,7 +38,7 @@ def _make_lazy_runtime(monkeypatch, *, world_size: int = 3, max_rows: int = 1310
     ipc = _FakeIpc()
     alloc_calls = []
 
-    def fake_alloc(group, nbytes, *, zero_fill, ipc):
+    def fake_alloc(group, nbytes, *, zero_fill, ipc, device=None):
         alloc_calls.append((nbytes, zero_fill))
         base = 0x10000000 + len(alloc_calls) * 0x1000000
         peers = tuple(base + r * 0x100000 for r in range(world_size))
@@ -53,7 +53,6 @@ def _make_lazy_runtime(monkeypatch, *, world_size: int = 3, max_rows: int = 1310
         twoshot_mod.PCIeOneshotAllReduce, "_allocate_shared_buffer", fake_alloc
     )
     monkeypatch.setattr(twoshot_mod, "_device_guard", lambda _: nullcontext())
-    monkeypatch.setattr(twoshot_mod, "_cuda_device_index", lambda _: 0)
     monkeypatch.setattr(
         twoshot_mod, "_finish_collective_runtime_setup", lambda **kwargs: None
     )

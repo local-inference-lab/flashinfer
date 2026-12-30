@@ -770,14 +770,15 @@ def _run_input_boundary(
             from_dlpack(scratch.boundary_payload[:m], assumed_align=16),
             from_dlpack(scratch.boundary_scales[:m], assumed_align=16),
             from_dlpack(scratch.x_fp16[:m], assumed_align=16),
-            current_cuda_stream(),
+            current_cuda_stream(device),
         )
 
     compiled = plan.boundary_compiled.get(m)
     if compiled is None:
         compiled = _compile_smallm_boundary(plan.hidden_size, m, device)
         plan.boundary_compiled[m] = compiled
-    compiled(*args())
+    with torch.cuda.device(device):
+        compiled(*args())
 
 
 class TrellisMxSmallM:

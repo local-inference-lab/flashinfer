@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from b12x._lib.utils.device import cuda_device_context
+
 
 _ROT_SCALES_DUMMY_CONSTANT = "w4a16.rot_scales_dummy"
 
@@ -14,11 +16,12 @@ def _rot_scales_dummy(device: torch.device) -> torch.Tensor:
     const_expr-gated kernel; keeps one compiled signature across all layouts)."""
     from b12x._lib.device_constants import get_device_constant
 
-    return get_device_constant(
-        _ROT_SCALES_DUMMY_CONSTANT,
-        device,
-        lambda dev, alloc: alloc((1,), dtype=torch.float16, device=dev).zero_(),
-    )
+    with cuda_device_context(device):
+        return get_device_constant(
+            _ROT_SCALES_DUMMY_CONSTANT,
+            device,
+            lambda dev, alloc: alloc((1,), dtype=torch.float16, device=dev).zero_(),
+        )
 
 
 def _get_c_tmp(
@@ -36,9 +39,10 @@ def _get_c_tmp(
             raise ValueError("W4A16 c_tmp scratch buffers must be contiguous")
         if int(scratch.numel()) >= int(elements):
             return scratch[: int(elements)]
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "W4A16 GEMM scratch is not initialized for CUDA graph capture; "
-            "provide a preallocated fc*_c_tmp workspace with sufficient capacity"
-        )
-    return torch.empty((elements,), dtype=torch.float32, device=device)
+    with cuda_device_context(device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "W4A16 GEMM scratch is not initialized for CUDA graph capture; "
+                "provide a preallocated fc*_c_tmp workspace with sufficient capacity"
+            )
+        return torch.empty((elements,), dtype=torch.float32, device=device)

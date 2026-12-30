@@ -27,8 +27,8 @@ typedef struct {
 static void delete_batch(PyObject* capsule) {
   batch_executor_t* executor = PyCapsule_GetPointer(capsule, "b12x.batch_executor");
   if (!executor) return;
-  bounce_release(executor->bounce);
-  pthread_mutex_destroy(&executor->mutex);
+  Py_BEGIN_ALLOW_THREADS bounce_release(executor->bounce);
+  Py_END_ALLOW_THREADS pthread_mutex_destroy(&executor->mutex);
   free(executor);
 }
 
@@ -43,16 +43,16 @@ static PyObject* py_batch_executor(PyObject* self, PyObject* args) {
   executor->device = device;
   pthread_mutex_init(&executor->mutex, NULL);
   failure_t failure = {{0}};
-  executor->bounce = bounce_create(device, (unsigned)workers, &failure);
-  if (!executor->bounce) {
+  Py_BEGIN_ALLOW_THREADS executor->bounce = bounce_create(device, (unsigned)workers, &failure);
+  Py_END_ALLOW_THREADS if (!executor->bounce) {
     pthread_mutex_destroy(&executor->mutex);
     free(executor);
     return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
   }
   PyObject* capsule = PyCapsule_New(executor, "b12x.batch_executor", delete_batch);
   if (!capsule) {
-    bounce_release(executor->bounce);
-    pthread_mutex_destroy(&executor->mutex);
+    Py_BEGIN_ALLOW_THREADS bounce_release(executor->bounce);
+    Py_END_ALLOW_THREADS pthread_mutex_destroy(&executor->mutex);
     free(executor);
   }
   return capsule;
@@ -84,10 +84,16 @@ static PyObject* py_batch_execute(PyObject* self, PyObject* args) {
   failure_t failure = {{0}};
   read_job_t* jobs = NULL;
   size_t count = 0, capacity = 0;
+  int previous = -1;
+  bool had_previous = false, device_scoped = false;
+  Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&executor->mutex);
   if (records.len % (8 * sizeof(uint64_t))) {
     snprintf(failure.message, sizeof(failure.message), "invalid read descriptor byte size");
     goto done;
   }
+  had_previous = bounce_save_cuda_device(&previous);
+  if (!cuda_ok(cudaSetDevice(executor->device), "select batch device", &failure)) goto done;
+  device_scoped = true;
   size_t descriptors = records.len / (8 * sizeof(uint64_t));
   for (size_t i = 0; i < descriptors; i++) {
     uint64_t record[8];
@@ -178,9 +184,7 @@ static PyObject* py_batch_execute(PyObject* self, PyObject* args) {
     }
   }
   qsort(jobs, count, sizeof(*jobs), job_source_order);
-  Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&executor->mutex);
-  if (cuda_ok(cudaSetDevice(executor->device), "select batch device", &failure) &&
-      cuda_ok(cudaStreamSynchronize((cudaStream_t)(uintptr_t)stream),
+  if (cuda_ok(cudaStreamSynchronize((cudaStream_t)(uintptr_t)stream),
               "synchronize batch destinations", &failure)) {
     struct timespec start, stop;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -191,9 +195,11 @@ static PyObject* py_batch_execute(PyObject* self, PyObject* args) {
     executor->batches++;
     executor->descriptors += descriptors;
   }
+done:
+  if (device_scoped) bounce_restore_cuda_device(had_previous, previous, executor->device);
   pthread_mutex_unlock(&executor->mutex);
-  Py_END_ALLOW_THREADS done : free(jobs);
-  PyBuffer_Release(&records);
+  free(jobs);
+  Py_END_ALLOW_THREADS PyBuffer_Release(&records);
   if (failure.message[0]) return PyErr_Format(PyExc_RuntimeError, "%s", failure.message);
   Py_RETURN_NONE;
 }

@@ -60,6 +60,7 @@ from b12x._lib.utils.device import (
     _default_cuda_ordinal,
     active_sm_count_limit,
     clamp_sm_count,
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     current_cuda_stream,
@@ -3665,12 +3666,15 @@ def _query_cluster_allreduce_max_resident_rows(
     threads: int,
     cluster_size: int,
     sm_count: int,
+    device: torch.device | int | str | None = None,
+    stream: object | None = None,
+    bind_current_stream: bool = True,
 ) -> int | None:
     """Query actual co-resident row capacity for one compiled ``ClusterMhcAllReducePostYNorm``.
 
     Returns ``None`` when ``raw`` is a compile-only deferred placeholder without a
     loaded CUDA executable, or ``0`` when the compiled kernel cannot satisfy the
-    requested cluster/block geometry on the active GPU.
+    requested cluster/block geometry on ``device`` within ``sm_count`` active SMs.
     """
     from b12x._lib.compile_plan import DeferredCuTeKernel
 
@@ -3682,45 +3686,73 @@ def _query_cluster_allreduce_max_resident_rows(
     library = cuda.CUlibrary(int(executable.library))
     cs = int(cluster_size)
     threads_i = int(threads)
+    sm_count_i = int(sm_count)
+    if cs <= 0 or sm_count_i < cs:
+        return 0
+    stream_int = cuda_stream_to_int(stream)
     capacity: int | None = None
-    for name in executable.kernel_info:
-        status, compiled_kernel = cuda.cuLibraryGetKernel(library, name.encode())
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            raise RuntimeError("cannot resolve ClusterMhcAllReducePostYNorm kernel")
-        status, function = cuda.cuKernelGetFunction(compiled_kernel)
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            raise RuntimeError("cannot query ClusterMhcAllReducePostYNorm kernel")
-        if cs > 1:
-            attribute = cuda.CUlaunchAttribute()
-            attribute.id = (
-                cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-            )
-            attribute.value.clusterDim.x = cs
-            attribute.value.clusterDim.y = attribute.value.clusterDim.z = 1
-            config = cuda.CUlaunchConfig()
-            config.gridDimX, config.gridDimY, config.gridDimZ = cs, 1, 1
-            config.blockDimX, config.blockDimY, config.blockDimZ = threads_i, 1, 1
-            config.sharedMemBytes = 0
-            config.attrs, config.numAttrs = [attribute], 1
-            status, potential = cuda.cuOccupancyMaxPotentialClusterSize(
-                function, config
-            )
-            if status != cuda.CUresult.CUDA_SUCCESS or int(potential) < cs:
-                return 0
-            status, active_clusters = cuda.cuOccupancyMaxActiveClusters(
-                function, config
-            )
+    with cuda_device_context(device):
+        for name in executable.kernel_info:
+            status, compiled_kernel = cuda.cuLibraryGetKernel(library, name.encode())
             if status != cuda.CUresult.CUDA_SUCCESS:
-                return 0
-            resident_rows = int(active_clusters)
-        else:
-            status, blocks_per_sm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
-                function, threads_i, 0
+                raise RuntimeError("cannot resolve ClusterMhcAllReducePostYNorm kernel")
+            status, function = cuda.cuKernelGetFunction(compiled_kernel)
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError("cannot query ClusterMhcAllReducePostYNorm kernel")
+            if cs > 1:
+                attribute = cuda.CUlaunchAttribute()
+                attribute.id = (
+                    cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+                )
+                attribute.value.clusterDim.x = cs
+                attribute.value.clusterDim.y = attribute.value.clusterDim.z = 1
+                config = cuda.CUlaunchConfig()
+                config.gridDimX, config.gridDimY, config.gridDimZ = cs, 1, 1
+                config.blockDimX, config.blockDimY, config.blockDimZ = threads_i, 1, 1
+                config.sharedMemBytes = 0
+                config.attrs, config.numAttrs = [attribute], 1
+                if stream_int is not None or (
+                    bind_current_stream
+                    and torch.cuda.is_available()
+                    and torch.cuda.is_initialized()
+                ):
+                    try:
+                        config.hStream = cuda_stream_from_int_or_current(
+                            stream_int, device=device
+                        )
+                    except Exception:
+                        pass
+                status, potential = cuda.cuOccupancyMaxPotentialClusterSize(
+                    function, config
+                )
+                if status != cuda.CUresult.CUDA_SUCCESS or int(potential) < cs:
+                    return 0
+                status, active_clusters = cuda.cuOccupancyMaxActiveClusters(
+                    function, config
+                )
+                if status != cuda.CUresult.CUDA_SUCCESS:
+                    return 0
+                occ_status, blocks_per_sm = (
+                    cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                        function, threads_i, 0
+                    )
+                )
+                if occ_status != cuda.CUresult.CUDA_SUCCESS or int(blocks_per_sm) < 1:
+                    return 0
+                max_partition_clusters = (sm_count_i // cs) * int(blocks_per_sm)
+                resident_rows = min(int(active_clusters), max_partition_clusters)
+            else:
+                status, blocks_per_sm = (
+                    cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                        function, threads_i, 0
+                    )
+                )
+                if status != cuda.CUresult.CUDA_SUCCESS or int(blocks_per_sm) < 1:
+                    return 0
+                resident_rows = int(blocks_per_sm) * sm_count_i
+            capacity = (
+                resident_rows if capacity is None else min(capacity, resident_rows)
             )
-            if status != cuda.CUresult.CUDA_SUCCESS or int(blocks_per_sm) < 1:
-                return 0
-            resident_rows = int(blocks_per_sm) * int(sm_count)
-        capacity = resident_rows if capacity is None else min(capacity, resident_rows)
     return 0 if capacity is None else capacity
 
 
@@ -3811,6 +3843,8 @@ def supports_cluster_allreduce_post_y_norm(
                             threads=threads_by_cs[cs],
                             cluster_size=cs,
                             sm_count=sm_count,
+                            device=device,
+                            stream=stream,
                         )
                     if cap is None:
                         if cs * rows > sm_count:
@@ -3825,6 +3859,8 @@ def supports_cluster_allreduce_post_y_norm(
                     threads=threads_by_cs[cs],
                     cluster_size=cs,
                     sm_count=sm_count,
+                    device=device,
+                    stream=stream,
                 )
                 if resident_rows is None:
                     if cs * rows > sm_count:
@@ -4920,6 +4956,8 @@ def compile_cluster_allreduce_post_y_norm(
                             threads=kernel.threads,
                             cluster_size=cs,
                             sm_count=phys_sm_count,
+                            device=torch.device("cuda", ordinal),
+                            bind_current_stream=False,
                         )
                     )
                 else:

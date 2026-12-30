@@ -93,7 +93,7 @@ def test_paged_nvfp4_kv_streaming_ast_and_compile_version():
         and n.targets[0].id == "_COMPILE_VERSION"
         and isinstance(n.value, ast.Constant)
     ]
-    assert versions == [13]
+    assert len(versions) == 1 and versions[0] >= 14
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

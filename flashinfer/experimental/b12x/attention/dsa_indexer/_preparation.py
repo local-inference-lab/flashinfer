@@ -26,7 +26,9 @@ from ._tuning import (
     DsaIndexerQuery,
     FP8_ROUTE_AUTO,
     FP8_ROUTE_PAGED_FUSED,
+    FP8_ROUTE_PAGED_TILED,
     TUNING,
+    _stream_scorer_env_enabled,
 )
 from ._mxfp4_preparation import (
     MXFP4PreparedState,
@@ -287,6 +289,11 @@ def _compile_indexer_context_key(query_payload, config_payload, ordinal):
         and os.getenv("B12X_FUSED_INDEXER", "1") == "0"
     ):
         env_key.append(("B12X_FUSED_INDEXER", "0"))
+    if (
+        fp8_route in (FP8_ROUTE_AUTO, FP8_ROUTE_PAGED_TILED)
+        and not _stream_scorer_env_enabled()
+    ):
+        env_key.append(("B12X_INDEXER_STREAM_SCORER", "0"))
     return tuple(env_key)
 
 
@@ -615,11 +622,12 @@ def plan(
     query = _query(caps, invocation)
 
     def compile_jobs(config, device):
+        compile_config = replace(config, fp8_stream_ctas=None)
         return (
             CompileJob.create(
                 "b12x.attention.dsa_indexer._preparation:compile_indexer",
                 TUNING.encode_query(replace(query, autotune_effort="default")),
-                TUNING.encode_config(config),
+                TUNING.encode_config(compile_config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -633,13 +641,15 @@ def plan(
             _scratch_caps(query, device=caps.device, config=config),
             fused_merge=config.fused_merge,
             fused_ctas_per_group=config.fp8_ctas_per_group,
+            stream_scorer_ctas=config.fp8_stream_ctas,
         )
         return MemoryRequirements(scratch=layout.scratch_specs())
 
     def materialize(selection, device):
+        compile_config = replace(selection.config, fp8_stream_ctas=None)
         programs = compile_indexer(
             TUNING.encode_query(replace(query, autotune_effort="default")),
-            TUNING.encode_config(selection.config),
+            TUNING.encode_config(compile_config),
             device.ordinal,
         )
         load_programs(programs)
@@ -649,6 +659,7 @@ def plan(
             _scratch_caps(query, device=caps.device, config=selection.config),
             fused_merge=selection.config.fused_merge,
             fused_ctas_per_group=selection.config.fp8_ctas_per_group,
+            stream_scorer_ctas=selection.config.fp8_stream_ctas,
         )
         launchers = programs
         if not isinstance(launchers, Mapping):

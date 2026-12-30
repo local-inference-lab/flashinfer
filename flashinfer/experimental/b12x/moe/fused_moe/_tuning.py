@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 
 from b12x.preparation._efficiency import AutotuneEffort
 
+from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 from b12x.preparation import (
     DeviceIdentity,
     FrozenMapping,
@@ -1105,20 +1106,26 @@ def _csf_inline_eligible(query, config):
         and config.backend in {"micro", "dynamic"}
         and query.quant_mode == "w4a8_mx"
     ):
-        activation_ok = query.activation == "silu" or (
-            config.backend == "dynamic"
-            and (
-                config.dynamic_tile_m in {64, 128}
-                or (config.dynamic_tile_m == 32 and config.packed_m32)
+        activation_ok = (
+            query.activation == "silu"
+            or (
+                config.backend == "dynamic"
+                and (
+                    config.dynamic_tile_m in {64, 128}
+                    or (config.dynamic_tile_m == 32 and config.packed_m32)
+                )
+                and query.activation == "situ"
             )
-            and query.activation == "situ"
+            or (config.backend == "dynamic" and query.activation == CLAMPED_RELU2)
         )
         return (
             (config.backend != "micro" or _compact_w4a8_query(query))
             and query.source_format == "fp4_e8m0_k32"
             and activation_ok
             and query.hidden_size % 256 == 0
-            and query.intermediate_size % 64 == 0
+            and query.intermediate_size
+            % (128 if query.activation == CLAMPED_RELU2 else 64)
+            == 0
             and (config.backend != "dynamic" or tile_n_ok)
         )
     if query.csf_inline_scales and config.backend == "w4a16":
@@ -2088,8 +2095,25 @@ def validate_moe_decode_config(
         raise ValueError("dynamic_route_mode is only valid for dynamic MoE")
 
 
+def _sm121_w4a8_m128_inline_max_rows_per_expert(
+    query: MoeDecodeQuery,
+    device: DeviceIdentity | None,
+) -> int:
+    """Return the SM121 M128 W4A8-MX full-inline CSF rows/expert limit.
+
+    On SM121 (24 MiB L2), L2-spilling scale planes (> L2) keep full inline CSF
+    through 256 rows/expert to avoid DRAM scale expansion write+read traffic,
+    whereas L2-resident scale planes (<= L2) preserve the 128 rows/expert
+    boundary.
+    """
+    sm121_l2_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
+    return 256 if _w4a8_mx_expanded_scale_bytes(query) > sm121_l2_bytes else 128
+
+
 def _sm121_csf_default_config(
-    query: MoeDecodeQuery, config: MoeDecodeConfig
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+    device: DeviceIdentity | None = None,
 ) -> MoeDecodeConfig:
     """Choose SM121 inline-CSF scale and tile defaults from routing density.
 
@@ -2170,12 +2194,25 @@ def _sm121_csf_default_config(
             )
             or config.dynamic_tile_m == 128
         )
+        if w4a8_inline_ok and config.dynamic_tile_m == 128:
+            max_rows_per_expert = _sm121_w4a8_m128_inline_max_rows_per_expert(
+                query, device
+            )
+            rows_within_inline_band = (
+                query.routed_rows <= max_rows_per_expert * query.num_experts
+            )
+        else:
+            rows_within_inline_band = (
+                config.dynamic_tile_m is not None
+                and query.routed_rows <= config.dynamic_tile_m * query.num_experts
+            )
         if (
             ((nvfp4 and config.dynamic_tile_m in {16, 32}) or w4a8_inline_ok)
+            and query.activation != CLAMPED_RELU2
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= 8
             and config.dynamic_tile_m is not None
-            and query.routed_rows <= config.dynamic_tile_m * query.num_experts
+            and rows_within_inline_band
         ):
             return replace(config, csf_inline_scales=True)
     return config
@@ -2201,7 +2238,10 @@ def _csf_default_config(query, config, device):
         or device.compute_capability not in {(12, 0), (12, 1)}
     ):
         return config
-    from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+    from ._impl import (
+        _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS,
+        _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS,
+    )
 
     prefill_full_inline_suppressed = (
         device.compute_capability == (12, 0)
@@ -2227,20 +2267,28 @@ def _csf_default_config(query, config, device):
         and query.routed_rows > 32 * query.num_experts
     )
     if _compact_w4a8_query(query):
+        if (
+            device.compute_capability == (12, 1)
+            and config.backend == "dynamic"
+            and config.dynamic_tile_m == 128
+        ):
+            compact_rows_inline = (
+                query.routed_rows
+                <= _sm121_w4a8_m128_inline_max_rows_per_expert(query, device)
+                * query.num_experts
+            )
+        else:
+            compact_rows_inline = (
+                config.dynamic_tile_m is not None
+                and query.routed_rows <= config.dynamic_tile_m * query.num_experts
+            )
         result = replace(
             config,
             csf_inline_scales=bool(
                 not prefill_full_inline_suppressed
                 and not sm120_small_expert_expanded
                 and _csf_inline_eligible(query, config)
-                and (
-                    config.backend == "micro"
-                    or (
-                        config.dynamic_tile_m is not None
-                        and query.routed_rows
-                        <= config.dynamic_tile_m * query.num_experts
-                    )
-                )
+                and (config.backend == "micro" or compact_rows_inline)
             ),
         )
         if (
@@ -2251,9 +2299,9 @@ def _csf_default_config(query, config, device):
             result = replace(result, csf_inline_phase2=True)
         return result
     if device.compute_capability == (12, 1):
-        result = _sm121_csf_default_config(query, config)
+        result = _sm121_csf_default_config(query, config, device)
         p2_min_tokens = (
-            24
+            _MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS
             if query.activation == CLAMPED_RELU2
             else _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
         )
@@ -2334,6 +2382,7 @@ def _csf_default_config(query, config, device):
         csf_inline_scales=bool(
             not prefill_full_inline_suppressed
             and not sm120_small_expert_expanded
+            and query.activation != CLAMPED_RELU2
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
@@ -3310,7 +3359,7 @@ def _tuning_parameters(query, device):
         if compact_w4a8:
             if prequant_triton_lock and p["route_planner"] != "triton":
                 return False
-            if not is_sm121 and query.num_tokens >= 128 and pinned_tile_m is None:
+            if query.num_tokens >= 128 and pinned_tile_m is None:
                 tm = p["dynamic_tile_m"]
                 if (
                     tm in {16, 64}
@@ -3345,7 +3394,7 @@ def _tuning_parameters(query, device):
                     if p["packed_m32"] != packed_m32_band:
                         return False
         if (
-            is_sm120
+            (is_sm120 or (is_sm121 and p["dynamic_tile_m"] == 128))
             and p["route_planner"] == "triton"
             and p["dynamic_route_mode"] == "grouped"
         ):
@@ -3359,8 +3408,9 @@ def _tuning_parameters(query, device):
                 split_phase_pdl=True,
             )
             if _split_phase_pdl_eligible(launch_query, probe_pdl, device):
-                # Default effort locks split_phase_pdl to packed_m32 (True for
-                # packed_m32, False for M128); AUDIT effort explores both.
+                # Default effort locks split_phase_pdl to packed_m32 on SM120
+                # (True for packed_m32, False for M128) and locks M128 to False
+                # on SM121 (leaving SM121 packed_m32 unlocked); AUDIT explores both.
                 if p["split_phase_pdl"] != bool(p["packed_m32"]):
                     return False
         return True
@@ -3436,51 +3486,65 @@ def _tuning_parameters(query, device):
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
         and default_cfg_for_w4a8 is not None
     )
+    sm121_wide_prefill_lock = bool(
+        is_sm121
+        and query.quant_mode == "w4a8_mx"
+        and query.csf_inline_scales
+        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        and default_cfg_for_w4a8 is not None
+    )
+    wide_prefill_lock = sm120_wide_prefill_lock or sm121_wide_prefill_lock
     if sm120_wide_prefill_lock:
-        sm120_wide_lock_inline_false = not default_cfg_for_w4a8.csf_inline_scales
+        wide_lock_inline_false = not default_cfg_for_w4a8.csf_inline_scales
         phase2_probe = replace(
             default_cfg_for_w4a8, csf_inline_scales=False, csf_inline_phase2=False
         )
         phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
         if not phase2_eligible:
-            sm120_wide_phase2_allowed = (False,)
+            wide_phase2_allowed = (False,)
         elif query.num_tokens >= 4096 and default_cfg_for_w4a8.csf_inline_phase2:
-            sm120_wide_phase2_allowed = (True,)
+            wide_phase2_allowed = (True,)
         else:
-            sm120_wide_phase2_allowed = (False, True)
-        sm120_wide_lock_tile_m128 = bool(
+            wide_phase2_allowed = (False, True)
+    else:
+        # On SM121 (24 MiB L2), all three CSF scale modes (full inline,
+        # expanded, and Phase-2 inline) remain reachable in default effort so
+        # preparation fits L2-resident and L2-spilling scale footprints alike.
+        wide_lock_inline_false = False
+        wide_phase2_allowed = (False, True)
+    if wide_prefill_lock:
+        wide_lock_tile_m128 = bool(
             default_cfg_for_w4a8.backend == "dynamic"
             and default_cfg_for_w4a8.dynamic_tile_m == 128
             and query.controls.get("dynamic_tile_mn") is None
         )
-        sm120_wide_lock_prequant_triton = shared_prequant_triton
-        sm120_wide_lock_mac_none = bool(
-            sm120_wide_lock_prequant_triton
+        wide_lock_prequant_triton = shared_prequant_triton
+        wide_lock_mac_none = bool(
+            wide_lock_prequant_triton
             and default_cfg_for_w4a8.max_active_clusters is None
         )
     else:
-        sm120_wide_lock_inline_false = False
-        sm120_wide_phase2_allowed = (False, True)
-        sm120_wide_lock_tile_m128 = False
-        sm120_wide_lock_prequant_triton = False
-        sm120_wide_lock_mac_none = False
+        wide_lock_tile_m128 = False
+        wide_lock_prequant_triton = False
+        wide_lock_mac_none = False
 
-    def sm120_wide_prefill_w4a8_search(p):
-        if not sm120_wide_prefill_lock:
+    def wide_prefill_w4a8_search(p):
+        if not wide_prefill_lock:
             return True
-        if sm120_wide_lock_inline_false and p["csf_inline_scales"]:
-            return False
-        if p["csf_inline_phase2"] not in sm120_wide_phase2_allowed:
-            return False
+        if sm120_wide_prefill_lock:
+            if wide_lock_inline_false and p["csf_inline_scales"]:
+                return False
+            if p["csf_inline_phase2"] not in wide_phase2_allowed:
+                return False
         if (
-            sm120_wide_lock_tile_m128
+            wide_lock_tile_m128
             and p["backend"] == "dynamic"
             and p["dynamic_tile_m"] != 128
         ):
             return False
-        if sm120_wide_lock_prequant_triton and p["route_planner"] != "triton":
+        if wide_lock_prequant_triton and p["route_planner"] != "triton":
             return False
-        if sm120_wide_lock_mac_none and p["max_active_clusters"] is not None:
+        if wide_lock_mac_none and p["max_active_clusters"] is not None:
             return False
         return True
 
@@ -3637,7 +3701,7 @@ def _tuning_parameters(query, device):
         efficiency_predicates=(
             compact_packed_search,
             compact_w4a8_search,
-            sm120_wide_prefill_w4a8_search,
+            wide_prefill_w4a8_search,
             uniform_trellis_search,
             compact_small_sm_grid_exact,
             large_prefill_w4a8_guard,
@@ -3992,7 +4056,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=95,
+    candidate_contract_version=96,
     knobs=(
         Knob(
             name="backend",

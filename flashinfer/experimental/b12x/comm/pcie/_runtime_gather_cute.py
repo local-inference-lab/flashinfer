@@ -8,7 +8,11 @@ from cutlass import Int32, Int64, Uint8, Uint32
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_kernel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 from ._dcp_a2a_cute import _MAX_BLOCKS, _AllGatherHeadsLaunch
 from ._dcp_cute_common import (
@@ -154,7 +158,9 @@ class SelectedGather(_AllGatherHeadsLaunch):
 
 
 @program_cache(scope="preparation")
-def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, transport):
+def compile_selected_gather(
+    world, rank, row_words, threads, blocks, chunks, transport, *, device_index=None
+):
     if transport in (
         "recursive",
         "recursive_ready",
@@ -207,24 +213,26 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
             dtype, address, mem_space=cute.AddressSpace.gmem, assumed_align=alignment
         )
 
-    raw = compile_kernel(
-        operation,
-        pointer(Uint32),
-        pointer(Uint32),
-        pointer(Uint32, alignment=4),
-        tuple(pointer(Uint8) for _ in range(16)),
-        tuple(pointer(Uint32, alignment=4) for _ in range(16)),
-        Int32(1),
-        Int64(256),
-        Int64(0),
-        Int64(512),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
+    with cuda_device_context(device_index):
+        compile_spec = KernelCompileSpec.from_key(
             "comm.pcie.selected_gather",
-            25,
+            30,
             (world, rank, row_words, threads, blocks, chunks, transport),
-        ),
-    )
+        )
+        raw = compile_kernel(
+            operation,
+            pointer(Uint32),
+            pointer(Uint32),
+            pointer(Uint32, alignment=4),
+            tuple(pointer(Uint8) for _ in range(16)),
+            tuple(pointer(Uint32, alignment=4) for _ in range(16)),
+            Int32(1),
+            Int64(256),
+            Int64(0),
+            Int64(512),
+            current_cuda_stream(),
+            compile_spec=compile_spec,
+        )
 
     def run(source, output, selector, stages, signals, rows, stride, offset, counter):
         if len(stages) != world or len(signals) != world:
@@ -238,25 +246,28 @@ def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, tra
             and output < source + rows * row_words * 4
         ):
             raise ValueError("gather requires disjoint input and output")
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner=f"PCIe selected_gather.{transport}",
-        )
-        raw(
-            pointer(Uint32, source),
-            pointer(Uint32, output),
-            pointer(Uint32, selector, 4),
-            tuple(pointer(Uint8, address) for address in (tuple(stages) * 16)[:16]),
-            tuple(
-                pointer(Uint32, address, 4) for address in (tuple(signals) * 16)[:16]
-            ),
-            Int32(rows),
-            Int64(stride),
-            Int64(offset),
-            Int64(counter),
-            launch_stream,
-        )
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner=f"PCIe selected_gather.{transport}",
+            )
+            raw(
+                pointer(Uint32, source),
+                pointer(Uint32, output),
+                pointer(Uint32, selector, 4),
+                tuple(pointer(Uint8, address) for address in (tuple(stages) * 16)[:16]),
+                tuple(
+                    pointer(Uint32, address, 4)
+                    for address in (tuple(signals) * 16)[:16]
+                ),
+                Int32(rows),
+                Int64(stride),
+                Int64(offset),
+                Int64(counter),
+                launch_stream,
+            )
 
     return attach_programs(run, raw)

@@ -11,7 +11,7 @@ into fixed IPC storage before reducing them.
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -21,8 +21,13 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation.types import Plan, require_prepared
 
-from ._cuda_ipc import CudaRTLibrary
-from .pcie_oneshot import _broadcast_gather_object, _normalize_device
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
+from .pcie_oneshot import (
+    PCIeOneshotAllReduce,
+    _coordinated_close_channels,
+    _normalize_device,
+    _raise_local_cleanup_errors,
+)
 
 
 ISLAND_SIZE = 4
@@ -166,6 +171,12 @@ def _buffer_modes_from_env() -> tuple[bool, bool]:
 class PCIeHierarchicalAllReduce:
     """Single-channel BF16 all-reduce with at most six mapped peers per rank."""
 
+    _ipc_imports_closed = False
+    _ipc_exports_freed = False
+    _coordinated_close_complete = False
+    _close_collective_failed = False
+    _closed = False
+
     def __init__(
         self,
         *,
@@ -179,6 +190,15 @@ class PCIeHierarchicalAllReduce:
         deferred_consumption: Optional[bool] = None,
     ) -> None:
         del ext_module  # native-extension injection is obsolete
+        self._slab_ptrs: tuple[int, ...] = ()
+        self._local_ptr = 0
+        self._remote_ptrs: list[int] = []
+        self._closed_remote_indices: set[int] = set()
+        self._ipc_imports_closed = True
+        self._ipc_exports_freed = True
+        self._coordinated_close_complete = True
+        self._close_collective_failed = False
+        self._closed = True
         self.group = exchange_group
         self.rank = dist.get_rank(group=exchange_group)
         self.world_size = dist.get_world_size(group=exchange_group)
@@ -219,45 +239,42 @@ class PCIeHierarchicalAllReduce:
         self.vectorized_bf16x2_max_elements = _vectorized_bf16x2_max_elements_from_env()
         self._layout = _make_layout(self.max_elements)
         self._ipc = ipc if ipc is not None else CudaRTLibrary()
-        self._ipc.cudaSetDevice(self.device.index or 0)
-        self._slab_ptrs: tuple[int, ...] = ()
-        self._local_ptr = 0
-        self._remote_ptrs: list[int] = []
-        self._closed = False
 
         slab_bytes = self._layout.bytes
-        peer_ptrs = [0] * self.world_size
-        try:
-            self._local_ptr = self._ipc.cudaMalloc(slab_bytes)
-            self._ipc.cudaMemset(self._local_ptr, 0, slab_bytes)
-            local_handle = self._ipc.cudaIpcGetMemHandleBytes(self._local_ptr)
-            handles = _broadcast_gather_object(local_handle, exchange_group)
-            peer_ptrs[self.rank] = self._local_ptr
-            for peer in _selected_peers(self.rank, self.world_size):
-                remote_ptr = self._ipc.cudaIpcOpenMemHandleBytes(handles[peer])
-                peer_ptrs[peer] = remote_ptr
-                self._remote_ptrs.append(remote_ptr)
+        with self._cuda_runtime_device():
+            shared = PCIeOneshotAllReduce._allocate_shared_buffer(
+                exchange_group,
+                slab_bytes,
+                zero_fill=True,
+                ipc=self._ipc,
+                peer_ranks=_selected_peers(self.rank, self.world_size),
+            )
             # Keep the fixed slab addresses in the captured kernel node's
             # parameter bank.  The CuTe rank specialization references only
             # this rank's mapped peers, so unmapped entries remain zero and
             # are dead at compile time.
-            self._slab_ptrs = tuple(peer_ptrs)
+            self._local_ptr = shared.local_ptr
+            self._remote_ptrs = list(shared.remote_ptrs)
+            self._slab_ptrs = shared.peer_ptrs
             # Launchers are session-owned prepared executable objects.  This
             # runtime owns only the caller-established IPC slabs.
-        except Exception:
-            for ptr in self._remote_ptrs:
-                with suppress(Exception):
-                    self._ipc.cudaIpcCloseMemHandle(ptr)
-            self._remote_ptrs.clear()
-            if self._local_ptr:
-                with suppress(Exception):
-                    self._ipc.cudaFree(self._local_ptr)
-                self._local_ptr = 0
-            raise
+            self._closed_remote_indices = set()
+            self._ipc_imports_closed = False
+            self._ipc_exports_freed = False
+            self._coordinated_close_complete = False
+            self._close_collective_failed = False
+            self._closed = False
 
     @property
     def mapped_peer_count(self) -> int:
-        return len(self._remote_ptrs)
+        closed = getattr(self, "_closed_remote_indices", ())
+        return sum(1 for index in range(len(self._remote_ptrs)) if index not in closed)
+
+    def _cuda_runtime_device(self):
+        ipc = getattr(self, "_ipc", None)
+        if ipc is None or not hasattr(ipc, "cudaSetDevice"):
+            return nullcontext()
+        return cuda_runtime_device(self.device, ipc)
 
     def should_allreduce(self, inp: torch.Tensor) -> bool:
         return (
@@ -377,22 +394,99 @@ class PCIeHierarchicalAllReduce:
     def register_graph_buffers(self) -> None:
         return None
 
-    def close(self) -> None:
-        if self._closed:
+    def _closed_import_indices(self) -> set[int]:
+        closed = getattr(self, "_closed_remote_indices", None)
+        if closed is None:
+            closed = set()
+            self._closed_remote_indices = closed
+        return closed
+
+    def _close_ipc_imports_strict(self) -> None:
+        if self._ipc_imports_closed:
             return
         self._closed = True
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.group)
         self._slab_ptrs = ()
-        for ptr in self._remote_ptrs:
-            self._ipc.cudaIpcCloseMemHandle(ptr)
-        self._remote_ptrs.clear()
-        dist.barrier(group=self.group)
+        failures: list[tuple[str, Exception]] = []
+        closed = self._closed_import_indices()
+        has_open_imports = any(
+            index not in closed for index in range(len(self._remote_ptrs))
+        )
+        if has_open_imports:
+            try:
+                with self._cuda_runtime_device():
+                    for index, ptr in enumerate(self._remote_ptrs):
+                        if index in closed:
+                            continue
+                        try:
+                            self._ipc.cudaIpcCloseMemHandle(ptr)
+                        except Exception as exc:
+                            failures.append((f"CUDA IPC import {ptr}", exc))
+                        else:
+                            closed.add(index)
+                    if not failures and len(closed) >= len(self._remote_ptrs):
+                        self._remote_ptrs.clear()
+                        closed.clear()
+                        self._ipc_imports_closed = True
+            except Exception as exc:
+                failures.append((f"CUDA device {self.device}", exc))
+        else:
+            self._remote_ptrs.clear()
+            closed.clear()
+            self._ipc_imports_closed = True
+        if failures:
+            _raise_local_cleanup_errors(
+                "PCIe hierarchical all-reduce", "IPC import close", failures
+            )
+
+    def _free_ipc_exports_strict(self) -> None:
+        if self._ipc_exports_freed:
+            return
+        self._close_ipc_imports_strict()
+        failures: list[tuple[str, Exception]] = []
         if self._local_ptr:
-            self._ipc.cudaFree(self._local_ptr)
-            self._local_ptr = 0
-        dist.barrier(group=self.group)
+            try:
+                with self._cuda_runtime_device():
+                    try:
+                        self._ipc.cudaFree(self._local_ptr)
+                    except Exception as exc:
+                        failures.append((f"CUDA IPC export {self._local_ptr}", exc))
+                    else:
+                        self._local_ptr = 0
+                        self._ipc_exports_freed = True
+            except Exception as exc:
+                failures.append((f"CUDA device {self.device}", exc))
+        else:
+            self._ipc_exports_freed = True
+        if failures:
+            _raise_local_cleanup_errors(
+                "PCIe hierarchical all-reduce", "IPC export free", failures
+            )
+
+    def close(self) -> None:
+        if getattr(self, "_coordinated_close_complete", False):
+            return
+        if getattr(self, "_close_collective_failed", False):
+            return
+        # Drain on-device work before entering the collective protocol so
+        # pre-barrier sync failures remain retryable without poisoning
+        # _close_collective_failed, and self.group is None still drains.
+        if self.device.type == "cuda":
+            with self._cuda_runtime_device():
+                torch.cuda.synchronize(self.device)
+        try:
+            _coordinated_close_channels(
+                (self,),
+                exchange_group=self.group,
+                device=self.device,
+            )
+        except BaseException as exc:
+            if not (
+                isinstance(exc, RuntimeError)
+                and str(exc).startswith("coordinated PCIe close failed during ")
+            ):
+                self._closed = True
+                self._close_collective_failed = True
+            raise
 
     def __enter__(self) -> "PCIeHierarchicalAllReduce":
         return self

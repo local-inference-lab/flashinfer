@@ -675,28 +675,36 @@ def _compile_materializer(
         dtype=torch.bfloat16,
         device=device,
     )
-    args = (
-        _cute_tensor(packed.view(torch.int32), cutlass.Uint32),
-        _cute_tensor(suh.reshape(-1), cutlass.Float16),
-        _cute_tensor(svh.reshape(-1), cutlass.Float16),
-        _cute_tensor(signs_k.reshape(-1), cutlass.Float16),
-        _cute_tensor(signs_n.reshape(-1), cutlass.Float16),
-        _cute_tensor(lut_e4m3_value_table(device), cutlass.Uint8),
-        _cute_tensor(
-            output.view(output.shape[0], output.shape[1], 1), cutlass.BFloat16
-        ),
-        current_cuda_stream(),
-    )
-    return b12x_compile(
-        materializer,
-        *args,
-        compile_spec=KernelCompileSpec.from_key(
-            "moe.trellis.intermediate_hadamard_materialize",
-            1,
-            materializer.__cache_key__,
-            labels=("experts", "k", "n", "bits", "hidden_axis", "joined_upstream"),
-        ),
-    )
+    with torch.cuda.device(device):
+        args = (
+            _cute_tensor(packed.view(torch.int32), cutlass.Uint32),
+            _cute_tensor(suh.reshape(-1), cutlass.Float16),
+            _cute_tensor(svh.reshape(-1), cutlass.Float16),
+            _cute_tensor(signs_k.reshape(-1), cutlass.Float16),
+            _cute_tensor(signs_n.reshape(-1), cutlass.Float16),
+            _cute_tensor(lut_e4m3_value_table(device), cutlass.Uint8),
+            _cute_tensor(
+                output.view(output.shape[0], output.shape[1], 1), cutlass.BFloat16
+            ),
+            current_cuda_stream(device),
+        )
+        return b12x_compile(
+            materializer,
+            *args,
+            compile_spec=KernelCompileSpec.from_key(
+                "moe.trellis.intermediate_hadamard_materialize",
+                1,
+                materializer.__cache_key__,
+                labels=(
+                    "experts",
+                    "k",
+                    "n",
+                    "bits",
+                    "hidden_axis",
+                    "joined_upstream",
+                ),
+            ),
+        )
 
 
 def prepare_intermediate_hadamard_uniform_materializer_inputs(
@@ -907,18 +915,19 @@ def materialize_intermediate_hadamard_uniform(
     device = packed.device
     if any(value.device != device for value in (suh, svh, signs_k, signs_n, output)):
         raise ValueError("materializer tensors must share one CUDA device")
-    compiled(
-        _cute_tensor(packed.view(torch.int32), cutlass.Uint32),
-        _cute_tensor(suh.reshape(-1), cutlass.Float16),
-        _cute_tensor(svh.reshape(-1), cutlass.Float16),
-        _cute_tensor(signs_k.reshape(-1), cutlass.Float16),
-        _cute_tensor(signs_n.reshape(-1), cutlass.Float16),
-        _cute_tensor(lut_e4m3_value_table(device), cutlass.Uint8),
-        _cute_tensor(
-            output.view(output.shape[0], output.shape[1], 1), cutlass.BFloat16
-        ),
-        current_cuda_stream(),
-    )
+    with torch.cuda.device(device):
+        compiled(
+            _cute_tensor(packed.view(torch.int32), cutlass.Uint32),
+            _cute_tensor(suh.reshape(-1), cutlass.Float16),
+            _cute_tensor(svh.reshape(-1), cutlass.Float16),
+            _cute_tensor(signs_k.reshape(-1), cutlass.Float16),
+            _cute_tensor(signs_n.reshape(-1), cutlass.Float16),
+            _cute_tensor(lut_e4m3_value_table(device), cutlass.Uint8),
+            _cute_tensor(
+                output.view(output.shape[0], output.shape[1], 1), cutlass.BFloat16
+            ),
+            current_cuda_stream(device),
+        )
 
 
 IntermediateHadamardUniformK2MaterializerInputs = (

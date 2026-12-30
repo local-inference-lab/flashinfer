@@ -129,6 +129,7 @@ def compile_mxfp6_dense(query_payload, config_payload, ordinal, sm_count):
                 query.in_features,
                 query.activation_format,
                 query.per_row_global_scale,
+                device=torch.device("cuda", int(ordinal)),
             )
             row_gs = None
         else:

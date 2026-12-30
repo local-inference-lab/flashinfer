@@ -303,8 +303,9 @@ def test_materialize_checks_ordinal_device_match_and_scopes_load_programs(monkey
     monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    monkeypatch.setattr(row_topk_prep, "compile_row_topk", fake_compile)
+    monkeypatch.setattr(row_topk_prep, "compile_row_topk_program", fake_compile)
     monkeypatch.setattr(row_topk_prep, "load_programs", fake_load)
+    monkeypatch.setattr(row_topk_prep, "attach_programs", lambda st, _launcher: st)
 
     for bad_ordinal in (None, True, False, -1, "0"):
         with pytest.raises(ValueError, match="ordinal"):
@@ -314,7 +315,8 @@ def test_materialize_checks_ordinal_device_match_and_scopes_load_programs(monkey
         p_idx._materialize(None, SimpleNamespace(ordinal=0))
 
     result = p_idx._materialize(None, SimpleNamespace(ordinal=1))
-    assert result is fake_state
+    assert result.query == q
+    assert result.launcher is fake_state
     assert events == [
         ("enter", 1),
         ("compile", (1, [1])),

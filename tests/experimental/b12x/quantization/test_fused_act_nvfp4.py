@@ -536,7 +536,7 @@ def test_fused_act_nvfp4_compile_spec_isolation_cpu() -> None:
         assert len({spec.hash_key for _, _, spec in calls}) == 6
         assert all(
             spec.kernel_id == "quantization.fused_act_nvfp4"
-            and spec.version == 2
+            and spec.version == 3
             and "grid_ctas" not in spec.json_key
             for _, _, spec in calls
         )

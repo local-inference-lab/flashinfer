@@ -256,6 +256,7 @@ def test_supports_and_tuning_reject_lossy_coercions_and_int32_overflow():
                 split_kv=True,
                 work_slots=1,
                 partial_rows_capacity=1,
+                min_tiles_per_split=4,
             ),
         )
     with pytest.raises(ValueError, match="int32"):
@@ -312,6 +313,7 @@ def test_supports_and_tuning_reject_lossy_coercions_and_int32_overflow():
                 split_kv=True,
                 work_slots=2**31,
                 partial_rows_capacity=64,
+                min_tiles_per_split=4,
             ),
         )
     with pytest.raises(ValueError, match="int32"):
@@ -323,6 +325,7 @@ def test_supports_and_tuning_reject_lossy_coercions_and_int32_overflow():
                 split_kv=True,
                 work_slots=64,
                 partial_rows_capacity=2**31,
+                min_tiles_per_split=4,
             ),
         )
     with pytest.raises(ValueError, match="config fields"):
@@ -606,6 +609,7 @@ def test_bind_aliasing_and_scratch_contracts():
         split_kv=True,
         work_slots=4,
         partial_rows_capacity=32,
+        min_tiles_per_split=4,
     )
     state = _install_cpu_state(decl, config=split_cfg)
     ops = _make_cpu_operands(decl.query)
@@ -880,6 +884,7 @@ def test_run_rejects_crafted_bindings_wrong_plan_and_post_bind_truncation():
         split_kv=True,
         work_slots=4,
         partial_rows_capacity=32,
+        min_tiles_per_split=4,
     )
     state1 = _install_cpu_state(decl1, config=split_cfg)
     _install_cpu_state(decl2, config=split_cfg)

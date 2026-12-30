@@ -45,7 +45,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    get_active_sm_count,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import ld_relaxed_sys_global_v4_u32
@@ -1567,6 +1571,176 @@ def _compiled_add3(
     )
 
 
+class _AddFp32Bf16Launch:
+    """Streaming (fp32 + bf16) -> fp32 or bf16 accumulation (16-step 0-ULP FP32-RS ring)."""
+
+    def __init__(self, out_bf16: bool) -> None:
+        self._out_bf16 = bool(out_bf16)
+
+    @cute.jit
+    def __call__(
+        self,
+        dst_ptr: cute.Pointer,
+        a_fp32_ptr: cute.Pointer,
+        b_bf16_ptr: cute.Pointer,
+        packs: Int64,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            _one_tensor(dst_ptr),
+            _one_tensor(a_fp32_ptr),
+            _one_tensor(b_bf16_ptr),
+            packs,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(_THREADS, 1, 1),
+            cluster=(1, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        dst: cute.Tensor,
+        a_src: cute.Tensor,
+        b_src: cute.Tensor,
+        packs: Int64,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        idx = Int64(bidx) * Int64(_THREADS) + Int64(tidx)
+        step = Int64(gdim) * Int64(_THREADS)
+        while idx < packs:
+            elem0 = idx * Int64(8)
+            a_lo = ld_global_cs_v4_u32(get_ptr_as_int64(a_src, elem0))
+            a_hi = ld_global_cs_v4_u32(get_ptr_as_int64(a_src, elem0 + Int64(4)))
+            bw = ld_global_cs_v4_u32(get_ptr_as_int64(b_src, elem0))
+            b0, b1 = _unpack_bf16x2(bw[0])
+            b2, b3 = _unpack_bf16x2(bw[1])
+            b4, b5 = _unpack_bf16x2(bw[2])
+            b6, b7 = _unpack_bf16x2(bw[3])
+            s0 = u32_as_f32(a_lo[0]) + b0
+            s1 = u32_as_f32(a_lo[1]) + b1
+            s2 = u32_as_f32(a_lo[2]) + b2
+            s3 = u32_as_f32(a_lo[3]) + b3
+            s4 = u32_as_f32(a_hi[0]) + b4
+            s5 = u32_as_f32(a_hi[1]) + b5
+            s6 = u32_as_f32(a_hi[2]) + b6
+            s7 = u32_as_f32(a_hi[3]) + b7
+            if cutlass.const_expr(self._out_bf16):
+                _st_global_cs_v4_u32(
+                    get_ptr_as_int64(dst, elem0),
+                    _pack_bf16x2(s0, s1),
+                    _pack_bf16x2(s2, s3),
+                    _pack_bf16x2(s4, s5),
+                    _pack_bf16x2(s6, s7),
+                )
+            else:
+                _st_global_cs_v4_f32(get_ptr_as_int64(dst, elem0), s0, s1, s2, s3)
+                _st_global_cs_v4_f32(
+                    get_ptr_as_int64(dst, elem0 + Int64(4)), s4, s5, s6, s7
+                )
+            idx += step
+
+
+@program_cache
+def _compiled_add_fp32_bf16(out_bf16: bool) -> Callable:
+    launch = _AddFp32Bf16Launch(out_bf16)
+    dst_ty = cutlass.BFloat16 if out_bf16 else Float32
+    return _compile(
+        "comm.pcie_dma.add_fp32_bf16",
+        (bool(out_bf16),),
+        launch,
+        _fake_ptr(dst_ty, 16),
+        _fake_ptr(Float32, 16),
+        _fake_ptr(cutlass.BFloat16, 16),
+        Int64(1),
+        Int32(1),
+    )
+
+
+class _Sum2Bf16ToFp32Launch:
+    """Streaming 2-input BF16 -> FP32 accumulation (PIX-pair Stage 0, zero L2 pollution)."""
+
+    @cute.jit
+    def __call__(
+        self,
+        dst_ptr: cute.Pointer,
+        s0_ptr: cute.Pointer,
+        s1_ptr: cute.Pointer,
+        packs: Int64,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            _one_tensor(dst_ptr),
+            _one_tensor(s0_ptr),
+            _one_tensor(s1_ptr),
+            packs,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(_THREADS, 1, 1),
+            cluster=(1, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        dst: cute.Tensor,
+        s0: cute.Tensor,
+        s1: cute.Tensor,
+        packs: Int64,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        idx = Int64(bidx) * Int64(_THREADS) + Int64(tidx)
+        step = Int64(gdim) * Int64(_THREADS)
+        while idx < packs:
+            elem0 = idx * Int64(8)
+            w0 = ld_global_cs_v4_u32(get_ptr_as_int64(s0, elem0))
+            w1 = ld_global_cs_v4_u32(get_ptr_as_int64(s1, elem0))
+            acc = cute.make_rmem_tensor((8,), Float32)
+            for word in cutlass.range_constexpr(4):
+                a0, a1 = _unpack_bf16x2(w0[word])
+                b0, b1 = _unpack_bf16x2(w1[word])
+                acc[word * 2] = a0 + b0
+                acc[word * 2 + 1] = a1 + b1
+            _st_global_cs_v4_f32(
+                get_ptr_as_int64(dst, elem0),
+                acc[0],
+                acc[1],
+                acc[2],
+                acc[3],
+            )
+            _st_global_cs_v4_f32(
+                get_ptr_as_int64(dst, elem0 + Int64(4)),
+                acc[4],
+                acc[5],
+                acc[6],
+                acc[7],
+            )
+            idx += step
+
+
+@program_cache
+def _compiled_sum2_bf16_to_fp32() -> Callable:
+    launch = _Sum2Bf16ToFp32Launch()
+    return _compile(
+        "comm.pcie_dma.sum2_bf16_to_fp32",
+        (),
+        launch,
+        _fake_ptr(Float32, 16),
+        _fake_ptr(cutlass.BFloat16, 16),
+        _fake_ptr(cutlass.BFloat16, 16),
+        Int64(1),
+        Int32(1),
+    )
+
+
 @program_cache
 def _compiled_quant(codec: str) -> Callable:
     launch = _QuantLaunch(codec)
@@ -1644,6 +1818,14 @@ def _grid_for_packs(packs: int, *, max_grid: int = _MAX_GRID) -> int:
     return max(1, min(int(max_grid), (int(packs) + _THREADS - 1) // _THREADS))
 
 
+def _add3_max_grid() -> int:
+    try:
+        sms = int(get_active_sm_count())
+    except (AssertionError, RuntimeError):
+        return _ADD3_MAX_GRID
+    return max(1, min(_ADD3_MAX_GRID, sms))
+
+
 def _grid_for_quant_blocks(blocks: int) -> int:
     return max(
         1,
@@ -1665,6 +1847,9 @@ class DmaLaunchers:
     wait_add: tuple[Callable, ...]
     add3: tuple[Callable, ...] = ()
     sm_copy: Callable | None = None
+    sum2_bf16_to_fp32: Callable | None = None
+    add_fp32_bf16_to_fp32: Callable | None = None
+    add_fp32_bf16_to_bf16: Callable | None = None
     quant: Callable | None = None
     dequant_store: Callable | None = None
     dequant_accum: Callable | None = None
@@ -1680,6 +1865,9 @@ class DmaLaunchers:
             self.wait_add,
             self.add3,
             self.sm_copy,
+            self.sum2_bf16_to_fp32,
+            self.add_fp32_bf16_to_fp32,
+            self.add_fp32_bf16_to_bf16,
             self.quant,
             self.dequant_store,
             self.dequant_accum,
@@ -1709,7 +1897,7 @@ def compile_launchers(
 ) -> DmaLaunchers:
     """Resolve the primitive programs reachable by declaration metadata."""
 
-    if int(world_size) not in (2, 3, 4, 6, 8, 10, 16):
+    if int(world_size) not in (2, 3, 4, 6, 8, 9, 10, 16):
         raise ValueError(f"unsupported DMA world size {world_size}")
     mode = str(wire_mode)
     codec = "i8" if mode.startswith("i8") else "mx" if mode.startswith("mx") else "e4m3"
@@ -1726,6 +1914,15 @@ def compile_launchers(
             _compiled_add3(dtype, use_load_cs, use_store_cs) for dtype in _DTYPES
         ),
         sm_copy=_compiled_sm_copy(),
+        sum2_bf16_to_fp32=_compiled_sum2_bf16_to_fp32()
+        if int(world_size) == 9 and not compressed
+        else None,
+        add_fp32_bf16_to_fp32=_compiled_add_fp32_bf16(False)
+        if int(world_size) == 9 and not compressed
+        else None,
+        add_fp32_bf16_to_bf16=_compiled_add_fp32_bf16(True)
+        if int(world_size) == 9 and not compressed
+        else None,
         quant=_compiled_quant(codec) if compressed else None,
         dequant_store=_compiled_dequant_store(codec) if compressed else None,
         dequant_accum=_compiled_dequant_accum(codec, int(world_size) - 1)
@@ -1959,7 +2156,67 @@ class DmaKernels:
             _ptr(dtype, b_ptr, 16),
             _ptr(dtype, c_ptr, 16),
             packs,
-            _grid_for_packs(packs, max_grid=_ADD3_MAX_GRID),
+            _grid_for_packs(packs, max_grid=_add3_max_grid()),
+            current_cuda_stream(),
+        )
+
+    def dma_sum2_bf16_to_fp32(
+        self,
+        dst_fp32_ptr: int,
+        s0_ptr: int,
+        s1_ptr: int,
+        elems: int,
+    ) -> None:
+        packs = int(elems) // 8
+        raw = self._require_launchers().sum2_bf16_to_fp32
+        if raw is None:
+            raise RuntimeError("DMA sum2_bf16_to_fp32 launcher was not prepared")
+        raw(
+            _ptr(Float32, dst_fp32_ptr, 16),
+            _ptr(cutlass.BFloat16, s0_ptr, 16),
+            _ptr(cutlass.BFloat16, s1_ptr, 16),
+            packs,
+            _grid_for_packs(packs, max_grid=_MAX_GRID),
+            current_cuda_stream(),
+        )
+
+    def dma_add_fp32_bf16_to_fp32(
+        self,
+        dst_fp32_ptr: int,
+        a_fp32_ptr: int,
+        b_bf16_ptr: int,
+        elems: int,
+    ) -> None:
+        packs = int(elems) // 8
+        raw = self._require_launchers().add_fp32_bf16_to_fp32
+        if raw is None:
+            raise RuntimeError("DMA add_fp32_bf16_to_fp32 launcher was not prepared")
+        raw(
+            _ptr(Float32, dst_fp32_ptr, 16),
+            _ptr(Float32, a_fp32_ptr, 16),
+            _ptr(cutlass.BFloat16, b_bf16_ptr, 16),
+            packs,
+            _grid_for_packs(packs, max_grid=_MAX_GRID),
+            current_cuda_stream(),
+        )
+
+    def dma_add_fp32_bf16_to_bf16(
+        self,
+        dst_bf16_ptr: int,
+        a_fp32_ptr: int,
+        b_bf16_ptr: int,
+        elems: int,
+    ) -> None:
+        packs = int(elems) // 8
+        raw = self._require_launchers().add_fp32_bf16_to_bf16
+        if raw is None:
+            raise RuntimeError("DMA add_fp32_bf16_to_bf16 launcher was not prepared")
+        raw(
+            _ptr(cutlass.BFloat16, dst_bf16_ptr, 16),
+            _ptr(Float32, a_fp32_ptr, 16),
+            _ptr(cutlass.BFloat16, b_bf16_ptr, 16),
+            packs,
+            _grid_for_packs(packs, max_grid=_MAX_GRID),
             current_cuda_stream(),
         )
 

@@ -9,7 +9,7 @@ import weakref
 import cuda.bindings.driver as cuda
 import cutlass
 import torch
-from cutlass import Float32
+from cutlass import Float32, Int32
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
@@ -46,7 +46,7 @@ from ._tuning import (
 _COMPONENT = "attention.relative_decode"
 _FORWARD_ID = "attention.relative_decode.forward"
 _MERGE_ID = "attention.relative_decode.merge"
-_COMPILE_VERSION = 9
+_COMPILE_VERSION = 11
 _TMA_MAX_BYTE_STRIDE = 1 << 40
 _FLOAT32_MAX = float(torch.finfo(torch.float32).max)
 
@@ -540,7 +540,6 @@ def _forward_kernel(query: RelativeDecodeQuery, config: RelativeDecodeConfig):
         stage_rows=config.stage_rows,
         num_stages=config.num_stages,
         num_consumer_warps=config.num_consumer_warps,
-        min_tiles_per_split=config.min_tiles_per_split,
     )
 
 
@@ -555,7 +554,32 @@ def _merge_kernel(query: RelativeDecodeQuery, config: RelativeDecodeConfig):
         page_or_window=query.page_or_window,
         window_left=query.window_left,
         stage_rows=config.stage_rows,
-        min_tiles_per_split=config.min_tiles_per_split,
+    )
+
+
+def _compile_query_payload(query: RelativeDecodeQuery) -> FrozenMapping:
+    """Canonicalize runtime-only capacity and SM-count fields ignored by compilation."""
+    return FrozenMapping(
+        TUNING.encode_query(
+            replace(
+                query,
+                max_batch=1,
+                max_total_q=1,
+                sm_count=1,
+                autotune_effort="default",
+            )
+        )
+    )
+
+
+def _compile_config_payload(config: RelativeDecodeConfig) -> FrozenMapping:
+    """Canonicalize runtime-only split knobs so compile jobs and caches deduplicate."""
+    return FrozenMapping(
+        replace(
+            config,
+            max_splits=2 if config.split_kv else 1,
+            min_tiles_per_split=2,
+        ).to_dict()
     )
 
 
@@ -578,6 +602,7 @@ def compile_relative_decode(query_payload, config_payload, ordinal):
             _forward_kernel(query, config),
             *fwd_args,
             Float32(1.0),
+            Int32(2),
             stream,
             compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
         )
@@ -588,6 +613,7 @@ def compile_relative_decode(query_payload, config_payload, ordinal):
             programs["merge"] = b12x_compile(
                 _merge_kernel(query, config),
                 *merge_args,
+                Int32(2),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
                     _MERGE_ID, _COMPILE_VERSION, key
@@ -1654,6 +1680,7 @@ class PreparedRelativeDecode:
 
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
+            min_tiles = Int32(self.config.min_tiles_per_split)
             run_compiled(
                 self.programs["forward"],
                 (
@@ -1662,6 +1689,7 @@ class PreparedRelativeDecode:
                         for name, _, dt, align in _FORWARD_OPERANDS
                     ),
                     Float32(scale),
+                    min_tiles,
                     stream,
                 ),
             )
@@ -1674,6 +1702,7 @@ class PreparedRelativeDecode:
                             _to_kernel_operand(exec_tensors[name], dt, align)
                             for name, _, dt, align in _MERGE_OPERANDS
                         ),
+                        min_tiles,
                         stream,
                     ),
                 )
@@ -1727,7 +1756,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     TUNING.validate_query(query, None)
     if override is not None:
         TUNING.validate_config(query, override, None)
-    compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
+    compile_query = _compile_query_payload(query)
 
     def compile_jobs(config, detected):
         TUNING.validate_config(query, config, None)
@@ -1735,7 +1764,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             CompileJob.create(
                 "b12x.attention.relative_decode._preparation:compile_relative_decode",
                 compile_query,
-                config.to_dict(),
+                _compile_config_payload(config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -1783,7 +1812,9 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             else None
         )
         with torch.cuda.device(dev):
-            programs = compile_relative_decode(compile_query, config.to_dict(), ordinal)
+            programs = compile_relative_decode(
+                compile_query, _compile_config_payload(config), ordinal
+            )
             load_programs(programs)
             state = PreparedRelativeDecode(
                 query=query,

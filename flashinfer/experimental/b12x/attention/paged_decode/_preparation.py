@@ -189,6 +189,18 @@ def _merge_kernel(query: PagedDecodeQuery, config: PagedDecodeConfig):
 _LAUNCH_ONLY_FIELDS = frozenset(("max_batch", "sm_count", "max_splits"))
 
 
+def _compile_query_payload(query: PagedDecodeQuery) -> dict[str, object]:
+    """Encode compile-relevant query fields without launch-only sizing or effort."""
+    return TUNING.encode_query(
+        replace(query, max_batch=1, sm_count=1, autotune_effort="default")
+    )
+
+
+def _compile_config_payload(config: PagedDecodeConfig) -> dict[str, object]:
+    """Encode compile-relevant config fields without runtime-only max_splits."""
+    return replace(config, max_splits=2 if config.split_kv else 1).to_dict()
+
+
 def _compile_key(query: PagedDecodeQuery, config: PagedDecodeConfig) -> tuple:
     fields = {
         **TUNING.encode_query(query),
@@ -1076,14 +1088,14 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         has_tree_mask=bool(caps.has_tree_mask),
     )
     TUNING.validate_query(query, None)
-    compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
+    compile_query = _compile_query_payload(query)
 
     def compile_jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.attention.paged_decode._preparation:compile_paged_decode",
                 compile_query,
-                config.to_dict(),
+                _compile_config_payload(config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -1098,7 +1110,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         config = selection.config
         dev = torch.device("cuda", detected.ordinal)
         programs = compile_paged_decode(
-            compile_query, config.to_dict(), detected.ordinal
+            compile_query, _compile_config_payload(config), detected.ordinal
         )
         load_programs(programs)
         dummy_part = (

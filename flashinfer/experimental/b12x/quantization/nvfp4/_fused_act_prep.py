@@ -92,6 +92,13 @@ FUSED_ACT_TUNING = make_fixed_contract(
 )
 
 
+def _compile_query_payload(query: FusedActNvfp4Query) -> FrozenMapping:
+    """Canonicalize ``max_m`` so capacity buckets share one compiled bundle."""
+    payload = FUSED_ACT_TUNING.encode_query(query)
+    payload["max_m"] = FUSED_ACT_NVFP4_MAX_M
+    return FrozenMapping(payload)
+
+
 @program_cache(scope="preparation")
 def compile_fused_act_plan(payload, ordinal):
     q = FusedActNvfp4Query(**dict(payload))
@@ -131,6 +138,10 @@ class PreparedFusedActNvfp4:
         swiglu_beta: float | None = None,
     ) -> None:
         q = self.query
+        if isinstance(x, torch.Tensor) and x.ndim == 2 and int(x.shape[0]) > q.max_m:
+            raise ValueError(
+                f"runtime m={int(x.shape[0])} exceeds compiled max_m={q.max_m}"
+            )
         launch_fused_act_nvfp4(
             x=x,
             fp4_out=fp4_out,
@@ -146,7 +157,7 @@ class PreparedFusedActNvfp4:
             swiglu_beta=swiglu_beta,
             fast_math=q.fast_math,
             use_pdl=q.use_pdl,
-            max_m=q.max_m,
+            max_m=None,
             compiled=self.bundle,
         )
 
@@ -229,19 +240,19 @@ def plan_fused_act(caps: FusedActCaps, *, invocation=None, override=None) -> Pla
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
 
+    compile_payload = _compile_query_payload(query)
+
     def jobs(config, detected):
         return (
             CompileJob.create(
                 "b12x.quantization.nvfp4._fused_act_prep:compile_fused_act_plan",
-                FUSED_ACT_TUNING.encode_query(query),
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, detected):
-        bundle = compile_fused_act_plan(
-            FUSED_ACT_TUNING.encode_query(query), detected.ordinal
-        )
+        bundle = compile_fused_act_plan(compile_payload, detected.ordinal)
         load_programs(bundle)
         cuda_device = torch.device("cuda", detected.ordinal)
         return attach_programs(

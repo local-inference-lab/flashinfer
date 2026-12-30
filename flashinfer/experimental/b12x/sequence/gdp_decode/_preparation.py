@@ -178,6 +178,12 @@ class _GdpDecodeState:
         self.multi_commit(binding)
 
 
+def _compile_query_payload(query: GdpDecodeQuery) -> dict[str, object]:
+    payload = query.to_dict()
+    payload.pop("autotune_effort", None)
+    return payload
+
+
 def plan(
     caps: Caps,
     *,
@@ -189,13 +195,14 @@ def plan(
         raise TypeError("plan requires gdp_decode.Caps")
     invocation = FrozenMapping(invocation)
     query = _query_from_caps(caps, invocation)
+    compile_payload = _compile_query_payload(query)
 
     def compile_jobs(config, device):
         del device
         return (
             CompileJob.create(
                 "b12x.sequence.gdp_decode._preparation:compile_decode",
-                query.to_dict(),
+                compile_payload,
                 TUNING.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
             ),
@@ -210,7 +217,7 @@ def plan(
     def materialize(selection, device):
         config = selection.config
         programs = compile_decode(
-            query.to_dict(), TUNING.encode_config(config), device.ordinal
+            compile_payload, TUNING.encode_config(config), device.ordinal
         )
         load_programs(programs)
         return _GdpDecodeState(query, _scratch_layout(caps, config=config), **programs)

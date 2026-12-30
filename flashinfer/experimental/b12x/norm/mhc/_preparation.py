@@ -101,14 +101,15 @@ def _lower_native(query, config, device):
     route = query.operation
     if config.backend == "tf32_fused":
         if config.fused_res_cs_store < 0:
-            from . import _fused_tf32
+            from ._tuning import _query_l2_size_bytes
 
             total_steps = hidden // 32
             residual_bytes = int(tokens) * _MHC_MULT * int(hidden) * 2
-            fused_res_cs_store = _fused_tf32.mhc_default_res_cs_store(
-                residual_bytes,
-                is_decode=config.projection_k_splits == total_steps,
-                device=device.identity,
+            is_decode = config.projection_k_splits == total_steps
+            fused_res_cs_store = (
+                True
+                if is_decode
+                else residual_bytes > _query_l2_size_bytes(query, device)
             )
         else:
             fused_res_cs_store = bool(config.fused_res_cs_store)
@@ -1025,13 +1026,29 @@ def plan_mhc(caps, *, invocation=FrozenMapping(), override=None):
     if supplied:
         raise ValueError(f"unknown MHC invocation fields: {sorted(supplied)}")
     from . import _fused_tf32
+    from b12x._lib.utils.l2 import (
+        _extract_capability_and_l2,
+        _parse_cuda_ordinal,
+        _query_cuda_l2_cache_bytes,
+    )
 
     fused_pdl = _fused_tf32._fused_pdl_enabled(caps.device)
+    _, explicit_l2, _ = _extract_capability_and_l2(caps.device)
+    if explicit_l2 is None:
+        is_cuda, ordinal = _parse_cuda_ordinal(caps.device)
+        if is_cuda:
+            explicit_l2, _ = _query_cuda_l2_cache_bytes(ordinal)
+    resolved_l2 = (
+        {"B12X_MHC_L2_SIZE_BYTES_RESOLVED": str(explicit_l2)}
+        if explicit_l2 is not None
+        else {}
+    )
     controls = FrozenMapping(
         {
             **{name: os.environ[name] for name in _CONTROL_NAMES if name in os.environ},
             "B12X_AUTOTUNE_EFFORT": capture_autotune_effort().value,
             "B12X_MHC_FUSED_PDL_RESOLVED": "1" if fused_pdl else "0",
+            **resolved_l2,
         }
     )
     codegen = _codegen_snapshot()
@@ -1055,11 +1072,22 @@ def plan_mhc(caps, *, invocation=FrozenMapping(), override=None):
 
     def native(config, device):
         # Candidates reuse their config objects; identity avoids hashing configs.
+        l2_size = getattr(device, "l2_cache_size", None)
         entry = lowered.get(id(config))
-        if entry is None or entry[0] is not config or entry[1] is not device.identity:
-            entry = (config, device.identity, _lower_native(query, config, device))
+        if (
+            entry is None
+            or entry[0] is not config
+            or entry[1] is not device.identity
+            or entry[2] != l2_size
+        ):
+            entry = (
+                config,
+                device.identity,
+                l2_size,
+                _lower_native(query, config, device),
+            )
             lowered[id(config)] = entry
-        return entry[2]
+        return entry[3]
 
     def memory(config, device):
         if query.operation in ("post", "collapse") or query.output_mode == "functional":

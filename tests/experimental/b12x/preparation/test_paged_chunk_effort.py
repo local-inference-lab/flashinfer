@@ -62,6 +62,7 @@ def lower(q, *, residency=1, policy=False, split=True):
             apply_chunk_efficiency_policy=policy,
             extend_bf16_wide_tile=None,
             extend_fp8_pv_repack=None,
+            extend_fp8_kv_repack_d128=None,
         ),
     )
 

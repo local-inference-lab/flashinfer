@@ -153,7 +153,11 @@ def _compile_w4a16_small_m_direct(
     )
     cached = _SMALL_M_DIRECT_CACHE.get(cache_key)
     if cached is not None:
-        return cached
+        return (
+            cached
+            if cached.reserve_sms == int(reserve_sms)
+            else cached._replace(reserve_sms=int(reserve_sms))
+        )
 
     kernel = MoEMicroKernelW4A16SmallMDirect(
         activation=activation,
@@ -245,6 +249,7 @@ def _compile_w4a16_small_m_direct(
         fast_math=bool(fast_math),
         topk_ids_dtype=topk_ids_dtype,
         compile_time_phase=int(compile_time_phase),
+        reserve_sms=int(reserve_sms),
     )
     _SMALL_M_DIRECT_CACHE[cache_key] = launch
     return launch
@@ -405,6 +410,7 @@ def _w4a16_small_m_direct_launch_flat(
     stream_int: int,
     *,
     launcher: _W4A16SmallMDirectLaunch | None = None,
+    reserve_sms: int = 0,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     direct_launch = (
@@ -426,6 +432,7 @@ def _w4a16_small_m_direct_launch_flat(
             swiglu_beta=swiglu_beta,
             w13_layout=w13_layout,
             device=a_input.device,
+            reserve_sms=reserve_sms,
         )
     )
 
@@ -438,6 +445,7 @@ def _w4a16_small_m_direct_launch_flat(
             device=a_input.device,
             stream=stream_int,
             owner="MoEMicroKernelW4A16SmallMDirect",
+            reserve_sms=int(direct_launch.reserve_sms),
         )
     ids_dtype = cutlass.Int64 if topk_ids.dtype == torch.int64 else cutlass.Int32
     direct_launch.compiled(

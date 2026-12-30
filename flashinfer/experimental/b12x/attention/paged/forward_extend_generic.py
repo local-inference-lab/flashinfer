@@ -67,7 +67,7 @@ from b12x._lib.intrinsics.memory import (
 )
 
 from ._selected_forward_config import SELECTION_WIDTH
-from .forward_paged import _max_nan_f32, _pv_bf16_pair_mask
+from .forward_paged import _max_nan_f32, _paged_kv_l2_policy, _pv_bf16_pair_mask
 from .traits import PagedForwardTraits
 from ._controls import paged_control
 
@@ -3543,6 +3543,7 @@ class PagedForwardKernel:
         msa_union_tile: bool = False,
         page_size: int = 64,
         use_fp8_pv_repack: bool = False,
+        use_fp8_kv_repack_bf16: bool | None = None,
         split_kv: bool = False,
     ):
         self.dtype_q = dtype_q
@@ -3639,7 +3640,10 @@ class PagedForwardKernel:
             and not use_native_fp8_qk
             and not use_native_fp8_pv
             and self.page_size == 128
-            and self.window_left == 511
+            and (
+                use_fp8_kv_repack_bf16 is True
+                or (use_fp8_kv_repack_bf16 is None and self.window_left == 511)
+            )
             and traits.cta_tile_q == 128
             and self.stage_tile_rows == 32
             and traits.head_dim_qk == 128
@@ -5275,6 +5279,11 @@ class PagedForwardKernel:
         mKTmaDescFlat = cute.flatten(mKTmaDescPtrs)
         mVTmaDescFlat = cute.flatten(mVTmaDescPtrs)
         if const_expr(self.use_paged_k_tma or self.use_paged_v_tma):
+            kv_l2_policy = (
+                _paged_kv_l2_policy(packed_qo_len, Int32(self.traits.cta_tile_q))
+                if const_expr(not self.use_paged_kv_tma_fp8_raw_issue)
+                else Int64(0)
+            )
             mKCacheTHead = (
                 mKCacheT[None, None, kv_head_idx, None]
                 if const_expr(not self.use_paged_kv_tma_fp8_raw_issue)
@@ -5317,21 +5326,41 @@ class PagedForwardKernel:
                     else None
                 )
                 load_K_tma0, _, _ = cute_copy.tma_get_copy_fn(
-                    tma_atom_K, 0, cute.make_layout(1), gKTma0, sKPlane0
+                    tma_atom_K,
+                    0,
+                    cute.make_layout(1),
+                    gKTma0,
+                    sKPlane0,
+                    cache_policy=kv_l2_policy,
                 )
                 load_K_tma1, _, _ = cute_copy.tma_get_copy_fn(
-                    tma_atom_K, 0, cute.make_layout(1), gKTma1, sKPlane1
+                    tma_atom_K,
+                    0,
+                    cute.make_layout(1),
+                    gKTma1,
+                    sKPlane1,
+                    cache_policy=kv_l2_policy,
                 )
                 load_K_tma2, _, _ = (
                     cute_copy.tma_get_copy_fn(
-                        tma_atom_K, 0, cute.make_layout(1), gKTma2, sKPlane2
+                        tma_atom_K,
+                        0,
+                        cute.make_layout(1),
+                        gKTma2,
+                        sKPlane2,
+                        cache_policy=kv_l2_policy,
                     )
                     if const_expr(self.kv_tma_plane_count > 2)
                     else (None, None, None)
                 )
                 load_K_tma3, _, _ = (
                     cute_copy.tma_get_copy_fn(
-                        tma_atom_K, 0, cute.make_layout(1), gKTma3, sKPlane3
+                        tma_atom_K,
+                        0,
+                        cute.make_layout(1),
+                        gKTma3,
+                        sKPlane3,
+                        cache_policy=kv_l2_policy,
                     )
                     if const_expr(self.kv_tma_plane_count > 2)
                     else (None, None, None)
@@ -5387,21 +5416,41 @@ class PagedForwardKernel:
                     else None
                 )
                 load_V_tma0, _, _ = cute_copy.tma_get_copy_fn(
-                    tma_atom_V, 0, cute.make_layout(1), gVTma0, sVPlane0
+                    tma_atom_V,
+                    0,
+                    cute.make_layout(1),
+                    gVTma0,
+                    sVPlane0,
+                    cache_policy=kv_l2_policy,
                 )
                 load_V_tma1, _, _ = cute_copy.tma_get_copy_fn(
-                    tma_atom_V, 0, cute.make_layout(1), gVTma1, sVPlane1
+                    tma_atom_V,
+                    0,
+                    cute.make_layout(1),
+                    gVTma1,
+                    sVPlane1,
+                    cache_policy=kv_l2_policy,
                 )
                 load_V_tma2, _, _ = (
                     cute_copy.tma_get_copy_fn(
-                        tma_atom_V, 0, cute.make_layout(1), gVTma2, sVPlane2
+                        tma_atom_V,
+                        0,
+                        cute.make_layout(1),
+                        gVTma2,
+                        sVPlane2,
+                        cache_policy=kv_l2_policy,
                     )
                     if const_expr(self.kv_tma_plane_count > 2)
                     else (None, None, None)
                 )
                 load_V_tma3, _, _ = (
                     cute_copy.tma_get_copy_fn(
-                        tma_atom_V, 0, cute.make_layout(1), gVTma3, sVPlane3
+                        tma_atom_V,
+                        0,
+                        cute.make_layout(1),
+                        gVTma3,
+                        sVPlane3,
+                        cache_policy=kv_l2_policy,
                     )
                     if const_expr(self.kv_tma_plane_count > 2)
                     else (None, None, None)
@@ -8258,6 +8307,7 @@ def build_extend_forward_kernel(
     msa_union_tile: bool = False,
     page_size: int = 64,
     use_fp8_pv_repack: bool = False,
+    use_fp8_kv_repack_bf16: bool | None = None,
     split_kv: bool = False,
 ):
     enable_paged_kv_tma = paged_control("B12X_PAGED_KV_TMA", "1") != "0"
@@ -8279,5 +8329,6 @@ def build_extend_forward_kernel(
         msa_union_tile=msa_union_tile,
         page_size=page_size,
         use_fp8_pv_repack=use_fp8_pv_repack,
+        use_fp8_kv_repack_bf16=use_fp8_kv_repack_bf16,
         split_kv=split_kv,
     )

@@ -10,11 +10,20 @@ explicit and independent of compiler defaults.
 
 from __future__ import annotations
 
+import operator
 from typing import Tuple
 
 from cutlass import Float32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+PACK_BYTES = 16
+# Recommended PTX nanosleep backoff constants for fused collectives that overlap
+# RDMA wait with concurrent GPU work (via spin_until_eq_acquire_*_u64). Plain
+# one-shot all-reduce polls with sleep_ns=0 so unoverlapped collectives on
+# unified-memory hosts avoid nanosleep wakeup jitter.
+HOST_POLL_SLEEP_NS = 128
+GPU_WAKE_SLEEP_NS = 64
 
 
 def _asm(
@@ -120,24 +129,36 @@ def st_relaxed_sys_u64(addr: Int64, value: Uint64, *, loc=None, ip=None) -> None
     )
 
 
+def _validate_sleep_ns(sleep_ns: int) -> int:
+    """Validate and coerce compile-time ``nanosleep.u32`` backoff duration."""
+    if isinstance(sleep_ns, bool):
+        raise TypeError(f"sleep_ns must be an integer, got {sleep_ns!r}")
+    sleep_ns_int = operator.index(sleep_ns)
+    if not 0 <= sleep_ns_int <= 0xFFFFFFFF:
+        raise ValueError(f"sleep_ns must be in 0..4294967295, got {sleep_ns}")
+    return sleep_ns_int
+
+
 @dsl_user_op
 def spin_until_eq_acquire_sys_u64(
-    addr: Int64, expected: Uint64, limit: Uint32, *, loc=None, ip=None
+    addr: Int64,
+    expected: Uint64,
+    limit: Uint32,
+    *,
+    sleep_ns: int = 0,
+    loc=None,
+    ip=None,
 ) -> Uint32:
     """Spin until the word at ``addr`` equals ``expected`` (system scope).
 
     Returns 0 on success and 1 after ``limit`` polls without a match, so a
-    dead peer or proxy surfaces as an error instead of a hung kernel.
+    dead peer or proxy surfaces as an error instead of a hung kernel. When
+    ``sleep_ns > 0``, executes PTX ``nanosleep.u32`` only on poll misses to
+    reduce coherent-memory fabric contention during concurrent GPU work.
     """
-    return Uint32(
-        _asm(
-            T.i32(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Uint64(expected).ir_value(loc=loc, ip=ip),
-                Uint32(limit).ir_value(loc=loc, ip=ip),
-            ],
-            """
+    sleep_ns_int = _validate_sleep_ns(sleep_ns)
+    if sleep_ns_int == 0:
+        ptx = """
             {
                 .reg .pred pending, expired;
                 .reg .b64 seen;
@@ -154,7 +175,38 @@ def spin_until_eq_acquire_sys_u64(
                 mov.u32 $0, 1;
             roce_done:
             }
-            """,
+            """
+    else:
+        ptx = f"""
+            {{
+                .reg .pred pending, expired;
+                .reg .b64 seen;
+                .reg .b32 polls;
+                mov.u32 polls, 0;
+                mov.u32 $0, 0;
+            roce_wait:
+                ld.acquire.sys.global.u64 seen, [$1];
+                setp.ne.u64 pending, seen, $2;
+                @!pending bra roce_done;
+                add.u32 polls, polls, 1;
+                setp.ge.u32 expired, polls, $3;
+                @expired bra roce_timeout;
+                nanosleep.u32 {sleep_ns_int};
+                bra roce_wait;
+            roce_timeout:
+                mov.u32 $0, 1;
+            roce_done:
+            }}
+            """
+    return Uint32(
+        _asm(
+            T.i32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(expected).ir_value(loc=loc, ip=ip),
+                Uint32(limit).ir_value(loc=loc, ip=ip),
+            ],
+            ptx,
             "=&r,l,l,r",
             loc=loc,
             ip=ip,
@@ -164,16 +216,17 @@ def spin_until_eq_acquire_sys_u64(
 
 @dsl_user_op
 def spin_until_eq_acquire_gpu_u64(
-    addr: Int64, expected: Uint64, *, loc=None, ip=None
+    addr: Int64,
+    expected: Uint64,
+    *,
+    sleep_ns: int = 0,
+    loc=None,
+    ip=None,
 ) -> None:
     """Spin in GPU L2 until the word at ``addr`` equals ``expected`` (GPU scope)."""
-    _asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint64(expected).ir_value(loc=loc, ip=ip),
-        ],
-        """
+    sleep_ns_int = _validate_sleep_ns(sleep_ns)
+    if sleep_ns_int == 0:
+        ptx = """
         {
             .reg .pred pending;
             .reg .b64 seen;
@@ -182,7 +235,28 @@ def spin_until_eq_acquire_gpu_u64(
             setp.ne.u64 pending, seen, $1;
             @pending bra roce_gpu_wait;
         }
-        """,
+        """
+    else:
+        ptx = f"""
+        {{
+            .reg .pred pending;
+            .reg .b64 seen;
+        roce_gpu_wait:
+            ld.acquire.gpu.global.u64 seen, [$0];
+            setp.ne.u64 pending, seen, $1;
+            @!pending bra roce_gpu_done;
+            nanosleep.u32 {sleep_ns_int};
+            bra roce_gpu_wait;
+        roce_gpu_done:
+        }}
+        """
+    _asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint64(expected).ir_value(loc=loc, ip=ip),
+        ],
+        ptx,
         "l,l",
         loc=loc,
         ip=ip,

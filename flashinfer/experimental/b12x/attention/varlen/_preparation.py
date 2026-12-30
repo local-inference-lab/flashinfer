@@ -11,6 +11,7 @@ from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.l2 import get_l2_cache_size
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
@@ -162,6 +163,7 @@ def compile_varlen_attention(query_payload, invocation, config_payload, ordinal)
             q_stride=tuple(invocation["q_stride"]),
             k_stride=tuple(invocation["k_stride"]),
             v_stride=tuple(invocation["v_stride"]),
+            l2_cache_size=get_l2_cache_size(idx),
         )
 
 

@@ -184,6 +184,7 @@ def test_launch_exl3_roofline_clamps_runtime_sms_and_split_k(monkeypatch):
         down_svh=_make_fake_cuda_tensor((H,), torch.float16),
     )
 
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
     monkeypatch.setattr(erl, "current_cuda_stream", lambda: 1234)
     monkeypatch.setattr(erl, "pack_topk_routes_by_expert", lambda *a, **kw: None)
     seen_calls: list[tuple[torch.device, object]] = []

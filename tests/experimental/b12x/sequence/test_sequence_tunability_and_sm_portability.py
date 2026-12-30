@@ -174,6 +174,7 @@ def test_gdn_decode_kda_exposes_recurrent_block_v_across_all_devices(
     assert params == {
         "backend": (expected_backend,),
         "recurrent_block_v": (16, 32),
+        "evict_state": (False,) if recover else (False, True),
     }
 
     default = GDN_DECODE_TUNING.default_config(query, device)
@@ -183,10 +184,13 @@ def test_gdn_decode_kda_exposes_recurrent_block_v_across_all_devices(
         else 32
     )
     assert default == GdnConfig(
-        backend=expected_backend, recurrent_block_v=expected_default_bv
+        backend=expected_backend,
+        recurrent_block_v=expected_default_bv,
+        evict_state=False,
     )
     GDN_DECODE_TUNING.validate_config(query, default, device)
 
+    expected_evict_values = (False,) if recover else (False, True)
     for effort in ("off", "default", "audit"):
         choices = _choices_for_effort(GDN_DECODE_TUNING, query, device, effort)
         assert default in choices
@@ -194,8 +198,13 @@ def test_gdn_decode_kda_exposes_recurrent_block_v_across_all_devices(
             assert choices == {default}
         else:
             assert choices == {
-                GdnConfig(backend=expected_backend, recurrent_block_v=16),
-                GdnConfig(backend=expected_backend, recurrent_block_v=32),
+                GdnConfig(
+                    backend=expected_backend,
+                    recurrent_block_v=bv,
+                    evict_state=evict,
+                )
+                for bv in (16, 32)
+                for evict in expected_evict_values
             }
 
 
@@ -205,13 +214,18 @@ def test_gdn_decode_scalar_gdn_restricts_recurrent_block_v_in_parameter_space(
 ) -> None:
     query = _scalar_gdn_decode_query()
     params = GDN_DECODE_TUNING.parameters(query, device)
-    assert params == {"backend": ("cutedsl",), "recurrent_block_v": (32,)}
+    assert params == {
+        "backend": ("cutedsl",),
+        "recurrent_block_v": (32,),
+        "evict_state": (False, True),
+    }
 
     plan = GDN_DECODE_TUNING.eligible_plan(query, device)
-    assert plan.cartesian_count == 1
-    assert plan.legal_count == 1
+    assert plan.cartesian_count == 2
+    assert plan.legal_count == 2
     assert {cfg for _, cfg in plan.candidates} == {
-        GdnConfig(backend="cutedsl", recurrent_block_v=32)
+        GdnConfig(backend="cutedsl", recurrent_block_v=32, evict_state=False),
+        GdnConfig(backend="cutedsl", recurrent_block_v=32, evict_state=True),
     }
 
     with pytest.raises(ValueError, match="recurrent_block_v=32"):

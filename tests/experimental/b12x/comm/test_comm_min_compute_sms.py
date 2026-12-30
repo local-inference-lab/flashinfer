@@ -629,6 +629,7 @@ def test_roce_spin_barrier_launchers_record_min_compute_sms_and_reject_undersize
     monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
     monkeypatch.setattr(
         device_utils,
         "_normalize_cuda_device",
@@ -673,7 +674,22 @@ def test_roce_spin_barrier_launchers_record_min_compute_sms_and_reject_undersize
                 "roce_oneshot",
                 8,
                 lambda: r_one(
-                    16, 32, 64, 1024, 64, 128, 192, 256, 4096, 16, 32, 48, 64, 1000, 8
+                    16,
+                    32,
+                    64,
+                    1024,
+                    64,
+                    128,
+                    192,
+                    256,
+                    4096,
+                    16,
+                    32,
+                    48,
+                    56,
+                    64,
+                    1000,
+                    8,
                 ),
             ),
             (
@@ -885,6 +901,7 @@ def test_residency_and_capability_checks_respect_green_context_sm_count(
         _ptr=0,
         _ext=SimpleNamespace(_state=lambda _p: fake_state),
     )
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     tp8_row = island_row.TP8RoRowReduction(
         owner=fake_owner,
@@ -1207,7 +1224,8 @@ def test_island_copy_checks_min_compute_sms_once_per_collective(
         finished=_FakeEvent(),
         ipc=_FakeIPC(),
     )
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: main_stream)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: main_stream)
     slabs16 = tuple(256 * (i + 1) for i in range(16))
 
     _island_copy.get_packet_programs.cache_clear()
@@ -1379,6 +1397,7 @@ def test_row_reduction_arguments_tp8_stream_and_dma_wait_add_guards(
         _ptr=0,
         _ext=SimpleNamespace(_state=lambda _p: eager_state),
     )
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     tp8_row = island_row.TP8RoRowReduction(
         owner=tp8_owner,
@@ -2667,7 +2686,6 @@ def test_pcie_collective_contracts_reject_asymmetric_sm_and_override_mismatches(
             "_run_collective_preallocation_setup",
             lambda **kwargs: kwargs["setup"](),
         )
-        monkeypatch.setattr(mod, "_cuda_device_index", lambda _d: 0)
         monkeypatch.setattr(mod, "CudaRTLibrary", _FakeIPC)
 
     monkeypatch.setattr(pcie_wire_mxfp8, "_device_guard", lambda _d: nullcontext())

@@ -249,6 +249,28 @@ def _ld_global_nc_l2_hint_v4_u32(
     )
 
 
+@dsl_user_op
+def _ld_global_cs_v2_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32]:
+    """Load 64 bits (2 x uint32) with streaming (.cs / evict-first) hint."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
 @cute.jit
 def _run_e4m3_dequant_producer_half(
     lane: Int32,
@@ -694,14 +716,16 @@ def _split_kv_tiles_per_split(
     mCuSeqlensQ: cute.Tensor,
     work_slots: Int32,
     partial_rows_capacity: Int32,
+    min_tiles_per_split: Int32,
     q_tokens_per_cta: cutlass.Constexpr,
-    page_size: cutlass.Constexpr,
     window_left: cutlass.Constexpr,
     stage_rows: cutlass.Constexpr,
 ):
     """Compute the shared dynamic ``tiles_per_split`` across all active requests."""
     batch = mSeqLens.shape[0]
-    min_tiles_per_split = Int32(page_size // stage_rows)
+    safe_min_tiles = cutlass.select_(
+        min_tiles_per_split > Int32(0), min_tiles_per_split, Int32(1)
+    )
     total_live_q_tiles = Int32(0)
     total_live_q_rows = Int32(0)
     max_req_ntiles = Int32(1)
@@ -731,8 +755,10 @@ def _split_kv_tiles_per_split(
     split_budget = cutlass.select_(sb_work < sb_part, sb_work, sb_part)
     split_budget = cutlass.select_(split_budget > Int32(0), split_budget, Int32(1))
     tiles_per_split = (max_req_ntiles + split_budget - Int32(1)) // split_budget
-    if tiles_per_split < min_tiles_per_split:
-        tiles_per_split = min_tiles_per_split
+    if tiles_per_split < safe_min_tiles:
+        tiles_per_split = safe_min_tiles
+    if tiles_per_split > max_req_ntiles:
+        tiles_per_split = max_req_ntiles
     return tiles_per_split
 
 
@@ -1037,6 +1063,7 @@ class PagedNVFP4PrefillKernel:
         max_q_per_req: Int32,
         work_slots: Int32,
         partial_rows_capacity: Int32,
+        min_tiles_per_split: Int32,
         softmax_scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -1070,6 +1097,7 @@ class PagedNVFP4PrefillKernel:
             mUnionCounts,
             work_slots,
             partial_rows_capacity,
+            min_tiles_per_split,
             sm_scale_log2,
         ).launch(
             grid=grid,
@@ -1099,6 +1127,7 @@ class PagedNVFP4PrefillKernel:
         mUnionCounts: cute.Tensor | None,
         work_slots: Int32,
         partial_rows_capacity: Int32,
+        min_tiles_per_split: Int32,
         sm_scale_log2: Float32,
     ):
         STAGE = self.stage_rows
@@ -1132,8 +1161,8 @@ class PagedNVFP4PrefillKernel:
                 mCuSeqlensQ,
                 work_slots,
                 partial_rows_capacity,
+                min_tiles_per_split,
                 self.q_tokens_per_cta,
-                self.page_size,
                 self.window_left,
                 self.stage_rows,
             )
@@ -1202,9 +1231,10 @@ class PagedNVFP4PrefillKernel:
         tile_end = (last_key_exclusive + Int32(STAGE - 1)) // Int32(STAGE)
         if const_expr(self.split_kv):
             split_begin = req_tile_begin + split_idx * tiles_per_split
-            split_end = split_begin + tiles_per_split
-            if split_end > req_tile_end:
-                split_end = req_tile_end
+            rem = req_tile_end - split_begin
+            split_end = split_begin + cutlass.select_(
+                tiles_per_split < rem, tiles_per_split, rem
+            )
             if split_begin > tile_begin:
                 tile_begin = split_begin
             if split_end < tile_end:
@@ -1697,7 +1727,7 @@ class PagedNVFP4SplitMergeKernel:
             self.group_size, 1, head_dim_qk=head_dim_qk, head_dim_vo=self.head_dim_vo
         )
         self.window_left = int(window_left)
-        self.page_size = int(page_size)
+        del page_size
 
     @cute.jit
     def __call__(
@@ -1709,6 +1739,7 @@ class PagedNVFP4SplitMergeKernel:
         mO: cute.Tensor,  # [T, Hq, Dvo] bf16
         work_slots: Int32,
         partial_rows_capacity: Int32,
+        min_tiles_per_split: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1719,6 +1750,7 @@ class PagedNVFP4SplitMergeKernel:
             mO,
             work_slots,
             partial_rows_capacity,
+            min_tiles_per_split,
         ).launch(
             grid=(mO.shape[0], mO.shape[1], Int32(1)),
             block=[32, 1, 1],
@@ -1736,6 +1768,7 @@ class PagedNVFP4SplitMergeKernel:
         mO: cute.Tensor,
         work_slots: Int32,
         partial_rows_capacity: Int32,
+        min_tiles_per_split: Int32,
     ):
         q_row, q_head_idx, _ = cute.arch.block_idx()
         lane, _, _ = cute.arch.thread_idx()
@@ -1748,8 +1781,8 @@ class PagedNVFP4SplitMergeKernel:
             mCuSeqlensQ,
             work_slots,
             partial_rows_capacity,
+            min_tiles_per_split,
             self.q_tokens_per_cta,
-            self.page_size,
             self.window_left,
             self.stage_rows,
         )
@@ -1809,7 +1842,7 @@ class PagedNVFP4SplitMergeKernel:
             elif lse_s != -Float32.inf:
                 if state_m == -Float32.inf:
                     for dc in cutlass.range_constexpr(self.d_chunks):
-                        w0, w1 = ld_global_nc_v2_u32(
+                        w0, w1 = _ld_global_cs_v2_u32(
                             get_ptr_as_int64(
                                 mPartOBytes,
                                 Int64(prow) * po_row_stride_b
@@ -1829,7 +1862,7 @@ class PagedNVFP4SplitMergeKernel:
                     s1 = _exp2_approx_ftz_f32(lse_s - new_m)
                     state_d = state_d * s0 + s1
                     for dc in cutlass.range_constexpr(self.d_chunks):
-                        w0, w1 = ld_global_nc_v2_u32(
+                        w0, w1 = _ld_global_cs_v2_u32(
                             get_ptr_as_int64(
                                 mPartOBytes,
                                 Int64(prow) * po_row_stride_b

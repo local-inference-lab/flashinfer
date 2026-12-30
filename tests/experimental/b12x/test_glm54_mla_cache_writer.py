@@ -311,7 +311,7 @@ def test_glm_nsa_kernel_specialization_and_pdl_contract(
         ConcatAndCacheGlmNextMlaKernel(64, dsv41=True, has_rope=True)
 
     monkeypatch.setattr(writer, "_to_kernel_tensor", lambda *args, **kwargs: None)
-    monkeypatch.setattr(writer, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(writer, "current_cuda_stream", lambda *_a, **_kw: None)
     monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: 120)
     real_pdl = writer._cache_writer_pdl_enabled
     monkeypatch.setattr(

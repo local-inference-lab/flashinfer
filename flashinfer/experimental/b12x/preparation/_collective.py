@@ -221,11 +221,16 @@ def _same(peers, field):
 
 
 def _load(job, obligation, record):
+    from .._lib.utils.l2 import device_l2_cache_bytes_scope
+
     contract = obligation.request.plan.contract
     configuration = obligation.configuration
     assignment = FrozenMapping(record["assignment"])
     configuration.space.validate(assignment)
-    config = contract._lower(configuration.query, configuration.device, assignment)
+    with device_l2_cache_bytes_scope(
+        job.session.device.identity, job.session.device.l2_cache_size
+    ):
+        config = contract._lower(configuration.query, configuration.device, assignment)
     if contract.config_payload(config) != record["config"]:
         raise ValueError("collective cached assignment differs from its configuration")
     obligation.coverage = dict(record["coverage"])

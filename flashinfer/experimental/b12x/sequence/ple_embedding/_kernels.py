@@ -54,19 +54,21 @@ def _pipeline_scratch_views(
     return ids, request_ids
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["max_tokens", "table_vocab_size", "shard_start", "shard_end"]
+)
 def _bf16_lookup_kernel(
     weight_ptr,
     ids_ptr,
     num_tokens_ptr,
     out_ptr,
-    MAX_TOKENS: tl.constexpr,
+    max_tokens: tl.int32,
+    table_vocab_size: tl.int64,
+    shard_start: tl.int64,
+    shard_end: tl.int64,
     HEAD_COUNT: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     EMBEDDING_DIM: tl.constexpr,
-    TABLE_VOCAB_SIZE: tl.constexpr,
-    SHARD_START: tl.constexpr,
-    SHARD_END: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPACT_ROWS: tl.constexpr = False,
 ):
@@ -75,18 +77,18 @@ def _bf16_lookup_kernel(
     columns = tl.program_id(2) * BLOCK_D + tl.arange(0, BLOCK_D)
     column_mask = columns < HEAD_DIM
     num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
-    token_live = (token < num_tokens) & (num_tokens >= 0) & (num_tokens <= MAX_TOKENS)
+    token_live = (token < num_tokens) & (num_tokens >= 0) & (num_tokens <= max_tokens)
     id_offset = token.to(tl.int64) * HEAD_COUNT + head.to(tl.int64)
     embedding_id = tl.load(ids_ptr + id_offset, mask=token_live, other=-1).to(tl.int64)
     local = (
         token_live
-        & (embedding_id >= SHARD_START)
-        & (embedding_id < SHARD_END)
-        & (embedding_id < TABLE_VOCAB_SIZE)
+        & (embedding_id >= shard_start)
+        & (embedding_id < shard_end)
+        & (embedding_id < table_vocab_size)
     )
     local_row = tl.where(
         local,
-        embedding_id - tl.full((), SHARD_START, tl.int64),
+        embedding_id - shard_start,
         0,
     ).to(tl.int64)
     if COMPACT_ROWS:
@@ -105,20 +107,22 @@ def _bf16_lookup_kernel(
     tl.store(out_ptr + out_offset, tl.where(local, value, 0.0), mask=column_mask)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["max_tokens", "table_vocab_size", "shard_start", "shard_end"]
+)
 def _fp8_lookup_kernel(
     weight_ptr,
     weight_scale_ptr,
     ids_ptr,
     num_tokens_ptr,
     out_ptr,
-    MAX_TOKENS: tl.constexpr,
+    max_tokens: tl.int32,
+    table_vocab_size: tl.int64,
+    shard_start: tl.int64,
+    shard_end: tl.int64,
     HEAD_COUNT: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     EMBEDDING_DIM: tl.constexpr,
-    TABLE_VOCAB_SIZE: tl.constexpr,
-    SHARD_START: tl.constexpr,
-    SHARD_END: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPACT_ROWS: tl.constexpr = False,
 ):
@@ -128,19 +132,19 @@ def _fp8_lookup_kernel(
     columns = column_block * BLOCK_D + tl.arange(0, BLOCK_D)
     column_mask = columns < HEAD_DIM
     num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
-    valid_count = (num_tokens >= 0) & (num_tokens <= MAX_TOKENS)
+    valid_count = (num_tokens >= 0) & (num_tokens <= max_tokens)
     token_live = (token < num_tokens) & valid_count
     id_offset = token.to(tl.int64) * HEAD_COUNT + head.to(tl.int64)
     embedding_id = tl.load(ids_ptr + id_offset, mask=token_live, other=-1).to(tl.int64)
     local = (
         token_live
-        & (embedding_id >= SHARD_START)
-        & (embedding_id < SHARD_END)
-        & (embedding_id < TABLE_VOCAB_SIZE)
+        & (embedding_id >= shard_start)
+        & (embedding_id < shard_end)
+        & (embedding_id < table_vocab_size)
     )
     local_row = tl.where(
         local,
-        embedding_id - tl.full((), SHARD_START, tl.int64),
+        embedding_id - shard_start,
         0,
     ).to(tl.int64)
     if COMPACT_ROWS:
@@ -165,7 +169,9 @@ def _fp8_lookup_kernel(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["max_tokens", "table_vocab_size", "shard_start", "shard_end"]
+)
 def _nvfp4_lookup_kernel(
     weight_ptr,
     weight_scale_ptr,
@@ -173,13 +179,13 @@ def _nvfp4_lookup_kernel(
     ids_ptr,
     num_tokens_ptr,
     out_ptr,
-    MAX_TOKENS: tl.constexpr,
+    max_tokens: tl.int32,
+    table_vocab_size: tl.int64,
+    shard_start: tl.int64,
+    shard_end: tl.int64,
     HEAD_COUNT: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     EMBEDDING_DIM: tl.constexpr,
-    TABLE_VOCAB_SIZE: tl.constexpr,
-    SHARD_START: tl.constexpr,
-    SHARD_END: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPACT_ROWS: tl.constexpr = False,
 ):
@@ -188,18 +194,18 @@ def _nvfp4_lookup_kernel(
     columns = tl.program_id(2) * BLOCK_D + tl.arange(0, BLOCK_D)
     column_mask = columns < HEAD_DIM
     num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
-    token_live = (token < num_tokens) & (num_tokens >= 0) & (num_tokens <= MAX_TOKENS)
+    token_live = (token < num_tokens) & (num_tokens >= 0) & (num_tokens <= max_tokens)
     id_offset = token.to(tl.int64) * HEAD_COUNT + head.to(tl.int64)
     embedding_id = tl.load(ids_ptr + id_offset, mask=token_live, other=-1).to(tl.int64)
     local = (
         token_live
-        & (embedding_id >= SHARD_START)
-        & (embedding_id < SHARD_END)
-        & (embedding_id < TABLE_VOCAB_SIZE)
+        & (embedding_id >= shard_start)
+        & (embedding_id < shard_end)
+        & (embedding_id < table_vocab_size)
     )
     local_row = tl.where(
         local,
-        embedding_id - tl.full((), SHARD_START, tl.int64),
+        embedding_id - shard_start,
         0,
     ).to(tl.int64)
     if COMPACT_ROWS:

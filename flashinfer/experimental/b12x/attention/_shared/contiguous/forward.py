@@ -27,6 +27,7 @@ import cutlass.utils as utils_basic
 from b12x.attention._shared.cute import copy as cute_copy
 from b12x.attention._shared.cute import ops as cute_ops
 from b12x._lib import pipeline as b12x_pipeline
+from b12x._lib.utils.l2 import get_l2_cache_size
 from b12x.attention._shared.contiguous import layout_utils
 from b12x.attention._shared.contiguous.cute_dsl_utils import (
     assume_tensor_aligned,
@@ -186,6 +187,7 @@ class ContiguousAttentionForwardKernel:
         is_block_sparse: bool = False,
         per_segment_tiles: bool = False,
         math_phase: str = "flash",
+        l2_cache_size: Optional[int] = None,
     ):
         self.dtype = dtype
         hdim_multiple_of = 16
@@ -210,6 +212,18 @@ class ContiguousAttentionForwardKernel:
         if math_phase not in ("flash", "statistics", "normalized"):
             raise ValueError(f"unsupported attention math phase {math_phase!r}")
         self.math_phase = math_phase
+        if l2_cache_size is None:
+            self.l2_cache_size = int(get_l2_cache_size())
+        else:
+            if (
+                isinstance(l2_cache_size, bool)
+                or not isinstance(l2_cache_size, int)
+                or l2_cache_size <= 0
+            ):
+                raise ValueError(
+                    f"l2_cache_size must be a positive integer or None, got {l2_cache_size!r}"
+                )
+            self.l2_cache_size = int(l2_cache_size)
         self.score_mod = score_mod
         self.mask_mod = mask_mod
         self.qk_acc_dtype = Float32
@@ -735,6 +749,7 @@ class ContiguousAttentionForwardKernel:
             mCuSeqlensQ=mCuSeqlensQ,
             element_size=self.dtype.width // 8,
             lpt=self.is_causal or self.is_local,
+            l2_cache_size=self.l2_cache_size,
         )
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)

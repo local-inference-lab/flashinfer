@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager, suppress
-from typing import Iterator, Optional
-from warnings import warn
+from contextlib import contextmanager, nullcontext
+from typing import Optional
 
 import torch
 import torch.distributed as dist
@@ -13,11 +12,14 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation.types import Plan, require_prepared
 
-from ._cuda_ipc import CudaRTLibrary
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
 from ._vocab_argmax_cute import SLAB_BYTES
 from .pcie_oneshot import (
+    _ABANDONED_PCIE_RUNTIME_QUARANTINE,
     PCIeOneshotAllReduce,
     _broadcast_gather_object,
+    _coordinated_close_channels,
+    _raise_local_cleanup_errors,
     _run_collective_preallocation_setup,
 )
 
@@ -106,6 +108,11 @@ class PCIeVocabParallelArgmax:
     match on all ranks.
     """
 
+    _ipc_imports_closed = False
+    _ipc_exports_freed = False
+    _coordinated_close_complete = False
+    _closed = False
+
     def __init__(
         self,
         *,
@@ -171,6 +178,10 @@ class PCIeVocabParallelArgmax:
         self._slab_ptrs: tuple[int, ...] = ()
         self._local_ptr = 0
         self._remote_ptrs: list[int] = []
+        self._closed_remote_indices: set[int] = set()
+        self._ipc_imports_closed = True
+        self._ipc_exports_freed = True
+        self._coordinated_close_complete = True
         self._closed = True
 
         def prepare_runtime():
@@ -189,11 +200,16 @@ class PCIeVocabParallelArgmax:
                 zero_fill=True,
                 ipc=self._ipc,
                 peer_ranks=_selected_peers(self.rank, self.world_size),
+                device=self.device,
             )
-        self._local_ptr = shared.local_ptr
-        self._slab_ptrs = shared.peer_ptrs
-        self._remote_ptrs = list(shared.remote_ptrs)
-        self._closed = False
+            self._local_ptr = shared.local_ptr
+            self._slab_ptrs = shared.peer_ptrs
+            self._remote_ptrs = list(shared.remote_ptrs)
+            self._closed_remote_indices = set()
+            self._ipc_imports_closed = False
+            self._ipc_exports_freed = False
+            self._coordinated_close_complete = False
+            self._closed = False
 
     @classmethod
     def from_exchange_group(
@@ -231,25 +247,15 @@ class PCIeVocabParallelArgmax:
 
     @property
     def mapped_peer_count(self) -> int:
-        return len(self._remote_ptrs)
+        closed = getattr(self, "_closed_remote_indices", ())
+        return sum(1 for index in range(len(self._remote_ptrs)) if index not in closed)
 
-    @contextmanager
-    def _cuda_runtime_device(self) -> Iterator[None]:
+    def _cuda_runtime_device(self):
         """Select this runtime's CUDA device and restore the caller's device."""
-        if self.device.type != "cuda" or self.device.index is None:
-            yield
-            return
-        previous_device: int | None
-        try:
-            previous_device = torch.cuda.current_device()
-        except Exception:
-            previous_device = None
-        self._ipc.cudaSetDevice(self.device.index)
-        try:
-            yield
-        finally:
-            if previous_device is not None and previous_device != self.device.index:
-                self._ipc.cudaSetDevice(previous_device)
+        ipc = getattr(self, "_ipc", None)
+        if ipc is None or not hasattr(ipc, "cudaSetDevice"):
+            return nullcontext()
+        return cuda_runtime_device(self.device, ipc)
 
     def fused_add_argmax(
         self,
@@ -330,26 +336,82 @@ class PCIeVocabParallelArgmax:
     def register_graph_buffers(self) -> None:
         return None
 
-    def close(self) -> None:
-        if self._closed:
+    def _closed_import_indices(self) -> set[int]:
+        closed = getattr(self, "_closed_remote_indices", None)
+        if closed is None:
+            closed = set()
+            self._closed_remote_indices = closed
+        return closed
+
+    def _close_ipc_imports_strict(self) -> None:
+        if self._ipc_imports_closed:
             return
         self._closed = True
-        with self._cuda_runtime_device():
-            torch.cuda.synchronize(self.device)
-            dist.barrier(group=self.group)
+        self._slab_ptrs = ()
+        failures: list[tuple[str, Exception]] = []
+        closed = self._closed_import_indices()
+        has_open_imports = any(
+            index not in closed for index in range(len(self._remote_ptrs))
+        )
+        if has_open_imports:
             try:
-                self._slab_ptrs = ()
-                for ptr in self._remote_ptrs:
-                    self._ipc.cudaIpcCloseMemHandle(ptr)
-            finally:
-                self._remote_ptrs.clear()
-                dist.barrier(group=self.group)
-                try:
-                    if self._local_ptr:
+                with self._cuda_runtime_device():
+                    for index, ptr in enumerate(self._remote_ptrs):
+                        if index in closed:
+                            continue
+                        try:
+                            self._ipc.cudaIpcCloseMemHandle(ptr)
+                        except Exception as exc:
+                            failures.append((f"CUDA IPC import {ptr}", exc))
+                        else:
+                            closed.add(index)
+                    if not failures and len(closed) >= len(self._remote_ptrs):
+                        self._remote_ptrs.clear()
+                        closed.clear()
+                        self._ipc_imports_closed = True
+            except Exception as exc:
+                failures.append((f"CUDA device {self.device}", exc))
+        else:
+            self._remote_ptrs.clear()
+            closed.clear()
+            self._ipc_imports_closed = True
+        if failures:
+            _raise_local_cleanup_errors(
+                "PCIe vocabulary argmax", "IPC import close", failures
+            )
+
+    def _free_ipc_exports_strict(self) -> None:
+        if self._ipc_exports_freed:
+            return
+        self._close_ipc_imports_strict()
+        failures: list[tuple[str, Exception]] = []
+        if self._local_ptr:
+            try:
+                with self._cuda_runtime_device():
+                    try:
                         self._ipc.cudaFree(self._local_ptr)
-                finally:
-                    self._local_ptr = 0
-                    dist.barrier(group=self.group)
+                    except Exception as exc:
+                        failures.append((f"CUDA IPC export {self._local_ptr}", exc))
+                    else:
+                        self._local_ptr = 0
+                        self._ipc_exports_freed = True
+            except Exception as exc:
+                failures.append((f"CUDA device {self.device}", exc))
+        else:
+            self._ipc_exports_freed = True
+        if failures:
+            _raise_local_cleanup_errors(
+                "PCIe vocabulary argmax", "IPC export free", failures
+            )
+
+    def close(self) -> None:
+        if getattr(self, "_coordinated_close_complete", False):
+            return
+        _coordinated_close_channels(
+            (self,),
+            exchange_group=self.group,
+            device=self.device,
+        )
 
     def __enter__(self) -> "PCIeVocabParallelArgmax":
         return self
@@ -357,37 +419,16 @@ class PCIeVocabParallelArgmax:
     def __exit__(self, *_args) -> None:
         self.close()
 
-    def __del__(self) -> None:
-        if getattr(self, "_closed", True):
+    def __del__(
+        self,
+        _quarantine: dict[int, object] = _ABANDONED_PCIE_RUNTIME_QUARANTINE,
+    ) -> None:
+        # GC cannot prove queued CUDA work is complete. Explicit close() is the
+        # only path allowed to synchronize, unmap imports, and free exports.
+        if getattr(self, "_coordinated_close_complete", False):
             return
-
-        # Python garbage collection is not ordered across distributed ranks.
-        # Calling close() here could deadlock on its collective barriers, so
-        # finalization releases only resources owned by this rank. Callers
-        # must use close() or the context manager for coordinated teardown.
-        self._closed = True
-        with suppress(Exception):
-            warn(
-                "PCIeVocabParallelArgmax was garbage-collected without close(); "
-                "releasing rank-local CUDA resources without collective teardown",
-                ResourceWarning,
-                stacklevel=2,
-            )
-
-        with suppress(Exception), self._cuda_runtime_device():
-            self._slab_ptrs = ()
-
-            remote_ptrs = list(getattr(self, "_remote_ptrs", ()))
-            self._remote_ptrs = []
-            for ptr in remote_ptrs:
-                with suppress(Exception):
-                    self._ipc.cudaIpcCloseMemHandle(ptr)
-
-            local_ptr = getattr(self, "_local_ptr", 0)
-            self._local_ptr = 0
-            if local_ptr:
-                with suppress(Exception):
-                    self._ipc.cudaFree(local_ptr)
+        if getattr(self, "_local_ptr", 0) or getattr(self, "_remote_ptrs", ()):
+            _quarantine[id(self)] = self
 
 
 __all__ = ["PCIeVocabParallelArgmax"]

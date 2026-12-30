@@ -658,7 +658,7 @@ def test_bf16_to_fp4_tma_deduplicates_liveness_and_checks_alignments_cpu(
     launch_packed = _impl.compile_bf16_to_fp4_tma(128, 128, liveness_strategy="packed")
     assert launch_retain is launch_packed
     assert len(compile_specs) == 1
-    assert compile_specs[0].version == 4
+    assert compile_specs[0].version == 5
     assert json.loads(compile_specs[0].json_key)["facts"] == [
         ["M", 128],
         ["K", 128],

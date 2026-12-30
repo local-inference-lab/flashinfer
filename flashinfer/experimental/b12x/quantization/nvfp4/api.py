@@ -23,6 +23,20 @@ from ._fused_act_prep import (
     plan_fused_act,
     run_fused_act,
 )
+from ._fused_gated_rmsnorm_nvfp4 import (
+    FusedGatedRmsNormNvfp4Kernel,
+    clear_fused_gated_rmsnorm_nvfp4_cache,
+    compile_fused_gated_rmsnorm_nvfp4,
+    fused_gated_rmsnorm_nvfp4_scale_shape,
+    fused_gated_rmsnorm_nvfp4_supported,
+    launch_fused_gated_rmsnorm_nvfp4,
+)
+from ._fused_gated_rmsnorm_prep import (
+    FusedGatedRmsNormCaps,
+    FusedGatedRmsNormNvfp4Query,
+    plan_fused_gated_rmsnorm,
+    run_fused_gated_rmsnorm,
+)
 from ._impl import (
     BF16ToFP4TMAOutputs as Outputs,
 )
@@ -33,6 +47,7 @@ from ._preparation import plan
 from ._tuning import TUNING, Nvfp4QuantizationConfig, Nvfp4QuantizationQuery
 
 SUPPORTS_FUSED_ACT_NVFP4 = True
+SUPPORTS_FUSED_GATED_RMSNORM_NVFP4 = True
 
 
 def allocate_outputs(plan: Plan, *, device: torch.device | str = "cuda") -> Outputs:
@@ -55,8 +70,9 @@ def run(
 
 
 def clear_caches() -> None:
-    """Clear compiled fused activation + NVFP4 caches."""
+    """Clear compiled fused activation and gated RMSNorm NVFP4 caches."""
     clear_fused_act_nvfp4_cache()
+    clear_fused_gated_rmsnorm_nvfp4_cache()
 
 
 def is_supported(device=None) -> bool:

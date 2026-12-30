@@ -76,19 +76,45 @@ class _CompilePointer:
         return self.alignment
 
 
+def _compile_query_payload(query: PleHashQuery) -> FrozenMapping:
+    """Return only query fields that specialize compiled PLE hash cubins."""
+    return FrozenMapping(
+        {
+            "max_order": query.max_order,
+            "heads_per_order": query.heads_per_order,
+            "input_alignments": query.input_alignments,
+        }
+    )
+
+
 @program_cache(scope="preparation")
 def compile_hash(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
 
-    query = PleHashQuery(**dict(query_payload))
+    payload = dict(query_payload)
     TUNING.validate_config(
-        query, PleHashConfig.from_config(FrozenMapping(config_payload)), None
+        None, PleHashConfig.from_config(FrozenMapping(config_payload)), None
     )
+    max_order = payload["max_order"]
+    heads_per_order = payload["heads_per_order"]
+    input_alignments = tuple(payload["input_alignments"])
+    if (
+        type(max_order) is not int
+        or max_order < 2
+        or type(heads_per_order) is not int
+        or heads_per_order <= 0
+    ):
+        raise ValueError("invalid PLE hash compile dimensions")
+    if len(input_alignments) != len(OPERANDS) or any(
+        type(value) is not int or value not in (1, 2, 4, 8, 16)
+        for value in input_alignments
+    ):
+        raise ValueError("PLE hash requires alignment coordinates for every operand")
+    head_count = (max_order - 1) * heads_per_order
     p = {
         name: _CompilePointer(torch.int64 if name in _I64 else torch.int32, alignment)
-        for name, alignment in zip(OPERANDS, query.input_alignments)
+        for name, alignment in zip(OPERANDS, input_alignments)
     }
-    m = query.max_tokens
     with torch.cuda.device(ordinal):
         return (
             kernels._request_ids_kernel.warmup(
@@ -96,9 +122,8 @@ def compile_hash(query_payload, config_payload, ordinal):
                 p["num_seqs"],
                 p["num_tokens"],
                 p["request_ids"],
-                MAX_TOKENS=m,
                 num_warps=1,
-                grid=(m,),
+                grid=(1,),
             ),
             kernels._hash_ids_kernel.warmup(
                 p["token_ids"],
@@ -110,13 +135,12 @@ def compile_hash(query_payload, config_payload, ordinal):
                 p["prime_sizes"],
                 p["table_offsets"],
                 p["out"],
-                query.eos_token_id,
-                MAX_TOKENS=m,
-                MAX_ORDER=query.max_order,
-                HEADS_PER_ORDER=query.heads_per_order,
-                HEAD_COUNT=query.head_count,
+                0,
+                MAX_ORDER=max_order,
+                HEADS_PER_ORDER=heads_per_order,
+                HEAD_COUNT=head_count,
                 num_warps=1,
-                grid=(m, query.head_count),
+                grid=(1, head_count),
             ),
         )
 
@@ -206,9 +230,7 @@ class _HashState:
         if not 0 <= count <= q.max_tokens:
             raise ValueError("hash launch bound exceeds prepared capacity")
         with torch.cuda.device(self.layout.caps.device):
-            p[0][(count, 1, 1)](
-                query_start_loc, num_seqs, num_tokens, request_ids, q.max_tokens
-            )
+            p[0][(count, 1, 1)](query_start_loc, num_seqs, num_tokens, request_ids)
             p[1][(count, q.head_count, 1)](
                 token_ids,
                 query_start_loc,
@@ -220,7 +242,6 @@ class _HashState:
                 table_offsets,
                 out,
                 q.eos_token_id,
-                q.max_tokens,
                 q.max_order,
                 q.heads_per_order,
                 q.head_count,
@@ -277,13 +298,14 @@ def make_plan(
         multipliers=multipliers,
     )
     query = query_from_geometry(caps, inputs, invocation)
+    compile_payload = _compile_query_payload(query)
 
     def compile_jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.sequence.ple_hash._preparation:compile_hash",
-                TUNING.encode_query(query),
-                config.to_dict(),
+                compile_payload,
+                FrozenMapping(config.to_dict()),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -295,14 +317,27 @@ def make_plan(
         )
 
     def materialize(selection, device):
-        programs = compile_hash(
-            TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
-        )
-        load_programs(programs)
+        ordinal = getattr(device, "ordinal", None)
+        if caps.device.type != "cuda":
+            raise ValueError(
+                f"PLE hash materialize requires a CUDA plan device, got {caps.device}"
+            )
+        if type(ordinal) is not int or ordinal < 0:
+            raise ValueError(
+                f"PLE hash materialize requires a valid CUDA ordinal, got {ordinal!r}"
+            )
+        if caps.device.index != ordinal:
+            raise ValueError(f"PLE hash plan targets {caps.device}, not cuda:{ordinal}")
+        with torch.cuda.device(ordinal):
+            programs = compile_hash(
+                compile_payload, FrozenMapping(selection.config.to_dict()), ordinal
+            )
+            load_programs(programs)
+            geometry_tensors = inputs.materialize(caps.device)
         return _HashState(
             query,
             _materialize_layout(caps, inputs.geometry, selection.config),
-            inputs.materialize(caps.device),
+            geometry_tensors,
             programs,
         )
 

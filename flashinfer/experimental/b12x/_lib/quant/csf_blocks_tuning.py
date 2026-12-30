@@ -244,9 +244,14 @@ TUNING = TuningContract(
 
 
 def _program_query_payload(query):
-    payload = asdict(query)
+    payload = asdict(replace(query, routes=1, ids_dtype="int32"))
     payload.pop("autotune_effort")
     return payload
+
+
+def _compile_config_payload(config: CsfExpansionConfig):
+    """Encode compile-relevant CSF expansion knobs without runtime-only direct_routes."""
+    return TUNING.encode_config(replace(config, direct_routes=False))
 
 
 @program_cache(scope="preparation")
@@ -398,7 +403,7 @@ def plan_csf_block_expansion(
             CompileJob.create(
                 "b12x._lib.quant.csf_blocks_tuning:compile_expansion",
                 _program_query_payload(query),
-                TUNING.encode_config(config),
+                _compile_config_payload(config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -417,7 +422,7 @@ def plan_csf_block_expansion(
         )
         compiled = compile_expansion(
             _program_query_payload(query),
-            TUNING.encode_config(config),
+            _compile_config_payload(config),
             device.ordinal,
         )
         load_programs(compiled)

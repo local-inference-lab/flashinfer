@@ -22,9 +22,12 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
     ld_global_v2_u32,
     ld_global_v4_f32,
     ld_global_v4_u32,
+    st_global_cs_v4_f32,
+    st_global_cs_v4_u32,
     st_global_v2_u32,
     st_global_v4_f32,
     st_global_v4_u32,
@@ -60,6 +63,29 @@ _NORM_TENSOR_CACHE: dict[tuple[object, ...], Callable[..., None]] = {}
 register_program_cache(_KERNEL_CACHE)
 register_program_cache(_NORM_CACHE)
 register_program_cache(_NORM_TENSOR_CACHE)
+
+
+@dsl_user_op
+def _ld_global_cs_v4_f32(
+    addr: Int64, *, loc=None, ip=None
+) -> tuple[Float32, Float32, Float32, Float32]:
+    """Load 4 float32s from global memory with streaming (evict-first) L2 policy."""
+    struct_ty = llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()])
+    res = llvm.inline_asm(
+        struct_ty,
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [idx], loc=loc, ip=ip))
+        for idx in range(4)
+    )
 
 
 @dsl_user_op
@@ -131,22 +157,17 @@ class _GatedRmsNormKernel:
     def __init__(
         self,
         *,
-        max_tokens: int,
         value_heads: int,
         sigmoid_gate: bool,
         norm_weight_type: type[cutlass.Numeric],
         norm_fp32: bool,
         use_pdl: bool = False,
     ) -> None:
-        self.max_tokens = int(max_tokens)
         self.value_heads = int(value_heads)
         self.sigmoid_gate = bool(sigmoid_gate)
         self.norm_weight_type = norm_weight_type
         self.norm_fp32 = bool(norm_fp32)
         self.use_pdl = bool(use_pdl)
-        total_rows = self.max_tokens * self.value_heads
-        natural_grid = (total_rows + _NORM_WARPS_PER_CTA - 1) // _NORM_WARPS_PER_CTA
-        self.grid_ctas = max(1, min(_NORM_MAX_CTAS, natural_grid))
 
     @cute.jit
     def __call__(
@@ -161,6 +182,7 @@ class _GatedRmsNormKernel:
         z_token_stride: Int64,
         z_head_stride: Int64,
         eps: Float32,
+        grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -175,7 +197,7 @@ class _GatedRmsNormKernel:
             z_head_stride,
             eps,
         ).launch(
-            grid=(self.grid_ctas, 1, 1),
+            grid=(grid_ctas, 1, 1),
             block=(_NORM_THREADS, 1, 1),
             stream=stream,
             use_pdl=self.use_pdl,
@@ -374,7 +396,6 @@ class _PackedRecurrentQwenKernel:
     def __init__(
         self,
         *,
-        max_seqs: int,
         state_index_columns: int,
         key_heads: int,
         value_heads: int,
@@ -382,8 +403,8 @@ class _PackedRecurrentQwenKernel:
         null_state_index: int | None,
         state_type: type[cutlass.Numeric],
         use_pdl: bool = False,
+        evict_state: bool = False,
     ) -> None:
-        self.max_seqs = int(max_seqs)
         self.state_index_columns = int(state_index_columns)
         self.key_heads = int(key_heads)
         self.value_heads = int(value_heads)
@@ -392,10 +413,6 @@ class _PackedRecurrentQwenKernel:
             raise ValueError(
                 "CuTe Qwen GDN requires one, two, or three value heads per key head"
             )
-        self.work_ctas = min(
-            _MAX_WORK_CTAS,
-            self.max_seqs * self.value_heads * (_VALUE_DIM // _VALUE_ROWS_PER_CTA),
-        )
         self.packed_qkv_width = (
             2 * self.key_heads * _KEY_DIM + self.value_heads * _VALUE_DIM
         )
@@ -404,6 +421,7 @@ class _PackedRecurrentQwenKernel:
         self.null_state_index = 0 if null_state_index is None else int(null_state_index)
         self.state_type = state_type
         self.use_pdl = bool(use_pdl)
+        self.evict_state = bool(evict_state)
 
     @cute.jit
     def __call__(
@@ -427,6 +445,8 @@ class _PackedRecurrentQwenKernel:
         state_index_request_stride: Int64,
         state_index_column_stride: Int64,
         scale: Float32,
+        max_seqs: Int32,
+        work_ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -449,11 +469,12 @@ class _PackedRecurrentQwenKernel:
             state_index_request_stride,
             state_index_column_stride,
             scale,
+            max_seqs,
         ).launch(
             # Stage 1 is the PDL producer (signals griddepcontrol_launch_dependents
             # for Stage 2); intentionally omit use_pdl=True here because Stage 1 has
             # no griddepcontrol_wait() and must not overlap with upstream kernels.
-            grid=(self.work_ctas, 1, 1),
+            grid=(work_ctas, 1, 1),
             block=(_THREADS, 1, 1),
             stream=stream,
         )
@@ -473,9 +494,11 @@ class _PackedRecurrentQwenKernel:
                 row_bytes = state_base_ptr + state_base * Int64(2)
                 for chunk in cutlass.range_constexpr(2):
                     col0 = key_lane * Int32(8) + Int32(chunk * 64)
-                    w0, w1, w2, w3 = ld_global_v4_u32(
-                        row_bytes + col0.to(Int64) * Int64(2)
-                    )
+                    addr = row_bytes + col0.to(Int64) * Int64(2)
+                    if cutlass.const_expr(self.evict_state):
+                        w0, w1, w2, w3 = ld_global_cs_v4_u32(addr)
+                    else:
+                        w0, w1, w2, w3 = ld_global_v4_u32(addr)
                     f0, f1 = _bf16x2_to_f32x2(w0)
                     f2, f3 = _bf16x2_to_f32x2(w1)
                     f4, f5 = _bf16x2_to_f32x2(w2)
@@ -500,9 +523,11 @@ class _PackedRecurrentQwenKernel:
                 row_bytes = state_base_ptr + state_base * Int64(4)
                 for chunk in cutlass.range_constexpr(4):
                     col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                    v0, v1, v2, v3 = ld_global_v4_f32(
-                        row_bytes + col0.to(Int64) * Int64(4)
-                    )
+                    addr = row_bytes + col0.to(Int64) * Int64(4)
+                    if cutlass.const_expr(self.evict_state):
+                        v0, v1, v2, v3 = _ld_global_cs_v4_f32(addr)
+                    else:
+                        v0, v1, v2, v3 = ld_global_v4_f32(addr)
                     state[chunk * 4 + 0] = v0
                     state[chunk * 4 + 1] = v1
                     state[chunk * 4 + 2] = v2
@@ -530,21 +555,23 @@ class _PackedRecurrentQwenKernel:
                 row_bytes = state_base_ptr + destination_base * Int64(2)
                 for chunk in cutlass.range_constexpr(2):
                     col0 = key_lane * Int32(8) + Int32(chunk * 64)
-                    st_global_v4_u32(
-                        row_bytes + col0.to(Int64) * Int64(2),
-                        pack_f32x2_to_bf16x2(
-                            state[chunk * 8 + 0], state[chunk * 8 + 1]
-                        ),
-                        pack_f32x2_to_bf16x2(
-                            state[chunk * 8 + 2], state[chunk * 8 + 3]
-                        ),
-                        pack_f32x2_to_bf16x2(
-                            state[chunk * 8 + 4], state[chunk * 8 + 5]
-                        ),
-                        pack_f32x2_to_bf16x2(
-                            state[chunk * 8 + 6], state[chunk * 8 + 7]
-                        ),
+                    addr = row_bytes + col0.to(Int64) * Int64(2)
+                    p0 = pack_f32x2_to_bf16x2(
+                        state[chunk * 8 + 0], state[chunk * 8 + 1]
                     )
+                    p1 = pack_f32x2_to_bf16x2(
+                        state[chunk * 8 + 2], state[chunk * 8 + 3]
+                    )
+                    p2 = pack_f32x2_to_bf16x2(
+                        state[chunk * 8 + 4], state[chunk * 8 + 5]
+                    )
+                    p3 = pack_f32x2_to_bf16x2(
+                        state[chunk * 8 + 6], state[chunk * 8 + 7]
+                    )
+                    if cutlass.const_expr(self.evict_state):
+                        st_global_cs_v4_u32(addr, p0, p1, p2, p3)
+                    else:
+                        st_global_v4_u32(addr, p0, p1, p2, p3)
             else:
                 for chunk in cutlass.range_constexpr(2):
                     col0 = key_lane * Int32(8) + Int32(chunk * 64)
@@ -557,13 +584,23 @@ class _PackedRecurrentQwenKernel:
                 row_bytes = state_base_ptr + destination_base * Int64(4)
                 for chunk in cutlass.range_constexpr(4):
                     col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                    st_global_v4_f32(
-                        row_bytes + col0.to(Int64) * Int64(4),
-                        state[chunk * 4 + 0],
-                        state[chunk * 4 + 1],
-                        state[chunk * 4 + 2],
-                        state[chunk * 4 + 3],
-                    )
+                    addr = row_bytes + col0.to(Int64) * Int64(4)
+                    if cutlass.const_expr(self.evict_state):
+                        st_global_cs_v4_f32(
+                            addr,
+                            state[chunk * 4 + 0],
+                            state[chunk * 4 + 1],
+                            state[chunk * 4 + 2],
+                            state[chunk * 4 + 3],
+                        )
+                    else:
+                        st_global_v4_f32(
+                            addr,
+                            state[chunk * 4 + 0],
+                            state[chunk * 4 + 1],
+                            state[chunk * 4 + 2],
+                            state[chunk * 4 + 3],
+                        )
             else:
                 for chunk in cutlass.range_constexpr(4):
                     col0 = key_lane * Int32(4) + Int32(chunk * 32)
@@ -1162,10 +1199,13 @@ class _PackedRecurrentQwenKernel:
         state_index_request_stride: Int64,
         state_index_column_stride: Int64,
         scale: Float32,
+        max_seqs: Int32,
     ):
         work_block, _, _ = cute.arch.block_idx()
         lane, _, _ = cute.arch.thread_idx()
+        work_ctas, _, _ = cute.arch.grid_dim()
         work_block = Int32(work_block)
+        work_ctas = Int32(work_ctas)
 
         state_base_ptr = Int64(recurrent_state.toint())
         if cutlass.const_expr(self.state_type is BFloat16):
@@ -1182,22 +1222,15 @@ class _PackedRecurrentQwenKernel:
         )
 
         live_seqs = num_seqs[Int32(0)].to(Int32)
-        bounded_seqs = cutlass.max(
-            Int32(0), cutlass.min(live_seqs, Int32(self.max_seqs))
-        )
+        bounded_seqs = cutlass.max(Int32(0), cutlass.min(live_seqs, max_seqs))
         value_tiles = Int32(_VALUE_DIM // _VALUE_ROWS_PER_CTA)
         total_work = bounded_seqs * Int32(self.value_heads) * value_tiles
-        work_iterations = cutlass.max(
-            Int32(0),
-            (total_work - work_block + Int32(self.work_ctas - 1))
-            // Int32(self.work_ctas),
-        )
-        for work_iteration in cutlass.range(work_iterations, unroll=1):
+        work = work_block
+        while work < total_work:
             # Warp 0 and thread 0 rewrite the shared q/k, decay and beta for
             # subsequent work items; wait until every warp is done with the last one.
-            if work_iteration > Int32(0):
+            if work > work_block:
                 cute.arch.sync_threads()
-            work = work_block + work_iteration * Int32(self.work_ctas)
             value_tile = work % value_tiles
             request_value_head = work // value_tiles
             value_head = request_value_head % Int32(self.value_heads)
@@ -1510,12 +1543,16 @@ class _PackedRecurrentQwenKernel:
                             mixed_base_ptr,
                             mixed_aligned,
                         )
+            work += work_ctas
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 
 
 def _binding_key(
-    binding: Binding, *, use_pdl: bool | None = None
+    binding: Binding,
+    *,
+    use_pdl: bool | None = None,
+    evict_state: bool | None = None,
 ) -> tuple[object, ...]:
     if not isinstance(binding, Binding):
         raise TypeError(f"binding must be GDN Binding, got {type(binding)!r}")
@@ -1531,9 +1568,13 @@ def _binding_key(
     pdl = (
         _pdl_enabled(binding.output.device.index) if use_pdl is None else bool(use_pdl)
     )
+    if evict_state is None:
+        config = getattr(binding._state, "config", None)
+        evict = bool(getattr(config, "evict_state", False))
+    else:
+        evict = bool(evict_state)
     return (
         binding.output.device.index,
-        caps.max_seqs,
         caps.state_index_columns,
         caps.key_heads,
         caps.value_heads,
@@ -1544,34 +1585,40 @@ def _binding_key(
         binding.A_log.dtype,
         binding.dt_bias.dtype,
         pdl,
+        evict,
     )
 
 
 def _compile(
-    binding: Binding, *, use_pdl: bool | None = None
+    binding: Binding,
+    *,
+    use_pdl: bool | None = None,
+    evict_state: bool | None = None,
 ) -> tuple[tuple[object, ...], Callable[..., None]]:
     pdl = (
         _pdl_enabled(binding.output.device.index) if use_pdl is None else bool(use_pdl)
     )
-    key = _binding_key(binding, use_pdl=pdl)
+    key = _binding_key(binding, use_pdl=pdl, evict_state=evict_state)
+    evict = bool(key[-1])
     cached = _KERNEL_CACHE.get(key)
     if cached is not None:
         return key, cached
 
     caps = binding._state.caps
+    value_heads = int(caps.value_heads)
     state_type = _numeric_type(binding.recurrent_state.dtype)
     index_type = _numeric_type(binding.state_indices.dtype)
     a_log_type = _numeric_type(binding.A_log.dtype)
     dt_bias_type = _numeric_type(binding.dt_bias.dtype)
     kernel = _PackedRecurrentQwenKernel(
-        max_seqs=caps.max_seqs,
         state_index_columns=caps.state_index_columns,
         key_heads=caps.key_heads,
-        value_heads=caps.value_heads,
+        value_heads=value_heads,
         qk_l2norm=caps.qk_l2norm,
         null_state_index=caps.null_state_index,
         state_type=state_type,
         use_pdl=pdl,
+        evict_state=evict,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile",
@@ -1600,10 +1647,12 @@ def _compile(
         Int64(1),
         Int64(1),
         Float32(1.0),
+        Int32(1),
+        Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "sequence.gdn_decode.packed_recurrent_qwen",
-            4,
+            6,
             key[1:],
         ),
     )
@@ -1622,6 +1671,16 @@ def _compile(
         output,
         scale,
     ) -> None:
+        max_seqs = int(state_indices.shape[0])
+        if max_seqs == 0:
+            return
+        work_ctas = max(
+            1,
+            min(
+                _MAX_WORK_CTAS,
+                max_seqs * value_heads * (_VALUE_DIM // _VALUE_ROWS_PER_CTA),
+            ),
+        )
         raw(
             _pointer(mixed_qkv, BFloat16),
             _pointer(a, BFloat16),
@@ -1642,6 +1701,8 @@ def _compile(
             int(state_indices.stride(0)),
             int(state_indices.stride(1)),
             float(scale),
+            max_seqs,
+            work_ctas,
             current_cuda_stream(),
         )
 
@@ -1703,16 +1764,16 @@ def run_packed_recurrent_qwen(
 def _norm_tensor_key(
     *,
     device_index: int | None,
-    max_tokens: int,
     value_heads: int,
     gate_activation: str,
     norm_weight_dtype: torch.dtype,
     norm_fp32: bool,
     use_pdl: bool,
+    max_tokens: int | None = None,
 ) -> tuple[object, ...]:
+    del max_tokens
     return (
         device_index,
-        int(max_tokens),
         int(value_heads),
         gate_activation,
         norm_weight_dtype,
@@ -1727,7 +1788,6 @@ def _norm_key(
     caps = binding._state.caps
     return _norm_tensor_key(
         device_index=binding.output.device.index,
-        max_tokens=caps.max_tokens,
         value_heads=caps.value_heads,
         gate_activation=caps.gate_activation,
         norm_weight_dtype=binding.norm_weight.dtype,
@@ -1739,16 +1799,17 @@ def _norm_key(
 def _compile_norm_tensors(
     *,
     device_index: int | None,
-    max_tokens: int,
     value_heads: int,
     gate_activation: str,
     norm_weight_dtype: torch.dtype,
     norm_fp32: bool,
     use_pdl: bool,
+    max_tokens: int | None = None,
 ) -> tuple[tuple[object, ...], Callable[..., None]]:
+    del max_tokens
+    value_heads = int(value_heads)
     key = _norm_tensor_key(
         device_index=device_index,
-        max_tokens=max_tokens,
         value_heads=value_heads,
         gate_activation=gate_activation,
         norm_weight_dtype=norm_weight_dtype,
@@ -1760,7 +1821,6 @@ def _compile_norm_tensors(
         return key, cached
     norm_weight_type = _numeric_type(norm_weight_dtype)
     kernel = _GatedRmsNormKernel(
-        max_tokens=max_tokens,
         value_heads=value_heads,
         sigmoid_gate=gate_activation == "sigmoid",
         norm_weight_type=norm_weight_type,
@@ -1780,9 +1840,10 @@ def _compile_norm_tensors(
         Int64(1),
         Int64(1),
         Float32(1.0e-6),
+        Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_decode.gated_rmsnorm", 3, key[1:]
+            "sequence.gdn_decode.gated_rmsnorm", 4, key[1:]
         ),
     )
 
@@ -1798,19 +1859,24 @@ def _compile_norm_tensors(
             raise ValueError(
                 "GDN gated RMSNorm requires unit inner stride for output, z, and norm_weight"
             )
-        if output.shape[0] == 0:
+        token_capacity = int(output.shape[0])
+        if token_capacity == 0:
             return
+        total_rows = token_capacity * value_heads
+        natural_grid = (total_rows + _NORM_WARPS_PER_CTA - 1) // _NORM_WARPS_PER_CTA
+        grid_ctas = max(1, min(_NORM_MAX_CTAS, natural_grid))
         raw(
             _pointer(output, BFloat16),
             _pointer(z, BFloat16),
             _pointer(norm_weight, norm_weight_type),
             _pointer(num_tokens, Int32),
-            int(output.shape[0]),
+            token_capacity,
             int(output.stride(0)),
             int(output.stride(1)),
             int(z.stride(0)),
             int(z.stride(1)),
             float(eps),
+            grid_ctas,
             current_cuda_stream(),
         )
 
@@ -1830,7 +1896,6 @@ def _compile_norm(
     caps = binding._state.caps
     _, tensor_launch = _compile_norm_tensors(
         device_index=binding.output.device.index,
-        max_tokens=caps.max_tokens,
         value_heads=caps.value_heads,
         gate_activation=caps.gate_activation,
         norm_weight_dtype=binding.norm_weight.dtype,

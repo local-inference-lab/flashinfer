@@ -94,7 +94,8 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
                 header_bytes + steps * int(runtime.shard_capacity),
             )
         )
-        local_accum_nbytes = 0
+        local_accum = getattr(runtime, "_local_accum", None)
+        local_accum_nbytes = 0 if local_accum is None else int(local_accum.nbytes)
         counter_bytes = 0
     setup = FrozenMapping(
         {
@@ -341,6 +342,30 @@ def prepared_call(state: object, *, inp, out) -> PreparedCall:
     return PreparedCall(run=lambda: state.prime(inp, out=out), capture_safe=False)
 
 
+def _compile_query_payload(query: PcieQuery) -> FrozenMapping:
+    """Canonicalize compile-inert DMA rank, invocation shape, and channel buffer sizes."""
+    values = _require(query.call, "wire_mode")
+    canonical = PcieQuery(
+        surface=query.surface,
+        world_size=int(query.world_size),
+        rank=0,
+        topology=query.topology,
+        call=FrozenMapping(
+            {
+                "wire_mode": str(values["wire_mode"]),
+                "add3_load_cs": _require_bool_flag(
+                    values, "add3_load_cs", default=DEFAULT_ADD3_LOAD_CS
+                ),
+                "add3_store_cs": _require_bool_flag(
+                    values, "add3_store_cs", default=DEFAULT_ADD3_STORE_CS
+                ),
+            }
+        ),
+        setup=FrozenMapping(),
+    )
+    return FrozenMapping(TUNING.encode_query(canonical))
+
+
 def plan(
     query: PcieQuery,
     *,
@@ -359,13 +384,13 @@ def plan(
     if (runtime.rank, runtime.world_size) != (query.rank, query.world_size):
         raise ValueError("DMA query does not match its runtime channel")
 
-    payload = TUNING.encode_query(query)
+    compile_payload = _compile_query_payload(query)
 
     def compile_jobs(config, device):
         return (
             CompileJob.create(
                 "b12x.comm.pcie._dma_preparation:compile_dma_surface",
-                payload,
+                compile_payload,
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -392,7 +417,7 @@ def plan(
         from b12x._lib.compile_plan import load_programs
 
         del selection
-        launchers = load_programs(compile_dma_surface(payload, device.ordinal))
+        launchers = load_programs(compile_dma_surface(compile_payload, device.ordinal))
         runtime._kernels.install(launchers)
         return _DmaExecutionState(query, runtime, launchers)
 

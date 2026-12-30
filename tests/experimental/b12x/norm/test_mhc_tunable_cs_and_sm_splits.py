@@ -281,15 +281,17 @@ def test_sm121_cs_race_band_and_no_duplicate_default_trials_cpu() -> None:
 
 
 def test_audit_equivalence_key_deduplicates_fused_res_cs_store_cpu() -> None:
-    """TUNING.equivalence_key removes duplicate .cs/.wb trials under audit while preserving default_cfgs < audit_cfgs."""
+    """TUNING.equivalence_key deduplicates .cs/.wb to 2 trials per geometry across all L2 sizes."""
+    from b12x.preparation import DetectedDevice
+
     for dev in (_SM121_48, _SM121_40, _SM120, _SM103, None):
         fake_dev = SimpleNamespace(identity=dev)
         for hidden in (4096, 5120):
             total_steps = hidden // 32
             for tokens in (512, 1024, 3072):
-                # 1. Lagged: audit keeps one .wb and one .cs per prefill geometry,
-                #    one decode (k_splits == total_steps) per tile_m, and strictly
-                #    contains default_cfgs.
+                # 1. Lagged: audit keeps one decode (k_splits == total_steps) per
+                #    tile_m, strictly contains default_cfgs, and deduplicates
+                #    non-decode to exactly 2 trials ({False, True}).
                 q_def = _query(
                     tokens=tokens, hidden=hidden, lagged_mix=True, effort="default"
                 )
@@ -319,10 +321,47 @@ def test_audit_equivalence_key_deduplicates_fused_res_cs_store_cpu() -> None:
                             ).fused_res_cs_store
                             for c in group
                         ]
-                        assert len(resolved) == 2
                         assert set(resolved) == {False, True}
+                        assert len(resolved) == 2
 
-                # 2. Non-lagged: _FusedPartial ignores res_cs_store, so audit emits
+                # 2. Explicit l2_cache_size on DetectedDevice folds -1 to its
+                #    resolved boolean policy in TUNING.equivalence_key and keeps
+                #    default_config in choices for off/default/audit.
+                if dev is not None:
+                    sample_cfg = next(
+                        c for c in fused_aud if c.projection_k_splits != total_steps
+                    )
+                    for l2_mib in (24, 48, 64, 96, 128):
+                        det = DetectedDevice(0, dev, l2_cache_size=l2_mib << 20)
+                        q_off = _query(
+                            tokens=tokens, hidden=hidden, lagged_mix=True, effort="off"
+                        )
+                        off_default = TUNING.default_config(q_off, det)
+                        off_cfgs = [c for _, c in TUNING.choices(q_off, det)]
+                        assert off_default in off_cfgs
+                        TUNING.validate_config(q_off, off_default, det)
+
+                        def_det = {c for _, c in TUNING.choices(q_def, det)}
+                        assert TUNING.default_config(q_def, det) in def_det
+
+                        cfg_auto = replace(sample_cfg, fused_res_cs_store=-1)
+                        expected_bool = _preparation._lower_native(
+                            q_aud, cfg_auto, det
+                        ).fused_res_cs_store
+                        cfg_match = replace(
+                            sample_cfg, fused_res_cs_store=int(expected_bool)
+                        )
+                        cfg_other = replace(
+                            sample_cfg, fused_res_cs_store=int(not expected_bool)
+                        )
+                        assert TUNING.equivalence_key(
+                            q_aud, det, cfg_auto
+                        ) == TUNING.equivalence_key(q_aud, det, cfg_match)
+                        assert TUNING.equivalence_key(
+                            q_aud, det, cfg_auto
+                        ) != TUNING.equivalence_key(q_aud, det, cfg_other)
+
+                # 3. Non-lagged: _FusedPartial ignores res_cs_store, so audit emits
                 #    exactly 1 config per (tile_m, k_splits) geometry.
                 q_nonlag_def = _query(
                     tokens=tokens, hidden=hidden, lagged_mix=False, effort="default"
@@ -342,6 +381,148 @@ def test_audit_equivalence_key_deduplicates_fused_res_cs_store_cpu() -> None:
                         ).append(cfg)
                 for group in by_nonlag_geom.values():
                     assert len(group) == 1
+
+
+def test_mhc_non_sm121_l2_default_config_and_plan_control_consistency_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-SM121 descriptors and plan_mhc-captured L2 stay consistent across off/default/audit."""
+    from b12x.norm.mhc import Caps, plan
+    from b12x.preparation import DetectedDevice
+
+    # 1. Direct L2-bearing non-SM121 descriptors (both SimpleNamespace and DetectedDevice)
+    #    at M=2048 H=5120 (80 MiB residual) and M=3072 H=5120 (120 MiB residual),
+    #    covering both lagged and non-lagged prefill.
+    for lagged in (True, False):
+        for tokens, res_mib in ((2048, 80), (3072, 120)):
+            for l2_mib in (48, 64, 96, 128):
+                expected_knob = 0 if res_mib <= l2_mib else -1
+                expected_cs = res_mib > l2_mib
+                for desc in (
+                    SimpleNamespace(
+                        compute_capability=(12, 0),
+                        sm_count=188,
+                        l2_cache_size=l2_mib << 20,
+                    ),
+                    DetectedDevice(0, _SM120, l2_cache_size=l2_mib << 20),
+                ):
+                    for effort in ("off", "default", "audit"):
+                        q = _query(
+                            tokens=tokens,
+                            hidden=5120,
+                            lagged_mix=lagged,
+                            effort=effort,
+                        )
+                        default_cfg = TUNING.default_config(q, desc)
+                        assert default_cfg.backend == "tf32_fused"
+                        assert default_cfg.fused_res_cs_store == expected_knob
+                        TUNING.validate_config(q, default_cfg, desc)
+                        choices = [c for _, c in TUNING.choices(q, desc)]
+                        assert default_cfg in choices
+                        if effort == "off":
+                            assert choices == [default_cfg]
+                        lower_dev = (
+                            desc
+                            if hasattr(desc, "identity")
+                            else SimpleNamespace(identity=desc)
+                        )
+                        lowered = _preparation._lower_native(q, default_cfg, lower_dev)
+                        assert lowered.fused_res_cs_store is expected_cs
+
+    # 2. End-to-end plan_mhc -> bare DeviceIdentity (matching PreparationSession):
+    #    plan_mhc captures B12X_MHC_L2_SIZE_BYTES_RESOLVED from CUDA device properties
+    #    so bare DeviceIdentity sessions honor 48/64/96/128 MiB L2 in effort=off/default/audit.
+    for l2_mib in (48, 64, 96, 128):
+        l2_bytes = l2_mib << 20
+        props = SimpleNamespace(
+            L2_cache_size=l2_bytes,
+            major=12,
+            minor=0,
+            multi_processor_count=188,
+            shared_memory_per_block_optin=101376,
+            shared_memory_per_block=49152,
+        )
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: props)
+
+        for tokens, res_mib in ((2048, 80), (3072, 120)):
+            caps = Caps(
+                device=torch.device("cuda", 0),
+                max_tokens=tokens,
+                hidden_size=5120,
+            )
+            decl = plan(
+                caps,
+                invocation={
+                    "operation": "post_pre",
+                    "lagged_mix": True,
+                    "has_norm_weight": True,
+                    "rms_eps": 1.0e-6,
+                    "hc_eps": 1.0e-6,
+                    "sinkhorn_iters": 20,
+                },
+            )
+            assert decl.query.controls["B12X_MHC_L2_SIZE_BYTES_RESOLVED"] == str(
+                l2_bytes
+            )
+            expected_knob = 0 if res_mib <= l2_mib else -1
+            expected_cs = res_mib > l2_mib
+
+            # Bare DeviceIdentity (no l2_cache_size), matching PreparationSession.
+            default_cfg = TUNING.default_config(decl.query, _SM120)
+            assert default_cfg.backend == "tf32_fused"
+            assert default_cfg.fused_res_cs_store == expected_knob
+            choices = [c for _, c in TUNING.choices(decl.query, _SM120)]
+            assert default_cfg in choices
+
+            lowered_bare = _preparation._lower_native(
+                decl.query, default_cfg, SimpleNamespace(identity=_SM120)
+            )
+            det = DetectedDevice(0, _SM120, l2_cache_size=l2_bytes)
+            lowered_det = _preparation._lower_native(decl.query, default_cfg, det)
+            assert lowered_bare.fused_res_cs_store is expected_cs
+            assert lowered_det.fused_res_cs_store is expected_cs
+
+            # Audit still deduplicates to exactly 2 trials per (tile_m, k_splits).
+            q_aud = replace(
+                decl.query,
+                controls=FrozenMapping(
+                    {**dict(decl.query.controls), "B12X_AUTOTUNE_EFFORT": "audit"}
+                ),
+            )
+            aud_fused = [
+                c for _, c in TUNING.choices(q_aud, _SM120) if c.backend == "tf32_fused"
+            ]
+            by_geom: dict[tuple[int, int], list[MhcConfig]] = {}
+            for cfg in aud_fused:
+                by_geom.setdefault(
+                    (cfg.projection_tile_m, cfg.projection_k_splits), []
+                ).append(cfg)
+            for (_tm, ks), group in by_geom.items():
+                if ks == 5120 // 32:
+                    assert len(group) == 1
+                else:
+                    assert len(group) == 2
+                    assert {
+                        _preparation._lower_native(q_aud, c, det).fused_res_cs_store
+                        for c in group
+                    } == {False, True}
+
+    # 3. Non-positive l2_cache_size=0 falls back to capability default consistently
+    #    with b12x._lib.utils.l2.resolve_l2_cache_bytes.
+    zero_l2_sm121 = SimpleNamespace(
+        compute_capability=(12, 1), sm_count=48, l2_cache_size=0
+    )
+    q_zero = _query(tokens=1024, hidden=5120, lagged_mix=True, effort="default")
+    assert _tuning._query_l2_size_bytes(q_zero, zero_l2_sm121) == 24 << 20
+    q_bad_ctrl = replace(
+        q_zero,
+        controls=FrozenMapping(
+            {**dict(q_zero.controls), "B12X_MHC_L2_SIZE_BYTES_RESOLVED": "0"}
+        ),
+    )
+    with pytest.raises(ValueError, match="B12X_MHC_L2_SIZE_BYTES_RESOLVED"):
+        TUNING.validate_query(q_bad_ctrl, _SM120)
 
 
 def test_sm121_wave_aligned_k_splits_portable_and_monotonic_cpu() -> None:

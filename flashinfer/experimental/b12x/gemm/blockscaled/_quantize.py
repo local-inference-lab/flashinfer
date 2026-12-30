@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 import triton
 import triton.language as tl
@@ -130,11 +132,34 @@ def _quantize(
 _COMPILED: dict[tuple, object] = {}
 
 
+def _normalize_cuda_device(device: torch.device | int | str | None) -> torch.device:
+    if device is None or isinstance(device, bool):
+        raise ValueError(f"CUDA device required, got {device!r}")
+    if isinstance(device, int):
+        if device < 0:
+            raise ValueError(f"CUDA device required, got {device!r}")
+        return torch.device("cuda", device)
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"CUDA device required, got {device!r}")
+    if dev.index is None:
+        ordinal = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+        return torch.device("cuda", ordinal)
+    return dev
+
+
 def launch(kernel, args, constants, grid, *, device, num_warps=4, num_stages=3):
     """Resolve by static geometry, then launch the exact compiled callable."""
+    target_device = _normalize_cuda_device(device)
+    for arg in args:
+        if isinstance(arg, torch.Tensor) and arg.device != target_device:
+            raise ValueError(
+                f"blockscaled kernel tensor argument must be on {target_device}, "
+                f"got {arg.device}"
+            )
     key = (
         kernel.__name__,
-        device.index,
+        target_device.index,
         tuple(
             arg.dtype if isinstance(arg, torch.Tensor) else type(arg) for arg in args
         ),
@@ -144,20 +169,24 @@ def launch(kernel, args, constants, grid, *, device, num_warps=4, num_stages=3):
     )
     compiled = _COMPILED.get(key)
     all_args = (*args, *constants.values())
+    ctx = (
+        torch.cuda.device(target_device) if torch.cuda.is_available() else nullcontext()
+    )
     if compiled is None:
         raise_if_kernel_resolution_frozen(
             "triton.compile", target=kernel, cache_key=key
         )
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "blockscaled kernel must be prewarmed before CUDA graph capture"
+        with ctx:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "blockscaled kernel must be prewarmed before CUDA graph capture"
+                )
+            compiled = kernel[grid](
+                *all_args,
+                num_warps=num_warps,
+                num_stages=num_stages,
+                enable_fp_fusion=False,
             )
-        compiled = kernel[grid](
-            *all_args,
-            num_warps=num_warps,
-            num_stages=num_stages,
-            enable_fp_fusion=False,
-        )
         if (
             compiled.metadata.global_scratch_size
             or compiled.metadata.profile_scratch_size
@@ -167,4 +196,5 @@ def launch(kernel, args, constants, grid, *, device, num_warps=4, num_stages=3):
             )
         _COMPILED[key] = compiled
     else:
-        compiled[grid](*all_args)
+        with ctx:
+            compiled[grid](*all_args)

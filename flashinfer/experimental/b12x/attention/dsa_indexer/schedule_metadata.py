@@ -6,12 +6,23 @@ import triton
 import triton.language as tl
 import torch
 
+from b12x._lib.utils.device import cuda_device_context
+
 
 _MAX_TRITON_BATCH = 256
 _MAX_TRITON_SMS = 512
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "batch_size",
+        "next_n",
+        "num_sms",
+        "context_lens_row_stride",
+        "schedule_row_stride",
+        "split_kv",
+    ]
+)
 def _build_paged_mqa_schedule_triton(
     context_lens_ptr,
     schedule_ptr,
@@ -127,6 +138,11 @@ def build_paged_mqa_schedule_metadata_triton(
     pages_per_split: int,
     out: torch.Tensor,
 ) -> torch.Tensor:
+    if out.device != context_lens.device:
+        raise ValueError(
+            "context_lens and out must share one device, "
+            f"got {context_lens.device} and {out.device}"
+        )
     if not supports_triton_paged_mqa_schedule_metadata(context_lens, num_sms=num_sms):
         return build_paged_mqa_schedule_metadata_torch(
             context_lens,
@@ -141,18 +157,19 @@ def build_paged_mqa_schedule_metadata_triton(
     block_sms = max(triton.next_power_of_2(num_sms + 1), 1)
     num_warps = 8 if block_sms > 256 else 4 if block_sms > 128 else 2
 
-    _build_paged_mqa_schedule_triton[(1,)](
-        context_lens,
-        out,
-        batch_size,
-        int(context_lens.shape[1]) if context_lens.ndim == 2 else 0,
-        num_sms,
-        int(context_lens.stride(0)) if context_lens.ndim == 2 else 0,
-        int(out.stride(0)),
-        int(block_kv) * int(pages_per_split),
-        IS_CONTEXT_LENS_2D=context_lens.ndim == 2,
-        BLOCK_BATCH=block_batch,
-        BLOCK_SMS=block_sms,
-        num_warps=num_warps,
-    )
+    with cuda_device_context(context_lens.device):
+        _build_paged_mqa_schedule_triton[(1,)](
+            context_lens,
+            out,
+            batch_size,
+            int(context_lens.shape[1]) if context_lens.ndim == 2 else 0,
+            num_sms,
+            int(context_lens.stride(0)) if context_lens.ndim == 2 else 0,
+            int(out.stride(0)),
+            int(block_kv) * int(pages_per_split),
+            IS_CONTEXT_LENS_2D=context_lens.ndim == 2,
+            BLOCK_BATCH=block_batch,
+            BLOCK_SMS=block_sms,
+            num_warps=num_warps,
+        )
     return out

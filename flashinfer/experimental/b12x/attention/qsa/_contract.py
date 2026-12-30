@@ -1907,6 +1907,11 @@ def compile_qsa(
     )
 
 
+def _compile_config_payload(config: QsaConfig) -> dict[str, object]:
+    """Canonicalize runtime-only split_cta_cap so CompileJob and program_cache deduplicate."""
+    return TUNING.encode_config(replace(config, sparse_gqa_split_cta_cap=0))
+
+
 def plan(
     caps: Caps,
     *,
@@ -1925,12 +1930,12 @@ def plan(
         override=override,
         _device=caps.device,
         shared=False,
-        # Compile metadata retains pool geometry and omits search effort.
+        # Compile metadata retains pool geometry and omits search effort and runtime split cap.
         _compile_jobs=lambda config, device: (
             CompileJob.create(
                 "b12x.attention.qsa._contract:compile_qsa",
                 query.program_payload(),
-                TUNING.encode_config(config),
+                _compile_config_payload(config),
                 CompileJob.DEVICE_ORDINAL,
             ),
         ),
@@ -1942,7 +1947,7 @@ def plan(
             programs=load_programs(
                 compile_qsa(
                     query.program_payload(),
-                    TUNING.encode_config(selection.config),
+                    _compile_config_payload(selection.config),
                     device.ordinal,
                 )
             ),

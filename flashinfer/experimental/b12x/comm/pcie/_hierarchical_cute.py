@@ -17,7 +17,11 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    require_min_compute_sms,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
@@ -768,7 +772,6 @@ def get_hierarchical_launcher(
 ) -> Callable[..., None]:
     """Return the rank-specialized bounded-peer launcher for this channel."""
 
-    del device_index  # retained in the process-local cache key
     if world_size not in (9, 10, 12, 16):
         raise ValueError(f"unsupported world size {world_size}")
     if not 0 <= rank < world_size:
@@ -800,35 +803,36 @@ def get_hierarchical_launcher(
         cute.AddressSpace.gmem,
         assumed_align=256,
     )
-    raw = b12x_compile(
-        launch,
-        *(slab_placeholder for _ in range(_MAX_WORLD_SIZE)),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.hierarchical.bf16",
-            4,
-            cache_key,
-            labels=(
-                "world_size",
-                "rank",
-                "threads",
-                "wait_nanosleep_cycles",
-                "double_buffered",
-                "deferred_consumption",
-                "vectorized_bf16x2",
+    with cuda_device_context(device_index):
+        raw = b12x_compile(
+            launch,
+            *(slab_placeholder for _ in range(_MAX_WORLD_SIZE)),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.hierarchical.bf16",
+                4,
+                cache_key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "threads",
+                    "wait_nanosleep_cycles",
+                    "double_buffered",
+                    "deferred_consumption",
+                    "vectorized_bf16x2",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         slab_addresses: Sequence[int],
@@ -851,44 +855,46 @@ def get_hierarchical_launcher(
         padded_slabs = tuple(int(address) for address in slab_addresses) + (0,) * (
             _MAX_WORLD_SIZE - world_size
         )
-        launch_stream = current_cuda_stream()
-        require_min_compute_sms(
-            int(blocks),
-            stream=launch_stream,
-            owner="PCIe hierarchical",
-        )
-        raw(
-            *(
+        with cuda_device_context(device_index):
+            launch_stream = current_cuda_stream()
+            require_min_compute_sms(
+                int(blocks),
+                device=device_index,
+                stream=launch_stream,
+                owner="PCIe hierarchical",
+            )
+            raw(
+                *(
+                    make_ptr(
+                        cutlass.Uint8,
+                        address,
+                        cute.AddressSpace.gmem,
+                        assumed_align=256,
+                    )
+                    for address in padded_slabs
+                ),
                 make_ptr(
-                    cutlass.Uint8,
-                    address,
+                    cutlass.BFloat16,
+                    input_address,
                     cute.AddressSpace.gmem,
-                    assumed_align=256,
-                )
-                for address in padded_slabs
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                input_address,
-                cute.AddressSpace.gmem,
-                assumed_align=2,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                output_address,
-                cute.AddressSpace.gmem,
-                assumed_align=2,
-            ),
-            stage_offset,
-            partial_offset,
-            final_offset,
-            stage1_offset,
-            partial1_offset,
-            final1_offset,
-            elements,
-            blocks,
-            launch_stream,
-        )
+                    assumed_align=2,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    output_address,
+                    cute.AddressSpace.gmem,
+                    assumed_align=2,
+                ),
+                stage_offset,
+                partial_offset,
+                final_offset,
+                stage1_offset,
+                partial1_offset,
+                final1_offset,
+                elements,
+                blocks,
+                launch_stream,
+            )
 
     return attach_programs(run, raw)
 

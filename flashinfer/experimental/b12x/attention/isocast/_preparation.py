@@ -18,6 +18,7 @@ from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec
+from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
@@ -59,8 +60,18 @@ _PACK_BISECT_ID = "attention.isocast.bisect"
 _PACK_FUSED_ID = "attention.isocast.pack_fused"
 _PACK_VREF_ID = "attention.isocast.finalize_vref"
 _COMPILE_VERSION = 2
+_DECODE_PASS1_COMPILE_VERSION = 3
 
 _S_ACC = 16
+
+
+def kmsb_cache_budget_bytes(device: object | None = None) -> int:
+    """Return the Pass-1 K-MSB L2-retention budget in bytes (3/4 of device L2).
+
+    Matches the 72 MiB cutoff on 96 MiB L2 GPUs, scales to 18 MiB on 24 MiB L2
+    GPUs (SM121 / GB10), and scales to 96 MiB on 128 MiB L2 GPUs.
+    """
+    return (resolve_l2_cache_bytes(device) * 3) // 4
 
 
 _TORCH_DTYPE_BY_NAME: dict[str, torch.dtype] = {
@@ -255,9 +266,10 @@ def compile_isocast_decode(query_payload, config_payload, ordinal):
             Int32(0),
             Int32(0),
             Float32(d**-0.5),
+            Int64(72 << 20),
             stream,
             compile_spec=KernelCompileSpec.from_key(
-                _DECODE_PASS1_ID, _COMPILE_VERSION, p1_key
+                _DECODE_PASS1_ID, _DECODE_PASS1_COMPILE_VERSION, p1_key
             ),
         )
 
@@ -833,6 +845,7 @@ class PreparedIsoCast:
     zero_bh: torch.Tensor | None
     bisect_ax_plain: torch.Tensor | None
     bisect_ax_phase: torch.Tensor | None
+    kmsb_cache_budget_bytes: int | None = None
 
     def scratch_specs(self) -> tuple[ScratchBufferSpec, ...]:
         return scratch_specs(self.query, self.config, self.device, num_sms=self.num_sms)
@@ -1208,6 +1221,11 @@ class PreparedIsoCast:
             tensor_ptr(ws["isocast.l_acc"], Float32),
             tensor_ptr(ws["isocast.o_acc"], Float32),
         )
+        kmsb_budget = (
+            self.kmsb_cache_budget_bytes
+            if self.kmsb_cache_budget_bytes is not None
+            else kmsb_cache_budget_bytes(self.device)
+        )
         p1_args = (
             p1_ptrs,
             Int32(bh),
@@ -1229,6 +1247,7 @@ class PreparedIsoCast:
             Int32(1),
             Int32(1 if binding.k_ex_slot_ids is not None else 0),
             Float32(binding.softmax_scale),
+            Int64(kmsb_budget),
         )
 
         red_ptrs = (
@@ -2032,6 +2051,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             zero_bh=zero_bh,
             bisect_ax_plain=ax_plain,
             bisect_ax_phase=ax_phase,
+            kmsb_cache_budget_bytes=kmsb_cache_budget_bytes(detected),
         )
         all_progs = list(decode_progs.values())
         if pack_progs is not None:

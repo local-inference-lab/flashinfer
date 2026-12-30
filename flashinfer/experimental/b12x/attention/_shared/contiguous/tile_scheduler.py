@@ -39,6 +39,7 @@ class TileSchedulerArguments(ParamsBase):
     is_persistent: cutlass.Constexpr[bool] = False
     lpt: cutlass.Constexpr[bool] = False
     head_swizzle: cutlass.Constexpr[bool] = False
+    l2_cache_size: cutlass.Constexpr[int] = 50 * 1024 * 1024
 
 
 class SingleTileScheduler:
@@ -142,7 +143,7 @@ class SingleTileVarlenScheduler:
         @cute.jit
         def create(args: TileSchedulerArguments, *, loc=None, ip=None):
             del loc, ip
-            size_l2 = 50 * 1024 * 1024
+            size_l2 = args.l2_cache_size
             max_kvblock_in_l2 = size_l2 // (
                 (args.headdim + args.headdim_v)
                 * args.element_size

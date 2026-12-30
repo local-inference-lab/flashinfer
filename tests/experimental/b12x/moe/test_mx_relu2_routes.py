@@ -303,7 +303,7 @@ def test_tuning_and_workspace_cover_relu2_routes_and_token_layouts(
 
         candidates = [cfg for _choice, cfg in TUNING.choices(query, device)]
         assert candidates
-        if quant_mode == "w4a8_mx" and device.compute_capability == (12, 0):
+        if quant_mode == "w4a8_mx" and device.compute_capability in {(12, 0), (12, 1)}:
             if num_tokens == 512:
                 expected = {16, 32, 128}
             elif num_tokens == 4096:

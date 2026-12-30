@@ -119,6 +119,31 @@ def compile_in_process(plans: Iterable[CompilationPlan]) -> None:
 
 _WORKER_TRITON_COMPILES = 0
 _WORKER_RUNTIME_LIBRARIES = ()
+_WORKER_TRIM_INTERVAL = 16
+_WORKER_COMPILES_SINCE_TRIM = 0
+_LIBC_MALLOC_TRIM = None
+_LIBC_MALLOC_TRIM_LOADED = False
+
+
+def _trim_worker_heap() -> None:
+    """Return freed glibc arena pages to the OS in long-lived Linux compiler workers."""
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_LOADED
+    if not _LIBC_MALLOC_TRIM_LOADED:
+        _LIBC_MALLOC_TRIM_LOADED = True
+        if os.name != "nt":
+            try:
+                import ctypes
+
+                trim = ctypes.CDLL(None).malloc_trim
+                trim.argtypes = (ctypes.c_size_t,)
+                trim.restype = ctypes.c_int
+                _LIBC_MALLOC_TRIM = trim
+            except (AttributeError, OSError):
+                _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is not None:
+        _LIBC_MALLOC_TRIM(0)
+
+
 _SPAWN_ENVIRONMENT_LOCK = Lock()
 _WORKER_INITIALIZERS_LOCK = Lock()
 _WORKER_INITIALIZERS: list[str] = []
@@ -473,6 +498,7 @@ def _initialize_worker(
 
 
 def _run_job(payload: bytes, expected: tuple[ProgramKey, ...]):
+    global _WORKER_COMPILES_SINCE_TRIM
     import torch
     from .compiler import compile_cache_info
     from .program_cache import evict_unretained
@@ -506,14 +532,21 @@ def _run_job(payload: bytes, expected: tuple[ProgramKey, ...]):
     except Exception as error:
         # Many compiler-specific exception constructors are not pickle-safe.
         raise RuntimeError(f"{job.factory}: {type(error).__name__}: {error}") from error
+    cute_misses = int(compile_cache_info()["compile_misses"]) - before_cute
+    triton_misses = _WORKER_TRITON_COMPILES - before_triton
     completed = (
         os.getpid(),
-        int(compile_cache_info()["compile_misses"]) - before_cute,
-        _WORKER_TRITON_COMPILES - before_triton,
+        cute_misses,
+        triton_misses,
         expected,
     )
     del result
     evict_unretained(())
+    if cute_misses > 0 or triton_misses > 0:
+        _WORKER_COMPILES_SINCE_TRIM += 1
+        if _WORKER_COMPILES_SINCE_TRIM >= _WORKER_TRIM_INTERVAL:
+            _WORKER_COMPILES_SINCE_TRIM = 0
+            _trim_worker_heap()
     return completed
 
 

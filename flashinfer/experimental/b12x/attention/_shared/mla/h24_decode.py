@@ -80,7 +80,11 @@ from b12x._lib.intrinsics.packed import (
     mxfp8_pair_to_bf16x2_sm120,
     nvfp4_pair_to_bf16x2_sm120,
 )
-from b12x._lib.utils.device import get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x.attention._shared.mla import decode_math as dm
@@ -338,6 +342,7 @@ def should_use_cw32(
     return_lse: bool = False,
     enable_c16_cw32: bool = False,
     sm_count: int | None = None,
+    device: torch.device | int | str | None = None,
 ) -> tuple[bool, int, int]:
     """Return ``(enabled, cw32_main_chunks, cw32_splits)`` for SM120 CW32 H24 decode.
 
@@ -364,8 +369,12 @@ def should_use_cw32(
     elif torch.cuda.is_available():
         from b12x._lib.utils.device import get_active_sm_count
 
+        target_dev = torch.cuda.current_device() if device is None else device
+        stream = (
+            current_cuda_stream(target_dev) if torch.cuda.is_initialized() else None
+        )
         max_c16_ctas = (
-            int(get_active_sm_count(torch.cuda.current_device())) * C16_CW32_CTAS_PER_SM
+            int(get_active_sm_count(target_dev, stream=stream)) * C16_CW32_CTAS_PER_SM
         )
     else:
         max_c16_ctas = 0
@@ -6682,7 +6691,7 @@ def _decode_runtime_args(
     from b12x.attention._shared.mla.kernel import _to_cute
 
     rows = int(q_all.shape[0])
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = current_cuda_stream(q_all.device)
     fused_merge = bool(fused_merge)
     final_epilogue = output is not None and not fused_merge
     out_tensor = output if final_epilogue else mid_out
@@ -6912,7 +6921,8 @@ def launch_h24_decode(
         fused_merge=fused_merge,
     )
     if _prepared is not None:
-        return run_compiled(prepared_program, args)
+        with cuda_device_context(q_all.device):
+            return run_compiled(prepared_program, args)
 
     traits = make_unified_traits(
         ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
@@ -7186,7 +7196,10 @@ def launch_h24_decode(
         entry = kernel.call_pertok_rope_split if fuse_rope else kernel.call_pertok_split
     else:
         entry = kernel.call_pertok_rope if fuse_rope else kernel.call_pertok
-    compiled = launch(entry, compile_spec=spec, compile_args=args, runtime_args=args)
+    with cuda_device_context(q_all.device):
+        compiled = launch(
+            entry, compile_spec=spec, compile_args=args, runtime_args=args
+        )
     if compile_only_launches_enabled():
         _record_h24_decode_meta(
             compiled,
@@ -7267,7 +7280,12 @@ def run_h24_decode(
 
     topk = int(swa_indices.shape[1])
     extra_topk = int(indexed_indices.shape[1]) if has_extra else 0
-    sm_count = int(get_active_sm_count(q.device))
+    sm_stream = (
+        current_cuda_stream(q.device)
+        if q.is_cuda and torch.cuda.is_initialized()
+        else None
+    )
+    sm_count = int(get_active_sm_count(q.device, stream=sm_stream))
 
     cw_i = CAND_WINDOW if cand_window is None else int(cand_window)
     if num_splits is None:
@@ -7291,6 +7309,7 @@ def run_h24_decode(
                 direct_output=(planned_splits == 1),
                 return_lse=return_lse,
                 sm_count=sm_count,
+                device=q.device,
             )
             if auto_cw32:
                 cw_i = CAND_WINDOW_32

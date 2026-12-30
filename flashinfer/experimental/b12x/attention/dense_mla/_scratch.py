@@ -316,6 +316,33 @@ class _ScratchLayout:
     partial_lse_offset_bytes: int | None
     final_lse_offset_bytes: int
     quantized_q_offset_bytes: int | None
+    merge_weight_capacity: int = 1
+
+
+def _caps_split_capacity(caps: Caps) -> int:
+    capacity = min(_MAX_GRID_YZ, max(1, (caps.max_cache_tokens + 63) // 64))
+    if caps.budget is not None:
+        if caps.budget.max_splits is not None:
+            capacity = min(capacity, int(caps.budget.max_splits))
+        if caps.budget.max_partial_rows is not None:
+            capacity = min(
+                capacity,
+                max(1, int(caps.budget.max_partial_rows) // max(1, caps.max_total_q)),
+            )
+    return capacity
+
+
+def _merge_weight_capacity(split_capacity: int) -> int:
+    """Bucket merge SMEM weight storage at a query-invariant power of two."""
+    if split_capacity <= 256:
+        return 256
+    if split_capacity <= 1024:
+        return 1024
+    if split_capacity <= 2048:
+        return 2048
+    if split_capacity <= 4096:
+        return 4096
+    return max(16384, split_capacity)
 
 
 def _compute_scratch_layout(
@@ -329,6 +356,7 @@ def _compute_scratch_layout(
     partial_dtype: torch.dtype,
     num_splits: int,
     chunks_per_split: int,
+    merge_weight_capacity: int = 1,
 ) -> _ScratchLayout:
     cursor = 0
     partial_output_offset_bytes = None
@@ -364,6 +392,7 @@ def _compute_scratch_layout(
         partial_lse_offset_bytes=partial_lse_offset_bytes,
         final_lse_offset_bytes=final_lse_offset_bytes,
         quantized_q_offset_bytes=quantized_q_offset_bytes,
+        merge_weight_capacity=merge_weight_capacity,
     )
 
 
@@ -429,6 +458,11 @@ def _dense_mla_scratch_layout(
             f"{caps.budget.max_partial_rows}"
         )
 
+    merge_weight_capacity = (
+        1
+        if num_splits == 1
+        else _merge_weight_capacity(max(num_splits, _caps_split_capacity(caps)))
+    )
     return _compute_scratch_layout(
         max_total_q=caps.max_total_q,
         num_q_heads=caps.num_q_heads,
@@ -439,6 +473,7 @@ def _dense_mla_scratch_layout(
         partial_dtype=caps.partial_dtype,
         num_splits=num_splits,
         chunks_per_split=chunks_per_split,
+        merge_weight_capacity=merge_weight_capacity,
     )
 
 
@@ -463,6 +498,7 @@ class Scratch:
     causal: bool
     num_splits: int
     chunks_per_split: int
+    merge_weight_capacity: int = 1
     query_tile: int
     use_cuda_graph: bool
     partial_dtype: torch.dtype
@@ -1094,6 +1130,7 @@ def _expected_layout_for_scratch(scratch: Scratch) -> _ScratchLayout:
         partial_dtype=scratch.partial_dtype,
         num_splits=scratch.num_splits,
         chunks_per_split=scratch.chunks_per_split,
+        merge_weight_capacity=scratch.merge_weight_capacity,
     )
 
 
@@ -1120,6 +1157,7 @@ def _scratch_matches_caps(
         and scratch.partial_dtype == expected_caps.partial_dtype
         and scratch.num_splits == authoritative_layout.num_splits
         and scratch.chunks_per_split == authoritative_layout.chunks_per_split
+        and scratch.merge_weight_capacity == authoritative_layout.merge_weight_capacity
         and scratch.query_tile == _query_tile(expected_caps)
     )
 
@@ -1820,6 +1858,7 @@ def _materialize(
         causal=caps.causal,
         num_splits=layout.num_splits,
         chunks_per_split=layout.chunks_per_split,
+        merge_weight_capacity=layout.merge_weight_capacity,
         query_tile=query_tile,
         use_cuda_graph=caps.use_cuda_graph,
         partial_dtype=caps.partial_dtype,

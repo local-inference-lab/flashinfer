@@ -17,6 +17,7 @@ except ImportError:  # Keep the pure-PyTorch fallback usable outside vLLM images
     tl = None
 
 from b12x._lib.compile_plan import launch_triton
+from b12x._lib.utils.device import cuda_device_context
 
 from .merge import clear_sparse_mla_merge_kernel_cache
 from .reference import sparse_mla_reference
@@ -38,28 +39,37 @@ _LN2 = math.log(2.0)
 
 if triton is not None and tl is not None:
 
-    @triton.jit
+    @triton.jit(
+        do_not_specialize=[
+            "tmp_lse_stride_b",
+            "tmp_lse_stride_h",
+            "tmp_lse_stride_c",
+            "out_lse_stride_b",
+            "out_lse_stride_h",
+            "chunk_count",
+        ]
+    )
     def _split_decode_final_lse_kernel(
         tmp_lse_ptr,
         out_lse_ptr,
-        tmp_lse_stride_b: tl.constexpr,
-        tmp_lse_stride_h: tl.constexpr,
-        tmp_lse_stride_c: tl.constexpr,
-        out_lse_stride_b: tl.constexpr,
-        out_lse_stride_h: tl.constexpr,
-        chunk_count: tl.constexpr,
+        tmp_lse_stride_b,
+        tmp_lse_stride_h,
+        tmp_lse_stride_c,
+        out_lse_stride_b,
+        out_lse_stride_h,
+        chunk_count,
         block_c: tl.constexpr,
         natural_scale: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         head = tl.program_id(1).to(tl.int64)
         offs = tl.arange(0, block_c).to(tl.int64)
-        valid = offs < chunk_count
+        valid = offs < chunk_count.to(tl.int64)
         vals = tl.load(
             tmp_lse_ptr
-            + row * tmp_lse_stride_b
-            + head * tmp_lse_stride_h
-            + offs * tmp_lse_stride_c,
+            + row * tmp_lse_stride_b.to(tl.int64)
+            + head * tmp_lse_stride_h.to(tl.int64)
+            + offs * tmp_lse_stride_c.to(tl.int64),
             mask=valid,
             other=-float("inf"),
         )
@@ -70,7 +80,12 @@ if triton is not None and tl is not None:
         out = lse_base2
         if natural_scale:
             out = out * 0.69314718055994530942
-        tl.store(out_lse_ptr + row * out_lse_stride_b + head * out_lse_stride_h, out)
+        tl.store(
+            out_lse_ptr
+            + row * out_lse_stride_b.to(tl.int64)
+            + head * out_lse_stride_h.to(tl.int64),
+            out,
+        )
 
 
 @dataclass(frozen=True)
@@ -102,7 +117,10 @@ def clear_mla_caches() -> None:
 
 
 def _is_cuda_graph_capture_active(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if device.type != "cuda" or not torch.cuda.is_initialized():
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def _validate_tensor_storage_bounds(tensor: torch.Tensor, *, name: str) -> None:
@@ -1001,12 +1019,13 @@ def _final_lse_from_split_workspace(
             scale == "natural",
         )
         grid = (q_rows, num_heads)
-        if _prepared is not None:
-            _prepared[(q_rows, num_heads, 1)](*args)
-        else:
-            launched = launch_triton(_split_decode_final_lse_kernel, grid, *args)
-            if resolved_programs is not None:
-                resolved_programs.append(launched)
+        with cuda_device_context(chunk_lse.device):
+            if _prepared is not None:
+                _prepared[(q_rows, num_heads, 1)](*args)
+            else:
+                launched = launch_triton(_split_decode_final_lse_kernel, grid, *args)
+                if resolved_programs is not None:
+                    resolved_programs.append(launched)
         return final_lse
     chunk_lse.mul_(_LN2)
     torch.logsumexp(chunk_lse, dim=-1, out=final_lse)

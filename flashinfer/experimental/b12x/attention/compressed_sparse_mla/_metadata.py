@@ -15,7 +15,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec, launch
 from b12x._lib.intrinsics.memory import get_ptr_as_int64
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 
 
 def _pow2_shift(value: int) -> int:
@@ -282,6 +282,13 @@ def _map_indexed_pages_args(
     request_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, tuple[object, ...]]:
     rows, width = map(int, indices.shape)
+    for name, tensor in (
+        ("lengths", lengths),
+        ("page_table", page_table),
+        ("storage", storage),
+    ):
+        if tensor.device != indices.device:
+            raise ValueError(f"{name} must be on the same device as indices")
     if storage.numel() < rows * width:
         raise ValueError("prepared indexed mapping storage is too small")
     if page_table.ndim != 2 or page_table.dtype != torch.int32:
@@ -312,8 +319,11 @@ def _map_indexed_pages_args(
         use_request_ids = Int32(0)
 
     output = storage.as_strided((rows, width), (width, 1))
-    if page_table.stride(0) == 0:
-        table_flat = page_table.as_strided((page_table.shape[1],), (1,))
+    if page_table.stride(0) == 0 and (
+        page_table.stride(1) == 1 or page_table.shape[1] <= 1
+    ):
+        span = int(page_table.shape[1]) if page_table.shape[0] > 0 else 0
+        table_flat = page_table.as_strided((span,), (1,))
     elif page_table.is_contiguous():
         table_flat = page_table.view(-1)
     elif page_table.stride(1) == 1 and page_table.stride(0) >= page_table.shape[1]:
@@ -346,6 +356,8 @@ def _map_indexed_pages_args(
         request_ids_tensor,
         output.view(-1),
     )
+    with cuda_device_context(indices.device):
+        launch_stream = current_cuda_stream()
     args = tuple(tensor_arg(tensor) for tensor in tensors) + (
         Int32(rows),
         Int32(width),
@@ -355,7 +367,7 @@ def _map_indexed_pages_args(
         Int64(page_size),
         Int64(num_pages),
         use_request_ids,
-        current_cuda_stream(),
+        launch_stream,
     )
     return output, args
 
@@ -372,32 +384,33 @@ def map_indexed_pages(
     launcher: object | None = None,
 ) -> torch.Tensor:
     """Map logical indexed slots into prepared storage; invalid entries are -1."""
-    output, args = _map_indexed_pages_args(
-        indices,
-        lengths,
-        page_table,
-        storage,
-        page_size=page_size,
-        num_pages=num_pages,
-        request_ids=request_ids,
-    )
-    if output.numel() == 0:
-        return output
-    if launcher is None:
-        page_shift = _pow2_shift(page_size)
-        spec = KernelCompileSpec.from_key(
-            "attention.compressed_sparse_mla.map_indexed_pages",
-            3,
-            (1, page_shift),
+    with cuda_device_context(indices.device):
+        output, args = _map_indexed_pages_args(
+            indices,
+            lengths,
+            page_table,
+            storage,
+            page_size=page_size,
+            num_pages=num_pages,
+            request_ids=request_ids,
         )
-        launch(
-            _FastMapIndexedPagesKernel(page_shift=page_shift),
-            compile_args=args,
-            runtime_args=args,
-            compile_spec=spec,
-        )
-    else:
-        from b12x._lib.compiler import run_compiled
+        if output.numel() == 0:
+            return output
+        if launcher is None:
+            page_shift = _pow2_shift(page_size)
+            spec = KernelCompileSpec.from_key(
+                "attention.compressed_sparse_mla.map_indexed_pages",
+                3,
+                (1, page_shift),
+            )
+            launch(
+                _FastMapIndexedPagesKernel(page_shift=page_shift),
+                compile_args=args,
+                runtime_args=args,
+                compile_spec=spec,
+            )
+        else:
+            from b12x._lib.compiler import run_compiled
 
-        run_compiled(launcher, args)
-    return output
+            run_compiled(launcher, args)
+        return output

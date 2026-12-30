@@ -152,8 +152,9 @@ def test_non_sm121_devices_keep_block_v32_and_preserve_choices(
     }
 
 
-def test_tuning_contract_version_unchanged():
-    assert TUNING.candidate_contract_version == 4
+def test_tuning_contract_versions():
+    assert TUNING.config_schema_version == 23
+    assert TUNING.candidate_contract_version == 5
 
 
 def _make_recovery_case(

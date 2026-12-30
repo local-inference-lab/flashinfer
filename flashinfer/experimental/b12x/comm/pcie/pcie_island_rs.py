@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Optional, Sequence
 
 import torch
@@ -13,26 +13,32 @@ from torch.distributed import ProcessGroup
 from b12x._lib.utils.device import get_visible_sm_count
 from b12x.preparation.types import Plan, require_prepared
 
-from ._island_copy import copy_scratch_bytes
 from ._island_rs_cute import (
     GROUP_TIMING_FIELDS,
     HEADER_BYTES,
     MAX_BLOCKS,
     island_rs_peers,
 )
-from ._cuda_ipc import CudaRTLibrary
+from ._island_slab_layout import (
+    ISLAND_SIZE as _ISLAND_SIZE,
+    ISLAND_SLAB_ALIGNMENT as _ALIGNMENT,
+    align_up as _align_up,
+    island_env_flag,
+    island_slab_layout_for_max_elements,
+)
+from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
 from .pcie_oneshot import (
     PCIeOneshotAllReduce,
+    _coordinated_close_channels,
     _finish_collective_runtime_setup,
     _normalize_device,
+    _raise_local_cleanup_errors,
     _run_collective_preallocation_setup,
 )
 
 
 SUPPORTED_WORLD_SIZES = (16,)
 SUPPORTED_BLOCKS = (1, 2, 4, 8, 16, 32, 64)
-_ISLAND_SIZE = 4
-_ALIGNMENT = 256
 
 
 def _validate_output_overlap(inp, out):
@@ -58,10 +64,6 @@ def _validate_disjoint_output(inp, out):
         and out.data_ptr() < inp.data_ptr() + inp.nbytes
     ):
         raise ValueError("island collective requires disjoint input and output storage")
-
-
-def _align_up(value: int, alignment: int = _ALIGNMENT) -> int:
-    return (int(value) + alignment - 1) // alignment * alignment
 
 
 def _threads_from_env() -> int:
@@ -105,6 +107,12 @@ class PCIeIslandRSAllReduce:
     vector on behalf of the others.
     """
 
+    _ipc_imports_closed = False
+    _ipc_exports_freed = False
+    _coordinated_close_complete = False
+    _close_collective_failed = False
+    _closed = False
+
     def __init__(
         self,
         *,
@@ -122,6 +130,17 @@ class PCIeIslandRSAllReduce:
         call also declares ``active_blocks``. ``ipc`` supplies the shared slab
         allocator used by the hierarchical runtime.
         """
+        self._slab_ptrs: tuple[int, ...] = ()
+        self._local_ptr = 0
+        self._remote_ptrs: list[int] = []
+        self._closed_remote_indices: set[int] = set()
+        self._ipc_imports_closed = True
+        self._ipc_exports_freed = True
+        self._coordinated_close_complete = True
+        self._close_collective_failed = False
+        self._closed = True
+        self._group_timing_records = None
+        self._packet_transport = None
         self.group = exchange_group
         self.rank = dist.get_rank(group=exchange_group)
         self.world_size = dist.get_world_size(group=exchange_group)
@@ -158,65 +177,82 @@ class PCIeIslandRSAllReduce:
         self.threads = _threads_from_env()
         self.threads_override = "B12X_PCIE_ISLAND_RS_THREADS" in os.environ
         self.wait_nanosleep_cycles = _wait_nanosleep_cycles_from_env()
+        self.ro_allreduce_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_RO_ALLREDUCE", default=False
+        )
+        self.ro_fused_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_RO_FUSED", default=False
+        )
+        self.a2a_bulk_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_A2A_BULK", default=False
+        )
+        self.default_sm_budget = min(int(self.blocks), int(sms))
 
-        max_pairs = self.max_elements // 2
         # Quarter stride in BF16x2 words. Every transient region has two slots
         # selected by the device generation so a rank cannot overwrite data a
         # slower peer is still consuming from the preceding invocation.
-        self.quarter_capacity = _align_up(
-            (max_pairs + _ISLAND_SIZE - 1) // _ISLAND_SIZE, 8
-        )
-        quarter_bytes = self.quarter_capacity * 4
-        vector_bytes = quarter_bytes * _ISLAND_SIZE
-        self.stage_offset = _align_up(HEADER_BYTES)
-        self.part_offset = _align_up(self.stage_offset + 2 * vector_bytes)
-        self.final_offset = _align_up(self.part_offset + 2 * quarter_bytes)
-        self.slab_bytes = _align_up(
-            self.final_offset + 2 * vector_bytes
-        ) + copy_scratch_bytes(self.quarter_capacity)
+        layout = island_slab_layout_for_max_elements(self.max_elements)
+        self.quarter_capacity = layout.quarter_capacity
+        self.stage_offset = layout.stage_offset
+        self.part_offset = layout.part_offset
+        self.final_offset = layout.final_offset
+        self.copy_base = layout.copy_base
+        self.a2a_off_in_copy = layout.a2a_off_in_copy
+        self.ro_offset = layout.ro_offset
+        self.ro_slot_bytes = layout.ro_slot_bytes
+        self.ws_offset = layout.ws_offset
+        self.ws_slot_bytes = layout.ws_slot_bytes
+        self.slab_bytes = layout.slab_bytes
 
         self._ipc = CudaRTLibrary() if ipc is None else ipc
-        self._ipc.cudaSetDevice(self.device.index or 0)
-        self._slab_ptrs: tuple[int, ...] = ()
-        self._local_ptr = 0
-        self._remote_ptrs: list[int] = []
-        self._closed = False
-        self._group_timing_records = None
-        self._packet_transport = None
         self._mapped_peers = island_rs_peers(self.rank, self.world_size)
 
-        shared = PCIeOneshotAllReduce._allocate_shared_buffer(
-            exchange_group,
-            self.slab_bytes,
-            zero_fill=True,
-            ipc=self._ipc,
-            peer_ranks=self._mapped_peers,
-        )
-        self._local_ptr = shared.local_ptr
-        self._remote_ptrs = list(shared.remote_ptrs)
-        self._slab_ptrs = shared.peer_ptrs
+        with self._cuda_runtime_device():
+            shared = PCIeOneshotAllReduce._allocate_shared_buffer(
+                exchange_group,
+                self.slab_bytes,
+                zero_fill=True,
+                ipc=self._ipc,
+                peer_ranks=self._mapped_peers,
+            )
+            self._local_ptr = shared.local_ptr
+            self._remote_ptrs = list(shared.remote_ptrs)
+            self._slab_ptrs = shared.peer_ptrs
 
-        # The native launcher is resolved and retained by the prepared plan;
-        # construction allocates only the actual communicator-owned slabs.
-        init_error: BaseException | None = None
+            # The native launcher is resolved and retained by the prepared plan;
+            # construction allocates only the actual communicator-owned slabs.
+            init_error: BaseException | None = None
 
-        def detach_shared_ownership() -> None:
-            self._slab_ptrs = ()
-            self._remote_ptrs.clear()
-            self._local_ptr = 0
+            def detach_shared_ownership() -> None:
+                self._slab_ptrs = ()
+                self._remote_ptrs.clear()
+                self._local_ptr = 0
 
-        _finish_collective_runtime_setup(
-            owner="PCIe island reduce-scatter",
-            exchange_group=exchange_group,
-            ipc=self._ipc,
-            shared=shared,
-            local_error=init_error,
-            detach_shared_ownership=detach_shared_ownership,
-        )
+            _finish_collective_runtime_setup(
+                owner="PCIe island reduce-scatter",
+                exchange_group=exchange_group,
+                ipc=self._ipc,
+                shared=shared,
+                local_error=init_error,
+                detach_shared_ownership=detach_shared_ownership,
+            )
+            self._closed_remote_indices = set()
+            self._ipc_imports_closed = False
+            self._ipc_exports_freed = False
+            self._coordinated_close_complete = False
+            self._close_collective_failed = False
+            self._closed = False
 
     @property
     def mapped_peer_count(self) -> int:
-        return len(self._remote_ptrs)
+        closed = getattr(self, "_closed_remote_indices", ())
+        return sum(1 for index in range(len(self._remote_ptrs)) if index not in closed)
+
+    def _cuda_runtime_device(self):
+        ipc = getattr(self, "_ipc", None)
+        if ipc is None or not hasattr(ipc, "cudaSetDevice"):
+            return nullcontext()
+        return cuda_runtime_device(self.device, ipc)
 
     @property
     def mapped_peers(self) -> tuple[int, ...]:
@@ -463,6 +499,12 @@ class PCIeIslandRSAllReduce:
     def _run_prepared_a2a(
         self, launcher, inp, out, st, c, blocks, stream, *, active_blocks=None
     ):
+        a2a_kwargs = (
+            {"a2a_off": self.a2a_off_in_copy}
+            if getattr(launcher, "_accepts_a2a_off", False) is True
+            and hasattr(self, "a2a_off_in_copy")
+            else {}
+        )
         with torch.cuda.device(self.device):
             launcher(
                 self._slab_ptrs,
@@ -477,6 +519,7 @@ class PCIeIslandRSAllReduce:
                 blocks,
                 stream,
                 active_blocks=active_blocks,
+                **a2a_kwargs,
             )
         return out
 
@@ -490,11 +533,46 @@ class PCIeIslandRSAllReduce:
     def _run_prepared(self, launcher, inp, out, blocks, stream, *, active_blocks=None):
         """Invoke an already-prepared native launcher after caller validation."""
         records = self._group_timing_records
+        inp_ptr = int(inp.data_ptr())
+        out_ptr = int(out.data_ptr())
+        if getattr(launcher, "_is_island_ro_allreduce", False) is True:
+            if records is not None:
+                raise ValueError(
+                    "IslandRO all_reduce does not support bind_group_timing; "
+                    "disable B12X_PCIE_ISLAND_RO_ALLREDUCE or clear group timing "
+                    "uniformly across all ranks to avoid wire-protocol mismatch"
+                )
+            # Collective invariant: all 16 ranks must provide uniformly aligned
+            # (all 16B-aligned or all non-16B-aligned) operands so every rank
+            # executes the same wire protocol (IslandRO vs IslandRS fallback).
+            if (inp_ptr | out_ptr) % 16 == 0:
+                with torch.cuda.device(self.device):
+                    launcher(
+                        self._slab_ptrs,
+                        inp_ptr,
+                        out_ptr,
+                        self.ro_offset,
+                        self.ro_slot_bytes,
+                        inp.numel(),
+                        stream=stream,
+                        active_blocks=blocks
+                        if active_blocks is None
+                        else active_blocks,
+                    )
+                return out
+            launcher = launcher._island_rs_fallback
+        ws_kwargs = (
+            {"ws_offset": self.ws_offset, "ws_slot_bytes": self.ws_slot_bytes}
+            if getattr(launcher, "_accepts_ws_region", False) is True
+            and hasattr(self, "ws_offset")
+            and hasattr(self, "ws_slot_bytes")
+            else {}
+        )
         with torch.cuda.device(self.device):
             launcher(
                 self._slab_ptrs,
-                inp.data_ptr(),
-                out.data_ptr(),
+                inp_ptr,
+                out_ptr,
                 self.stage_offset,
                 self.part_offset,
                 self.final_offset,
@@ -507,6 +585,7 @@ class PCIeIslandRSAllReduce:
                 timing_calls=0 if records is None else records.shape[0],
                 timing_blocks=0 if records is None else records.shape[1],
                 timing_slices=0 if records is None else records.shape[3],
+                **ws_kwargs,
             )
         return out
 
@@ -569,26 +648,139 @@ class PCIeIslandRSAllReduce:
     def register_graph_buffers(self) -> None:
         return None
 
-    def close(self) -> None:
-        if self._closed:
+    def _closed_import_indices(self) -> set[int]:
+        closed = getattr(self, "_closed_remote_indices", None)
+        if closed is None:
+            closed = set()
+            self._closed_remote_indices = closed
+        return closed
+
+    def _close_ipc_imports_strict(self) -> None:
+        if self._ipc_imports_closed:
             return
         self._closed = True
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        self._group_timing_records = None
-        dist.barrier(group=self.group)
         self._slab_ptrs = ()
-        for ptr in self._remote_ptrs:
-            self._ipc.cudaIpcCloseMemHandle(ptr)
-        self._remote_ptrs.clear()
-        dist.barrier(group=self.group)
+        self._group_timing_records = None
+        failures: list[tuple[str, Exception]] = []
+        closed = self._closed_import_indices()
+        has_open_imports = any(
+            index not in closed for index in range(len(self._remote_ptrs))
+        )
+        if has_open_imports:
+            try:
+                with self._cuda_runtime_device():
+                    for index, ptr in enumerate(self._remote_ptrs):
+                        if index in closed:
+                            continue
+                        try:
+                            self._ipc.cudaIpcCloseMemHandle(ptr)
+                        except Exception as exc:
+                            failures.append((f"CUDA IPC import {ptr}", exc))
+                        else:
+                            closed.add(index)
+                    if not failures and len(closed) >= len(self._remote_ptrs):
+                        self._remote_ptrs.clear()
+                        closed.clear()
+                        self._ipc_imports_closed = True
+            except Exception as exc:
+                failures.append((f"CUDA device {self.device}", exc))
+        else:
+            self._remote_ptrs.clear()
+            closed.clear()
+            self._ipc_imports_closed = True
+        if failures:
+            _raise_local_cleanup_errors(
+                "PCIe island reduce-scatter", "IPC import close", failures
+            )
+
+    def _free_ipc_exports_strict(self) -> None:
+        if self._ipc_exports_freed:
+            return
+        self._close_ipc_imports_strict()
+        failures: list[tuple[str, Exception]] = []
         if self._local_ptr:
-            self._ipc.cudaFree(self._local_ptr)
-            self._local_ptr = 0
-        dist.barrier(group=self.group)
-        if self._packet_transport is not None:
-            self._packet_transport.close()
-            self._packet_transport = None
+            try:
+                with self._cuda_runtime_device():
+                    try:
+                        self._ipc.cudaFree(self._local_ptr)
+                    except Exception as exc:
+                        failures.append((f"CUDA IPC export {self._local_ptr}", exc))
+                    else:
+                        self._local_ptr = 0
+                        self._ipc_exports_freed = True
+            except Exception as exc:
+                failures.append((f"CUDA device {self.device}", exc))
+        else:
+            self._ipc_exports_freed = True
+        if failures:
+            _raise_local_cleanup_errors(
+                "PCIe island reduce-scatter", "IPC export free", failures
+            )
+
+    def _close_packet_transport(self) -> None:
+        transport = getattr(self, "_packet_transport", None)
+        if transport is None:
+            return
+        transport.close()
+        self._packet_transport = None
+
+    def close(self) -> None:
+        if getattr(self, "_coordinated_close_complete", False):
+            self._close_packet_transport()
+            return
+        if getattr(self, "_close_collective_failed", False):
+            return
+        sync_ok = False
+        primary: BaseException | None = None
+        try:
+            # Drain on-device work before entering the collective protocol so
+            # _packet_transport teardown is strictly gated on a confirmed drain
+            # and pre-barrier sync failures remain retryable without poisoning
+            # _close_collective_failed.
+            if self.device.type == "cuda":
+                with self._cuda_runtime_device():
+                    torch.cuda.synchronize(self.device)
+            sync_ok = True
+            self._group_timing_records = None
+            try:
+                _coordinated_close_channels(
+                    (self,),
+                    exchange_group=self.group,
+                    device=self.device,
+                )
+            except BaseException as exc:
+                if not (
+                    isinstance(exc, RuntimeError)
+                    and str(exc).startswith("coordinated PCIe close failed during ")
+                ):
+                    self._closed = True
+                    self._close_collective_failed = True
+                raise
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            if sync_ok:
+                try:
+                    self._close_packet_transport()
+                except BaseException as transport_exc:
+                    if primary is not None:
+                        primary.add_note(
+                            f"packet transport close failed: {transport_exc!r}"
+                        )
+                    else:
+                        raise
+
+    def __enter__(self) -> "PCIeIslandRSAllReduce":
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        # Never enter distributed barriers from asymmetric interpreter
+        # teardown. Explicit/context-manager close owns coordinated release.
+        return None
 
 
 __all__ = [

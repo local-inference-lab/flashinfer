@@ -79,7 +79,30 @@ NVFP4_TC_GEMV_MAX_ROWS = NVFP4_TC_GEMV_DEFAULT_MAX_ROWS
 _NVFP4_TC_GEMV_HARD_MAX_ROWS = 128
 # Keep 2-stage x_smem <= 48 KiB so SM120 (101,376 B SMEM/SM) stays >= 2 CTAs/SM.
 _NVFP4_TC_GEMV_NWARP_MAX_SMEM_BYTES = 49152
+_NVFP4_TC_GEMV_EVICT_CK128_MIN_BYTES = 16 << 20
+_SM121_NVFP4_TC_GEMV_EVICT_CK128_MIN_BYTES = 12 << 20
 _LANES = 32
+
+
+def nvfp4_tc_gemv_evict_ck128_min_bytes(device_or_ordinal=None) -> int:
+    """Return the packed weight-byte threshold for chunk_k=128 NVFP4/MXFP4 TC-GEMV L2::evict_first.
+
+    SM121 (24 MiB L2) enables evict_ck128 streaming at >= 12 MiB (half of L2,
+    matching dense TMA single-M-tile streaming); SM120 (96 MiB L2), SM103, and
+    unspecified devices retain the 16 MiB threshold. The chunk_k=256 decode
+    path keeps the 16 MiB threshold on all architectures.
+    """
+    cc = getattr(device_or_ordinal, "compute_capability", None)
+    if cc is None and device_or_ordinal is not None:
+        identity = getattr(device_or_ordinal, "identity", None)
+        cc = getattr(identity, "compute_capability", None)
+    if cc is None and isinstance(device_or_ordinal, (int, torch.device, str)):
+        sm = _dsmem.get_sm_version(device_or_ordinal)
+        if sm > 0:
+            cc = (sm // 10, sm % 10)
+    if cc == (12, 1):
+        return _SM121_NVFP4_TC_GEMV_EVICT_CK128_MIN_BYTES
+    return _NVFP4_TC_GEMV_EVICT_CK128_MIN_BYTES
 
 
 def nvfp4_tc_gemv_n128_enabled() -> bool:
@@ -1110,6 +1133,7 @@ class NVFP4MultiRowTCGemvKernel:
         use_pdl: bool = False,
         *,
         evict_ck128: bool | None = None,
+        evict_ck128_min_bytes: int = _NVFP4_TC_GEMV_EVICT_CK128_MIN_BYTES,
         pipeline_x: bool | None = None,
         use_dsmem: bool = False,
         recipe: str = "nvfp4",
@@ -1192,17 +1216,19 @@ class NVFP4MultiRowTCGemvKernel:
             if evict_ck128 is None
             else bool(evict_ck128)
         )
+        self.evict_ck128_min_bytes = int(evict_ck128_min_bytes)
         # Streaming L2::evict_first keeps activations resident in L2 for M > 16
-        # and large vocab/projection matrices (>= 16 MiB) — including chunk_k=128
-        # at M=60..80 (eliminates ~539 MB L2 activation thrash on Draft LM head) —
-        # while letting smaller M <= 16 weights stay L2-cacheable across decode steps.
+        # and large vocab/projection matrices — >= 16 MiB on chunk_k=256 across
+        # all architectures, and >= evict_ck128_min_bytes (12 MiB on SM121's
+        # 24 MiB L2, 16 MiB on SM120/SM103) on chunk_k=128 — while letting
+        # smaller M <= 16 decode weights stay L2-cacheable across decode steps.
         self.evict_first = (
             (self.chunk_k == 256)
             and (self.max_m_tiles >= 3 or (self.n * self.k // 2) >= (16 << 20))
         ) or (
             self.evict_ck128
             and (self.chunk_k == 128)
-            and ((self.n * self.k // 2) >= (16 << 20))
+            and ((self.n * self.k // 2) >= self.evict_ck128_min_bytes)
         )
         self.pipeline_x = False if pipeline_x is None else bool(pipeline_x)
         # Software-pipelined chunk_k=256 K-warp path for decode-regime M <= 8
@@ -3455,6 +3481,7 @@ def _compile_nvfp4_tc_gemv_cached(
     pipeline_x = bool(pipeline_x)
     use_dsmem = bool(use_dsmem)
     recipe = str(recipe)
+    evict_ck128_min_bytes = nvfp4_tc_gemv_evict_ck128_min_bytes(ordinal)
     kernel = NVFP4MultiRowTCGemvKernel(
         n,
         in_features,
@@ -3466,6 +3493,7 @@ def _compile_nvfp4_tc_gemv_cached(
         alpha_reciprocal=alpha_reciprocal,
         use_pdl=use_pdl,
         evict_ck128=evict_ck128,
+        evict_ck128_min_bytes=evict_ck128_min_bytes,
         pipeline_x=pipeline_x,
         use_dsmem=use_dsmem,
         recipe=recipe,
@@ -3484,7 +3512,12 @@ def _compile_nvfp4_tc_gemv_cached(
         use_dsmem,
         recipe,
     )
-    if kernel.evict_ck128 or kernel.pipeline_x or n_per_cta == 128:
+    if (
+        kernel.evict_first
+        or kernel.evict_ck128
+        or kernel.pipeline_x
+        or n_per_cta == 128
+    ):
         key = (*key, kernel.evict_first, kernel.pipeline_x)
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -3503,7 +3536,7 @@ def _compile_nvfp4_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.nvfp4_tc_gemv", 12, key
+                "gemm.blockscaled.nvfp4_tc_gemv", 13, key
             ),
         )
 

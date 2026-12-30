@@ -17,6 +17,7 @@ META = OpMeta(
         "run",
         "run_ratio1",
         "run_ratio2",
+        "run_ratio2_no_commit",
         "reference",
         "is_supported",
         "supports_strided_vg",

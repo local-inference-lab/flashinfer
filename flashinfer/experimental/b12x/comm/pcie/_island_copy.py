@@ -6,16 +6,33 @@ from weakref import finalize
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils
 import torch
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float32, Int32, Int64, Uint8, Uint32
 
 from b12x._lib.compile_plan import attach_programs
+from b12x._lib.intrinsics.memory import (
+    ld_global_v4_u32,
+    st_global_v4_u32,
+)
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     cuda_stream_to_int,
     require_min_compute_sms,
 )
 from b12x._lib.program_cache import program_cache
+from ._cute_intrinsics import (
+    flush_and_store_release_sys_u32,
+    graph_epoch_arrive_serialized,
+    ld_relaxed_gpu_u32,
+    ld_relaxed_sys_global_v4_u32,
+    st_relaxed_sys_global_v4_u32,
+)
+from ._dcp_cute_common import (
+    _fence_acq_rel_sys,
+    _fence_acquire_sys,
+)
 from ._dma_kernels import _compile, _fake_ptr, _ptr
 from ._island_rs_cute import (
     MAX_BLOCKS,
@@ -25,6 +42,8 @@ from ._island_rs_cute import (
     _XS_ARRIVED,
     _accumulate_payload_words,
     _atomic_add_global_u32,
+    _ld_cg_v4_u32,
+    _load_acquire_sys_u32,
     _load_payload_words,
     _pack_payload_words,
     _store_payload_words,
@@ -33,9 +52,17 @@ from ._island_rs_cute import (
     pack_f32x2_to_bf16x2,
     unpack_bf16x2,
 )
-
-# Each rank has one generation word and sixteen single-writer arrival words.
-_FLAG_BYTES = 256
+from ._island_slab_layout import (
+    A2A_ARRIVED_OFF as _A2A_ARRIVED_OFF,
+    A2A_EPOCH_OFF as _A2A_EPOCH_OFF,
+    A2A_HOP1_FLAGS_OFF as _A2A_HOP1_FLAGS_OFF,
+    A2A_HOP2_FLAGS_OFF as _A2A_HOP2_FLAGS_OFF,
+    COPY_FLAG_BYTES as _FLAG_BYTES,
+    a2a_off_for_quarter_capacity,
+    copy_scratch_bytes,
+    island_slab_layout_from_final,
+    ws_region_from_final,
+)
 
 
 class _Rendezvous:
@@ -62,11 +89,14 @@ class _Rendezvous:
             if lane == Int32(i):
                 dest = Int64(tx[i].toint())
                 source = Int64(rx[i].toint())
+        _fence_acq_rel_sys()
         if lane < Int32(self.peers):
-            _store_release_sys_u32(dest, tag)
+            flush_and_store_release_sys_u32(dest, dest, tag)
         cute.arch.barrier()
         if lane < Int32(self.peers):
             _wait_for(source, tag, 0)
+        cute.arch.barrier()
+        _fence_acquire_sys()
 
 
 class _AdvanceOwnerEpoch:
@@ -115,6 +145,7 @@ class _ReduceFour:
 
     @cute.kernel
     def kernel(self, inputs: tuple, out: cute.Pointer, words: Int64, blocks: Int32):
+        _fence_acquire_sys()
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         thread = Int64(bid) * Int64(self.threads) + Int64(tid)
@@ -133,7 +164,7 @@ class _ReduceFour:
                 base = i * Int64(4)
                 totals = (Float32(0),) * 8
                 for p in cutlass.range_constexpr(4):
-                    w = _load_payload_words(inputs[p], base, 4)
+                    w = _ld_cg_v4_u32(Int64(inputs[p].toint()) + base * Int64(4))
                     totals = _accumulate_payload_words(totals, w, 4)
                 packed = _pack_payload_words(totals, 4)
                 _store_payload_words(out, base, packed, 4)
@@ -147,6 +178,7 @@ class _ReduceFour:
                 hi += y
             out[i] = pack_f32x2_to_bf16x2(lo, hi)
             i += stride
+        _fence_acq_rel_sys()
 
 
 class _ReduceFourAndCross:
@@ -179,6 +211,7 @@ class _ReduceFourAndCross:
         words: Int64,
         blocks: Int32,
     ):
+        _fence_acquire_sys()
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         thread = Int64(bid) * Int64(self.threads) + Int64(tid)
@@ -201,7 +234,7 @@ class _ReduceFourAndCross:
                 base = i * Int64(4)
                 local_totals = (Float32(0),) * 8
                 for p in cutlass.range_constexpr(4):
-                    w = _load_payload_words(local_inputs[p], base, 4)
+                    w = _ld_cg_v4_u32(Int64(local_inputs[p].toint()) + base * Int64(4))
                     local_totals = _accumulate_payload_words(local_totals, w, 4)
                 local_packed = _pack_payload_words(local_totals, 4)
                 totals = (Float32(0),) * 8
@@ -209,7 +242,9 @@ class _ReduceFourAndCross:
                     if j == self.self_island:
                         totals = _accumulate_payload_words(totals, local_packed, 4)
                     else:
-                        w = _load_payload_words(cross_inputs[j], base, 4)
+                        w = _ld_cg_v4_u32(
+                            Int64(cross_inputs[j].toint()) + base * Int64(4)
+                        )
                         totals = _accumulate_payload_words(totals, w, 4)
                 packed = _pack_payload_words(totals, 4)
                 _store_payload_words(out, base, packed, 4)
@@ -230,6 +265,7 @@ class _ReduceFourAndCross:
                 thi += y
             out[i] = pack_f32x2_to_bf16x2(tlo, thi)
             i += stride
+        _fence_acq_rel_sys()
 
 
 def _coalesced_shard_spans(shard_indices):
@@ -272,6 +308,7 @@ class _LocalTransfer:
     def kernel(
         self, sources: tuple, destinations: tuple, lengths: tuple, blocks: Int32
     ):
+        _fence_acquire_sys()
         tid, _, _ = cute.arch.thread_idx()
         bid, peer, _ = cute.arch.block_idx()
         thread = Int64(bid) * Int64(self.threads) + Int64(tid)
@@ -287,13 +324,14 @@ class _LocalTransfer:
                 i = thread
                 if aligned:
                     while 4 * i + 3 < words:
-                        values = _load_payload_words(src, 4 * i, 4)
+                        values = _ld_cg_v4_u32(Int64(src.toint()) + 4 * i * Int64(4))
                         _store_payload_words(dst, 4 * i, values, 4)
                         i += stride
                     i = (words // 4) * 4 + thread
                 while i < words:
                     dst[i] = src[i]
                     i += stride
+        _fence_acq_rel_sys()
 
 
 class _A2APackLocalPush:
@@ -374,20 +412,309 @@ class _A2APackLocalPush:
                         ) * c_words + col
                         dst[dst_idx] = src[src_idx]
                         idx += stride
+        _fence_acq_rel_sys()
 
 
-def copy_scratch_bytes(quarter_words):
-    packet_words = quarter_words // 4
-    return _FLAG_BYTES + (10 * packet_words + 4 * quarter_words) * 4
+class _A2A4x4Bulk:
+    """Single-kernel arbitrary-bit-exact 2-hop TP16 row-to-col All-to-All.
+
+    Uses isolated 2-bank staging inside copy_scratch with fixed per-CTA
+    (row, col) ownership across Hop 1 (intra-island) and Hop 2 (cross-island),
+    overlapping own-lane cross-island pushes with Hop 1 and requiring zero
+    D2D copies, zero host/CE rendezvous kernels, and zero trailing barriers.
+    """
+
+    def __init__(self, rank: int, threads: int = 256):
+        self._rank = int(rank)
+        self._island = self._rank // 4
+        self._lane = self._rank % 4
+        self._threads = int(threads)
+
+    @cute.jit
+    def __call__(
+        self,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        out: cute.Pointer,
+        a2a_off: Int64,
+        bank_stride: Int64,
+        st: Int64,
+        c_v4: Int64,
+        blocks: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            inp,
+            out,
+            a2a_off,
+            bank_stride,
+            st,
+            c_v4,
+            blocks,
+        ).launch(grid=(blocks, 1, 1), block=(self._threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        out: cute.Pointer,
+        a2a_off: Int64,
+        bank_stride: Int64,
+        st: Int64,
+        c_v4: Int64,
+        blocks: Int32,
+    ):
+        slabs = (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
+        tidx = Int32(cute.arch.thread_idx()[0])
+        bidx = Int32(cute.arch.block_idx()[0])
+        self_base = Int64(slabs[self._rank].toint())
+
+        alloc = cutlass.utils.SmemAllocator()
+        sh_epoch = alloc.allocate_tensor(
+            Uint32, cute.make_layout((1,)), byte_alignment=4
+        )
+        if tidx == Int32(0):
+            sh_epoch[0] = ld_relaxed_gpu_u32(self_base + Int64(_A2A_EPOCH_OFF))
+        cute.arch.barrier()
+        epoch = Uint32(sh_epoch[0])
+        bank = epoch & Uint32(1)
+        tag = epoch + Uint32(1)
+
+        hop2_delta = bank_stride >> Int64(1)
+        hop1_off = a2a_off + Int64(bank) * bank_stride
+        hop2_off = hop1_off + hop2_delta
+
+        slice_v4 = st * c_v4
+        slice_bytes = slice_v4 * Int64(16)
+        in_addr = Int64(inp.toint())
+        out_addr = Int64(out.toint())
+        start = Int64(bidx) * Int64(self._threads) + Int64(tidx)
+        stride = Int64(blocks) * Int64(self._threads)
+
+        # Hop 1: pack & push intra-island slices + direct own-lane cross-island push & own output.
+        p = start
+        while p < slice_v4:
+            row = p // c_v4
+            col = p - row * c_v4
+            p_bytes = p * Int64(16)
+            for i_dst in cutlass.range_constexpr(4):
+                for d_l in cutlass.range_constexpr(4):
+                    l_dst = self._lane ^ d_l
+                    r_dst = i_dst * 4 + l_dst
+                    in_off = ((row * Int64(16) + Int64(r_dst)) * c_v4 + col) * Int64(16)
+                    w0, w1, w2, w3 = ld_global_v4_u32(in_addr + in_off)
+                    if cutlass.const_expr(
+                        l_dst == self._lane and i_dst == self._island
+                    ):
+                        st_global_v4_u32(
+                            out_addr + Int64(self._rank) * slice_bytes + p_bytes,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                        )
+                    elif cutlass.const_expr(l_dst == self._lane):
+                        xpeer = i_dst * 4 + self._lane
+                        st_relaxed_sys_global_v4_u32(
+                            Int64(slabs[xpeer].toint())
+                            + hop2_off
+                            + Int64(self._rank) * slice_bytes
+                            + p_bytes,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                        )
+                    else:
+                        lpeer = self._island * 4 + l_dst
+                        st_relaxed_sys_global_v4_u32(
+                            Int64(slabs[lpeer].toint())
+                            + hop1_off
+                            + Int64(i_dst * 4 + self._lane) * slice_bytes
+                            + p_bytes,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                        )
+            p += stride
+
+        # Per-CTA 3-peer intra-island barrier (all-warp BAR1 drain + non-posted MRd flush).
+        _fence_acq_rel_sys()
+        cute.arch.barrier()
+        if tidx < Int32(3):
+            flag_base = Int64(_A2A_HOP1_FLAGS_OFF) + (
+                Int64(bank) * Int64(MAX_BLOCKS) + Int64(bidx)
+            ) * Int64(12)
+            peer_base = Int64(0)
+            for d in cutlass.range_constexpr(1, 4):
+                if tidx == Int32(d - 1):
+                    peer_base = Int64(
+                        slabs[self._island * 4 + (self._lane ^ d)].toint()
+                    )
+            off_f = flag_base + Int64(tidx) * Int64(4)
+            flush_and_store_release_sys_u32(
+                peer_base + Int64(252),
+                peer_base + off_f,
+                tag,
+            )
+            f_addr = self_base + off_f
+            obs = _load_acquire_sys_u32(f_addr)
+            while Int32(obs - tag) < Int32(0):
+                obs = _load_acquire_sys_u32(f_addr)
+        cute.arch.barrier()
+        _fence_acquire_sys()
+
+        # Hop 2: own-island peers -> output; remote-island chunks -> cross-island peers' hop2.
+        p = start
+        while p < slice_v4:
+            p_bytes = p * Int64(16)
+            for d_l in cutlass.range_constexpr(1, 4):
+                l_src = self._lane ^ d_l
+                w = ld_relaxed_sys_global_v4_u32(
+                    self_base
+                    + hop1_off
+                    + Int64(self._island * 4 + l_src) * slice_bytes
+                    + p_bytes
+                )
+                st_global_v4_u32(
+                    out_addr + Int64(self._island * 4 + l_src) * slice_bytes + p_bytes,
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
+                )
+                for d_i in cutlass.range_constexpr(1, 4):
+                    i_dst = self._island ^ d_i
+                    xpeer = i_dst * 4 + self._lane
+                    w2 = ld_relaxed_sys_global_v4_u32(
+                        self_base
+                        + hop1_off
+                        + Int64(i_dst * 4 + l_src) * slice_bytes
+                        + p_bytes
+                    )
+                    st_relaxed_sys_global_v4_u32(
+                        Int64(slabs[xpeer].toint())
+                        + hop2_off
+                        + Int64(self._island * 4 + l_src) * slice_bytes
+                        + p_bytes,
+                        w2[0],
+                        w2[1],
+                        w2[2],
+                        w2[3],
+                    )
+            p += stride
+
+        # Per-CTA 3-peer cross-island barrier (all-warp BAR1 drain + non-posted MRd flush).
+        _fence_acq_rel_sys()
+        cute.arch.barrier()
+        if tidx < Int32(3):
+            flag_base = Int64(_A2A_HOP2_FLAGS_OFF) + (
+                Int64(bank) * Int64(MAX_BLOCKS) + Int64(bidx)
+            ) * Int64(12)
+            peer_base = Int64(0)
+            for d in cutlass.range_constexpr(1, 4):
+                if tidx == Int32(d - 1):
+                    peer_base = Int64(
+                        slabs[(self._island ^ d) * 4 + self._lane].toint()
+                    )
+            off_f = flag_base + Int64(tidx) * Int64(4)
+            flush_and_store_release_sys_u32(
+                peer_base + Int64(252),
+                peer_base + off_f,
+                tag,
+            )
+            f_addr = self_base + off_f
+            obs = _load_acquire_sys_u32(f_addr)
+            while Int32(obs - tag) < Int32(0):
+                obs = _load_acquire_sys_u32(f_addr)
+        cute.arch.barrier()
+        _fence_acquire_sys()
+
+        # Unpack 12 remote-island shards directly into output.
+        p = start
+        while p < slice_v4:
+            p_bytes = p * Int64(16)
+            for d_i in cutlass.range_constexpr(1, 4):
+                i_src = self._island ^ d_i
+                for l_src in cutlass.range_constexpr(4):
+                    r_src = i_src * 4 + l_src
+                    w = ld_relaxed_sys_global_v4_u32(
+                        self_base + hop2_off + Int64(r_src) * slice_bytes + p_bytes
+                    )
+                    st_global_v4_u32(
+                        out_addr + Int64(r_src) * slice_bytes + p_bytes,
+                        w[0],
+                        w[1],
+                        w[2],
+                        w[3],
+                    )
+            p += stride
+
+        # Advance epoch once all participating CTAs complete (zero trailing peer barrier).
+        cute.arch.barrier()
+        if tidx == Int32(0):
+            graph_epoch_arrive_serialized(
+                self_base + Int64(_A2A_EPOCH_OFF),
+                self_base + Int64(_A2A_ARRIVED_OFF),
+                Uint32(blocks),
+            )
 
 
 class PacketTransport:
     def __init__(self, device, ipc):
         self.ipc = ipc
-        self.started = torch.cuda.Event()
-        self.finished = torch.cuda.Event()
         # A pooled stream can later become the graph's capture stream.
         with torch.cuda.device(device):
+            self.started = torch.cuda.Event()
+            self.finished = torch.cuda.Event()
             prio_status, _lo, hi = cuda.cuCtxGetStreamPriorityRange()
             if prio_status == cuda.CUresult.CUDA_SUCCESS:
                 status, handle = cuda.cuStreamCreateWithPriority(
@@ -429,74 +756,77 @@ class PacketPrograms:
         self.run = run
 
     def bind(self, transport):
-        return attach_programs(partial(self.run, transport), self)
+        bound = attach_programs(partial(self.run, transport), self)
+        if getattr(self.run, "_accepts_ws_region", False) is True:
+            bound._accepts_ws_region = True
+        if getattr(self.run, "_accepts_a2a_off", False) is True:
+            bound._accepts_a2a_off = True
+        return bound
 
 
 @program_cache
 def get_packet_programs(rank, threads, device_index):
-    del device_index  # Keep device-local program handles distinct in the process cache.
     ptr = _fake_ptr(Uint32, 4)
-    rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (6,),
-        _Rendezvous(6),
-        ptr,
-        (ptr,) * 6,
-        (ptr,) * 6,
-    )
-    rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (3,),
-        _Rendezvous(3),
-        ptr,
-        (ptr,) * 3,
-        (ptr,) * 3,
-    )
-    reduce = _compile(
-        "comm.pcie.island_ce.reduce4_v2",
-        (threads,),
-        _ReduceFour(threads),
-        (ptr,) * 4,
-        ptr,
-        Int64(1),
-        Int32(1),
-    )
-    advance_owner = _compile(
-        "comm.pcie.hybrid.advance_owner_epoch",
-        (),
-        _AdvanceOwnerEpoch(),
-        ptr,
-        Int32(1),
-        Int32(1),
-    )
     island, lane = divmod(rank, 4)
     local = tuple(rank ^ d for d in (1, 2, 3))
     cross = tuple(rank ^ (d * 4) for d in (1, 2, 3))
-
-    reduce_final = _compile(
-        "comm.pcie.island_ce.reduce4_cross_v1",
-        (threads, island),
-        _ReduceFourAndCross(threads, island),
-        (ptr,) * 4,
-        (ptr,) * 4,
-        ptr,
-        Int64(1),
-        Int32(1),
-    )
-
     # All islands sharing a lane visit the same three XOR partners in order.
     distances = tuple(
         tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
     )
-    transfer = _compile(
-        "comm.pcie.hybrid.local_transfer",
-        (3, threads),
-        _LocalTransfer(3, threads),
-        (ptr,) * 3,
-        (ptr,) * 3,
-        (Int64(1),) * 3,
-        Int32(1),
-    )
+    with cuda_device_context(device_index):
+        rendezvous = _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v4",
+            (6,),
+            _Rendezvous(6),
+            ptr,
+            (ptr,) * 6,
+            (ptr,) * 6,
+        )
+        rendezvous3 = _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v4",
+            (3,),
+            _Rendezvous(3),
+            ptr,
+            (ptr,) * 3,
+            (ptr,) * 3,
+        )
+        reduce = _compile(
+            "comm.pcie.island_ce.reduce4_v3",
+            (threads,),
+            _ReduceFour(threads),
+            (ptr,) * 4,
+            ptr,
+            Int64(1),
+            Int32(1),
+        )
+        advance_owner = _compile(
+            "comm.pcie.hybrid.advance_owner_epoch",
+            (),
+            _AdvanceOwnerEpoch(),
+            ptr,
+            Int32(1),
+            Int32(1),
+        )
+        reduce_final = _compile(
+            "comm.pcie.island_ce.reduce4_cross_v2",
+            (threads, island),
+            _ReduceFourAndCross(threads, island),
+            (ptr,) * 4,
+            (ptr,) * 4,
+            ptr,
+            Int64(1),
+            Int32(1),
+        )
+        transfer = _compile(
+            "comm.pcie.hybrid.local_transfer_v2",
+            (3, threads),
+            _LocalTransfer(3, threads),
+            (ptr,) * 3,
+            (ptr,) * 3,
+            (Int64(1),) * 3,
+            Int32(1),
+        )
 
     def run(
         link,
@@ -526,162 +856,181 @@ def get_packet_programs(rank, threads, device_index):
         if timing_calls:
             raise ValueError("copy-engine collectives have no CTA timing records")
         transport = link.stream
+        device = transport.device
         started = link.started
         finished = link.finished
-        transport_stream = cuda_stream_from_int_or_current(transport.cuda_stream)
-        main = (
-            torch.cuda.current_stream()
-            if stream is None
-            else stream
-            if isinstance(stream, torch.cuda.Stream)
-            else torch.cuda.ExternalStream(
-                cuda_stream_to_int(stream), device=transport.device
-            )
-        )
-        if main.cuda_stream == transport.cuda_stream:
-            raise ValueError("island packet compute and copy streams must be distinct")
-        stream = cuda_stream_from_int_or_current(main.cuda_stream)
-        require_min_compute_sms(
-            1, stream=stream, owner="PCIe island copy rendezvous"
-        )
-        quarter_bytes = quarter_capacity * 4
-        # The SM protocol keeps both of its banks through the next SM invocation.
-        base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
-        bases = tuple(ptr + base_offset for ptr in slab_addresses)
-        packet_bytes = quarter_bytes // 4
-        stage = _FLAG_BYTES
-        inbox = stage + 6 * packet_bytes
-        assembled = inbox + 4 * packet_bytes
-        local_base = bases[rank]
-
-        def ptr32(address):
-            return _ptr(Uint32, address, 4)
-
-        peers = local + cross
-        arrivals = tuple(ptr32(local_base + 4 + 4 * p) for p in peers)
-        publications = tuple(ptr32(bases[p] + 4 + 4 * rank) for p in peers)
-        counter = ptr32(local_base)
-        # Bytes [128..195] inside _FLAG_BYTES=256 hold disjoint 3-peer local rendezvous slots.
-        arrivals3 = tuple(ptr32(local_base + 132 + 4 * p) for p in local)
-        publications3 = tuple(ptr32(bases[p] + 132 + 4 * rank) for p in local)
-        counter3 = ptr32(local_base + 128)
-
-        def barrier():
-            rendezvous(counter, publications, arrivals, stream)
-
-        def barrier_local():
-            rendezvous3(counter3, publications3, arrivals3, stream)
-
-        def reduce_four(inputs, dst, words, target_stream=stream):
-            reduce(
-                tuple(ptr32(p) for p in inputs),
-                ptr32(dst),
-                words,
-                active_blocks,
-                target_stream,
-            )
-
-        pairs = elements // 2
-        quarter = (pairs + 3) // 4
-        stripe = (quarter + 3) // 4
-
-        def shard(owner, root):
-            begin = min(quarter * owner + stripe * root, (owner + 1) * quarter, pairs)
-            end = min(begin + stripe, (owner + 1) * quarter, pairs)
-            return 4 * begin, end - begin
-
-        def local_slot(target, sender, generation):
-            peer_index = (sender % 4 ^ target % 4) - 1
-            return (
-                bases[target]
-                + stage
-                + (3 * (generation % 2) + peer_index) * packet_bytes
-            )
-
-        self_partial = local_base + inbox + island * packet_bytes
-
-        def local_inputs_for(root, generation):
-            offset, count = shard(lane, root)
-            inputs = tuple(
-                input_address + offset
-                if other == lane
-                else local_slot(rank, 4 * island + other, generation)
-                for other in range(4)
-            )
-            return inputs, offset, count
-
-        def local_sum(root, generation, target_stream=stream):
-            inputs, _, count = local_inputs_for(root, generation)
-            reduce_four(inputs, self_partial, count, target_stream)
-
-        for batch in range(8):
-            if batch == 4:
-                local_inputs, offset, count = local_inputs_for(island, 3)
-                cross_inputs = tuple(
-                    local_base + inbox + j * packet_bytes for j in range(4)
+        with cuda_device_context(device):
+            transport_stream = cuda_stream_from_int_or_current(transport.cuda_stream)
+            main = (
+                torch.cuda.current_stream(device)
+                if stream is None
+                else stream
+                if isinstance(stream, torch.cuda.Stream)
+                else torch.cuda.ExternalStream(
+                    cuda_stream_to_int(stream), device=device
                 )
-                reduce_final(
-                    tuple(ptr32(p) for p in local_inputs),
-                    tuple(ptr32(p) for p in cross_inputs),
-                    ptr32(local_base + assembled + offset),
-                    count,
+            )
+            if main.cuda_stream == transport.cuda_stream:
+                raise ValueError(
+                    "island packet compute and copy streams must be distinct"
+                )
+            stream = cuda_stream_from_int_or_current(main.cuda_stream)
+            require_min_compute_sms(
+                1,
+                device=device,
+                stream=stream,
+                owner="PCIe island copy rendezvous",
+            )
+            layout = island_slab_layout_from_final(final_offset, quarter_capacity)
+            quarter_bytes = layout.quarter_bytes
+            # The SM protocol keeps both of its banks through the next SM invocation.
+            base_offset = layout.copy_base
+            bases = tuple(ptr + base_offset for ptr in slab_addresses)
+            packet_bytes = layout.packet_bytes
+            stage = layout.stage_in_copy
+            inbox = layout.inbox_in_copy
+            assembled = layout.assembled_in_copy
+            local_base = bases[rank]
+
+            def ptr32(address):
+                return _ptr(Uint32, address, 4)
+
+            peers = local + cross
+            arrivals = tuple(ptr32(local_base + 4 + 4 * p) for p in peers)
+            publications = tuple(ptr32(bases[p] + 4 + 4 * rank) for p in peers)
+            counter = ptr32(local_base)
+            # Bytes [128..195] in the [0..255] rendezvous header inside _FLAG_BYTES=4096
+            # hold disjoint 3-peer local rendezvous slots.
+            arrivals3 = tuple(ptr32(local_base + 132 + 4 * p) for p in local)
+            publications3 = tuple(ptr32(bases[p] + 132 + 4 * rank) for p in local)
+            counter3 = ptr32(local_base + 128)
+
+            def barrier():
+                rendezvous(counter, publications, arrivals, stream)
+
+            def barrier_local():
+                rendezvous3(counter3, publications3, arrivals3, stream)
+
+            def reduce_four(inputs, dst, words, target_stream=stream):
+                reduce(
+                    tuple(ptr32(p) for p in inputs),
+                    ptr32(dst),
+                    words,
                     active_blocks,
-                    stream,
+                    target_stream,
                 )
 
-            if 1 <= batch <= 6:
-                reducing = batch < 4
-                distance = distances[lane][batch - 1 if reducing else batch - 4]
-                peer_root = island ^ distance
-                target = 4 * peer_root + lane
-                started.record(main)
-                transport.wait_event(started)
-                if reducing:
-                    local_sum(peer_root, batch - 1, transport_stream)
-                    _, count = shard(lane, peer_root)
-                    src = self_partial
-                    dst = bases[target] + inbox + island * packet_bytes
-                else:
-                    offset, count = shard(lane, island)
-                    src = local_base + assembled + offset
-                    dst = bases[target] + assembled + offset
-                if count:
-                    link.ipc.cudaMemcpyAsync(dst, src, count * 4, int(transport_stream))
-                finished.record(transport)
+            pairs = elements // 2
+            quarter = (pairs + 3) // 4
+            stripe = (quarter + 3) // 4
 
-            copies = []
-            for target in local:
-                if batch < 4:
-                    owner = target % 4
-                    root = island if batch == 3 else island ^ distances[owner][batch]
-                    offset, count = shard(owner, root)
-                    src = input_address + offset
-                    dst = local_slot(target, rank, batch)
+            def shard(owner, root):
+                begin = min(
+                    quarter * owner + stripe * root, (owner + 1) * quarter, pairs
+                )
+                end = min(begin + stripe, (owner + 1) * quarter, pairs)
+                return 4 * begin, end - begin
+
+            def local_slot(target, sender, generation):
+                peer_index = (sender % 4 ^ target % 4) - 1
+                return (
+                    bases[target]
+                    + stage
+                    + (3 * (generation % 2) + peer_index) * packet_bytes
+                )
+
+            self_partial = local_base + inbox + island * packet_bytes
+
+            def local_inputs_for(root, generation):
+                offset, count = shard(lane, root)
+                inputs = tuple(
+                    input_address + offset
+                    if other == lane
+                    else local_slot(rank, 4 * island + other, generation)
+                    for other in range(4)
+                )
+                return inputs, offset, count
+
+            def local_sum(root, generation, target_stream=stream):
+                inputs, _, count = local_inputs_for(root, generation)
+                reduce_four(inputs, self_partial, count, target_stream)
+
+            for batch in range(8):
+                if batch == 4:
+                    local_inputs, offset, count = local_inputs_for(island, 3)
+                    cross_inputs = tuple(
+                        local_base + inbox + j * packet_bytes for j in range(4)
+                    )
+                    reduce_final(
+                        tuple(ptr32(p) for p in local_inputs),
+                        tuple(ptr32(p) for p in cross_inputs),
+                        ptr32(local_base + assembled + offset),
+                        count,
+                        active_blocks,
+                        stream,
+                    )
+
+                if 1 <= batch <= 6:
+                    reducing = batch < 4
+                    distance = distances[lane][batch - 1 if reducing else batch - 4]
+                    peer_root = island ^ distance
+                    target = 4 * peer_root + lane
+                    started.record(main)
+                    transport.wait_event(started)
+                    if reducing:
+                        local_sum(peer_root, batch - 1, transport_stream)
+                        _, count = shard(lane, peer_root)
+                        src = self_partial
+                        dst = bases[target] + inbox + island * packet_bytes
+                    else:
+                        offset, count = shard(lane, island)
+                        src = local_base + assembled + offset
+                        dst = bases[target] + assembled + offset
+                    if count:
+                        link.ipc.cudaMemcpyAsync(
+                            dst, src, count * 4, int(transport_stream)
+                        )
+                    finished.record(transport)
+
+                copies = []
+                for target in local:
+                    if batch < 4:
+                        owner = target % 4
+                        root = (
+                            island if batch == 3 else island ^ distances[owner][batch]
+                        )
+                        offset, count = shard(owner, root)
+                        src = input_address + offset
+                        dst = local_slot(target, rank, batch)
+                    else:
+                        root = (
+                            island
+                            if batch == 4
+                            else island ^ distances[lane][batch - 5]
+                        )
+                        offset, count = shard(lane, root)
+                        src = local_base + assembled + offset
+                        dst = bases[target] + assembled + offset
+                    copies.append((ptr32(src), ptr32(dst), count))
+                sources, destinations, lengths = zip(*copies)
+                transfer(sources, destinations, lengths, active_blocks, stream)
+                if 1 <= batch <= 6:
+                    main.wait_event(finished)
+                    barrier()
+                elif batch == 0:
+                    barrier_local()
                 else:
-                    root = island if batch == 4 else island ^ distances[lane][batch - 5]
-                    offset, count = shard(lane, root)
-                    src = local_base + assembled + offset
-                    dst = bases[target] + assembled + offset
-                copies.append((ptr32(src), ptr32(dst), count))
-            sources, destinations, lengths = zip(*copies)
-            transfer(sources, destinations, lengths, active_blocks, stream)
-            if 1 <= batch <= 6:
-                main.wait_event(finished)
-                barrier()
-            elif batch == 0:
-                barrier_local()
-            else:
-                # Batch 7 only writes intra-island slots of assembled; settle them
-                # with a 3-peer local barrier so the output copy and SM owner-epoch
-                # advance both retire before the final 6-peer rendezvous.
-                barrier_local()
-                link.ipc.cudaMemcpyAsync(
-                    output_address, local_base + assembled, pairs * 4, int(stream)
-                )
-                advance_owner(
-                    ptr32(slab_addresses[rank]), blocks, active_blocks, stream
-                )
-                barrier()
+                    # Batch 7 only writes intra-island slots of assembled; settle them
+                    # with a 3-peer local barrier so the output copy and SM owner-epoch
+                    # advance both retire before the final 6-peer rendezvous.
+                    barrier_local()
+                    link.ipc.cudaMemcpyAsync(
+                        output_address, local_base + assembled, pairs * 4, int(stream)
+                    )
+                    advance_owner(
+                        ptr32(slab_addresses[rank]), blocks, active_blocks, stream
+                    )
+                    barrier()
 
     return attach_programs(
         PacketPrograms(run),
@@ -717,31 +1066,32 @@ def _setup_packet_context(
     if timing_calls:
         raise ValueError("copy-engine collectives have no CTA timing records")
     transport = link.stream
+    device = transport.device
     started = link.started
     finished = link.finished
-    transport_stream = cuda_stream_from_int_or_current(transport.cuda_stream)
-    main = (
-        torch.cuda.current_stream()
-        if stream is None
-        else stream
-        if isinstance(stream, torch.cuda.Stream)
-        else torch.cuda.ExternalStream(
-            cuda_stream_to_int(stream), device=transport.device
+    with cuda_device_context(device):
+        transport_stream = cuda_stream_from_int_or_current(transport.cuda_stream)
+        main = (
+            torch.cuda.current_stream(device)
+            if stream is None
+            else stream
+            if isinstance(stream, torch.cuda.Stream)
+            else torch.cuda.ExternalStream(cuda_stream_to_int(stream), device=device)
         )
-    )
-    if main.cuda_stream == transport.cuda_stream:
-        raise ValueError("island packet compute and copy streams must be distinct")
-    cu_stream = cuda_stream_from_int_or_current(main.cuda_stream)
-    require_min_compute_sms(
-        1, stream=cu_stream, owner="PCIe island copy rendezvous"
-    )
-    quarter_bytes = quarter_capacity * 4
-    base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
+        if main.cuda_stream == transport.cuda_stream:
+            raise ValueError("island packet compute and copy streams must be distinct")
+        cu_stream = cuda_stream_from_int_or_current(main.cuda_stream)
+        require_min_compute_sms(
+            1, device=device, stream=cu_stream, owner="PCIe island copy rendezvous"
+        )
+    layout = island_slab_layout_from_final(final_offset, quarter_capacity)
+    quarter_bytes = layout.quarter_bytes
+    base_offset = layout.copy_base
     bases = tuple(ptr + base_offset for ptr in slab_addresses)
-    packet_bytes = quarter_bytes // 4
-    stage = _FLAG_BYTES
-    inbox = stage + 6 * packet_bytes
-    assembled = inbox + 4 * packet_bytes
+    packet_bytes = layout.packet_bytes
+    stage = layout.stage_in_copy
+    inbox = layout.inbox_in_copy
+    assembled = layout.assembled_in_copy
     local_base = bases[rank]
 
     def ptr32(address):
@@ -756,9 +1106,12 @@ def _setup_packet_context(
     arrivals3 = tuple(ptr32(local_base + 132 + 4 * p) for p in local)
     publications3 = tuple(ptr32(bases[p] + 132 + 4 * rank) for p in local)
     counter3 = ptr32(local_base + 128)
-    # Bytes [208..223] inside _FLAG_BYTES=256 hold disjoint 3-peer cross-island rendezvous slots.
+    # Bytes [208..223] in the [0..255] rendezvous header inside _FLAG_BYTES=4096
+    # hold disjoint 3-peer cross-island rendezvous slots.
     arrivals3_cross = tuple(ptr32(local_base + 212 + 4 * i) for i in range(3))
-    publications3_cross = tuple(ptr32(bases[p] + 212 + 4 * i) for i, p in enumerate(cross))
+    publications3_cross = tuple(
+        ptr32(bases[p] + 212 + 4 * i) for i, p in enumerate(cross)
+    )
     counter3_cross = ptr32(local_base + 208)
 
     def barrier():
@@ -794,72 +1147,167 @@ def _setup_packet_context(
 
 @program_cache
 def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local"):
-    del device_index
+    if transport == "ws_ro":
+        from ._island_ws_cute import (
+            WS_FLAG_RESERVE_BYTES,
+            WS_MAX_BLOCKS,
+            get_ws_rs_kernel,
+        )
+
+        ws_kernel = get_ws_rs_kernel(rank, device_index)
+        fallback = get_reduce_scatter_programs(
+            rank, threads, device_index, transport="sm_local"
+        )
+
+        def run_ws(
+            link,
+            slab_addresses,
+            input_address,
+            output_address,
+            stage_offset,
+            part_offset,
+            final_offset,
+            quarter_capacity,
+            elements,
+            blocks,
+            stream=None,
+            active_blocks=None,
+            timing_address=0,
+            timing_calls=0,
+            timing_blocks=0,
+            timing_slices=0,
+            ws_offset=None,
+            ws_slot_bytes=None,
+        ):
+            if timing_calls:
+                raise ValueError("ws_ro reduce_scatter has no CTA timing records")
+            ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
+            sbytes = (int(elements) * 2) // 16
+            if ws_offset is None or ws_slot_bytes is None:
+                ws_off, ws_slot = ws_region_from_final(final_offset, quarter_capacity)
+            else:
+                ws_off, ws_slot = int(ws_offset), int(ws_slot_bytes)
+            # Collective invariant: all 16 ranks must provide uniformly aligned
+            # operands and geometry so every rank selects either ws_ro or sm_local.
+            if (
+                int(elements) > 0
+                and int(elements) % 128 == 0
+                and sbytes % 16 == 0
+                and (int(input_address) | int(output_address)) % 16 == 0
+                and 1 <= ab <= WS_MAX_BLOCKS
+                and 19 * sbytes + WS_FLAG_RESERVE_BYTES <= ws_slot
+            ):
+                device = link.stream.device
+                with cuda_device_context(device):
+                    cu_stream = cuda_stream_from_int_or_current(
+                        None if stream is None else cuda_stream_to_int(stream),
+                        device=device,
+                    )
+                    require_min_compute_sms(
+                        ab,
+                        device=device,
+                        stream=cu_stream,
+                        owner="PCIe island ws_ro RS",
+                    )
+                    ws_kernel(
+                        *(_ptr(Uint32, addr, 16) for addr in slab_addresses),
+                        _ptr(Uint32, input_address, 16),
+                        _ptr(Uint32, output_address, 16),
+                        Int64(ws_off),
+                        Int64(ws_slot),
+                        Int64(sbytes // 16),
+                        Int64(sbytes),
+                        Int32(ab),
+                        cu_stream,
+                    )
+                return
+            fallback.run(
+                link,
+                slab_addresses,
+                input_address,
+                output_address,
+                stage_offset,
+                part_offset,
+                final_offset,
+                quarter_capacity,
+                elements,
+                blocks,
+                stream=stream,
+                active_blocks=active_blocks,
+                timing_address=timing_address,
+                timing_calls=timing_calls,
+                timing_blocks=timing_blocks,
+                timing_slices=timing_slices,
+            )
+
+        run_ws._accepts_ws_region = True
+        return attach_programs(PacketPrograms(run_ws), ws_kernel, fallback)
     if transport not in ("sm_local", "ce_local"):
         raise ValueError(f"unsupported island reduce_scatter transport {transport!r}")
     ptr = _fake_ptr(Uint32, 4)
-    rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (6,),
-        _Rendezvous(6),
-        ptr,
-        (ptr,) * 6,
-        (ptr,) * 6,
-    )
-    rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (3,),
-        _Rendezvous(3),
-        ptr,
-        (ptr,) * 3,
-        (ptr,) * 3,
-    )
     cross_threads = 512 if transport == "ce_local" else threads
-    reduce = _compile(
-        "comm.pcie.island_ce.reduce4_v2",
-        (cross_threads,),
-        _ReduceFour(cross_threads),
-        (ptr,) * 4,
-        ptr,
-        Int64(1),
-        Int32(1),
-    )
-    advance_owner = _compile(
-        "comm.pcie.hybrid.advance_owner_epoch",
-        (),
-        _AdvanceOwnerEpoch(),
-        ptr,
-        Int32(1),
-        Int32(1),
-    )
-    transfer = (
-        None
-        if transport == "ce_local"
-        else _compile(
-            "comm.pcie.hybrid.local_transfer",
-            (3, threads),
-            _LocalTransfer(3, threads),
-            (ptr,) * 3,
-            (ptr,) * 3,
-            (Int64(1),) * 3,
-            Int32(1),
-        )
-    )
     island, lane = divmod(rank, 4)
     local = tuple(rank ^ d for d in (1, 2, 3))
     distances = tuple(
         tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
     )
-    reduce_final = _compile(
-        "comm.pcie.island_ce.reduce4_cross_v1",
-        (threads, island),
-        _ReduceFourAndCross(threads, island),
-        (ptr,) * 4,
-        (ptr,) * 4,
-        ptr,
-        Int64(1),
-        Int32(1),
-    )
+    with cuda_device_context(device_index):
+        rendezvous = _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v4",
+            (6,),
+            _Rendezvous(6),
+            ptr,
+            (ptr,) * 6,
+            (ptr,) * 6,
+        )
+        rendezvous3 = _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v4",
+            (3,),
+            _Rendezvous(3),
+            ptr,
+            (ptr,) * 3,
+            (ptr,) * 3,
+        )
+        reduce = _compile(
+            "comm.pcie.island_ce.reduce4_v3",
+            (cross_threads,),
+            _ReduceFour(cross_threads),
+            (ptr,) * 4,
+            ptr,
+            Int64(1),
+            Int32(1),
+        )
+        advance_owner = _compile(
+            "comm.pcie.hybrid.advance_owner_epoch",
+            (),
+            _AdvanceOwnerEpoch(),
+            ptr,
+            Int32(1),
+            Int32(1),
+        )
+        transfer = (
+            None
+            if transport == "ce_local"
+            else _compile(
+                "comm.pcie.hybrid.local_transfer_v2",
+                (3, threads),
+                _LocalTransfer(3, threads),
+                (ptr,) * 3,
+                (ptr,) * 3,
+                (Int64(1),) * 3,
+                Int32(1),
+            )
+        )
+        reduce_final = _compile(
+            "comm.pcie.island_ce.reduce4_cross_v2",
+            (threads, island),
+            _ReduceFourAndCross(threads, island),
+            (ptr,) * 4,
+            (ptr,) * 4,
+            ptr,
+            Int64(1),
+            Int32(1),
+        )
 
     def run(
         link,
@@ -964,36 +1412,99 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
             # Flipped engine assignment for compute-overlapped collectives:
             # Intra-4 (55 GB/s, 3 peers) runs on the copy engine (0 SMs), while
             # cross-4 (14 GB/s, 1 peer) fuses reduce4 + remote store onto 1 SM CTA.
-            for batch in range(4):
-                started.record(main)
-                transport_s.wait_event(started)
-                if shard_pairs:
-                    for target in local:
-                        owner = target % 4
-                        root = (
-                            island if batch == 3 else island ^ distances[owner][batch]
-                        )
-                        offset, count = rank_shard(owner, root)
-                        link.ipc.cudaMemcpyAsync(
-                            local_slot(target, rank, batch),
-                            input_address + offset,
-                            count * 4,
-                            int(transport_stream),
-                        )
-                finished.record(transport_s)
+            with cuda_device_context(transport_s.device):
+                for batch in range(4):
+                    started.record(main)
+                    transport_s.wait_event(started)
+                    if shard_pairs:
+                        for target in local:
+                            owner = target % 4
+                            root = (
+                                island
+                                if batch == 3
+                                else island ^ distances[owner][batch]
+                            )
+                            offset, count = rank_shard(owner, root)
+                            link.ipc.cudaMemcpyAsync(
+                                local_slot(target, rank, batch),
+                                input_address + offset,
+                                count * 4,
+                                int(transport_stream),
+                            )
+                    finished.record(transport_s)
 
+                    if 1 <= batch <= 3:
+                        distance = distances[lane][batch - 1]
+                        peer_root = island ^ distance
+                        target = 4 * peer_root + lane
+                        dst = bases[target] + inbox + island * packet_bytes
+                        inputs, count = local_inputs_for(peer_root, batch - 1)
+                        reduce_four(
+                            inputs,
+                            dst,
+                            count,
+                            cu_stream,
+                            grid_blocks=min(active_blocks, 4),
+                        )
+
+                    main.wait_event(finished)
+                    if batch == 0:
+                        barrier_local()
+                    else:
+                        barrier()
+
+                local_inputs, _ = local_inputs_for(island, 3)
+                cross_inputs = tuple(
+                    local_base + inbox + j * packet_bytes for j in range(4)
+                )
+                reduce_final(
+                    tuple(ptr32(p) for p in local_inputs),
+                    tuple(ptr32(p) for p in cross_inputs),
+                    ptr32(output_address),
+                    shard_pairs,
+                    min(active_blocks, 4),
+                    cu_stream,
+                )
+                advance_owner(
+                    ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream
+                )
+                barrier()
+            return
+
+        with cuda_device_context(transport_s.device):
+            for batch in range(4):
                 if 1 <= batch <= 3:
                     distance = distances[lane][batch - 1]
                     peer_root = island ^ distance
                     target = 4 * peer_root + lane
                     dst = bases[target] + inbox + island * packet_bytes
-                    inputs, count = local_inputs_for(peer_root, batch - 1)
-                    reduce_four(inputs, dst, count, cu_stream, grid_blocks=1)
+                    started.record(main)
+                    transport_s.wait_event(started)
+                    local_sum(peer_root, batch - 1, transport_stream)
+                    if shard_pairs:
+                        link.ipc.cudaMemcpyAsync(
+                            dst, self_partial, shard_pairs * 4, int(transport_stream)
+                        )
+                    finished.record(transport_s)
 
-                main.wait_event(finished)
+                copies = []
+                for target in local:
+                    owner = target % 4
+                    root = island if batch == 3 else island ^ distances[owner][batch]
+                    offset, count = rank_shard(owner, root)
+                    copies.append(
+                        (
+                            ptr32(input_address + offset),
+                            ptr32(local_slot(target, rank, batch)),
+                            count,
+                        )
+                    )
+                sources, destinations, lengths = zip(*copies)
+                transfer(sources, destinations, lengths, active_blocks, cu_stream)
                 if batch == 0:
                     barrier_local()
                 else:
+                    main.wait_event(finished)
                     barrier()
 
             local_inputs, _ = local_inputs_for(island, 3)
@@ -1005,62 +1516,13 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
                 tuple(ptr32(p) for p in cross_inputs),
                 ptr32(output_address),
                 shard_pairs,
-                min(active_blocks, 4),
+                active_blocks,
                 cu_stream,
             )
+            # Publish SM owner-epoch updates and guarantee every peer finished
+            # consuming inbox/stage before any successor writes into them.
             advance_owner(ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream)
             barrier()
-            return
-
-        for batch in range(4):
-            if 1 <= batch <= 3:
-                distance = distances[lane][batch - 1]
-                peer_root = island ^ distance
-                target = 4 * peer_root + lane
-                dst = bases[target] + inbox + island * packet_bytes
-                started.record(main)
-                transport_s.wait_event(started)
-                local_sum(peer_root, batch - 1, transport_stream)
-                if shard_pairs:
-                    link.ipc.cudaMemcpyAsync(
-                        dst, self_partial, shard_pairs * 4, int(transport_stream)
-                    )
-                finished.record(transport_s)
-
-            copies = []
-            for target in local:
-                owner = target % 4
-                root = island if batch == 3 else island ^ distances[owner][batch]
-                offset, count = rank_shard(owner, root)
-                copies.append(
-                    (
-                        ptr32(input_address + offset),
-                        ptr32(local_slot(target, rank, batch)),
-                        count,
-                    )
-                )
-            sources, destinations, lengths = zip(*copies)
-            transfer(sources, destinations, lengths, active_blocks, cu_stream)
-            if batch == 0:
-                barrier_local()
-            else:
-                main.wait_event(finished)
-                barrier()
-
-        local_inputs, _ = local_inputs_for(island, 3)
-        cross_inputs = tuple(local_base + inbox + j * packet_bytes for j in range(4))
-        reduce_final(
-            tuple(ptr32(p) for p in local_inputs),
-            tuple(ptr32(p) for p in cross_inputs),
-            ptr32(output_address),
-            shard_pairs,
-            active_blocks,
-            cu_stream,
-        )
-        # Publish SM owner-epoch updates and guarantee every peer finished
-        # consuming inbox/stage before any successor writes into them.
-        advance_owner(ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream)
-        barrier()
 
     attached = (
         (reduce, reduce_final, advance_owner, rendezvous, rendezvous3)
@@ -1072,54 +1534,148 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
 
 @program_cache
 def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
-    del device_index
+    if transport == "ws_ro":
+        from ._island_ws_cute import (
+            WS_FLAG_RESERVE_BYTES,
+            WS_MAX_BLOCKS,
+            get_ws_ag_kernel,
+        )
+
+        ws_kernel = get_ws_ag_kernel(rank, device_index)
+        fallback = get_all_gather_programs(
+            rank, threads, device_index, transport="sm_local"
+        )
+
+        def run_ws(
+            link,
+            slab_addresses,
+            input_address,
+            output_address,
+            stage_offset,
+            part_offset,
+            final_offset,
+            quarter_capacity,
+            elements,
+            blocks,
+            stream=None,
+            active_blocks=None,
+            timing_address=0,
+            timing_calls=0,
+            timing_blocks=0,
+            timing_slices=0,
+            ws_offset=None,
+            ws_slot_bytes=None,
+        ):
+            if timing_calls:
+                raise ValueError("ws_ro all_gather has no CTA timing records")
+            ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
+            sbytes = int(elements) * 2
+            if ws_offset is None or ws_slot_bytes is None:
+                ws_off, ws_slot = ws_region_from_final(final_offset, quarter_capacity)
+            else:
+                ws_off, ws_slot = int(ws_offset), int(ws_slot_bytes)
+            # Collective invariant: all 16 ranks must provide uniformly aligned
+            # operands and geometry so every rank selects either ws_ro or sm_local.
+            if (
+                int(elements) > 0
+                and sbytes % 16 == 0
+                and (int(input_address) | int(output_address)) % 16 == 0
+                and 1 <= ab <= WS_MAX_BLOCKS
+                and 16 * sbytes + WS_FLAG_RESERVE_BYTES <= ws_slot
+            ):
+                device = link.stream.device
+                with cuda_device_context(device):
+                    cu_stream = cuda_stream_from_int_or_current(
+                        None if stream is None else cuda_stream_to_int(stream),
+                        device=device,
+                    )
+                    require_min_compute_sms(
+                        ab,
+                        device=device,
+                        stream=cu_stream,
+                        owner="PCIe island ws_ro AG",
+                    )
+                    ws_kernel(
+                        *(_ptr(Uint32, addr, 16) for addr in slab_addresses),
+                        _ptr(Uint32, input_address, 16),
+                        _ptr(Uint32, output_address, 16),
+                        Int64(ws_off),
+                        Int64(ws_slot),
+                        Int64(sbytes // 16),
+                        Int64(sbytes),
+                        Int32(ab),
+                        cu_stream,
+                    )
+                return
+            fallback.run(
+                link,
+                slab_addresses,
+                input_address,
+                output_address,
+                stage_offset,
+                part_offset,
+                final_offset,
+                quarter_capacity,
+                elements,
+                blocks,
+                stream=stream,
+                active_blocks=active_blocks,
+                timing_address=timing_address,
+                timing_calls=timing_calls,
+                timing_blocks=timing_blocks,
+                timing_slices=timing_slices,
+            )
+
+        run_ws._accepts_ws_region = True
+        return attach_programs(PacketPrograms(run_ws), ws_kernel, fallback)
     if transport not in ("sm_local", "ce_local"):
         raise ValueError(f"unsupported island all_gather transport {transport!r}")
     ptr = _fake_ptr(Uint32, 4)
-    rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (6,),
-        _Rendezvous(6),
-        ptr,
-        (ptr,) * 6,
-        (ptr,) * 6,
-    )
-    rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (3,),
-        _Rendezvous(3),
-        ptr,
-        (ptr,) * 3,
-        (ptr,) * 3,
-    )
-    advance_owner = _compile(
-        "comm.pcie.hybrid.advance_owner_epoch",
-        (),
-        _AdvanceOwnerEpoch(),
-        ptr,
-        Int32(1),
-        Int32(1),
-    )
-    if transport == "ce_local":
-        transfer = _compile(
-            "comm.pcie.hybrid.local_transfer",
-            (1, 512),
-            _LocalTransfer(1, 512),
-            (ptr,),
-            (ptr,),
-            (Int64(1),),
-            Int32(1),
+    with cuda_device_context(device_index):
+        rendezvous = _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v4",
+            (6,),
+            _Rendezvous(6),
+            ptr,
+            (ptr,) * 6,
+            (ptr,) * 6,
         )
-    else:
-        transfer = _compile(
-            "comm.pcie.hybrid.local_transfer",
-            (3, threads),
-            _LocalTransfer(3, threads),
+        rendezvous3 = _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v4",
+            (3,),
+            _Rendezvous(3),
+            ptr,
             (ptr,) * 3,
             (ptr,) * 3,
-            (Int64(1),) * 3,
+        )
+        advance_owner = _compile(
+            "comm.pcie.hybrid.advance_owner_epoch",
+            (),
+            _AdvanceOwnerEpoch(),
+            ptr,
+            Int32(1),
             Int32(1),
         )
+        if transport == "ce_local":
+            transfer = _compile(
+                "comm.pcie.hybrid.local_transfer_v2",
+                (1, 512),
+                _LocalTransfer(1, 512),
+                (ptr,),
+                (ptr,),
+                (Int64(1),),
+                Int32(1),
+            )
+        else:
+            transfer = _compile(
+                "comm.pcie.hybrid.local_transfer_v2",
+                (3, threads),
+                _LocalTransfer(3, threads),
+                (ptr,) * 3,
+                (ptr,) * 3,
+                (Int64(1),) * 3,
+                Int32(1),
+            )
     island, lane = divmod(rank, 4)
     local = tuple(rank ^ d for d in (1, 2, 3))
     other_lanes = tuple(other for other in range(4) if other != lane)
@@ -1226,116 +1782,121 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
         own_offset, _ = rank_shard(lane, island)
 
         if transport == "ce_local":
+            with cuda_device_context(transport_s.device):
+                for step in range(4):
+                    started.record(main)
+                    transport_s.wait_event(started)
+                    if shard_bytes:
+                        if step == 0:
+                            src_addr = input_address
+                            dst_off = own_offset
+                        else:
+                            root = island ^ distances[lane][step - 1]
+                            dst_off, _ = rank_shard(lane, root)
+                            src_addr = local_base + assembled + dst_off
+                        for target in local:
+                            link.ipc.cudaMemcpyAsync(
+                                bases[target] + assembled + dst_off,
+                                src_addr,
+                                shard_bytes,
+                                int(transport_stream),
+                            )
+                    finished.record(transport_s)
+
+                    if step < 3 and shard_pairs:
+                        distance = distances[lane][step]
+                        peer_root = island ^ distance
+                        target = 4 * peer_root + lane
+                        transfer(
+                            (ptr32(input_address),),
+                            (ptr32(bases[target] + assembled + own_offset),),
+                            (shard_pairs,),
+                            min(active_blocks, 4),
+                            cu_stream,
+                        )
+                    if step == 0:
+                        if shard_bytes:
+                            link.ipc.cudaMemcpyAsync(
+                                output_address + own_offset,
+                                input_address,
+                                shard_bytes,
+                                int(cu_stream),
+                            )
+                    else:
+                        copy_spans(step_copy_spans[step], int(cu_stream))
+
+                    main.wait_event(finished)
+                    if step < 3:
+                        barrier()
+                    else:
+                        # Step 3 only writes intra-island slots of assembled; settle them
+                        # with a 3-peer local barrier, drain the final spans into output,
+                        # then retire assembled and advance SM owner epochs together.
+                        barrier_local()
+                        copy_spans(tail_copy_spans, int(cu_stream))
+                        advance_owner(
+                            ptr32(slab_addresses[rank]),
+                            blocks,
+                            active_blocks,
+                            cu_stream,
+                        )
+                        barrier()
+            return
+
+        with cuda_device_context(transport_s.device):
             for step in range(4):
                 started.record(main)
                 transport_s.wait_event(started)
-                if shard_bytes:
-                    if step == 0:
-                        src_addr = input_address
-                        dst_off = own_offset
-                    else:
-                        root = island ^ distances[lane][step - 1]
-                        dst_off, _ = rank_shard(lane, root)
-                        src_addr = local_base + assembled + dst_off
-                    for target in local:
-                        link.ipc.cudaMemcpyAsync(
-                            bases[target] + assembled + dst_off,
-                            src_addr,
-                            shard_bytes,
-                            int(transport_stream),
-                        )
-                finished.record(transport_s)
-
-                if step < 3 and shard_pairs:
+                if step < 3:
                     distance = distances[lane][step]
                     peer_root = island ^ distance
                     target = 4 * peer_root + lane
-                    transfer(
-                        (ptr32(input_address),),
-                        (ptr32(bases[target] + assembled + own_offset),),
-                        (shard_pairs,),
-                        1,
-                        cu_stream,
-                    )
+                    dst = bases[target] + assembled + own_offset
+                    if shard_bytes:
+                        link.ipc.cudaMemcpyAsync(
+                            dst, input_address, shard_bytes, int(transport_stream)
+                        )
                 if step == 0:
                     if shard_bytes:
                         link.ipc.cudaMemcpyAsync(
                             output_address + own_offset,
                             input_address,
                             shard_bytes,
-                            int(cu_stream),
+                            int(transport_stream),
                         )
                 else:
-                    copy_spans(step_copy_spans[step], int(cu_stream))
+                    copy_spans(step_copy_spans[step], int(transport_stream))
+                finished.record(transport_s)
 
+                if step == 0:
+                    copies = [
+                        (
+                            ptr32(input_address),
+                            ptr32(bases[target] + assembled + own_offset),
+                            shard_pairs,
+                        )
+                        for target in local
+                    ]
+                else:
+                    root = island ^ distances[lane][step - 1]
+                    offset, count = rank_shard(lane, root)
+                    src = local_base + assembled + offset
+                    copies = [
+                        (ptr32(src), ptr32(bases[target] + assembled + offset), count)
+                        for target in local
+                    ]
+                sources, destinations, lengths = zip(*copies)
+                transfer(sources, destinations, lengths, active_blocks, cu_stream)
                 main.wait_event(finished)
                 if step < 3:
                     barrier()
                 else:
-                    # Step 3 only writes intra-island slots of assembled; settle them
-                    # with a 3-peer local barrier, drain the final spans into output,
-                    # then retire assembled and advance SM owner epochs together.
                     barrier_local()
                     copy_spans(tail_copy_spans, int(cu_stream))
                     advance_owner(
                         ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream
                     )
                     barrier()
-            return
-
-        for step in range(4):
-            started.record(main)
-            transport_s.wait_event(started)
-            if step < 3:
-                distance = distances[lane][step]
-                peer_root = island ^ distance
-                target = 4 * peer_root + lane
-                dst = bases[target] + assembled + own_offset
-                if shard_bytes:
-                    link.ipc.cudaMemcpyAsync(
-                        dst, input_address, shard_bytes, int(transport_stream)
-                    )
-            if step == 0:
-                if shard_bytes:
-                    link.ipc.cudaMemcpyAsync(
-                        output_address + own_offset,
-                        input_address,
-                        shard_bytes,
-                        int(transport_stream),
-                    )
-            else:
-                copy_spans(step_copy_spans[step], int(transport_stream))
-            finished.record(transport_s)
-
-            if step == 0:
-                copies = [
-                    (
-                        ptr32(input_address),
-                        ptr32(bases[target] + assembled + own_offset),
-                        shard_pairs,
-                    )
-                    for target in local
-                ]
-            else:
-                root = island ^ distances[lane][step - 1]
-                offset, count = rank_shard(lane, root)
-                src = local_base + assembled + offset
-                copies = [
-                    (ptr32(src), ptr32(bases[target] + assembled + offset), count)
-                    for target in local
-                ]
-            sources, destinations, lengths = zip(*copies)
-            transfer(sources, destinations, lengths, active_blocks, cu_stream)
-            main.wait_event(finished)
-            if step < 3:
-                barrier()
-            else:
-                barrier_local()
-                copy_spans(tail_copy_spans, int(cu_stream))
-                advance_owner(
-                    ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream
-                )
-                barrier()
 
     return attach_programs(
         PacketPrograms(run), advance_owner, transfer, rendezvous, rendezvous3
@@ -1343,44 +1904,63 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
 
 
 @program_cache
-def get_row_to_col_all_to_all_programs(rank, threads, device_index):
-    del device_index
+def get_row_to_col_all_to_all_programs(
+    rank, threads, device_index, *, a2a_bulk: bool = False
+):
+    a2a_bulk_enabled = bool(a2a_bulk)
     ptr = _fake_ptr(Uint32, 4)
-    rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (6,),
-        _Rendezvous(6),
-        ptr,
-        (ptr,) * 6,
-        (ptr,) * 6,
-    )
-    rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
-        (3,),
-        _Rendezvous(3),
-        ptr,
-        (ptr,) * 3,
-        (ptr,) * 3,
-    )
-    advance_owner = _compile(
-        "comm.pcie.hybrid.advance_owner_epoch",
-        (),
-        _AdvanceOwnerEpoch(),
-        ptr,
-        Int32(1),
-        Int32(1),
-    )
-    pack_local = _compile(
-        "comm.pcie.hybrid.a2a_pack_local_push",
-        (threads,),
-        _A2APackLocalPush(threads),
-        ptr,
-        (ptr,) * 4,
-        Int64(1),
-        Int64(1),
-        Int32(0),
-        Int32(1),
-    )
+    with cuda_device_context(device_index):
+        rendezvous = _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v4",
+            (6,),
+            _Rendezvous(6),
+            ptr,
+            (ptr,) * 6,
+            (ptr,) * 6,
+        )
+        rendezvous3 = _compile(
+            "comm.pcie.island_ce.parallel_rendezvous_v4",
+            (3,),
+            _Rendezvous(3),
+            ptr,
+            (ptr,) * 3,
+            (ptr,) * 3,
+        )
+        advance_owner = _compile(
+            "comm.pcie.hybrid.advance_owner_epoch",
+            (),
+            _AdvanceOwnerEpoch(),
+            ptr,
+            Int32(1),
+            Int32(1),
+        )
+        pack_local = _compile(
+            "comm.pcie.hybrid.a2a_pack_local_push_v2",
+            (threads,),
+            _A2APackLocalPush(threads),
+            ptr,
+            (ptr,) * 4,
+            Int64(1),
+            Int64(1),
+            Int32(0),
+            Int32(1),
+        )
+        a2a_bulk_kernel = None
+        if a2a_bulk_enabled:
+            ptr8_16 = _fake_ptr(Uint8, 16)
+            a2a_bulk_kernel = _compile(
+                "comm.pcie.hybrid.a2a_4x4_bulk_v3",
+                (rank, 256),
+                _A2A4x4Bulk(rank, 256),
+                *(ptr8_16 for _ in range(16)),
+                ptr8_16,
+                ptr8_16,
+                Int64(0),
+                Int64(256),
+                Int64(1),
+                Int64(1),
+                Int32(1),
+            )
     island, lane = divmod(rank, 4)
     distances = tuple(
         tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
@@ -1404,6 +1984,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         timing_calls=0,
         timing_blocks=0,
         timing_slices=0,
+        a2a_off=None,
     ):
         del stage_offset, part_offset, timing_address, timing_blocks, timing_slices
         (
@@ -1444,6 +2025,40 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
             )
         c_words = c_elems // 2
         total_bytes = st * 16 * c_words * 4
+        # Collective invariant: all 16 ranks must provide uniformly aligned
+        # operands so every rank enters either _A2A4x4Bulk or pack_local + CE DMA.
+        if (
+            a2a_bulk_kernel is not None
+            and c_words % 4 == 0
+            and (input_address | output_address) % 16 == 0
+            and total_bytes <= (quarter_bytes // 2)
+        ):
+            resolved_a2a_off = (
+                a2a_off_for_quarter_capacity(quarter_capacity)
+                if a2a_off is None
+                else int(a2a_off)
+            )
+            a2a_blocks = min(int(active_blocks), 32)
+            with cuda_device_context(transport.device):
+                require_min_compute_sms(
+                    a2a_blocks,
+                    device=transport.device,
+                    stream=cu_stream,
+                    owner="PCIe island A2A4x4Bulk",
+                )
+                a2a_bulk_kernel(
+                    *(_ptr(Uint8, addr, 16) for addr in bases),
+                    _ptr(Uint8, input_address, 16),
+                    _ptr(Uint8, output_address, 16),
+                    Int64(resolved_a2a_off),
+                    Int64(quarter_bytes),
+                    Int64(st),
+                    Int64(c_words // 4),
+                    Int32(a2a_blocks),
+                    cu_stream,
+                )
+            return
+
         hop2_delta = 2 * quarter_bytes
         if total_bytes > hop2_delta:
             raise ValueError(
@@ -1451,56 +2066,61 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
             )
         chunk_bytes = total_bytes // 4
 
-        # Hop 1: pack and push columns to all four lanes in our own island.
-        local_dsts = tuple(
-            ptr32(bases[4 * island + l_dst] + assembled) for l_dst in range(4)
-        )
-        pack_local(
-            ptr32(input_address),
-            local_dsts,
-            Int64(st),
-            Int64(c_words),
-            Int32(lane),
-            Int32(active_blocks),
-            cu_stream,
-        )
-        barrier_local()
+        with cuda_device_context(transport.device):
+            # Hop 1: pack and push columns to all four lanes in our own island.
+            local_dsts = tuple(
+                ptr32(bases[4 * island + l_dst] + assembled) for l_dst in range(4)
+            )
+            pack_local(
+                ptr32(input_address),
+                local_dsts,
+                Int64(st),
+                Int64(c_words),
+                Int32(lane),
+                Int32(active_blocks),
+                cu_stream,
+            )
+            barrier_local()
 
-        # Hop 2: cross-island CE DMA of each pre-packed island chunk into hop2.
-        started.record(main)
-        transport.wait_event(started)
-        for step in range(3):
-            peer_island = island ^ distances[lane][step]
-            target = 4 * peer_island + lane
-            src = local_base + assembled + peer_island * chunk_bytes
-            dst = bases[target] + assembled + hop2_delta + island * chunk_bytes
-            link.ipc.cudaMemcpyAsync(dst, src, chunk_bytes, int(transport_stream))
-        finished.record(transport)
+            # Hop 2: cross-island CE DMA of each pre-packed island chunk into hop2.
+            started.record(main)
+            transport.wait_event(started)
+            for step in range(3):
+                peer_island = island ^ distances[lane][step]
+                target = 4 * peer_island + lane
+                src = local_base + assembled + peer_island * chunk_bytes
+                dst = bases[target] + assembled + hop2_delta + island * chunk_bytes
+                link.ipc.cudaMemcpyAsync(dst, src, chunk_bytes, int(transport_stream))
+            finished.record(transport)
 
-        # Copy own island's chunk directly to output on main while cross-island DMA runs.
-        link.ipc.cudaMemcpyAsync(
-            output_address + island * chunk_bytes,
-            local_base + assembled + island * chunk_bytes,
-            chunk_bytes,
-            int(cu_stream),
-        )
-        main.wait_event(finished)
-        # Settle cross-island writes into hop2, copy them out of assembled, then retire
-        # assembled and publish SM owner-epoch updates before returning.
-        barrier_cross()
-        for begin_island, count_islands in _coalesced_shard_spans(
-            [j for j in range(4) if j != island]
-        ):
-            offset = begin_island * chunk_bytes
+            # Copy own island's chunk directly to output on main while cross-island DMA runs.
             link.ipc.cudaMemcpyAsync(
-                output_address + offset,
-                local_base + assembled + hop2_delta + offset,
-                count_islands * chunk_bytes,
+                output_address + island * chunk_bytes,
+                local_base + assembled + island * chunk_bytes,
+                chunk_bytes,
                 int(cu_stream),
             )
-        advance_owner(ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream)
-        barrier()
+            main.wait_event(finished)
+            # Settle cross-island writes into hop2, copy them out of assembled, then retire
+            # assembled and publish SM owner-epoch updates before returning.
+            barrier_cross()
+            for begin_island, count_islands in _coalesced_shard_spans(
+                [j for j in range(4) if j != island]
+            ):
+                offset = begin_island * chunk_bytes
+                link.ipc.cudaMemcpyAsync(
+                    output_address + offset,
+                    local_base + assembled + hop2_delta + offset,
+                    count_islands * chunk_bytes,
+                    int(cu_stream),
+                )
+            advance_owner(ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream)
+            barrier()
 
-    return attach_programs(
-        PacketPrograms(run), advance_owner, pack_local, rendezvous, rendezvous3
+    run._accepts_a2a_off = True
+    deps = (
+        (advance_owner, pack_local, a2a_bulk_kernel, rendezvous, rendezvous3)
+        if a2a_bulk_kernel is not None
+        else (advance_owner, pack_local, rendezvous, rendezvous3)
     )
+    return attach_programs(PacketPrograms(run), *deps)
