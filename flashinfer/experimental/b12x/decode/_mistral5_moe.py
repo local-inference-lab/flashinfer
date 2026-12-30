@@ -79,6 +79,7 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
     ld_global_cg_i32,
+    ld_global_cg_u32,
     ld_global_nc_f32,
     ld_global_nc_noalloc_evict_first_v8_b32,
     ld_global_nc_u8,
@@ -3524,7 +3525,7 @@ class Mistral5LatentMoEDecodeKernel:
                 sfb0_cur = ld_global_nc_u32(get_ptr_as_int64(w1_sfb, sf_w0))
                 sfb1_cur = ld_global_nc_u32(get_ptr_as_int64(w1_sfb, sf_w0 + Int64(16)))
             asc_cur = (
-                ld_global_nc_u32(sf_row_b + Int64(k_begin * Int32(4)))
+                ld_global_cg_u32(sf_row_b + Int64(k_begin * Int32(4)))
                 if is_act_row
                 else Uint32(0)
             )
@@ -3759,7 +3760,7 @@ class Mistral5LatentMoEDecodeKernel:
                             get_ptr_as_int64(w1_sfb, sf_wn + Int64(16))
                         )
                     if is_act_row:
-                        asc_cur = ld_global_nc_u32(sf_row_b + Int64(k_nxt * Int32(4)))
+                        asc_cur = ld_global_cg_u32(sf_row_b + Int64(k_nxt * Int32(4)))
 
                 ax0_2, ax2_2, ax0_3, ax2_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                 if is_act_row:
@@ -4212,7 +4213,7 @@ class Mistral5LatentMoEDecodeKernel:
                 )
                 sfb0_cur = ld_global_nc_u32(get_ptr_as_int64(w2_sfb, sf_w0))
                 sfb1_cur = ld_global_nc_u32(get_ptr_as_int64(w2_sfb, sf_w0 + Int64(16)))
-            asc_cur = ld_global_nc_u32(sf_row_b) if is_act_row else Uint32(0)
+            asc_cur = ld_global_cg_u32(sf_row_b) if is_act_row else Uint32(0)
 
             a0_0, a0_1, a0_2, a0_3 = (
                 Float32(0.0),
@@ -4455,7 +4456,7 @@ class Mistral5LatentMoEDecodeKernel:
                             get_ptr_as_int64(w2_sfb, sf_wn + Int64(16))
                         )
                     if is_act_row:
-                        asc_cur = ld_global_nc_u32(sf_row_b + Int64((k_cur + 1) * 4))
+                        asc_cur = ld_global_cg_u32(sf_row_b + Int64((k_cur + 1) * 4))
 
                 ax0_2, ax2_2, ax0_3, ax2_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                 if is_act_row:
@@ -4773,7 +4774,7 @@ class Mistral5LatentMoEDecodeKernel:
             sfb0_cur = ld_global_nc_u32(get_ptr_as_int64(w2_sfb, sf_w0))
             sfb1_cur = ld_global_nc_u32(get_ptr_as_int64(w2_sfb, sf_w0 + Int64(16)))
         asc_cur = (
-            ld_global_nc_u32(sf_row_b + Int64(k_half * Int32(4)))
+            ld_global_cg_u32(sf_row_b + Int64(k_half * Int32(4)))
             if is_act_row
             else Uint32(0)
         )
@@ -5007,7 +5008,7 @@ class Mistral5LatentMoEDecodeKernel:
                         get_ptr_as_int64(w2_sfb, sf_wn + Int64(16))
                     )
                 if is_act_row:
-                    asc_cur = ld_global_nc_u32(sf_row_b + Int64(k_nxt * Int32(4)))
+                    asc_cur = ld_global_cg_u32(sf_row_b + Int64(k_nxt * Int32(4)))
 
             ax0_2, ax2_2, ax0_3, ax2_3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
             if is_act_row:

@@ -49,6 +49,7 @@ from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
     ld_global_cg_f32,
     ld_global_cg_i32,
+    ld_global_cg_u32,
     ld_global_nc_f32,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
@@ -82,7 +83,6 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _e4m3x4_scaled_to_bf16x2x2_sm120,
     _f8_128x4_offset,
     _ld_global_nc_u8,
-    _ld_global_nc_v4_u32_ro,
     _ue8m0_to_bf16x2_sm120,
 )
 from b12x.moe._fused_router_topk import (
@@ -227,7 +227,7 @@ def _mxfp8_wo_smallm_n32_cta(
             wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(pa1, sa_bf)
             wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb0, sb_bf)
             wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb1, sb_bf)
-            x0, x1, x2, x3 = _ld_global_nc_v4_u32_ro(x0_p + Int64(ks * 64))
+            x0, x1, x2, x3 = ld_global_v4_u32(x0_p + Int64(ks * 64))
             a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
                 a0, a1, a2, a3, wa0, wb0, wa1, wb1, x0, x1
             )
@@ -376,7 +376,7 @@ def _mxfp8_wo_smallm_n32_cta(
                 wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(pa1, sa_bf)
                 wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb0, sb_bf)
                 wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb1, sb_bf)
-                x0, x1, x2, x3 = _ld_global_nc_v4_u32_ro(x_p + Int64(ks * 64))
+                x0, x1, x2, x3 = ld_global_v4_u32(x_p + Int64(ks * 64))
                 a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
                     a0, a1, a2, a3, wa0, wb0, wa1, wb1, x0, x1
                 )
@@ -593,11 +593,11 @@ def _mxfp8_wo_midm_mx_n32_cta(
             g4 = step << Int32(2)
             sfa0 = ld_global_nc_u32(s_base + _f8_128x4_offset(row_sfa0, g4, k_blocks4))
             sfa1 = ld_global_nc_u32(s_base + _f8_128x4_offset(row_sfa1, g4, k_blocks4))
-            sfb0 = ld_global_nc_u32(x_sf_base + Int64(r_s0) * Int64(sf_k) + Int64(g4))
+            sfb0 = ld_global_cg_u32(x_sf_base + Int64(r_s0) * Int64(sf_k) + Int64(g4))
             sfb1 = Uint32(0)
             if const_expr(m_per_w == 2):
                 if has_mt1:
-                    sfb1 = ld_global_nc_u32(
+                    sfb1 = ld_global_cg_u32(
                         x_sf_base + Int64(r_s1) * Int64(sf_k) + Int64(g4)
                     )
 
@@ -2644,6 +2644,174 @@ def compile_mistral5_gdp_wo_ar_decode(
         rows = int(gated.shape[0])
         if rows < 1 or rows > kernel.max_tokens:
             raise ValueError(f"rows={rows} outside [1, {kernel.max_tokens}]")
+        if kernel.input_is_mxfp8:
+            if (
+                not gated.is_contiguous()
+                or gated.element_size() != 1
+                or gated.ndim != 2
+                or int(gated.shape[1]) != kernel.output_dim
+            ):
+                raise ValueError(
+                    f"gated must be contiguous 1-byte [rows, {kernel.output_dim}] when input_is_mxfp8=True"
+                )
+            if gated_sf is None:
+                raise ValueError("gated_sf is required when input_is_mxfp8=True")
+            min_gsf = rows * (kernel.output_dim // 32)
+            if (
+                not gated_sf.is_contiguous()
+                or gated_sf.element_size() != 1
+                or int(gated_sf.numel()) < min_gsf
+            ):
+                raise ValueError(
+                    f"gated_sf must be contiguous 1-byte with >= {min_gsf} elements"
+                )
+        else:
+            if (
+                not gated.is_contiguous()
+                or gated.dtype != torch.bfloat16
+                or gated.ndim != 2
+                or int(gated.shape[1]) != kernel.output_dim
+            ):
+                raise ValueError(
+                    f"gated must be contiguous bfloat16 [rows, {kernel.output_dim}], "
+                    f"got {gated.dtype} {tuple(gated.shape)}"
+                )
+        if not wo_w.is_contiguous() or wo_w.element_size() != 1:
+            raise ValueError("wo_w must be contiguous 1-byte MXFP8 weight storage")
+        if not wo_s.is_contiguous() or wo_s.element_size() != 1:
+            raise ValueError("wo_s must be contiguous 1-byte MXFP8 scale storage")
+        if (
+            not wo_local_out.is_contiguous()
+            or wo_local_out.dtype != torch.bfloat16
+            or wo_local_out.ndim != 2
+            or int(wo_local_out.shape[0]) < rows
+            or int(wo_local_out.shape[1]) != kernel.hidden_size
+        ):
+            raise ValueError(
+                f"wo_local_out must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}]"
+            )
+        if (
+            not num_tokens.is_contiguous()
+            or num_tokens.dtype != torch.int32
+            or int(num_tokens.numel()) < 1
+        ):
+            raise ValueError("num_tokens must be contiguous int32 with >= 1 element")
+        if (
+            not out1.is_contiguous()
+            or out1.dtype != torch.bfloat16
+            or out1.ndim != 2
+            or int(out1.shape[0]) < rows
+            or int(out1.shape[1]) != kernel.hidden_size
+        ):
+            raise ValueError(
+                f"out1 must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}]"
+            )
+        if kernel.epilogue_mode == M5_GDP_EPILOGUE_WIDE_RES_3STREAM:
+            if (
+                streams is None
+                or write_logit is None
+                or retention_logit is None
+                or read_logit1 is None
+                or norm_w1 is None
+            ):
+                raise ValueError(
+                    "M5_GDP_EPILOGUE_WIDE_RES_3STREAM requires streams, "
+                    "write_logit, retention_logit, read_logit1, and norm_w1"
+                )
+            if (
+                not streams.is_contiguous()
+                or streams.dtype != torch.bfloat16
+                or int(streams.numel()) < rows * 3 * kernel.hidden_size
+            ):
+                raise ValueError(
+                    f"streams must be contiguous bfloat16 with >= {rows * 3 * kernel.hidden_size} elements"
+                )
+            for _lname, _lt in (
+                ("write_logit", write_logit),
+                ("retention_logit", retention_logit),
+                ("read_logit1", read_logit1),
+            ):
+                if (
+                    not _lt.is_contiguous()
+                    or _lt.dtype != torch.float32
+                    or int(_lt.numel()) < 3
+                ):
+                    raise ValueError(
+                        f"{_lname} must be contiguous float32 with >= 3 elements"
+                    )
+            if (
+                not norm_w1.is_contiguous()
+                or norm_w1.dtype != torch.bfloat16
+                or int(norm_w1.numel()) != kernel.hidden_size
+            ):
+                raise ValueError(
+                    f"norm_w1 must be contiguous bfloat16 with {kernel.hidden_size} elements"
+                )
+            if kernel.has_read2:
+                if read_logit2 is None or norm_w2 is None or out2 is None:
+                    raise ValueError(
+                        "has_read2=True requires read_logit2, norm_w2, and out2"
+                    )
+                if (
+                    not read_logit2.is_contiguous()
+                    or read_logit2.dtype != torch.float32
+                    or int(read_logit2.numel()) < 3
+                ):
+                    raise ValueError(
+                        "read_logit2 must be contiguous float32 with >= 3 elements"
+                    )
+                if (
+                    not norm_w2.is_contiguous()
+                    or norm_w2.dtype != torch.bfloat16
+                    or int(norm_w2.numel()) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"norm_w2 must be contiguous bfloat16 with {kernel.hidden_size} elements"
+                    )
+                if (
+                    not out2.is_contiguous()
+                    or out2.dtype != torch.bfloat16
+                    or out2.ndim != 2
+                    or int(out2.shape[0]) < rows
+                    or int(out2.shape[1]) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"out2 must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}]"
+                    )
+            if kernel.emit_next_mxfp8:
+                if out1_fp8 is None or out1_sf_rows is None or out1_sf_mma is None:
+                    raise ValueError(
+                        "emit_next_mxfp8=True requires out1_fp8, out1_sf_rows, and out1_sf_mma"
+                    )
+                if (
+                    not out1_fp8.is_contiguous()
+                    or out1_fp8.element_size() != 1
+                    or out1_fp8.ndim != 2
+                    or int(out1_fp8.shape[0]) < rows
+                    or int(out1_fp8.shape[1]) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"out1_fp8 must be contiguous 1-byte [>= {rows}, {kernel.hidden_size}]"
+                    )
+                min_sfr = rows * (kernel.hidden_size // 32)
+                if (
+                    not out1_sf_rows.is_contiguous()
+                    or out1_sf_rows.element_size() != 1
+                    or int(out1_sf_rows.numel()) < min_sfr
+                ):
+                    raise ValueError(
+                        f"out1_sf_rows must be contiguous 1-byte with >= {min_sfr} elements"
+                    )
+                min_sfm = ((rows + 127) // 128) * 128 * (kernel.hidden_size // 32)
+                if (
+                    not out1_sf_mma.is_contiguous()
+                    or out1_sf_mma.element_size() != 1
+                    or int(out1_sf_mma.numel()) < min_sfm
+                ):
+                    raise ValueError(
+                        f"out1_sf_mma must be contiguous 1-byte with >= {min_sfm} elements"
+                    )
+
         scratch_bytes = int(scratch.numel()) * int(scratch.element_size())
         if work_scratch is None:
             if scratch_bytes < layout.total_bytes:
@@ -2662,12 +2830,35 @@ def compile_mistral5_gdp_wo_ar_decode(
                     f"work scratch ({work_bytes} B) < {layout.work_bytes} B"
                 )
             work_addr = int(work_scratch.data_ptr())
-        if kernel.world_size > 1 and (
-            peer_table_address == 0 or signal_table_address == 0
-        ):
-            raise ValueError(
-                "world_size > 1 requires peer_table_address and signal_table_address"
-            )
+        if kernel.world_size > 1:
+            if (
+                int(peer_table_address) <= 0
+                or int(signal_table_address) <= 0
+                or int(shard_packs) <= 0
+                or int(region_packs) <= 0
+            ):
+                raise ValueError(
+                    "world_size > 1 requires positive peer_table_address, "
+                    "signal_table_address, shard_packs, and region_packs"
+                )
+            two_shot = kernel.transport == "rsag"
+            rs_p = ((rows * (kernel.hidden_size // 8) + 31) // 32) * 32
+            bank_p = rs_p * (2 if two_shot else 1)
+            if int(bank_stride_packs) < bank_p or (
+                kernel.num_banks * int(bank_stride_packs) > int(shard_packs)
+            ):
+                raise ValueError(
+                    f"Tile-AR bank geometry out of bounds: num_banks={kernel.num_banks} "
+                    f"* bank_stride_packs={bank_stride_packs} > shard_packs={shard_packs} "
+                    f"(required bank_p={bank_p})"
+                )
+            if two_shot and not (
+                rs_p <= int(ag_off_packs) <= int(bank_stride_packs) - rs_p
+            ):
+                raise ValueError(
+                    f"Tile-AR rsag ag_off_packs={ag_off_packs} out of range "
+                    f"[{rs_p}, {int(bank_stride_packs) - rs_p}]"
+                )
         sb_fallback = int(scratch.data_ptr())
         pt_addr = sb_fallback if peer_table_address == 0 else int(peer_table_address)
         sg_addr = (

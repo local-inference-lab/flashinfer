@@ -203,7 +203,7 @@ def tile_ar_bank_geometry(
     sp = int(shard_packs)
     if sp <= 0:
         return (1, 0, ag_offset_packs)
-    for nb in (mb, 3, 1):
+    for nb in (mb, 3, 2, 1):
         if nb <= mb and nb * bank_stride_packs <= sp:
             return (nb, bank_stride_packs if nb > 1 else 0, ag_offset_packs)
     raise ValueError(

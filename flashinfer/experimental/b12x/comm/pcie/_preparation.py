@@ -7,7 +7,14 @@ from dataclasses import replace
 from math import prod
 
 from b12x.preparation import FrozenMapping, Plan
-from ._tuning import PAIRWISE_THREADS, PAIRWISE_BLOCKS, PcieConfig, PcieQuery, TUNING
+from ._tuning import (
+    PAIRWISE_BLOCKS,
+    PAIRWISE_THREADS,
+    SURFACES,
+    PcieConfig,
+    PcieQuery,
+    TUNING,
+)
 
 from ._collective_tuning import CollectiveConfig
 
@@ -21,20 +28,20 @@ __b12x_source_dependencies__ = (
 )
 
 
+_NON_OWNER_SURFACE_PREFIXES = (
+    "OneshotAllReduce.",
+    "OneshotAllReducePool.",
+    "TwoShotReduceScatter.",
+    "PCIeTwoShotBF16.",
+    "DcpAllToAll.",
+    "DcpAllToAllPool.",
+)
+_NON_OWNER_EXACT_SURFACES = frozenset(("DmaAllReduce.all_reduce", "kimi_topk16"))
 _OWNER_SURFACES = frozenset(
-    (
-        "DcpTopKOwnerExchange.stage_candidates",
-        "SmP2PAllGather.all_gather_to_dst",
-        "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag",
-        "DcpKvGather.gather",
-        "DcpKvReconstruct.reconstruct",
-        "VocabParallelArgmax.fused_add_argmax",
-        "PCIeHierarchicalAllReduce.all_reduce",
-        "PCIeIslandRSAllReduce.all_reduce",
-        "PCIeIslandRSAllReduce.reduce_scatter",
-        "PCIeIslandRSAllReduce.all_gather",
-        "PCIeIslandRSAllReduce.row_to_col_all_to_all",
-    )
+    surface
+    for surface in SURFACES
+    if not surface.startswith(_NON_OWNER_SURFACE_PREFIXES)
+    and surface not in _NON_OWNER_EXACT_SURFACES
 )
 
 

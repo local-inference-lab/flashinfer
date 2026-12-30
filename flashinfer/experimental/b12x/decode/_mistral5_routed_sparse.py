@@ -56,9 +56,10 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
     ld_global_cg_i32,
+    ld_global_cg_u16,
+    ld_global_cg_u32,
     ld_global_nc_f32,
     ld_global_nc_u8,
-    ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
     ld_global_nc_u64,
     ld_global_nc_v2_u32,
@@ -107,7 +108,10 @@ from b12x.moe._shared.kernels.w4a8.weights import (
 
 from ._mistral5_compact import W2_COMPACT_E3M1, W2_COMPACT_E4M1
 from ._mistral5_moe import (
+    M5_ACTIVE_ALL,
+    M5_ACTIVE_POSITIONS_I64,
     M5_ACTIVE_VALID_TOKENS_I32,
+    M5_ACTIVE_VALID_TOKENS_I64,
     _clamped_relu2_accurate,
     _m5_dedup_lpt_cta,
 )
@@ -315,7 +319,7 @@ def _cta128_compact_nz_mask(
     """
     m = Uint32(0)
     if tid < n_mask_words:
-        m = ld_global_nc_u32(mask_row_base + Int64(tid) * Int64(4))
+        m = ld_global_cg_u32(mask_row_base + Int64(tid) * Int64(4))
     cnt = cute.arch.popc(m).to(Int32)
 
     # Warp-level inclusive scan (5 shuffle steps)
@@ -363,9 +367,7 @@ def _cta128_compact_nz_mask(
         if k_idx < k_live:
             st_shared_u16(smem_k_base + pos * Int32(2), k_idx.to(Uint32))
             if const_expr(also_gather_inter_f16):
-                a_u16 = ld_global_nc_u16_zext_u32(
-                    inter_row_base + Int64(k_idx) * Int64(2)
-                )
+                a_u16 = ld_global_cg_u16(inter_row_base + Int64(k_idx) * Int64(2))
                 st_shared_u16(smem_a_base + pos * Int32(2), a_u16)
             pos += Int32(1)
     cute.arch.sync_threads()
@@ -1437,7 +1439,7 @@ class Mistral5MidFC1JaggedCsfKernel:
         mask_smem = smem_base + Int32(self.ctrl_offset + 128)
 
         if cta < total_tasks:
-            entry = ld_global_nc_u32(
+            entry = ld_global_cg_u32(
                 Int64(fc1_worklist.toint()) + Int64(cta) * Int64(4)
             )
             g_idx = (entry >> Uint32(8)).to(Int32)
@@ -1587,7 +1589,7 @@ class Mistral5MidFC1JaggedCsfKernel:
                 p0_cur, v0_cur = _csf_prefetch_exc0(
                     src_rec_base, vo_base, f_cur, e_cur, lane
                 )
-                asc_cur = ld_global_nc_u32(sf_row_b) if is_act_row else Uint32(0)
+                asc_cur = ld_global_cg_u32(sf_row_b) if is_act_row else Uint32(0)
 
                 for k_cur in cutlass.range_constexpr(self.k_slices_fc1):
                     b_cur = (tile0 + Int64(k_cur)) * Int64(2048) + w_in_kb
@@ -1812,7 +1814,7 @@ class Mistral5MidFC1JaggedCsfKernel:
                             src_rec_base, vo_base, f_cur, e_cur, lane
                         )
                         if is_act_row:
-                            asc_cur = ld_global_nc_u32(
+                            asc_cur = ld_global_cg_u32(
                                 sf_row_b + Int64(k_nxt * Int32(4))
                             )
 
@@ -2325,7 +2327,7 @@ class Mistral5MidFC2SparseExM1Kernel:
                     j0 = a_sub * Int32(4)
                     if j0 < k_act:
                         v0 = _f16_u32_to_f32(
-                            ld_global_nc_u16_zext_u32(
+                            ld_global_cg_u16(
                                 a_pair_ptr
                                 + Int64(ld_shared_u16_zx(s_k + j0 * Int32(2)).to(Int32))
                                 * Int64(2)
@@ -2333,7 +2335,7 @@ class Mistral5MidFC2SparseExM1Kernel:
                         )
                     if j0 + Int32(1) < k_act:
                         v1 = _f16_u32_to_f32(
-                            ld_global_nc_u16_zext_u32(
+                            ld_global_cg_u16(
                                 a_pair_ptr
                                 + Int64(
                                     ld_shared_u16_zx(
@@ -2345,7 +2347,7 @@ class Mistral5MidFC2SparseExM1Kernel:
                         )
                     if j0 + Int32(2) < k_act:
                         v2 = _f16_u32_to_f32(
-                            ld_global_nc_u16_zext_u32(
+                            ld_global_cg_u16(
                                 a_pair_ptr
                                 + Int64(
                                     ld_shared_u16_zx(
@@ -2357,7 +2359,7 @@ class Mistral5MidFC2SparseExM1Kernel:
                         )
                     if j0 + Int32(3) < k_act:
                         v3 = _f16_u32_to_f32(
-                            ld_global_nc_u16_zext_u32(
+                            ld_global_cg_u16(
                                 a_pair_ptr
                                 + Int64(
                                     ld_shared_u16_zx(
@@ -2613,7 +2615,7 @@ class Mistral5MidFC2SparseExM1Kernel:
                             nj0 = nxt_k + a_sub * Int32(4)
                             if nj0 < k_act:
                                 nv0 = _f16_u32_to_f32(
-                                    ld_global_nc_u16_zext_u32(
+                                    ld_global_cg_u16(
                                         a_pair_ptr
                                         + Int64(
                                             ld_shared_u16_zx(s_k + nj0 * Int32(2)).to(
@@ -2625,7 +2627,7 @@ class Mistral5MidFC2SparseExM1Kernel:
                                 )
                             if nj0 + Int32(1) < k_act:
                                 nv1 = _f16_u32_to_f32(
-                                    ld_global_nc_u16_zext_u32(
+                                    ld_global_cg_u16(
                                         a_pair_ptr
                                         + Int64(
                                             ld_shared_u16_zx(
@@ -2637,7 +2639,7 @@ class Mistral5MidFC2SparseExM1Kernel:
                                 )
                             if nj0 + Int32(2) < k_act:
                                 nv2 = _f16_u32_to_f32(
-                                    ld_global_nc_u16_zext_u32(
+                                    ld_global_cg_u16(
                                         a_pair_ptr
                                         + Int64(
                                             ld_shared_u16_zx(
@@ -2649,7 +2651,7 @@ class Mistral5MidFC2SparseExM1Kernel:
                                 )
                             if nj0 + Int32(3) < k_act:
                                 nv3 = _f16_u32_to_f32(
-                                    ld_global_nc_u16_zext_u32(
+                                    ld_global_cg_u16(
                                         a_pair_ptr
                                         + Int64(
                                             ld_shared_u16_zx(
@@ -3598,6 +3600,105 @@ def compile_mistral5_sparse_routed_local_decode(
         rows = int(shortcut_in.shape[0])
         if rows < 1 or rows > max_tokens:
             raise ValueError(f"rows={rows} outside [1, {max_tokens}]")
+        if (
+            not shortcut_in.is_contiguous()
+            or shortcut_in.dtype != torch.bfloat16
+            or shortcut_in.ndim != 2
+            or int(shortcut_in.shape[1]) != hidden_size
+        ):
+            raise ValueError(
+                f"shortcut_in must be contiguous bfloat16 [rows, {hidden_size}], "
+                f"got {shortcut_in.dtype} {tuple(shortcut_in.shape)}"
+            )
+        if (
+            not gate_w.is_contiguous()
+            or gate_w.dtype != torch.bfloat16
+            or gate_w.ndim != 2
+            or tuple(int(s) for s in gate_w.shape) != (experts, hidden_size)
+        ):
+            raise ValueError(
+                f"gate_w must be contiguous bfloat16 ({experts}, {hidden_size})"
+            )
+        if (
+            not down_w.is_contiguous()
+            or down_w.dtype != torch.bfloat16
+            or down_w.ndim != 2
+            or tuple(int(s) for s in down_w.shape) != (latent_dim, hidden_size)
+        ):
+            raise ValueError(
+                f"down_w must be contiguous bfloat16 ({latent_dim}, {hidden_size})"
+            )
+        if (
+            not out_latent.is_contiguous()
+            or out_latent.dtype != torch.bfloat16
+            or out_latent.ndim != 2
+            or int(out_latent.shape[0]) < rows
+            or int(out_latent.shape[1]) != latent_dim
+        ):
+            raise ValueError(
+                f"out_latent must be contiguous bfloat16 [>= {rows}, {latent_dim}]"
+            )
+        for _wname, _wt in (
+            ("w1_rp", w1_rp),
+            ("w1_csf", w1_csf),
+            ("w2_t", w2_t),
+            ("w2_s_row", w2_s_row),
+        ):
+            if not _wt.is_contiguous():
+                raise ValueError(f"{_wname} must be contiguous")
+        for _aname, _at in (("alpha1", alpha1), ("alpha2", alpha2)):
+            if (
+                not _at.is_contiguous()
+                or _at.dtype != torch.float32
+                or int(_at.numel()) < experts
+            ):
+                raise ValueError(
+                    f"{_aname} must be contiguous float32 with >= {experts} elements"
+                )
+        for _iname, _it in (
+            ("expert_n128_off", expert_n128_off),
+            ("expert_k_live", expert_k_live),
+            ("expert_k_off", expert_k_off),
+        ):
+            if (
+                not _it.is_contiguous()
+                or _it.dtype != torch.int32
+                or int(_it.numel()) < experts
+            ):
+                raise ValueError(
+                    f"{_iname} must be contiguous int32 with >= {experts} elements"
+                )
+        if has_bias:
+            if router_biases is None:
+                raise ValueError("router_biases is required when has_bias=True")
+            exp_b_dtype = torch.bfloat16 if bias_is_bf16 else torch.float32
+            if (
+                not router_biases.is_contiguous()
+                or router_biases.dtype != exp_b_dtype
+                or int(router_biases.numel()) < experts
+            ):
+                raise ValueError(
+                    f"router_biases must be contiguous {exp_b_dtype} with >= {experts} elements"
+                )
+        if active_mode != M5_ACTIVE_ALL:
+            if valid_or_pos is None:
+                raise ValueError(
+                    "valid_or_pos is required when active_mode != M5_ACTIVE_ALL"
+                )
+            exp_v_dtype = (
+                torch.int32
+                if active_mode == M5_ACTIVE_VALID_TOKENS_I32
+                else torch.int64
+            )
+            min_v_elems = rows if active_mode == M5_ACTIVE_POSITIONS_I64 else 1
+            if (
+                not valid_or_pos.is_contiguous()
+                or valid_or_pos.dtype != exp_v_dtype
+                or int(valid_or_pos.numel()) < min_v_elems
+            ):
+                raise ValueError(
+                    f"valid_or_pos must be contiguous {exp_v_dtype} with >= {min_v_elems} elements"
+                )
         scratch_bytes = int(scratch.numel()) * int(scratch.element_size())
         if work_scratch is None:
             if scratch_bytes < layout.total_bytes:

@@ -59,6 +59,7 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
     ld_global_cg_i32,
+    ld_global_cg_u32,
     ld_global_nc_f32,
     ld_global_nc_u8,
     ld_global_nc_u16_zext_u32,
@@ -444,7 +445,7 @@ class Mistral5TinyGateDownKernel:
                 kb = Int64(ks * 64)
                 wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(wa_p + kb)
                 wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(wb_p + kb)
-                x0, x1, x2, x3 = ld_global_nc_v4_u32(x0_p + kb)
+                x0, x1, x2, x3 = ld_global_v4_u32(x0_p + kb)
                 a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
                     a0, a1, a2, a3, wa0, wb0, wa1, wb1, x0, x1
                 )
@@ -2415,7 +2416,7 @@ class Mistral5MidFC1ExactGridKernel:
                     sfb1_cur = ld_global_nc_u32(
                         get_ptr_as_int64(w1_sfb_t, sf_w0 + Int64(16))
                     )
-                asc_cur = ld_global_nc_u32(sf_row_b) if is_act_row else Uint32(0)
+                asc_cur = ld_global_cg_u32(sf_row_b) if is_act_row else Uint32(0)
 
                 for k_cur in cutlass.range_constexpr(self.k_slices_fc1):
                     b_cur = (tile0 + Int64(k_cur)) * Int64(4096) + w_in_kb
@@ -2660,7 +2661,7 @@ class Mistral5MidFC1ExactGridKernel:
                                 get_ptr_as_int64(w1_sfb_t, sf_wn + Int64(16))
                             )
                         if is_act_row:
-                            asc_cur = ld_global_nc_u32(
+                            asc_cur = ld_global_cg_u32(
                                 sf_row_b + Int64(k_nxt * Int32(4))
                             )
 
@@ -3331,7 +3332,7 @@ class Mistral5MidFC2ExactGridKernel:
                     sfb1_cur = ld_global_nc_u32(
                         get_ptr_as_int64(w2_sfb_t, sf_w0 + Int64(16))
                     )
-                asc_cur = ld_global_nc_u32(sf_row_b) if is_act_row else Uint32(0)
+                asc_cur = ld_global_cg_u32(sf_row_b) if is_act_row else Uint32(0)
 
                 for k_cur in cutlass.range_constexpr(self.k_slices_fc2):
                     b_cur = (tile0 + Int64(k_cur)) * Int64(4096) + w_in_kb
@@ -3576,7 +3577,7 @@ class Mistral5MidFC2ExactGridKernel:
                                 get_ptr_as_int64(w2_sfb_t, sf_wn + Int64(16))
                             )
                         if is_act_row:
-                            asc_cur = ld_global_nc_u32(
+                            asc_cur = ld_global_cg_u32(
                                 sf_row_b + Int64(k_nxt * Int32(4))
                             )
 
@@ -4480,6 +4481,92 @@ def compile_mistral5_routed_local_decode(
         rows = int(shortcut_in.shape[0])
         if rows < 1 or rows > max_tokens:
             raise ValueError(f"rows={rows} outside [1, {max_tokens}]")
+        if (
+            not shortcut_in.is_contiguous()
+            or shortcut_in.dtype != torch.bfloat16
+            or shortcut_in.ndim != 2
+            or int(shortcut_in.shape[1]) != hidden_size
+        ):
+            raise ValueError(
+                f"shortcut_in must be contiguous bfloat16 [rows, {hidden_size}], "
+                f"got {shortcut_in.dtype} {tuple(shortcut_in.shape)}"
+            )
+        if (
+            not gate_w.is_contiguous()
+            or gate_w.dtype != torch.bfloat16
+            or gate_w.ndim != 2
+            or tuple(int(s) for s in gate_w.shape) != (experts, hidden_size)
+        ):
+            raise ValueError(
+                f"gate_w must be contiguous bfloat16 ({experts}, {hidden_size})"
+            )
+        if (
+            not down_w.is_contiguous()
+            or down_w.dtype != torch.bfloat16
+            or down_w.ndim != 2
+            or tuple(int(s) for s in down_w.shape) != (latent_dim, hidden_size)
+        ):
+            raise ValueError(
+                f"down_w must be contiguous bfloat16 ({latent_dim}, {hidden_size})"
+            )
+        if (
+            not out_latent.is_contiguous()
+            or out_latent.dtype != torch.bfloat16
+            or out_latent.ndim != 2
+            or int(out_latent.shape[0]) < rows
+            or int(out_latent.shape[1]) != latent_dim
+        ):
+            raise ValueError(
+                f"out_latent must be contiguous bfloat16 [>= {rows}, {latent_dim}]"
+            )
+        for _wname, _wt in (
+            ("w1_rp", w1_rp),
+            ("w1_sfb", w1_sfb),
+            ("w2_rp", w2_rp),
+            ("w2_sfb", w2_sfb),
+        ):
+            if not _wt.is_contiguous():
+                raise ValueError(f"{_wname} must be contiguous")
+        for _aname, _at in (("alpha1", alpha1), ("alpha2", alpha2)):
+            if (
+                not _at.is_contiguous()
+                or _at.dtype != torch.float32
+                or int(_at.numel()) < experts
+            ):
+                raise ValueError(
+                    f"{_aname} must be contiguous float32 with >= {experts} elements"
+                )
+        if has_bias:
+            if router_biases is None:
+                raise ValueError("router_biases is required when has_bias=True")
+            exp_b_dtype = torch.bfloat16 if bias_is_bf16 else torch.float32
+            if (
+                not router_biases.is_contiguous()
+                or router_biases.dtype != exp_b_dtype
+                or int(router_biases.numel()) < experts
+            ):
+                raise ValueError(
+                    f"router_biases must be contiguous {exp_b_dtype} with >= {experts} elements"
+                )
+        if active_mode != M5_ACTIVE_ALL:
+            if valid_or_pos is None:
+                raise ValueError(
+                    "valid_or_pos is required when active_mode != M5_ACTIVE_ALL"
+                )
+            exp_v_dtype = (
+                torch.int32
+                if active_mode == M5_ACTIVE_VALID_TOKENS_I32
+                else torch.int64
+            )
+            min_v_elems = rows if active_mode == M5_ACTIVE_POSITIONS_I64 else 1
+            if (
+                not valid_or_pos.is_contiguous()
+                or valid_or_pos.dtype != exp_v_dtype
+                or int(valid_or_pos.numel()) < min_v_elems
+            ):
+                raise ValueError(
+                    f"valid_or_pos must be contiguous {exp_v_dtype} with >= {min_v_elems} elements"
+                )
         scratch_bytes = int(scratch.numel()) * int(scratch.element_size())
         if work_scratch is None:
             if scratch_bytes < layout.total_bytes:

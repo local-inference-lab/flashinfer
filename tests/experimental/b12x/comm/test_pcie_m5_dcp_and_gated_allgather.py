@@ -19,9 +19,11 @@ import torch.multiprocessing as mp
 from b12x._lib.utils import device as device_utils
 from b12x._lib.utils.device import track_capture_min_compute_sms
 from b12x.comm import pcie
-from b12x.comm.pcie import _owner_preparation as owner_prep
 from b12x.comm.pcie import _dcp_kv_reconstruct_m5_cute as m5_cute
+from b12x.comm.pcie import _owner_preparation as owner_prep
+from b12x.comm.pcie import _preparation as pcie_prep
 from b12x.comm.pcie import _sm_allgather_cute as ag_cute
+from b12x.comm.pcie import _tuning as pcie_tuning
 from b12x.comm.pcie import pcie_dcp_kv_reconstruct as recon_mod
 from b12x.comm.pcie import pcie_sm_allgather as ag_mod
 from b12x.comm.pcie.pcie_dcp_kv_reconstruct import (
@@ -356,7 +358,9 @@ def test_cpu_reconstruct_m5_kv_validation_and_preparation(
         )
     monkeypatch.setattr(recon_mod, "_is_current_stream_capturing", lambda _d: False)
 
-    # 6. Owner preparation for DcpKvReconstruct.reconstruct_m5_kv works and retains no owners.
+    # 6. Generic _preparation routing + owner preparation for DcpKvReconstruct.reconstruct_m5_kv.
+    assert "DcpKvReconstruct.reconstruct_m5_kv" in pcie_tuning.SURFACES
+    assert "DcpKvReconstruct.reconstruct_m5_kv" in pcie_prep._OWNER_SURFACES
     fake_launcher = Mock(__b12x_programs__=())
     monkeypatch.setattr(owner_prep, "compile_owner_surface", lambda *a: fake_launcher)
     monkeypatch.setattr(owner_prep, "load_programs", lambda x: x)
@@ -376,11 +380,15 @@ def test_cpu_reconstruct_m5_kv_validation_and_preparation(
         "end_sp": e_sp,
         "max_superpages": 4,
     }
+    q_generic = pcie.query_from_runtime(
+        ch, surface="DcpKvReconstruct.reconstruct_m5_kv", call=call_dict
+    )
     q = owner_prep.query_from_runtime(
         ch, surface="DcpKvReconstruct.reconstruct_m5_kv", call=call_dict
     )
-    p = owner_prep.plan(q, runtime=ch)
-    st = p._materialize(None, CPU_DEVICE_SPEC)
+    assert q_generic == q
+    p_generic = pcie.plan(q_generic, runtime=ch)
+    st = p_generic._materialize(None, CPU_DEVICE_SPEC)
     pc = owner_prep.prepared_call(st, **call_dict)
     assert pc.owners == ()
     assert pc.output is d_idx
@@ -492,7 +500,21 @@ def test_cpu_gated_sm_allgather_validation_and_preparation(
     finally:
         ag_cute._get_compiled_sm_p2p_all_gather.cache_clear()
 
-    # 4. Owner preparation enforces has_gate mismatch and places synthetic gate in priming_owners only.
+    # 4. Query-time gate validation fails closed before materialization/launch.
+    with pytest.raises(ValueError, match="1-element contiguous int32"):
+        pcie.query_from_runtime(
+            ch,
+            surface="SmP2PAllGather.all_gather_to_dst",
+            call={"inp": inp, "out": out, "gate": torch.ones((2,), dtype=torch.int32)},
+        )
+    with pytest.raises(ValueError, match="1-element contiguous int32"):
+        ch.query_from_runtime(inp, out=out, gate=torch.ones((1,), dtype=torch.int64))
+    with pytest.raises(ValueError, match="overlaps gate"):
+        ch.query_from_runtime(inp, out=out, gate=gate_alias)
+
+    # 5. Owner preparation enforces has_gate mismatch, defers synthetic gate allocation to
+    #    produce()/invoke() (zero eager allocation when priming is disabled or under FakeTensor),
+    #    and releases it on restore() without retaining in owners.
     fake_launcher = Mock(__b12x_programs__=())
     monkeypatch.setattr(owner_prep, "compile_owner_surface", lambda *a: fake_launcher)
     monkeypatch.setattr(owner_prep, "load_programs", lambda x: x)
@@ -506,15 +528,49 @@ def test_cpu_gated_sm_allgather_validation_and_preparation(
 
     q_gated = ch.query_from_runtime(inp, out=out, has_gate=True)
     st_gated = owner_prep.plan(q_gated, runtime=ch)._materialize(None, CPU_DEVICE_SPEC)
+
+    real_ones = torch.ones
+    ones_calls: list[torch.Tensor] = []
+
+    def _counting_ones(*a, **kw):
+        t = real_ones(*a, **kw)
+        ones_calls.append(t)
+        return t
+
+    monkeypatch.setattr(torch, "ones", _counting_ones)
     pc_synth = owner_prep.prepared_call(st_gated, inp=inp, out=out)
     assert pc_synth.owners == ()
-    assert len(pc_synth.priming_owners) == 1
-    synth_ref = weakref.ref(pc_synth.priming_owners[0])
+    assert pc_synth.priming_owners == ()
+    assert len(ones_calls) == 0  # Zero eager allocation when priming is disabled!
+    assert pc_synth.produce is not None
+    assert pc_synth.restore is not None
+    pc_synth.produce()
+    assert len(ones_calls) == 1
+    synth_ref = weakref.ref(ones_calls[0])
+    ones_calls.clear()
     pc_synth.invoke()
+    assert len(ones_calls) == 0  # Reuses produced gate inside capture/run!
     assert fake_launcher.call_count == 1
-    del pc_synth
+    pc_synth.restore()
     gc.collect()
-    assert synth_ref() is None
+    assert (
+        synth_ref() is None
+    )  # Released immediately on restore(), even while pc_synth lives!
+
+    # FakeTensor input does not trigger eager torch.ones or torch.empty allocations.
+    fake_inp = SimpleNamespace(
+        device=inp.device,
+        shape=inp.shape,
+        dtype=inp.dtype,
+        fake_mode=object(),
+        is_contiguous=lambda: True,
+        numel=lambda: inp.numel(),
+        element_size=lambda: inp.element_size(),
+        data_ptr=lambda: 0x10000,
+    )
+    pc_fake = owner_prep.prepared_call(st_gated, inp=fake_inp)
+    assert pc_fake.output is None
+    assert len(ones_calls) == 0
 
 
 def _m5_dcp_and_gated_ag_worker(rank: int, world_size: int, port: int) -> None:

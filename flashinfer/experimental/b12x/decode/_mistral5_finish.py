@@ -2471,8 +2471,30 @@ class Mistral5UpAddArWideResKernel:
         self.hidden_size = int(hidden_size)
         self.latent_dim = int(latent_dim)
         self.world_size = int(world_size)
-        self.up_k_local = self.latent_dim // self.world_size
         self.max_tokens = int(max_tokens)
+        if self.max_tokens < 1 or self.max_tokens > GB202_MID_M_MAX_TOKENS:
+            raise ValueError(
+                f"Mistral5UpAddArWideResKernel requires 1 <= max_tokens <= {GB202_MID_M_MAX_TOKENS}, "
+                f"got {self.max_tokens}"
+            )
+        if (
+            self.world_size < 1
+            or self.latent_dim <= 0
+            or self.latent_dim % self.world_size != 0
+        ):
+            raise ValueError(
+                f"latent_dim={self.latent_dim} must be a positive multiple of world_size={self.world_size}"
+            )
+        self.up_k_local = self.latent_dim // self.world_size
+        if self.up_k_local % 64 != 0:
+            raise ValueError(
+                f"Mistral5UpAddArWideResKernel requires latent_dim // world_size % 64 == 0, "
+                f"got {self.up_k_local} (latent_dim={self.latent_dim}, world_size={self.world_size})"
+            )
+        if self.hidden_size <= 0 or self.hidden_size % TILE_COLS_128 != 0:
+            raise ValueError(
+                f"hidden_size={self.hidden_size} must be a positive multiple of {TILE_COLS_128}"
+            )
         self.mlp_transport = "bypass" if self.world_size == 1 else str(mlp_transport)
         self.epilogue_mode = int(epilogue_mode)
         self.store_streams = bool(store_streams)
@@ -2494,6 +2516,10 @@ class Mistral5UpAddArWideResKernel:
         self.up_tiles_per_ar128 = 4
         self.num_hidden_tiles128 = self.hidden_size // TILE_COLS_128  # 44
         self.ep_parts = 4 if self.max_tokens <= 16 else 1
+        if self.num_hidden_tiles128 % self.ep_parts != 0:
+            raise ValueError(
+                f"hidden_size // {TILE_COLS_128} ({self.num_hidden_tiles128}) must be divisible by ep_parts={self.ep_parts}"
+            )
         self.ep_tiles_per_part = self.num_hidden_tiles128 // self.ep_parts
         self.ep_cols_per_part = self.ep_tiles_per_part * TILE_COLS_128
 
@@ -2895,11 +2921,31 @@ class Mistral5Sh1LatentArNormKernel:
         self.latent_dim = int(latent_dim)
         self.shared_inter = int(shared_inter)
         self.world_size = int(world_size)
-        self.up_k_local = self.latent_dim // self.world_size
         self.max_tokens = int(max_tokens)
-        if self.max_tokens > 8:
+        if self.max_tokens < 1 or self.max_tokens > 8:
             raise ValueError(
-                f"Mistral5Sh1LatentArNormKernel requires max_tokens <= 8, got {self.max_tokens}"
+                f"Mistral5Sh1LatentArNormKernel requires 1 <= max_tokens <= 8, got {self.max_tokens}"
+            )
+        if (
+            self.world_size < 1
+            or self.latent_dim <= 0
+            or self.latent_dim % self.world_size != 0
+        ):
+            raise ValueError(
+                f"latent_dim={self.latent_dim} must be a positive multiple of world_size={self.world_size}"
+            )
+        self.up_k_local = self.latent_dim // self.world_size
+        if self.up_k_local % 64 != 0:
+            raise ValueError(
+                f"Mistral5Sh1LatentArNormKernel requires latent_dim // world_size % 64 == 0, got {self.up_k_local}"
+            )
+        if self.hidden_size <= 0 or self.hidden_size % 512 != 0:
+            raise ValueError(
+                f"Mistral5Sh1LatentArNormKernel requires hidden_size % 512 == 0, got {self.hidden_size}"
+            )
+        if self.shared_inter <= 0 or self.shared_inter % 128 != 0:
+            raise ValueError(
+                f"Mistral5Sh1LatentArNormKernel requires shared_inter % 128 == 0, got {self.shared_inter}"
             )
         self.latent_transport = (
             "bypass" if self.world_size == 1 else str(latent_transport)
@@ -3532,15 +3578,37 @@ class Mistral5FusedSh2UpArWideResKernel:
         num_banks: int = LAMPORT_MAX_BANKS,
         use_pdl: bool = True,
     ) -> None:
+        if epilogue_mode not in M5_VALID_EPILOGUE_MODES:
+            raise ValueError(f"invalid epilogue_mode {epilogue_mode!r}")
         self.hidden_size = int(hidden_size)
         self.latent_dim = int(latent_dim)
         self.shared_inter = int(shared_inter)
         self.world_size = int(world_size)
-        self.up_k_local = self.latent_dim // self.world_size
         self.max_tokens = int(max_tokens)
-        if self.max_tokens > 8:
+        if self.max_tokens < 1 or self.max_tokens > 8:
             raise ValueError(
-                f"Mistral5FusedSh2UpArWideResKernel requires max_tokens <= 8, got {self.max_tokens}"
+                f"Mistral5FusedSh2UpArWideResKernel requires 1 <= max_tokens <= 8, got {self.max_tokens}"
+            )
+        if (
+            self.world_size < 1
+            or self.latent_dim <= 0
+            or self.latent_dim % self.world_size != 0
+        ):
+            raise ValueError(
+                f"latent_dim={self.latent_dim} must be a positive multiple of world_size={self.world_size}"
+            )
+        self.up_k_local = self.latent_dim // self.world_size
+        if self.up_k_local % 64 != 0:
+            raise ValueError(
+                f"Mistral5FusedSh2UpArWideResKernel requires latent_dim // world_size % 64 == 0, got {self.up_k_local}"
+            )
+        if self.hidden_size <= 0 or self.hidden_size % TILE_COLS_128 != 0:
+            raise ValueError(
+                f"hidden_size={self.hidden_size} must be a positive multiple of {TILE_COLS_128}"
+            )
+        if self.shared_inter <= 0 or self.shared_inter % 128 != 0:
+            raise ValueError(
+                f"Mistral5FusedSh2UpArWideResKernel requires shared_inter % 128 == 0, got {self.shared_inter}"
             )
         self.mlp_transport = "bypass" if self.world_size == 1 else str(mlp_transport)
         self.epilogue_mode = int(epilogue_mode)
@@ -3559,6 +3627,10 @@ class Mistral5FusedSh2UpArWideResKernel:
         self.up_tiles_per_ar128 = 4
         self.num_hidden_tiles128 = self.hidden_size // TILE_COLS_128  # 44
         self.ep_parts = 4
+        if self.num_hidden_tiles128 % self.ep_parts != 0:
+            raise ValueError(
+                f"hidden_size // {TILE_COLS_128} ({self.num_hidden_tiles128}) must be divisible by ep_parts={self.ep_parts}"
+            )
         self.ep_tiles_per_part = self.num_hidden_tiles128 // self.ep_parts  # 11
         self.ep_cols_per_part = self.ep_tiles_per_part * TILE_COLS_128  # 1408
 
@@ -4153,7 +4225,13 @@ class Mistral5FusedSh2UpArWideResKernel:
 
 
 class Mistral5FinishCombineKernel:
-    """256-thr 1-wave Fused-Shared Latent MoE Combine + WideRes (M=1..2 backbone & MTP)."""
+    """SM120 (>= 60 active SMs for H=5632) 256-thr 1-wave Fused-Shared Latent MoE Combine + WideRes.
+
+    Launches ``n_up_tasks + rows * ep_parts`` co-resident CTAs (e.g. ``>= 180`` CTAs at
+    ``target_ctas_per_sm = 3`` for ``hidden_size = 5632``). Co-residency is enforced fail-closed
+    at launch via ``require_min_compute_sms`` (lower-SM devices such as 48-SM SM121/GB10 fail
+    closed rather than deadlocking).
+    """
 
     def __init__(
         self,
@@ -4184,8 +4262,35 @@ class Mistral5FinishCombineKernel:
         self.latent_dim = int(latent_dim)
         self.shared_inter = int(shared_inter)
         self.world_size = int(world_size)
-        self.up_k_local = self.latent_dim // self.world_size
         self.max_tokens = int(max_tokens)
+        if self.max_tokens < 1 or self.max_tokens > GB202_MID_M_MAX_TOKENS:
+            raise ValueError(
+                f"Mistral5FinishCombineKernel requires 1 <= max_tokens <= {GB202_MID_M_MAX_TOKENS}, "
+                f"got {self.max_tokens}"
+            )
+        if (
+            self.world_size < 1
+            or self.latent_dim <= 0
+            or self.latent_dim % self.world_size != 0
+        ):
+            raise ValueError(
+                f"latent_dim={self.latent_dim} must be a positive multiple of world_size={self.world_size}"
+            )
+        self.up_k_local = self.latent_dim // self.world_size
+        if self.up_k_local % 64 != 0:
+            raise ValueError(
+                f"Mistral5FinishCombineKernel requires latent_dim // world_size % 64 == 0, "
+                f"got {self.up_k_local} (latent_dim={self.latent_dim}, world_size={self.world_size})"
+            )
+        if self.hidden_size <= 0 or self.hidden_size % TILE_COLS_128 != 0:
+            raise ValueError(
+                f"hidden_size={self.hidden_size} must be a positive multiple of {TILE_COLS_128}"
+            )
+        if fuse_shared and (self.shared_inter <= 0 or self.shared_inter % 128 != 0):
+            raise ValueError(
+                f"Mistral5FinishCombineKernel requires shared_inter % 128 == 0 when fuse_shared=True, "
+                f"got {self.shared_inter}"
+            )
         self.latent_transport = (
             "bypass" if self.world_size == 1 else str(latent_transport)
         )
@@ -4226,6 +4331,10 @@ class Mistral5FinishCombineKernel:
         self.n32_sh2 = self.hidden_size // 32  # 176 -> 1 single wave!
 
         self.ep_parts = 4 if self.max_tokens <= 16 else 1
+        if self.num_hidden_tiles128 % self.ep_parts != 0:
+            raise ValueError(
+                f"hidden_size // {TILE_COLS_128} ({self.num_hidden_tiles128}) must be divisible by ep_parts={self.ep_parts}"
+            )
         self.ep_tiles_per_part = self.num_hidden_tiles128 // self.ep_parts
         self.ep_cols_per_part = self.ep_tiles_per_part * TILE_COLS_128
 
@@ -4238,7 +4347,9 @@ class Mistral5FinishCombineKernel:
             if self.epilogue_mode == M5_EPILOGUE_WIDE_RES_3STREAM
             else (self.ep_cols_per_part * 2 + 512)
         )
-        self.ctrl_offset = align_up(max(4_608, up_smem, sh_smem, ep_smem), 128)
+        self.ctrl_offset = align_up(
+            max(4_608, self.latent_dim * 2 + 256, up_smem, sh_smem, ep_smem), 128
+        )
         self.smem_bytes = align_up(self.ctrl_offset + 128, 256)
         if self.smem_bytes > GB202_MID_M_SMEM_LIMIT:
             raise ValueError(
@@ -4524,52 +4635,55 @@ class Mistral5FinishCombineKernel:
                     world_size=self.world_size,
                     mixer_transport=self.mlp_transport,
                 )
-            elif cta < total_mwr + rows:
+            elif cta >= total_mwr:
                 if const_expr(self.world_size > 1):
                     rp = cta - total_mwr
-                    if _is_row_active(
-                        rp, rows, valid_base, active_mode=self.active_mode
-                    ):
-                        if unit_in_cta < Int32(self.num_latent_tiles128):
-                            col8 = unit_in_cta * Int32(TILE_COLS_128) + lane_16 * Int32(
-                                8
-                            )
-                            pidx_l = Int64(rp) * Int64(self.latent_dim // 8) + Int64(
-                                col8 >> Int32(3)
-                            )
-                            p0, p1, p2, p3 = ld_global_v4_u32(
-                                local_lat_base + pidx_l * Int64(16)
-                            )
-                            if const_expr(self.latent_transport == "oneshot"):
-                                tile_ar_push_pack_oneshot(
-                                    slot_table_0,
-                                    region_bytes,
-                                    shard_packs,
-                                    bank_off_0,
-                                    pidx_l,
-                                    p0,
-                                    p1,
-                                    p2,
-                                    p3,
-                                    rank,
-                                    self.world_size,
+                    rp_stride = grid_ctas - total_mwr
+                    while rp < rows:
+                        if _is_row_active(
+                            rp, rows, valid_base, active_mode=self.active_mode
+                        ):
+                            if unit_in_cta < Int32(self.num_latent_tiles128):
+                                col8 = unit_in_cta * Int32(
+                                    TILE_COLS_128
+                                ) + lane_16 * Int32(8)
+                                pidx_l = Int64(rp) * Int64(
+                                    self.latent_dim // 8
+                                ) + Int64(col8 >> Int32(3))
+                                p0, p1, p2, p3 = ld_global_v4_u32(
+                                    local_lat_base + pidx_l * Int64(16)
                                 )
-                            else:
-                                tile_ar_push_pack_rs(
-                                    slot_table_0,
-                                    region_bytes,
-                                    shard_packs,
-                                    bank_off_0,
-                                    pidx_l,
-                                    unit_in_cta,
-                                    p0,
-                                    p1,
-                                    p2,
-                                    p3,
-                                    rank,
-                                    self.world_size,
-                                )
-                        cute.arch.sync_threads()
+                                if const_expr(self.latent_transport == "oneshot"):
+                                    tile_ar_push_pack_oneshot(
+                                        slot_table_0,
+                                        region_bytes,
+                                        shard_packs,
+                                        bank_off_0,
+                                        pidx_l,
+                                        p0,
+                                        p1,
+                                        p2,
+                                        p3,
+                                        rank,
+                                        self.world_size,
+                                    )
+                                else:
+                                    tile_ar_push_pack_rs(
+                                        slot_table_0,
+                                        region_bytes,
+                                        shard_packs,
+                                        bank_off_0,
+                                        pidx_l,
+                                        unit_in_cta,
+                                        p0,
+                                        p1,
+                                        p2,
+                                        p3,
+                                        rank,
+                                        self.world_size,
+                                    )
+                            cute.arch.sync_threads()
+                        rp += rp_stride
             _tree_grid_barrier(
                 sync_cnt_ptr,
                 sync_sense_ptr,
@@ -4738,7 +4852,7 @@ class Mistral5FinishCombineKernel:
                 s_wsq = cute.make_tensor(
                     cute.make_ptr(
                         Float32,
-                        smem_base + Int32(3584),
+                        smem_base + Int32(self.latent_dim * 2 + 64),
                         cute.AddressSpace.smem,
                         assumed_align=16,
                     ),
@@ -4843,7 +4957,7 @@ class Mistral5FinishCombineKernel:
                         in_features=self.shared_inter,
                         out_features=self.hidden_size,
                     )
-                else:
+                elif const_expr(self.max_tokens <= 8):
                     _bf16_sh2_smallm_n32_cta(
                         sh_inter_ptr,
                         sh_w2,
@@ -4854,6 +4968,29 @@ class Mistral5FinishCombineKernel:
                         rows,
                         in_features=self.shared_inter,
                         out_features=self.hidden_size,
+                    )
+                else:
+                    _bf16_gemm_n32_cta(
+                        sh_inter_ptr,
+                        sh_w2,
+                        sh_local_ptr,
+                        _sptr(work_scratch, Uint8, 0),
+                        _sptr(work_scratch, Float32, layout.sh1_partials_off),
+                        sh1_flags_ptr,
+                        smem_base,
+                        smem_flag,
+                        sh2_tile,
+                        Int32(0),
+                        tid,
+                        rows,
+                        clamp_scale,
+                        inv_clamp_scale,
+                        in_features=self.shared_inter,
+                        out_features=self.hidden_size,
+                        split_k=1,
+                        is_small_m=False,
+                        max_tokens=self.max_tokens,
+                        epilogue_kind=0,
                     )
                 sh2_tile += sh2_stride
 
@@ -4878,30 +5015,54 @@ class Mistral5FinishCombineKernel:
         total_ep_tasks = rows * Int32(self.ep_parts)
 
         if cta < Int32(self.n_up_tasks):
-            if rows == Int32(1):
-                _bf16_up_row1_n32_cta(
-                    normed_slice_ptr,
-                    up_w,
-                    sh_local_ptr,
-                    combined_local_ptr,
-                    smem_base,
-                    cta,
-                    tid,
-                    rows,
-                    in_features=self.up_k_local,
-                    out_features=self.hidden_size,
-                    slot_table=slot_table_1,
-                    region_bytes=region_bytes,
-                    shard_packs=shard_packs,
-                    bank_off_packs=bank_off_1,
-                    rank=rank,
-                    world_size=self.world_size,
-                    ar_transport=self.mlp_transport,
-                    valid_or_pos_base=valid_base,
-                    active_mode=self.active_mode,
-                )
+            if const_expr(self.is_small_m):
+                if rows == Int32(1):
+                    _bf16_up_row1_n32_cta(
+                        normed_slice_ptr,
+                        up_w,
+                        sh_local_ptr,
+                        combined_local_ptr,
+                        smem_base,
+                        cta,
+                        tid,
+                        rows,
+                        in_features=self.up_k_local,
+                        out_features=self.hidden_size,
+                        slot_table=slot_table_1,
+                        region_bytes=region_bytes,
+                        shard_packs=shard_packs,
+                        bank_off_packs=bank_off_1,
+                        rank=rank,
+                        world_size=self.world_size,
+                        ar_transport=self.mlp_transport,
+                        valid_or_pos_base=valid_base,
+                        active_mode=self.active_mode,
+                    )
+                else:
+                    _bf16_up_smallm_n32_cta(
+                        normed_slice_ptr,
+                        up_w,
+                        sh_local_ptr,
+                        combined_local_ptr,
+                        smem_base,
+                        cta,
+                        tid,
+                        rows,
+                        in_features=self.up_k_local,
+                        out_features=self.hidden_size,
+                        max_tokens=self.max_tokens,
+                        slot_table=slot_table_1,
+                        region_bytes=region_bytes,
+                        shard_packs=shard_packs,
+                        bank_off_packs=bank_off_1,
+                        rank=rank,
+                        world_size=self.world_size,
+                        ar_transport=self.mlp_transport,
+                        valid_or_pos_base=valid_base,
+                        active_mode=self.active_mode,
+                    )
             else:
-                _bf16_up_smallm_n32_cta(
+                _bf16_up_midm_k64_n32_cta(
                     normed_slice_ptr,
                     up_w,
                     sh_local_ptr,
@@ -5185,6 +5346,7 @@ def _compile_mistral5_finish_cubin(
         fuse_shared
         and (not absorb_mwr)
         and max_tokens <= 8
+        and (hidden_size % 512 == 0)
         and (shared_inter % 128 == 0)
         and (latent_dim // world_size) % 128 == 0
     ):
@@ -5537,6 +5699,303 @@ def compile_mistral5_finish_combine_decode(
         rows = int(local_latent.shape[0])
         if rows < 1 or rows > kernel.max_tokens:
             raise ValueError(f"rows={rows} outside [1, {kernel.max_tokens}]")
+        if (
+            not local_latent.is_contiguous()
+            or local_latent.dtype != torch.bfloat16
+            or local_latent.ndim != 2
+            or int(local_latent.shape[1]) != kernel.latent_dim
+        ):
+            raise ValueError(
+                f"local_latent must be contiguous bfloat16 [rows, {kernel.latent_dim}], "
+                f"got {local_latent.dtype} {tuple(local_latent.shape)}"
+            )
+        if (
+            not routed_norm_w.is_contiguous()
+            or routed_norm_w.dtype != torch.bfloat16
+            or int(routed_norm_w.numel()) != kernel.latent_dim
+        ):
+            raise ValueError(
+                f"routed_norm_w must be contiguous bfloat16 with {kernel.latent_dim} elements"
+            )
+        if (
+            not up_w.is_contiguous()
+            or up_w.dtype != torch.bfloat16
+            or up_w.ndim != 2
+            or tuple(int(s) for s in up_w.shape)
+            != (kernel.hidden_size, kernel.up_k_local)
+        ):
+            raise ValueError(
+                f"up_w must be contiguous bfloat16 ({kernel.hidden_size}, {kernel.up_k_local}), "
+                f"got {up_w.dtype} {tuple(up_w.shape)}"
+            )
+        if (
+            not out1.is_contiguous()
+            or out1.dtype != torch.bfloat16
+            or out1.ndim != 2
+            or int(out1.shape[0]) < rows
+            or int(out1.shape[1]) != kernel.hidden_size
+        ):
+            raise ValueError(
+                f"out1 must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}], "
+                f"got {out1.dtype} {tuple(out1.shape)}"
+            )
+
+        is_fused_shared = (compiled_k1 is None) or is_fused_2k
+        is_absorb_mwr = bool(getattr(kernel, "absorb_mwr", False))
+        shared_inter_eff = int(getattr(kernel, "shared_inter", shared_inter))
+        if is_fused_shared:
+            if sh_w1 is None or sh_w2 is None:
+                raise ValueError("fuse_shared=True requires sh_w1 and sh_w2")
+            if (
+                not sh_w1.is_contiguous()
+                or sh_w1.dtype != torch.bfloat16
+                or sh_w1.ndim != 2
+                or tuple(int(s) for s in sh_w1.shape)
+                != (shared_inter_eff, kernel.hidden_size)
+            ):
+                raise ValueError(
+                    f"sh_w1 must be contiguous bfloat16 ({shared_inter_eff}, {kernel.hidden_size})"
+                )
+            if (
+                not sh_w2.is_contiguous()
+                or sh_w2.dtype != torch.bfloat16
+                or sh_w2.ndim != 2
+                or tuple(int(s) for s in sh_w2.shape)
+                != (kernel.hidden_size, shared_inter_eff)
+            ):
+                raise ValueError(
+                    f"sh_w2 must be contiguous bfloat16 ({kernel.hidden_size}, {shared_inter_eff})"
+                )
+            if is_absorb_mwr:
+                if (
+                    mixer_local is None
+                    or streams_or_resid is None
+                    or mixer_write_logit is None
+                    or mixer_retention_logit is None
+                    or ffn_read_logit is None
+                    or ffn_norm_w is None
+                ):
+                    raise ValueError(
+                        "absorb_mwr=True requires mixer_local, streams_or_resid, "
+                        "mixer_write_logit, mixer_retention_logit, ffn_read_logit, and ffn_norm_w"
+                    )
+                if (
+                    not mixer_local.is_contiguous()
+                    or mixer_local.dtype != torch.bfloat16
+                    or mixer_local.ndim != 2
+                    or int(mixer_local.shape[0]) < rows
+                    or int(mixer_local.shape[1]) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"mixer_local must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}]"
+                    )
+                if (
+                    not streams_or_resid.is_contiguous()
+                    or streams_or_resid.dtype != torch.bfloat16
+                    or int(streams_or_resid.numel()) < rows * 3 * kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"streams_or_resid must be contiguous bfloat16 with >= {rows * 3 * kernel.hidden_size} elements"
+                    )
+                for _lname, _lt in (
+                    ("mixer_write_logit", mixer_write_logit),
+                    ("mixer_retention_logit", mixer_retention_logit),
+                    ("ffn_read_logit", ffn_read_logit),
+                ):
+                    if (
+                        not _lt.is_contiguous()
+                        or _lt.dtype != torch.float32
+                        or int(_lt.numel()) < 3
+                    ):
+                        raise ValueError(
+                            f"{_lname} must be contiguous float32 with >= 3 elements"
+                        )
+                if (
+                    not ffn_norm_w.is_contiguous()
+                    or ffn_norm_w.dtype != torch.bfloat16
+                    or int(ffn_norm_w.numel()) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"ffn_norm_w must be contiguous bfloat16 with {kernel.hidden_size} elements"
+                    )
+            else:
+                if ffn_in is None:
+                    raise ValueError(
+                        "ffn_in is required when fuse_shared=True and absorb_mwr=False"
+                    )
+                if (
+                    not ffn_in.is_contiguous()
+                    or ffn_in.dtype != torch.bfloat16
+                    or ffn_in.ndim != 2
+                    or int(ffn_in.shape[0]) < rows
+                    or int(ffn_in.shape[1]) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"ffn_in must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}]"
+                    )
+        else:
+            if shared_local is None:
+                raise ValueError("shared_local is required when fuse_shared=False")
+            if (
+                not shared_local.is_contiguous()
+                or shared_local.dtype != torch.bfloat16
+                or shared_local.ndim != 2
+                or int(shared_local.shape[0]) < rows
+                or int(shared_local.shape[1]) != kernel.hidden_size
+            ):
+                raise ValueError(
+                    f"shared_local must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}]"
+                )
+
+        if kernel.active_mode != M5_ACTIVE_ALL:
+            if valid_or_pos is None:
+                raise ValueError(
+                    "valid_or_pos is required when active_mode != M5_ACTIVE_ALL"
+                )
+            exp_v_dtype = (
+                torch.int32
+                if kernel.active_mode == M5_ACTIVE_VALID_TOKENS_I32
+                else torch.int64
+            )
+            min_v_elems = rows if kernel.active_mode == M5_ACTIVE_POSITIONS_I64 else 1
+            if (
+                not valid_or_pos.is_contiguous()
+                or valid_or_pos.dtype != exp_v_dtype
+                or int(valid_or_pos.numel()) < min_v_elems
+            ):
+                raise ValueError(
+                    f"valid_or_pos must be contiguous {exp_v_dtype} with >= {min_v_elems} elements"
+                )
+
+        if kernel.epilogue_mode == M5_EPILOGUE_MTP_1STREAM:
+            if streams_or_resid is None or norm_w1 is None:
+                raise ValueError(
+                    "M5_EPILOGUE_MTP_1STREAM requires streams_or_resid and norm_w1"
+                )
+            if (
+                not streams_or_resid.is_contiguous()
+                or streams_or_resid.dtype != torch.bfloat16
+                or streams_or_resid.ndim != 2
+                or int(streams_or_resid.shape[0]) < rows
+                or int(streams_or_resid.shape[1]) != kernel.hidden_size
+            ):
+                raise ValueError(
+                    f"streams_or_resid must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}]"
+                )
+            if (
+                not norm_w1.is_contiguous()
+                or norm_w1.dtype != torch.bfloat16
+                or int(norm_w1.numel()) != kernel.hidden_size
+            ):
+                raise ValueError(
+                    f"norm_w1 must be contiguous bfloat16 with {kernel.hidden_size} elements"
+                )
+        elif kernel.epilogue_mode == M5_EPILOGUE_WIDE_RES_3STREAM:
+            if (
+                streams_or_resid is None
+                or write_logit is None
+                or retention_logit is None
+                or read_logit1 is None
+                or norm_w1 is None
+            ):
+                raise ValueError(
+                    "M5_EPILOGUE_WIDE_RES_3STREAM requires streams_or_resid, "
+                    "write_logit, retention_logit, read_logit1, and norm_w1"
+                )
+            if (
+                not streams_or_resid.is_contiguous()
+                or streams_or_resid.dtype != torch.bfloat16
+                or int(streams_or_resid.numel()) < rows * 3 * kernel.hidden_size
+            ):
+                raise ValueError(
+                    f"streams_or_resid must be contiguous bfloat16 with >= {rows * 3 * kernel.hidden_size} elements"
+                )
+            for _lname, _lt in (
+                ("write_logit", write_logit),
+                ("retention_logit", retention_logit),
+                ("read_logit1", read_logit1),
+            ):
+                if (
+                    not _lt.is_contiguous()
+                    or _lt.dtype != torch.float32
+                    or int(_lt.numel()) < 3
+                ):
+                    raise ValueError(
+                        f"{_lname} must be contiguous float32 with >= 3 elements"
+                    )
+            if (
+                not norm_w1.is_contiguous()
+                or norm_w1.dtype != torch.bfloat16
+                or int(norm_w1.numel()) != kernel.hidden_size
+            ):
+                raise ValueError(
+                    f"norm_w1 must be contiguous bfloat16 with {kernel.hidden_size} elements"
+                )
+            if kernel.has_read2:
+                if read_logit2 is None or norm_w2 is None or out2 is None:
+                    raise ValueError(
+                        "has_read2=True requires read_logit2, norm_w2, and out2"
+                    )
+                if (
+                    not read_logit2.is_contiguous()
+                    or read_logit2.dtype != torch.float32
+                    or int(read_logit2.numel()) < 3
+                ):
+                    raise ValueError(
+                        "read_logit2 must be contiguous float32 with >= 3 elements"
+                    )
+                if (
+                    not norm_w2.is_contiguous()
+                    or norm_w2.dtype != torch.bfloat16
+                    or int(norm_w2.numel()) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"norm_w2 must be contiguous bfloat16 with {kernel.hidden_size} elements"
+                    )
+                if (
+                    not out2.is_contiguous()
+                    or out2.dtype != torch.bfloat16
+                    or out2.ndim != 2
+                    or int(out2.shape[0]) < rows
+                    or int(out2.shape[1]) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"out2 must be contiguous bfloat16 [>= {rows}, {kernel.hidden_size}]"
+                    )
+            if kernel.emit_next_mxfp8:
+                if out1_fp8 is None or out1_sf_rows is None or out1_sf_mma is None:
+                    raise ValueError(
+                        "emit_next_mxfp8=True requires out1_fp8, out1_sf_rows, and out1_sf_mma"
+                    )
+                if (
+                    not out1_fp8.is_contiguous()
+                    or out1_fp8.element_size() != 1
+                    or out1_fp8.ndim != 2
+                    or int(out1_fp8.shape[0]) < rows
+                    or int(out1_fp8.shape[1]) != kernel.hidden_size
+                ):
+                    raise ValueError(
+                        f"out1_fp8 must be contiguous 1-byte [>= {rows}, {kernel.hidden_size}]"
+                    )
+                min_sfr = rows * (kernel.hidden_size // 32)
+                if (
+                    not out1_sf_rows.is_contiguous()
+                    or out1_sf_rows.element_size() != 1
+                    or int(out1_sf_rows.numel()) < min_sfr
+                ):
+                    raise ValueError(
+                        f"out1_sf_rows must be contiguous 1-byte with >= {min_sfr} elements"
+                    )
+                min_sfm = ((rows + 127) // 128) * 128 * (kernel.hidden_size // 32)
+                if (
+                    not out1_sf_mma.is_contiguous()
+                    or out1_sf_mma.element_size() != 1
+                    or int(out1_sf_mma.numel()) < min_sfm
+                ):
+                    raise ValueError(
+                        f"out1_sf_mma must be contiguous 1-byte with >= {min_sfm} elements"
+                    )
+
         scratch_bytes = int(scratch.numel()) * int(scratch.element_size())
         if work_scratch is None:
             if scratch_bytes < layout.total_bytes:
@@ -5555,12 +6014,40 @@ def compile_mistral5_finish_combine_decode(
                     f"work scratch ({work_bytes} B) < {layout.work_bytes} B"
                 )
             work_addr = int(work_scratch.data_ptr())
-        if kernel.world_size > 1 and (
-            peer_table_address == 0 or signal_table_address == 0
-        ):
-            raise ValueError(
-                "world_size > 1 requires peer_table_address and signal_table_address"
+        if kernel.world_size > 1:
+            if (
+                int(peer_table_address) <= 0
+                or int(signal_table_address) <= 0
+                or int(shard_packs) <= 0
+                or int(region_packs) <= 0
+            ):
+                raise ValueError(
+                    "world_size > 1 requires positive peer_table_address, "
+                    "signal_table_address, shard_packs, and region_packs"
+                )
+            lat_tr = (
+                bundle.k1_kernel.latent_transport
+                if bundle.k1_kernel is not None
+                else getattr(kernel, "latent_transport", latent_transport)
             )
+            two_shot_any = lat_tr == "rsag" or kernel.mlp_transport == "rsag"
+            rs_p = ((rows * (kernel.hidden_size // 8) + 31) // 32) * 32
+            bank_p = rs_p * (2 if two_shot_any else 1)
+            if int(bank_stride_packs) < bank_p or (
+                kernel.num_banks * int(bank_stride_packs) > int(shard_packs)
+            ):
+                raise ValueError(
+                    f"Tile-AR bank geometry out of bounds: num_banks={kernel.num_banks} "
+                    f"* bank_stride_packs={bank_stride_packs} > shard_packs={shard_packs} "
+                    f"(required bank_p={bank_p})"
+                )
+            if two_shot_any and not (
+                rs_p <= int(ag_off_packs) <= int(bank_stride_packs) - rs_p
+            ):
+                raise ValueError(
+                    f"Tile-AR rsag ag_off_packs={ag_off_packs} out of range "
+                    f"[{rs_p}, {int(bank_stride_packs) - rs_p}]"
+                )
         sb_fallback = int(scratch.data_ptr())
         pt_addr = sb_fallback if peer_table_address == 0 else int(peer_table_address)
         sg_addr = (

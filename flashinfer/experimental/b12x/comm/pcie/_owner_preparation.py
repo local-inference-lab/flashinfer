@@ -138,7 +138,10 @@ def query_from_runtime(
             "slots": 2,
         }
     elif surface == "SmP2PAllGather.all_gather_to_dst":
+        import torch
+
         inp, out = raw["inp"], raw.get("out")
+        gate = raw.get("gate")
         runtime_device = getattr(runtime, "device", None)
         if runtime_device is not None and inp.device != runtime_device:
             raise ValueError(
@@ -194,6 +197,37 @@ def query_from_runtime(
                         raise ValueError(
                             "SM-P2P all_gather_to_dst requires 16-byte aligned src and dst pointers"
                         )
+        has_gate = bool(raw.get("has_gate", False)) or gate is not None
+        if gate is not None:
+            if runtime_device is not None and gate.device != runtime_device:
+                raise ValueError(
+                    f"gate device {gate.device} does not match channel device {runtime_device}"
+                )
+            if (
+                gate.dtype != torch.int32
+                or int(gate.numel()) != 1
+                or not gate.is_contiguous()
+            ):
+                raise ValueError(
+                    "SM-P2P all_gather_to_dst gate must be a 1-element contiguous int32 tensor"
+                )
+            if not hasattr(gate, "fake_mode"):
+                gate_ptr = int(gate.data_ptr())
+                if (
+                    runtime_device is not None
+                    and runtime_device.type == "cuda"
+                    and gate_ptr % 4 != 0
+                ):
+                    raise ValueError(
+                        "SM-P2P all_gather_to_dst gate must be 4-byte aligned"
+                    )
+                if out is not None and not hasattr(out, "fake_mode"):
+                    dst_ptr = int(out.data_ptr())
+                    out_bytes = int(runtime.world_size) * shard_bytes
+                    if gate_ptr < dst_ptr + out_bytes and dst_ptr < gate_ptr + 4:
+                        raise ValueError(
+                            "SM-P2P all_gather_to_dst output overlaps gate storage"
+                        )
         controls = {
             "threads": int(runtime.threads),
             "blocks": int(runtime.blocks),
@@ -201,7 +235,7 @@ def query_from_runtime(
             "inp": _tensor_call(inp),
             "output": None if out is None else _tensor_call(out),
         }
-        if bool(raw.get("has_gate", False)) or raw.get("gate") is not None:
+        if has_gate:
             controls["has_gate"] = True
         setup = {
             "max_bytes": int(runtime.max_bytes),
@@ -1057,16 +1091,31 @@ def prepared_call(state, **actual):
             runtime._validate_prepared_state(
                 state, shard_bytes=shard_bytes, has_gate=True
             )
-        priming_owners: tuple[object, ...] = ()
-        if has_gate and gate is None:
-            import torch
-
-            gate = torch.ones((1,), dtype=torch.int32, device=inp.device)
-            priming_owners = (gate,)
         runtime._validate_prepared_state(
-            state, shard_bytes=shard_bytes, has_gate=gate is not None
+            state, shard_bytes=shard_bytes, has_gate=has_gate
         )
-        if out is None:
+        synthetic_gate: list[object] = []
+
+        def _produce_gate() -> None:
+            if not synthetic_gate:
+                import torch
+
+                synthetic_gate.append(
+                    torch.ones((1,), dtype=torch.int32, device=inp.device)
+                )
+
+        def _restore_gate() -> None:
+            synthetic_gate.clear()
+
+        def _run():
+            run_gate = gate
+            if has_gate and run_gate is None:
+                if not synthetic_gate:
+                    _produce_gate()
+                run_gate = synthetic_gate[0]
+            return runtime._run_prepared(state, inp, out=out, gate=run_gate)
+
+        if out is None and not hasattr(inp, "fake_mode"):
             import torch
 
             out = torch.empty(
@@ -1075,9 +1124,10 @@ def prepared_call(state, **actual):
                 device=inp.device,
             )
         return PreparedCall(
-            run=lambda: runtime._run_prepared(state, inp, out=out, gate=gate),
+            run=_run,
             output=out,
-            priming_owners=priming_owners,
+            produce=_produce_gate if (has_gate and gate is None) else None,
+            restore=_restore_gate if (has_gate and gate is None) else None,
             capture_safe=True,
             capture_context=lambda: runtime._capture_prepared(state),
         )

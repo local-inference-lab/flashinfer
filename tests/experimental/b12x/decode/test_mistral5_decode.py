@@ -114,7 +114,7 @@ def test_cpu_tile_ar_4bank_and_128col_geometry():
     )
     assert (nb, stride, ag_off) == (4, bank_packs, rs_packs)
 
-    # Falls back to 3 banks when 3 <= shard_packs / bank_packs < 4.
+    # Falls back to 3 banks when 3 <= shard_packs / bank_packs < 4, and 2 banks when 2 <= ratio < 3.
     nb3, stride3, _ = tile_ar_bank_geometry(
         16,
         5632,
@@ -124,6 +124,26 @@ def test_cpu_tile_ar_4bank_and_128col_geometry():
         max_banks=LAMPORT_MAX_BANKS,
     )
     assert (nb3, stride3) == (3, bank_packs)
+
+    nb2_from4, stride2_from4, ag2_from4 = tile_ar_bank_geometry(
+        16,
+        5632,
+        2 * bank_packs,
+        two_shot=True,
+        tile_cols=TILE_COLS_128,
+        max_banks=LAMPORT_MAX_BANKS,
+    )
+    assert (nb2_from4, stride2_from4, ag2_from4) == (2, bank_packs, rs_packs)
+
+    nb2_from3, stride2_from3, _ = tile_ar_bank_geometry(
+        16,
+        5632,
+        2 * bank_packs,
+        two_shot=True,
+        tile_cols=TILE_COLS_128,
+        max_banks=3,
+    )
+    assert (nb2_from3, stride2_from3) == (2, bank_packs)
 
     # Reject invalid tile_cols, max_banks, and misaligned hidden_size.
     with pytest.raises(ValueError, match="tile_cols"):
@@ -202,12 +222,77 @@ def test_cpu_mistral5_kernel_validation_and_scratch_layouts():
     with pytest.raises(ValueError, match="<= 16"):
         finish_mod.Mistral5FinishCombineKernel(latent_dim=2176, world_size=2)
 
+    # Round-3 Blocker 1: Mistral5FinishCombineKernel geometry & tail-K / SMEM / mid-M contracts.
+    fin_k16 = finish_mod.Mistral5FinishCombineKernel(
+        hidden_size=5632,
+        latent_dim=2048,
+        shared_inter=1792,
+        world_size=2,
+        max_tokens=16,
+        fuse_shared=True,
+    )
+    assert fin_k16.num_latent_tiles128 == 16
+    assert fin_k16.ctrl_offset >= 2048 * 2 + 256
+    assert fin_k16.is_small_m is True
+
+    fin_k32 = finish_mod.Mistral5FinishCombineKernel(
+        hidden_size=5632,
+        latent_dim=2048,
+        shared_inter=1792,
+        world_size=4,
+        max_tokens=32,
+        fuse_shared=True,
+    )
+    assert fin_k32.is_small_m is False
+    assert fin_k32.ep_parts == 1
+    assert fin_k32.ctrl_offset >= 2048 * 2 + 256
+
+    with pytest.raises(ValueError, match="shared_inter % 128 == 0"):
+        finish_mod.Mistral5FinishCombineKernel(
+            hidden_size=5632,
+            latent_dim=1536,
+            shared_inter=1856,
+            world_size=4,
+            max_tokens=16,
+            fuse_shared=True,
+        )
+    with pytest.raises(ValueError, match="latent_dim // world_size % 64 == 0"):
+        finish_mod.Mistral5FinishCombineKernel(
+            hidden_size=5632,
+            latent_dim=1408,
+            shared_inter=1792,
+            world_size=4,
+            max_tokens=16,
+            fuse_shared=True,
+        )
+    with pytest.raises(ValueError, match="max_tokens"):
+        finish_mod.Mistral5FinishCombineKernel(
+            hidden_size=5632,
+            latent_dim=1536,
+            shared_inter=1792,
+            world_size=4,
+            max_tokens=256,
+            fuse_shared=True,
+        )
+    with pytest.raises(ValueError, match="hidden_size % 512 == 0"):
+        finish_mod.Mistral5Sh1LatentArNormKernel(
+            hidden_size=5760, latent_dim=1536, shared_inter=1792, world_size=4
+        )
+
     # Nit #3: experts > 512 fails fast in Mistral5LatentMoEDecodeKernel.__init__.
     with pytest.raises(ValueError, match="<= 512"):
         moe_mod.Mistral5LatentMoEDecodeKernel(experts=528)
 
-    # Blocker 2 & 3 invariants across decode/_mistral5_*.py source files.
+    # Blocker 1, 2 & 3 invariants across decode/_mistral5_*.py source files.
     decode_dir = Path(gdp_mod.__file__).resolve().parent
+    finish_src = (decode_dir / "_mistral5_finish.py").read_text(encoding="utf-8")
+    assert "smem_base + Int32(3584)" not in finish_src
+    assert "smem_base + Int32(self.latent_dim * 2 + 64)" in finish_src
+    assert "elif const_expr(self.max_tokens <= 8):" in finish_src
+    assert "epilogue_kind=0" in finish_src
+    # Both Mistral5UpAddArWideResKernel and Mistral5FinishCombineKernel dispatch _bf16_up_midm_k64_n32_cta.
+    assert finish_src.count("_bf16_up_midm_k64_n32_cta(") >= 2
+
     for fname in ("_mistral5_gdp.py", "_mistral5_finish.py"):
         src = (decode_dir / fname).read_text(encoding="utf-8")
         assert "if unit_in_cta < Int32(owned_per_row):" not in src
@@ -223,6 +308,20 @@ def test_cpu_mistral5_kernel_validation_and_scratch_layouts():
     ):
         src = (decode_dir / fname).read_text(encoding="utf-8")
         assert "_ld_global_nc_i32" not in src
+        for forbidden in (
+            "ld_global_nc_u32(sf_row_b",
+            "ld_global_nc_u32(mask_row_base",
+            "ld_global_nc_u32(\n                Int64(fc1_worklist.toint())",
+            "ld_global_nc_u32(nz_tile_base",
+            "ld_global_nc_u32(sf_g_base",
+            "ld_global_nc_u32(x_sf_base",
+            "ld_global_nc_u16_zext_u32(\n                    inter_row_base",
+            "ld_global_nc_u16_zext_u32(\n                                a_pair_ptr",
+            "ld_global_nc_u8(a_sf_row",
+        ):
+            assert forbidden not in src, (
+                f"stale non-coherent read {forbidden!r} in {fname}"
+            )
 
 
 def test_cpu_mistral5_spin_wait_require_min_compute_sms_and_scratch_guards(
@@ -263,46 +362,38 @@ def test_cpu_mistral5_spin_wait_require_min_compute_sms_and_scratch_guards(
         wo_local = torch.zeros((2, 5632), dtype=torch.bfloat16)
         ntok = torch.tensor([2], dtype=torch.int32)
         out1 = torch.zeros((2, 5632), dtype=torch.bfloat16)
+        streams = torch.zeros((2, 3, 5632), dtype=torch.bfloat16)
+        logit3 = torch.zeros((3,), dtype=torch.float32)
+        norm_w = torch.ones((5632,), dtype=torch.bfloat16)
+        gdp_kw = dict(
+            gated=gated,
+            wo_w=wo_w,
+            wo_s=wo_s,
+            wo_local_out=wo_local,
+            num_tokens=ntok,
+            out1=out1,
+            streams=streams,
+            write_logit=logit3,
+            retention_logit=logit3,
+            read_logit1=logit3,
+            norm_w1=norm_w,
+        )
 
         # Undersized scratch with work_scratch=None fails closed (no per-call torch.empty!).
         tiny_scratch = torch.zeros((gdp_layout.sync_bytes,), dtype=torch.uint8)
         with pytest.raises(ValueError, match="scratch"):
-            runner(
-                gated=gated,
-                wo_w=wo_w,
-                wo_s=wo_s,
-                wo_local_out=wo_local,
-                num_tokens=ntok,
-                scratch=tiny_scratch,
-                out1=out1,
-            )
+            runner(scratch=tiny_scratch, **gdp_kw)
 
         full_scratch = torch.zeros((gdp_layout.total_bytes,), dtype=torch.uint8)
         # grid_ctas = 176 + 2 * 4 = 184, bpsm = 3 -> ceil(184 / 3) = 62 SMs required.
         state["sms"] = 48  # GB10-like SM count fails closed instead of hanging!
         with pytest.raises(ValueError, match="co-resident SMs"):
-            runner(
-                gated=gated,
-                wo_w=wo_w,
-                wo_s=wo_s,
-                wo_local_out=wo_local,
-                num_tokens=ntok,
-                scratch=full_scratch,
-                out1=out1,
-            )
+            runner(scratch=full_scratch, **gdp_kw)
 
         state["sms"] = 188
         launched.clear()
         with track_capture_min_compute_sms() as tracker:
-            runner(
-                gated=gated,
-                wo_w=wo_w,
-                wo_s=wo_s,
-                wo_local_out=wo_local,
-                num_tokens=ntok,
-                scratch=full_scratch,
-                out1=out1,
-            )
+            runner(scratch=full_scratch, **gdp_kw)
         assert tracker["min_compute_sms"] == 62
         assert len(launched) == 1
     finally:
@@ -371,39 +462,56 @@ def test_cpu_mistral5_spin_wait_require_min_compute_sms_and_scratch_guards(
             rnw = torch.ones((1536,), dtype=torch.bfloat16)
             upw = torch.zeros((5632, 1536), dtype=torch.bfloat16)
             out1 = torch.zeros((2, 5632), dtype=torch.bfloat16)
+            out2 = torch.zeros((2, 5632), dtype=torch.bfloat16)
+            shared_buf = torch.zeros((2, 5632), dtype=torch.bfloat16)
+            streams_f = torch.zeros((2, 3, 5632), dtype=torch.bfloat16)
+            valid_f = torch.tensor([2], dtype=torch.int32)
+            logit_f = torch.zeros((3,), dtype=torch.float32)
+            norm_f = torch.ones((5632,), dtype=torch.bfloat16)
+            sh_w1_f = torch.zeros((1792, 5632), dtype=torch.bfloat16)
+            sh_w2_f = torch.zeros((5632, 1792), dtype=torch.bfloat16)
+            fin_kw = dict(
+                local_latent=loc,
+                routed_norm_w=rnw,
+                up_w=upw,
+                out1=out1,
+                out2=out2,
+                shared_local=shared_buf,
+                ffn_in=shared_buf,
+                mixer_local=shared_buf,
+                streams_or_resid=streams_f,
+                valid_or_pos=valid_f,
+                sh_w1=sh_w1_f,
+                sh_w2=sh_w2_f,
+                mixer_write_logit=logit_f,
+                mixer_retention_logit=logit_f,
+                ffn_read_logit=logit_f,
+                ffn_norm_w=norm_f,
+                write_logit=logit_f,
+                retention_logit=logit_f,
+                read_logit1=logit_f,
+                norm_w1=norm_f,
+                read_logit2=logit_f,
+                norm_w2=norm_f,
+            )
 
             # Undersized scratch rejected when work_scratch=None.
             with pytest.raises(ValueError, match="scratch"):
                 runner(
-                    local_latent=loc,
-                    routed_norm_w=rnw,
-                    up_w=upw,
-                    out1=out1,
                     scratch=torch.zeros((fin_layout.sync_bytes,), dtype=torch.uint8),
+                    **fin_kw,
                 )
 
             full_s = torch.zeros((fin_layout.total_bytes,), dtype=torch.uint8)
             # 176 + 8 = 184 CTAs, bpsm = 3 -> 62 SMs required; 48 SMs fails closed.
             state["sms"] = 48
             with pytest.raises(ValueError, match="co-resident SMs"):
-                runner(
-                    local_latent=loc,
-                    routed_norm_w=rnw,
-                    up_w=upw,
-                    out1=out1,
-                    scratch=full_s,
-                )
+                runner(scratch=full_s, **fin_kw)
 
             state["sms"] = 188
             launched.clear()
             with track_capture_min_compute_sms() as tracker:
-                runner(
-                    local_latent=loc,
-                    routed_norm_w=rnw,
-                    up_w=upw,
-                    out1=out1,
-                    scratch=full_s,
-                )
+                runner(scratch=full_s, **fin_kw)
             assert tracker["min_compute_sms"] == 62
             assert len(launched) == (1 if compiled_k1 is None else 2)
         finally:
@@ -523,6 +631,412 @@ class _nullctx:
 
     def __exit__(self, *_a):
         return False
+
+
+def test_cpu_mistral5_fail_closed_flags_bank_geometry_and_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify all five compile_mistral5_* wrappers fail closed on missing active optional
+    tensors, bad world_size>1 bank geometry, and malformed primary inputs/outputs."""
+    _mock_active_sms(monkeypatch, initial=188)
+    launched: list[str] = []
+
+    def _fake_run_compiled(fn, _args):
+        launched.append(str(fn))
+
+    # --- 1. compile_mistral5_gdp_wo_ar_decode ---
+    monkeypatch.setattr(gdp_mod, "run_compiled", _fake_run_compiled)
+    monkeypatch.setattr(gdp_mod, "cuda_device_context", lambda _d: _nullctx())
+    monkeypatch.setattr(
+        gdp_mod, "cuda_stream_from_int_or_current", lambda s, _d=None: s
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: 0)
+
+    gdp_k = gdp_mod.Mistral5GdpWoArWideResKernel(
+        hidden_size=5632,
+        output_dim=640,
+        world_size=2,
+        max_tokens=32,
+        transport="rsag",
+        input_is_mxfp8=True,
+        has_read2=True,
+        emit_next_mxfp8=True,
+    )
+    gdp_l = gdp_k.scratch_layout()
+    monkeypatch.setattr(
+        gdp_mod,
+        "_compile_mistral5_gdp_wo_ar_cubin",
+        lambda **_kw: gdp_mod._CompiledMistral5GdpWoArBundle("gdp", gdp_k, gdp_l, 3),
+    )
+    gdp_mod.compile_mistral5_gdp_wo_ar_decode.cache_clear()
+    try:
+        runner = gdp_mod.compile_mistral5_gdp_wo_ar_decode(
+            0,
+            hidden_size=5632,
+            output_dim=640,
+            world_size=2,
+            max_tokens=32,
+            transport="rsag",
+            input_is_mxfp8=True,
+            has_read2=True,
+            emit_next_mxfp8=True,
+        )
+        rows = 4
+        rs_p, bank_p = tile_ar_required_packs(
+            rows, 5632, two_shot=True, tile_cols=TILE_COLS_128
+        )
+        base = dict(
+            gated=torch.zeros((rows, 640), dtype=torch.uint8),
+            gated_sf=torch.zeros((rows, 640 // 32), dtype=torch.uint8),
+            wo_w=torch.zeros((5632, 640), dtype=torch.uint8),
+            wo_s=torch.zeros((5632, 20), dtype=torch.uint8),
+            wo_local_out=torch.zeros((rows, 5632), dtype=torch.bfloat16),
+            num_tokens=torch.tensor([rows], dtype=torch.int32),
+            out1=torch.zeros((rows, 5632), dtype=torch.bfloat16),
+            streams=torch.zeros((rows, 3, 5632), dtype=torch.bfloat16),
+            write_logit=torch.zeros((3,), dtype=torch.float32),
+            retention_logit=torch.zeros((3,), dtype=torch.float32),
+            read_logit1=torch.zeros((3,), dtype=torch.float32),
+            norm_w1=torch.ones((5632,), dtype=torch.bfloat16),
+            read_logit2=torch.zeros((3,), dtype=torch.float32),
+            norm_w2=torch.ones((5632,), dtype=torch.bfloat16),
+            out2=torch.zeros((rows, 5632), dtype=torch.bfloat16),
+            out1_fp8=torch.zeros((rows, 5632), dtype=torch.uint8),
+            out1_sf_rows=torch.zeros((rows, 5632 // 32), dtype=torch.uint8),
+            out1_sf_mma=torch.zeros((128, 5632 // 32), dtype=torch.uint8),
+            scratch=torch.zeros((gdp_l.total_bytes,), dtype=torch.uint8),
+            peer_table_address=0x1000,
+            signal_table_address=0x2000,
+            shard_packs=gdp_k.num_banks * bank_p,
+            region_packs=gdp_k.num_banks * bank_p * 2,
+            bank_stride_packs=bank_p,
+            ag_off_packs=rs_p,
+        )
+        # Missing active optional tensors fail closed (never alias scratch!).
+        for drop_key, match in (
+            ("gated_sf", "gated_sf"),
+            ("streams", "M5_GDP_EPILOGUE_WIDE_RES_3STREAM"),
+            ("out2", "has_read2=True"),
+            ("out1_fp8", "emit_next_mxfp8=True"),
+        ):
+            bad = dict(base)
+            bad[drop_key] = None
+            with pytest.raises(ValueError, match=match):
+                runner(**bad)
+        # Missing / invalid world_size>1 bank geometry fails closed.
+        with pytest.raises(ValueError, match="shard_packs"):
+            runner(**{**base, "shard_packs": 0})
+        with pytest.raises(ValueError, match="bank geometry"):
+            runner(**{**base, "bank_stride_packs": bank_p - 1})
+        with pytest.raises(ValueError, match="ag_off_packs"):
+            runner(**{**base, "ag_off_packs": rs_p - 1})
+        # Bad dtype / non-contiguous / wrong-shape primary output fails closed.
+        with pytest.raises(ValueError, match="out1"):
+            runner(**{**base, "out1": torch.zeros((rows, 5632), dtype=torch.float16)})
+        with pytest.raises(ValueError, match="out1"):
+            runner(
+                **{
+                    **base,
+                    "out1": torch.zeros((5632, rows), dtype=torch.bfloat16).T,
+                }
+            )
+        # Full valid call launches cleanly.
+        launched.clear()
+        runner(**base)
+        assert len(launched) == 1
+    finally:
+        gdp_mod.compile_mistral5_gdp_wo_ar_decode.cache_clear()
+
+    # --- 2. compile_mistral5_finish_combine_decode (MidM TP=2 rsag rows=17!) ---
+    monkeypatch.setattr(finish_mod, "run_compiled", _fake_run_compiled)
+    monkeypatch.setattr(finish_mod, "cuda_device_context", lambda _d: _nullctx())
+    monkeypatch.setattr(
+        finish_mod, "cuda_stream_from_int_or_current", lambda s, _d=None: s
+    )
+    fin_k = finish_mod.Mistral5FinishCombineKernel(
+        hidden_size=5632,
+        latent_dim=2048,
+        shared_inter=1792,
+        world_size=2,
+        max_tokens=32,
+        latent_transport="rsag",
+        mlp_transport="rsag",
+        fuse_shared=True,
+        absorb_mwr=False,
+        has_read2=True,
+        emit_next_mxfp8=True,
+    )
+    fin_l = fin_k.scratch_layout()
+    monkeypatch.setattr(
+        finish_mod,
+        "_compile_mistral5_finish_cubin",
+        lambda **_kw: finish_mod._CompiledMistral5FinishBundle("fin", fin_k, fin_l, 3),
+    )
+    finish_mod.compile_mistral5_finish_combine_decode.cache_clear()
+    try:
+        runner = finish_mod.compile_mistral5_finish_combine_decode(
+            0,
+            hidden_size=5632,
+            latent_dim=2048,
+            shared_inter=1792,
+            world_size=2,
+            max_tokens=32,
+            latent_transport="rsag",
+            mlp_transport="rsag",
+            fuse_shared=True,
+            has_read2=True,
+            emit_next_mxfp8=True,
+        )
+        rows = 17
+        rs_p, bank_p = tile_ar_required_packs(
+            rows, 5632, two_shot=True, tile_cols=TILE_COLS_128
+        )
+        base_f = dict(
+            local_latent=torch.zeros((rows, 2048), dtype=torch.bfloat16),
+            routed_norm_w=torch.ones((2048,), dtype=torch.bfloat16),
+            up_w=torch.zeros((5632, 1024), dtype=torch.bfloat16),
+            out1=torch.zeros((rows, 5632), dtype=torch.bfloat16),
+            ffn_in=torch.zeros((rows, 5632), dtype=torch.bfloat16),
+            sh_w1=torch.zeros((1792, 5632), dtype=torch.bfloat16),
+            sh_w2=torch.zeros((5632, 1792), dtype=torch.bfloat16),
+            valid_or_pos=torch.tensor([rows], dtype=torch.int32),
+            streams_or_resid=torch.zeros((rows, 3, 5632), dtype=torch.bfloat16),
+            write_logit=torch.zeros((3,), dtype=torch.float32),
+            retention_logit=torch.zeros((3,), dtype=torch.float32),
+            read_logit1=torch.zeros((3,), dtype=torch.float32),
+            norm_w1=torch.ones((5632,), dtype=torch.bfloat16),
+            read_logit2=torch.zeros((3,), dtype=torch.float32),
+            norm_w2=torch.ones((5632,), dtype=torch.bfloat16),
+            out2=torch.zeros((rows, 5632), dtype=torch.bfloat16),
+            out1_fp8=torch.zeros((rows, 5632), dtype=torch.uint8),
+            out1_sf_rows=torch.zeros((rows, 5632 // 32), dtype=torch.uint8),
+            out1_sf_mma=torch.zeros((128, 5632 // 32), dtype=torch.uint8),
+            scratch=torch.zeros((fin_l.total_bytes,), dtype=torch.uint8),
+            peer_table_address=0x1000,
+            signal_table_address=0x2000,
+            shard_packs=fin_k.num_banks * bank_p,
+            region_packs=fin_k.num_banks * bank_p * 2,
+            bank_stride_packs=bank_p,
+            ag_off_packs=rs_p,
+        )
+        for drop_key, match in (
+            ("sh_w1", "fuse_shared=True"),
+            ("ffn_in", "ffn_in"),
+            ("valid_or_pos", "valid_or_pos"),
+            ("streams_or_resid", "M5_EPILOGUE_WIDE_RES_3STREAM"),
+            ("out2", "has_read2=True"),
+            ("out1_fp8", "emit_next_mxfp8=True"),
+        ):
+            bad = dict(base_f)
+            bad[drop_key] = None
+            with pytest.raises(ValueError, match=match):
+                runner(**bad)
+        with pytest.raises(ValueError, match="bank geometry"):
+            runner(**{**base_f, "bank_stride_packs": 0})
+        with pytest.raises(ValueError, match="ag_off_packs"):
+            runner(**{**base_f, "ag_off_packs": 0})
+        with pytest.raises(ValueError, match="up_w"):
+            runner(**{**base_f, "up_w": torch.zeros((5632, 512), dtype=torch.bfloat16)})
+        launched.clear()
+        runner(**base_f)
+        assert len(launched) == 1
+    finally:
+        finish_mod.compile_mistral5_finish_combine_decode.cache_clear()
+
+    # --- 3 & 4. compile_mistral5_routed_local_decode & compile_mistral5_sparse_routed_local_decode ---
+    monkeypatch.setattr(routed_mod, "run_compiled", _fake_run_compiled)
+    monkeypatch.setattr(routed_mod, "cuda_stream_from_int_or_current", lambda s: s)
+    monkeypatch.setattr(routed_mod, "get_active_sm_count", lambda _d: 188)
+    rt_l = routed_mod.compute_mistral5_routed_scratch_layout(
+        max_tokens=4, latent_dim=256, inter_local=256, experts=16, top_k=4
+    )
+    monkeypatch.setattr(
+        routed_mod,
+        "_compile_mistral5_routed_cubin",
+        lambda **_kw: routed_mod._CompiledMistral5RoutedBundle(
+            is_tiny=True,
+            layout=rt_l,
+            measured_bpsm=3,
+            resolved_pack="canonical_presplit",
+            programs={"gd": "gd", "topk": "tk", "fc1": "f1", "fc2": "f2"},
+        ),
+    )
+    routed_mod.compile_mistral5_routed_local_decode.cache_clear()
+    try:
+        runner = routed_mod.compile_mistral5_routed_local_decode(
+            0,
+            hidden_size=512,
+            latent_dim=256,
+            inter_local=256,
+            experts=16,
+            top_k=4,
+            max_tokens=4,
+            has_bias=True,
+            active_mode=moe_mod.M5_ACTIVE_VALID_TOKENS_I32,
+        )
+        base_r = dict(
+            shortcut_in=torch.zeros((2, 512), dtype=torch.bfloat16),
+            gate_w=torch.zeros((16, 512), dtype=torch.bfloat16),
+            down_w=torch.zeros((256, 512), dtype=torch.bfloat16),
+            w1_rp=torch.zeros((16,), dtype=torch.uint32),
+            w1_sfb=torch.zeros((16,), dtype=torch.uint8),
+            alpha1=torch.ones((16,), dtype=torch.float32),
+            w2_rp=torch.zeros((16,), dtype=torch.uint32),
+            w2_sfb=torch.zeros((16,), dtype=torch.uint8),
+            alpha2=torch.ones((16,), dtype=torch.float32),
+            out_latent=torch.zeros((2, 256), dtype=torch.bfloat16),
+            scratch=torch.zeros((rt_l.total_bytes,), dtype=torch.uint8),
+            router_biases=torch.zeros((16,), dtype=torch.float32),
+            valid_or_pos=torch.tensor([2], dtype=torch.int32),
+        )
+        with pytest.raises(ValueError, match="router_biases"):
+            runner(**{**base_r, "router_biases": None})
+        with pytest.raises(ValueError, match="valid_or_pos"):
+            runner(**{**base_r, "valid_or_pos": None})
+        with pytest.raises(ValueError, match="out_latent"):
+            runner(
+                **{**base_r, "out_latent": torch.zeros((2, 128), dtype=torch.bfloat16)}
+            )
+        launched.clear()
+        runner(**base_r)
+        assert len(launched) == 4
+    finally:
+        routed_mod.compile_mistral5_routed_local_decode.cache_clear()
+
+    monkeypatch.setattr(routed_sp_mod, "run_compiled", _fake_run_compiled)
+    monkeypatch.setattr(routed_sp_mod, "cuda_stream_from_int_or_current", lambda s: s)
+    monkeypatch.setattr(routed_sp_mod, "get_active_sm_count", lambda _d: 188)
+    sp_l = routed_sp_mod.compute_mistral5_sparse_routed_scratch_layout(
+        max_tokens=4, latent_dim=256, inter_local=256, experts=16, top_k=4
+    )
+    monkeypatch.setattr(
+        routed_sp_mod,
+        "_compile_mistral5_sparse_routed_cubin",
+        lambda **_kw: routed_sp_mod._CompiledMistral5SparseRoutedBundle(
+            is_tiny=True,
+            layout=sp_l,
+            measured_bpsm=3,
+            resolved_pack="canonical_presplit",
+            w2_format=compact_mod.W2_COMPACT_E4M1,
+            programs={"gd": "gd", "topk": "tk", "fc1": "f1", "fc2": "f2"},
+        ),
+    )
+    routed_sp_mod.compile_mistral5_sparse_routed_local_decode.cache_clear()
+    try:
+        runner = routed_sp_mod.compile_mistral5_sparse_routed_local_decode(
+            0,
+            hidden_size=512,
+            latent_dim=256,
+            inter_local=256,
+            experts=16,
+            top_k=4,
+            max_tokens=4,
+            has_bias=True,
+            active_mode=moe_mod.M5_ACTIVE_VALID_TOKENS_I32,
+        )
+        base_sr = dict(
+            shortcut_in=torch.zeros((2, 512), dtype=torch.bfloat16),
+            gate_w=torch.zeros((16, 512), dtype=torch.bfloat16),
+            down_w=torch.zeros((256, 512), dtype=torch.bfloat16),
+            w1_rp=torch.zeros((16,), dtype=torch.uint32),
+            w1_csf=torch.zeros((64,), dtype=torch.uint8),
+            w1_csf_codes_off=0,
+            w1_csf_pb_off=0,
+            w1_csf_off_off=0,
+            w1_csf_rec_off=0,
+            alpha1=torch.ones((16,), dtype=torch.float32),
+            expert_n128_off=torch.zeros((16,), dtype=torch.int32),
+            expert_k_live=torch.zeros((16,), dtype=torch.int32),
+            expert_k_off=torch.zeros((16,), dtype=torch.int32),
+            w2_t=torch.zeros((16,), dtype=torch.uint32),
+            w2_s_row=torch.zeros((16,), dtype=torch.uint8),
+            alpha2=torch.ones((16,), dtype=torch.float32),
+            out_latent=torch.zeros((2, 256), dtype=torch.bfloat16),
+            scratch=torch.zeros((sp_l.total_bytes,), dtype=torch.uint8),
+            router_biases=torch.zeros((16,), dtype=torch.float32),
+            valid_or_pos=torch.tensor([2], dtype=torch.int32),
+        )
+        with pytest.raises(ValueError, match="router_biases"):
+            runner(**{**base_sr, "router_biases": None})
+        with pytest.raises(ValueError, match="valid_or_pos"):
+            runner(**{**base_sr, "valid_or_pos": None})
+        with pytest.raises(ValueError, match="shortcut_in"):
+            runner(
+                **{
+                    **base_sr,
+                    "shortcut_in": torch.zeros((2, 512), dtype=torch.float32),
+                }
+            )
+        launched.clear()
+        runner(**base_sr)
+        assert len(launched) == 4
+    finally:
+        routed_sp_mod.compile_mistral5_sparse_routed_local_decode.cache_clear()
+
+    # --- 5. compile_mistral5_sparse_prefill_experts ---
+    monkeypatch.setattr(prefill_sp_mod, "run_compiled", _fake_run_compiled)
+    monkeypatch.setattr(prefill_sp_mod, "cuda_stream_from_int_or_current", lambda s: s)
+    pf_l = prefill_sp_mod.compute_mistral5_sparse_prefill_scratch_layout(
+        max_tokens=16, latent_dim=256, inter_local=256, experts=16, top_k=4
+    )
+    monkeypatch.setattr(
+        prefill_sp_mod,
+        "_compile_mistral5_sparse_prefill_cubin",
+        lambda **_kw: prefill_sp_mod._CompiledMistral5SparsePrefillBundle(
+            layout=pf_l,
+            resolved_pack="canonical_presplit",
+            w2_format=compact_mod.W2_COMPACT_E4M1,
+            programs={
+                "qz": "qz",
+                "hist": "h",
+                "bkt": "b",
+                "scat": "s",
+                "fc1": "f1",
+                "fc2": "f2",
+            },
+        ),
+    )
+    prefill_sp_mod.compile_mistral5_sparse_prefill_experts.cache_clear()
+    try:
+        runner = prefill_sp_mod.compile_mistral5_sparse_prefill_experts(
+            0,
+            latent_dim=256,
+            inter_local=256,
+            experts=16,
+            top_k=4,
+            max_tokens=16,
+        )
+        base_pf = dict(
+            latent_bf16=torch.zeros((8, 256), dtype=torch.bfloat16),
+            topk_ids=torch.zeros((8, 4), dtype=torch.int32),
+            topk_weights=torch.ones((8, 4), dtype=torch.float32),
+            w1_rp=torch.zeros((16,), dtype=torch.uint32),
+            w1_csf=torch.zeros((64,), dtype=torch.uint8),
+            w1_csf_codes_off=0,
+            w1_csf_pb_off=0,
+            w1_csf_off_off=0,
+            w1_csf_rec_off=0,
+            alpha1=torch.ones((16,), dtype=torch.float32),
+            expert_n128_off=torch.zeros((16,), dtype=torch.int32),
+            expert_k_live=torch.zeros((16,), dtype=torch.int32),
+            expert_k_off=torch.zeros((16,), dtype=torch.int32),
+            w2_t=torch.zeros((16,), dtype=torch.uint32),
+            w2_s_row=torch.zeros((16,), dtype=torch.uint8),
+            alpha2=torch.ones((16,), dtype=torch.float32),
+            out_latent=torch.zeros((8, 256), dtype=torch.bfloat16),
+            work_scratch=torch.zeros((pf_l.work_bytes,), dtype=torch.uint8),
+        )
+        with pytest.raises(ValueError, match="topk_ids"):
+            runner(**{**base_pf, "topk_ids": torch.zeros((8, 4), dtype=torch.int64)})
+        with pytest.raises(ValueError, match="out_latent"):
+            runner(
+                **{**base_pf, "out_latent": torch.zeros((4, 256), dtype=torch.bfloat16)}
+            )
+        launched.clear()
+        runner(**base_pf)
+        assert len(launched) == 6
+    finally:
+        prefill_sp_mod.compile_mistral5_sparse_prefill_experts.cache_clear()
 
 
 def test_cpu_compact_moe_validation():
@@ -1030,6 +1544,74 @@ def test_cuda_mistral5_gdp_and_finish_tp1_parity():
         out_fin_f.float().reshape(-1), ref_fin_f.float().reshape(-1), dim=0
     ).item()
     assert cos_fin_f > 0.999, f"Finish fused-shared TP=1 cosine={cos_fin_f:.6f}"
+
+    # Single-kernel Mistral5FinishCombineKernel at max_tokens=32, latent_dim=2048 (> 1792),
+    # rows in (9, 17) covering sh_w2 (rows > 8), up_proj MidM (rows >= 17), and SMEM offset!
+    lat2048 = 2048
+    fin_single_mid = finish_mod.compile_mistral5_finish_combine_decode(
+        0,
+        hidden_size=hidden_size,
+        latent_dim=lat2048,
+        shared_inter=shared_inter,
+        world_size=1,
+        rank=0,
+        max_tokens=32,
+        fuse_shared=True,
+        epilogue_mode=moe_mod.M5_EPILOGUE_COMBINED_ONLY,
+        active_mode=moe_mod.M5_ACTIVE_VALID_TOKENS_I32,
+    )
+    fin_sm_scratch = finish_mod.init_mistral5_finish_scratch(
+        device, fin_single_mid.layout
+    )
+    rnw_2048 = (torch.randn((lat2048,), generator=gen, device=device) * 0.2 + 1.0).to(
+        torch.bfloat16
+    )
+    up_w_2048 = (
+        torch.randn((hidden_size, lat2048), generator=gen, device=device) * 0.02
+    ).to(torch.bfloat16)
+    for mid_rows in (9, 17):
+        loc_m = (
+            torch.randn((mid_rows, lat2048), generator=gen, device=device) * 0.3
+        ).to(torch.bfloat16)
+        ffn_m = (
+            torch.randn((mid_rows, hidden_size), generator=gen, device=device) * 0.2
+        ).to(torch.bfloat16)
+        val_m = torch.tensor([mid_rows], dtype=torch.int32, device=device)
+        out_m = torch.empty(
+            (mid_rows, hidden_size), dtype=torch.bfloat16, device=device
+        )
+        fin_single_mid(
+            local_latent=loc_m,
+            ffn_in=ffn_m,
+            routed_norm_w=rnw_2048,
+            up_w=up_w_2048,
+            sh_w1=sh_w1,
+            sh_w2=sh_w2,
+            valid_or_pos=val_m,
+            out1=out_m,
+            scratch=fin_sm_scratch,
+            clamp_scale=16.0,
+            norm_eps=1e-5,
+        )
+        torch.cuda.synchronize(device)
+        xm = loc_m.float()
+        norm_m = (
+            xm
+            * torch.rsqrt(xm.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+            * rnw_2048.float()
+        ).to(torch.bfloat16)
+        sh_hm = _clamped_relu2_ref(
+            ffn_m.float() @ sh_w1.float().T, 16.0, round_before_square=False
+        ).to(torch.bfloat16)
+        ref_m = (
+            norm_m.float() @ up_w_2048.float().T + sh_hm.float() @ sh_w2.float().T
+        ).to(torch.bfloat16)
+        cos_m = torch.nn.functional.cosine_similarity(
+            out_m.float().reshape(-1), ref_m.reshape(-1), dim=0
+        ).item()
+        assert cos_m > 0.999, (
+            f"Mistral5FinishCombineKernel mid-M (rows={mid_rows}, L=2048) cosine={cos_m:.6f}"
+        )
 
 
 def _tp2_rsag_h5632_worker(rank: int, world_size: int, port: int) -> None:

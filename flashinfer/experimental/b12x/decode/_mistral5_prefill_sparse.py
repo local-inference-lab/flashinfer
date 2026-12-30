@@ -46,11 +46,12 @@ from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
     ld_global_cg_i32,
+    ld_global_cg_u32,
     ld_global_nc_f32,
     ld_global_nc_u8,
-    ld_global_nc_u32,
     ld_global_nc_u64,
     ld_global_nc_v4_u32,
+    ld_global_u8,
     ld_global_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
@@ -638,7 +639,7 @@ class Mistral5PrefillFC1JaggedCsfKernel:
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
 
         if cta < total_tasks:
-            entry = ld_global_nc_u32(
+            entry = ld_global_cg_u32(
                 Int64(fc1_worklist.toint()) + Int64(cta) * Int64(4)
             )
             mt = (entry >> Uint32(8)).to(Int32)
@@ -708,7 +709,7 @@ class Mistral5PrefillFC1JaggedCsfKernel:
                 if a_half == Int32(0):
                     st_shared_u32(
                         smem_base + Int32(self.st_sfa_off) + a_row * Int32(4),
-                        ld_global_nc_u32(sf_g_base),
+                        ld_global_cg_u32(sf_g_base),
                     )
             else:
                 st1_b = smem_base + Int32(self.stage_bytes)
@@ -820,7 +821,7 @@ class Mistral5PrefillFC1JaggedCsfKernel:
                         if a_half == Int32(0):
                             st_shared_u32(
                                 st_nxt + Int32(self.st_sfa_off) + a_row * Int32(4),
-                                ld_global_nc_u32(sf_g_base + Int64(ks_nxt * 4)),
+                                ld_global_cg_u32(sf_g_base + Int64(ks_nxt * 4)),
                             )
                     w_gn = get_ptr_as_int64(
                         w1_rp_t, (tile0 + Int64(ks_nxt)) * Int64(2048)
@@ -1339,9 +1340,9 @@ class Mistral5PrefillFC2CompactExM1Kernel:
                 cur_m_hi = Uint32(0)
                 while k_blk < k_live and (cur_m_lo | cur_m_hi) == Uint32(0):
                     blk_w = k_blk >> Int32(5)
-                    cur_m_lo = ld_global_nc_u32(nz_tile_base + Int64(blk_w) * Int64(4))
+                    cur_m_lo = ld_global_cg_u32(nz_tile_base + Int64(blk_w) * Int64(4))
                     cur_m_hi = (
-                        ld_global_nc_u32(
+                        ld_global_cg_u32(
                             nz_tile_base + Int64(blk_w + Int32(1)) * Int64(4)
                         )
                         if (k_blk + Int32(32)) < k_live
@@ -1386,7 +1387,7 @@ class Mistral5PrefillFC2CompactExM1Kernel:
                         )
                         st_shared_u32(
                             smem_base + Int32(self.st_sfa_off) + sfa_st_off,
-                            ld_global_nc_u8(a_sf_row + Int64(k_blk >> Int32(5))).to(
+                            ld_global_u8(a_sf_row + Int64(k_blk >> Int32(5))).to(
                                 Uint32
                             ),
                         )
@@ -1612,11 +1613,11 @@ class Mistral5PrefillFC2CompactExM1Kernel:
                         nxt_m_hi = Uint32(0)
                         while nxt_k < k_live and (nxt_m_lo | nxt_m_hi) == Uint32(0):
                             nbw = nxt_k >> Int32(5)
-                            nxt_m_lo = ld_global_nc_u32(
+                            nxt_m_lo = ld_global_cg_u32(
                                 nz_tile_base + Int64(nbw) * Int64(4)
                             )
                             nxt_m_hi = (
-                                ld_global_nc_u32(
+                                ld_global_cg_u32(
                                     nz_tile_base + Int64(nbw + Int32(1)) * Int64(4)
                                 )
                                 if (nxt_k + Int32(32)) < k_live
@@ -1693,7 +1694,7 @@ class Mistral5PrefillFC2CompactExM1Kernel:
                                 )
                                 st_shared_u32(
                                     st_nxt + Int32(self.st_sfa_off) + sfa_st_off,
-                                    ld_global_nc_u8(
+                                    ld_global_u8(
                                         a_sf_row + Int64(nxt_k >> Int32(5))
                                     ).to(Uint32),
                                 )
@@ -2539,6 +2540,81 @@ def compile_mistral5_sparse_prefill_experts(
         rows = int(latent_bf16.shape[0])
         if rows < 1 or rows > max_tokens:
             raise ValueError(f"rows={rows} outside [1, {max_tokens}]")
+        if (
+            not latent_bf16.is_contiguous()
+            or latent_bf16.dtype != torch.bfloat16
+            or latent_bf16.ndim != 2
+            or int(latent_bf16.shape[1]) != latent_dim
+        ):
+            raise ValueError(
+                f"latent_bf16 must be contiguous bfloat16 [rows, {latent_dim}], "
+                f"got {latent_bf16.dtype} {tuple(latent_bf16.shape)}"
+            )
+        if (
+            not out_latent.is_contiguous()
+            or out_latent.dtype != torch.bfloat16
+            or out_latent.ndim != 2
+            or int(out_latent.shape[0]) < rows
+            or int(out_latent.shape[1]) != latent_dim
+        ):
+            raise ValueError(
+                f"out_latent must be contiguous bfloat16 [>= {rows}, {latent_dim}]"
+            )
+        if (
+            not topk_ids.is_contiguous()
+            or topk_ids.dtype != torch.int32
+            or int(topk_ids.numel()) < rows * top_k
+            or (
+                topk_ids.ndim == 2
+                and (int(topk_ids.shape[0]) < rows or int(topk_ids.shape[1]) != top_k)
+            )
+        ):
+            raise ValueError(f"topk_ids must be contiguous int32 [>= {rows}, {top_k}]")
+        if (
+            not topk_weights.is_contiguous()
+            or topk_weights.dtype != torch.float32
+            or int(topk_weights.numel()) < rows * top_k
+            or (
+                topk_weights.ndim == 2
+                and (
+                    int(topk_weights.shape[0]) < rows
+                    or int(topk_weights.shape[1]) != top_k
+                )
+            )
+        ):
+            raise ValueError(
+                f"topk_weights must be contiguous float32 [>= {rows}, {top_k}]"
+            )
+        for _wname, _wt in (
+            ("w1_rp", w1_rp),
+            ("w1_csf", w1_csf),
+            ("w2_t", w2_t),
+            ("w2_s_row", w2_s_row),
+        ):
+            if not _wt.is_contiguous():
+                raise ValueError(f"{_wname} must be contiguous")
+        for _aname, _at in (("alpha1", alpha1), ("alpha2", alpha2)):
+            if (
+                not _at.is_contiguous()
+                or _at.dtype != torch.float32
+                or int(_at.numel()) < experts
+            ):
+                raise ValueError(
+                    f"{_aname} must be contiguous float32 with >= {experts} elements"
+                )
+        for _iname, _it in (
+            ("expert_n128_off", expert_n128_off),
+            ("expert_k_live", expert_k_live),
+            ("expert_k_off", expert_k_off),
+        ):
+            if (
+                not _it.is_contiguous()
+                or _it.dtype != torch.int32
+                or int(_it.numel()) < experts
+            ):
+                raise ValueError(
+                    f"{_iname} must be contiguous int32 with >= {experts} elements"
+                )
         if work_scratch is None:
             if latent_bf16.is_cuda and torch.cuda.is_current_stream_capturing():
                 raise ValueError(
