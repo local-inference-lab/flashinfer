@@ -50,10 +50,12 @@ from ._cute_intrinsics import (
     unpack_bf16x2,
     unpack_f16x2,
 )
+from ._dcp_gather_thresholds import (
+    _GATHER_PULL_MIN_BYTES,
+    _GATHER_TWOHOP_MIN_PACKS,
+    _gather_pull_enabled,
+)
 from ._island_slab_layout import island_env_flag
-
-
-_GATHER_PULL_MIN_BYTES = 4096
 
 
 def _gather_twohop_enabled(world_size: int) -> bool:
@@ -65,16 +67,6 @@ def _gather_twohop_enabled(world_size: int) -> bool:
     if int(world_size) not in (8, 16):
         return False
     return island_env_flag("B12X_PCIE_A2A_TWOHOP_GATHER", default=False)
-
-
-def _gather_pull_enabled(world_size: int) -> bool:
-    """Select the pull data plane for the generic (non-TP2) head gather.
-
-    On asymmetric host-bridge PCIe fabrics (TP3 NODE topology), SM-issued peer
-    reads outperform staggered posted peer writes for payloads >= 4 KiB per rank;
-    smaller payloads remain on the lower-latency push plane.
-    """
-    return int(world_size) == 3
 
 
 _MAX_BLOCKS = 64
@@ -1964,7 +1956,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         elif cutlass.const_expr(self._gather_twohop and self._world_size in (8, 16)):
             # Opt-in switch-aware 2-hop AllGather for 2x4 (TP8/DCP8) and 4x4 (TP16)
             # switch fabrics on payloads >= 64 KiB/rank.
-            if batch * local_packs >= Int32(4096):
+            if batch * local_packs >= Int32(_GATHER_TWOHOP_MIN_PACKS):
                 self._gather_push_twohop(
                     local_input,
                     output,

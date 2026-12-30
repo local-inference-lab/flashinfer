@@ -17,7 +17,7 @@ from ._measurement import (
     effective_collective_rounds,
     no_compilation,
 )
-from .tuning import CollectiveBucket
+from .tuning import CollectiveBucket, ParameterBinding
 from . import types as _types
 from .types import (
     CollectiveTuningRequirement,
@@ -28,6 +28,32 @@ from .types import (
 
 if TYPE_CHECKING:
     from .session import _Obligation
+
+
+def _project_assignment(
+    assignment: Mapping[str, object], varying_knobs: tuple[str, ...]
+) -> FrozenMapping:
+    if not varying_knobs:
+        return FrozenMapping(assignment)
+    excluded = frozenset(varying_knobs)
+    return FrozenMapping(
+        {key: value for key, value in assignment.items() if key not in excluded}
+    )
+
+
+def _grid_family_identity(bucket: CollectiveBucket) -> FrozenMapping:
+    if not bucket.varying_knobs:
+        return bucket.identity
+    projected_eligible = tuple(
+        sorted(
+            {
+                _project_assignment(assignment, bucket.varying_knobs)
+                for assignment in bucket.identity["eligible"]
+            },
+            key=digest,
+        )
+    )
+    return FrozenMapping({**bucket.identity, "eligible": projected_eligible})
 
 
 @dataclass(frozen=True)
@@ -103,28 +129,62 @@ def tuning_bucket(obligation):
         return None
     if not isinstance(bucket, CollectiveBucket):
         raise TypeError("collective_bucket must return a CollectiveBucket or None")
+    knobs_by_name = {knob.name: knob for knob in contract.knobs}
+    space_knobs_by_name = {knob.name: knob for knob in space.knobs}
+    knob_names = tuple(knobs_by_name)
+    if bucket.varying_knobs:
+        unknown_varying = set(bucket.varying_knobs) - set(knob_names)
+        if unknown_varying:
+            raise ValueError(
+                f"collective bucket varying_knobs not in contract: {sorted(unknown_varying)}"
+            )
+        missing_in_space = set(bucket.varying_knobs) - set(space_knobs_by_name)
+        if missing_in_space:
+            raise ValueError(
+                f"collective bucket varying_knobs not in space: {sorted(missing_in_space)}"
+            )
+        if len(bucket.varying_knobs) >= min(len(knob_names), len(space_knobs_by_name)):
+            raise ValueError(
+                "collective bucket varying_knobs must leave at least one non-varying knob"
+            )
+        when_deps = {dep for knob in contract.knobs for dep in knob.when} | {
+            dep for knob in space.knobs for dep in knob.when
+        }
+        for name in bucket.varying_knobs:
+            if (
+                knobs_by_name[name].binding is not ParameterBinding.RUNTIME
+                or space_knobs_by_name[name].binding is not ParameterBinding.RUNTIME
+            ):
+                raise ValueError(
+                    f"collective bucket varying knob {name!r} must be runtime-bound"
+                )
+            if name in when_deps:
+                raise ValueError(
+                    f"collective bucket varying knob {name!r} cannot be a conditional dependency"
+                )
     eligible = tuple(
         sorted((assignment for assignment, _ in obligation.candidates), key=digest)
     )
+    identity_fields = dict(
+        contract=(
+            contract.component_id,
+            contract.query_schema_version,
+            contract.config_schema_version,
+            contract.semantic_version,
+            contract.candidate_contract_version,
+            contract.source_fingerprint,
+        ),
+        invocation=request.plan.invocation.to_dict(),
+        bucket=bucket.identity,
+        parameters=knob_names,
+        limit=bucket.limit,
+        eligible=eligible,
+    )
+    if bucket.varying_knobs:
+        identity_fields["varying_knobs"] = bucket.varying_knobs
     return replace(
         bucket,
-        identity=FrozenMapping(
-            dict(
-                contract=(
-                    contract.component_id,
-                    contract.query_schema_version,
-                    contract.config_schema_version,
-                    contract.semantic_version,
-                    contract.candidate_contract_version,
-                    contract.source_fingerprint,
-                ),
-                invocation=request.plan.invocation.to_dict(),
-                bucket=bucket.identity,
-                parameters=tuple(knob.name for knob in contract.knobs),
-                limit=bucket.limit,
-                eligible=eligible,
-            )
-        ),
+        identity=FrozenMapping(identity_fields),
     )
 
 
@@ -141,7 +201,7 @@ def calibration_order(obligations):
             FrozenMapping(
                 dict(
                     ranks=obligation.request.collective.ranks,
-                    identity=bucket.identity,
+                    identity=_grid_family_identity(bucket),
                 )
             )
         )
@@ -276,6 +336,8 @@ def select(job, obligation, selections):
             limit=bucket.limit,
             grid=dict(upper_bytes=bucket.grid.upper_bytes, band=bucket.grid.band),
         )
+        if bucket.varying_knobs:
+            bucket_payload["varying_knobs"] = bucket.varying_knobs
     grid_payload = (
         None
         if grid is None
@@ -317,6 +379,9 @@ def select(job, obligation, selections):
         return job._selection(obligation, obligation.configuration.default, "default")
     grid_parents = ()
     grid_choices = None
+    exact_reuse_choice = None
+    refined_candidates = None
+    reused_candidates = None
     if grid is not None:
         if any(parent.selection.source == "default" for parent in grid.parents):
             return job._selection(
@@ -326,14 +391,97 @@ def select(job, obligation, selections):
             (key, tuple(choice.to_dict() for choice in choices))
             for key, choices in _parent_records(grid)
         )
+        eligible_set = frozenset(bucket.identity["eligible"])
+        parent_eligible = frozenset()
+        if bucket.varying_knobs and grid.parents:
+            parent_eligible = frozenset().union(
+                *(
+                    parent.collective_record.bucket.identity["eligible"]
+                    for parent in grid.parents
+                )
+            )
         if grid.role == "refined":
-            grid_choices = {
+            exact_parent_choices = {
                 FrozenMapping(choice)
                 for _, choices in grid_parents
                 for choice in choices
             }
+            if bucket.varying_knobs:
+                projected_parent_choices = {
+                    _project_assignment(choice, bucket.varying_knobs)
+                    for choice in exact_parent_choices
+                }
+                absent_projected = {
+                    _project_assignment(choice, bucket.varying_knobs)
+                    for choice in exact_parent_choices
+                    if choice not in eligible_set
+                }
+                refined_candidates = [
+                    (assignment, config)
+                    for assignment, config in obligation.candidates
+                    if assignment in exact_parent_choices
+                    or _project_assignment(assignment, bucket.varying_knobs)
+                    in absent_projected
+                    or (
+                        assignment not in parent_eligible
+                        and _project_assignment(assignment, bucket.varying_knobs)
+                        in projected_parent_choices
+                    )
+                ]
+            else:
+                refined_candidates = [
+                    (assignment, config)
+                    for assignment, config in obligation.candidates
+                    if assignment in exact_parent_choices
+                ]
+            grid_choices = frozenset(assignment for assignment, _ in refined_candidates)
         elif grid.role == "reused":
-            grid_choices = (FrozenMapping(grid_parents[0][1][0]),)
+            rep_winner = FrozenMapping(grid_parents[0][1][0])
+            if not bucket.varying_knobs:
+                exact_reuse_choice = rep_winner
+                grid_choices = frozenset((rep_winner,))
+            else:
+                target_proj = _project_assignment(rep_winner, bucket.varying_knobs)
+                follower_only = [
+                    (assignment, config)
+                    for assignment, config in obligation.candidates
+                    if assignment not in parent_eligible
+                    and _project_assignment(assignment, bucket.varying_knobs)
+                    == target_proj
+                ]
+                if rep_winner in eligible_set and not follower_only:
+                    exact_reuse_choice = rep_winner
+                    grid_choices = frozenset((rep_winner,))
+                elif rep_winner in eligible_set:
+                    # Follower introduces shape-specific varying-knob candidates
+                    # (e.g. derived block count) in the winning family; test them
+                    # head-to-head against the representative's winner.
+                    rep_candidate = next(
+                        item for item in obligation.candidates if item[0] == rep_winner
+                    )
+                    reused_candidates = [rep_candidate, *follower_only]
+                    grid_choices = frozenset(
+                        assignment for assignment, _ in reused_candidates
+                    )
+                else:
+                    matched = [
+                        (assignment, config)
+                        for assignment, config in obligation.candidates
+                        if _project_assignment(assignment, bucket.varying_knobs)
+                        == target_proj
+                    ]
+                    if not matched:
+                        raise ValueError(
+                            "collective bucket choices have no eligible configurations"
+                        )
+                    if len(matched) == 1:
+                        exact_reuse_choice = matched[0][0]
+                        grid_choices = frozenset((exact_reuse_choice,))
+                    else:
+                        reused_candidates = matched
+                        grid_choices = frozenset(
+                            assignment for assignment, _ in reused_candidates
+                        )
     cache_identity = {
         "measurement": (
             "collective_max_stream_gated_graph_v7_aligned_sample_token_scaled"
@@ -380,11 +528,7 @@ def select(job, obligation, selections):
             )
         if grid is not None and grid.role == "refined":
             before = len(obligation.candidates)
-            obligation.candidates = [
-                (assignment, config)
-                for assignment, config in obligation.candidates
-                if assignment in grid_choices
-            ]
+            obligation.candidates = refined_candidates
             if not obligation.candidates:
                 raise ValueError(
                     "collective bucket choices have no eligible configurations"
@@ -392,10 +536,18 @@ def select(job, obligation, selections):
             obligation.coverage["bucket_pruned_count"] = before - len(
                 obligation.candidates
             )
+        elif (
+            grid is not None and grid.role == "reused" and reused_candidates is not None
+        ):
+            obligation.coverage["bucket_pruned_count"] = len(
+                obligation.candidates
+            ) - len(reused_candidates)
+            obligation.coverage["bucket_reused_fallback"] = True
+            obligation.candidates = reused_candidates
         try:
-            if grid is not None and grid.role == "reused":
+            if exact_reuse_choice is not None:
                 selection = yield from _reuse_calibration(
-                    job, obligation, grid_choices[0]
+                    job, obligation, exact_reuse_choice
                 )
             else:
                 selection = yield from race(job, obligation, bucket=bucket)

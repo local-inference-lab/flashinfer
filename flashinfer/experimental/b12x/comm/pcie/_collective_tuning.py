@@ -600,7 +600,7 @@ def _collective_signature(query):
     )
 
 
-def _grid_bucket(size, identity):
+def _grid_bucket(size, identity, *, varying_knobs=()):
     step = max(16, (1 << (size.bit_length() - 1)) // 16)
     return CollectiveBucket(
         identity=identity,
@@ -610,7 +610,117 @@ def _grid_bucket(size, identity):
             upper_bytes=-(-size // step) * step,
             band=(size.bit_length() - 1) // 2,
         ),
+        varying_knobs=varying_knobs,
     )
+
+
+def _is_contiguous_layout(shape, strides) -> bool:
+    if len(shape) != len(strides):
+        return False
+    contiguous_stride = 1
+    for extent, stride in zip(reversed(shape), reversed(strides)):
+        if extent != 1 and stride != contiguous_stride:
+            return False
+        contiguous_stride *= extent
+    return True
+
+
+def _all_gather_heads_bucket(query):
+    from math import prod
+    from ._dcp_gather_thresholds import (
+        _GATHER_PULL_MIN_BYTES,
+        _GATHER_TWOHOP_MIN_BYTES,
+        _gather_pull_enabled,
+    )
+
+    alternatives = {}
+    sizes = set()
+    for name, payload in query.alternatives.items():
+        if not payload["surface"].endswith(".all_gather_heads"):
+            return None
+        call, setup = payload["call"], payload["setup"]
+        dtype = call.get("dtype")
+        if dtype not in ("torch.float16", "torch.bfloat16", "torch.float8_e4m3fn"):
+            return None
+        shape = call.get("shape")
+        stride = call.get("stride")
+        if (
+            not isinstance(shape, (tuple, list))
+            or len(shape) != 3
+            or not isinstance(stride, (tuple, list))
+            or not _is_contiguous_layout(shape, stride)
+        ):
+            return None
+        element_bytes = 1 if dtype == "torch.float8_e4m3fn" else 2
+        size = prod(shape) * element_bytes
+        if size <= 0:
+            return None
+        out_shape = call.get("out_shape")
+        out_stride = call.get("out_stride")
+        if out_shape is not None or out_stride is not None:
+            if (
+                not isinstance(out_shape, (tuple, list))
+                or not isinstance(out_stride, (tuple, list))
+                or not _is_contiguous_layout(out_shape, out_stride)
+                or prod(out_shape) * element_bytes != query.world_size * size
+            ):
+                return None
+        sizes.add(size)
+        gather_pull = call.get("gather_pull")
+        if gather_pull is None and call.get("gather_transport") != "word_exchange":
+            resolved_gather_pull = bool(_gather_pull_enabled(query.world_size))
+        else:
+            resolved_gather_pull = bool(gather_pull)
+        gather_twohop = bool(call.get("gather_twohop", False))
+        alt_identity = dict(
+            surface=payload["surface"],
+            topology=payload["topology"],
+            dtype=dtype,
+            local_heads=int(shape[1]),
+            head_dim=int(shape[2]),
+            gather_transport=call.get("gather_transport"),
+            disjoint_output=bool(call.get("disjoint_output", False)),
+            word_aligned=bool(call.get("word_aligned", False)),
+            pack_aligned=bool(call.get("pack_aligned", False)),
+            has_gate=bool(call.get("has_gate", False)),
+            rank_major_out=bool(call.get("rank_major_out", False)),
+            gather_pull=gather_pull,
+            effective_gather_pull=resolved_gather_pull
+            and size >= _GATHER_PULL_MIN_BYTES,
+            gather_twohop=gather_twohop,
+            effective_gather_twohop=gather_twohop and size >= _GATHER_TWOHOP_MIN_BYTES,
+            total_heads=int(setup["total_heads"]),
+            query_head_dim=int(setup["query_head_dim"]),
+            slot_bytes=int(setup["slot_bytes"]),
+            exchange_chunks=int(setup.get("exchange_chunks", 0)),
+            exchange_offset=int(setup.get("exchange_offset", 0)),
+            exchange_counter_offset=int(setup.get("exchange_counter_offset", 0)),
+            threads_override=int(setup.get("threads_override", 0)),
+            blocks_override=int(setup.get("blocks_override", 0)),
+            max_concurrent_channels=int(setup.get("max_concurrent_channels", 1)),
+        )
+        if "head_dim" in setup:
+            alt_identity["head_dim_setup"] = int(setup["head_dim"])
+        if "max_batch_size" in setup:
+            alt_identity["max_batch_size"] = int(setup["max_batch_size"])
+        if "signal_words" in setup:
+            alt_identity["signal_words"] = int(setup["signal_words"])
+        if "visible_sms" in setup:
+            alt_identity["visible_sms"] = int(setup["visible_sms"])
+        if name not in ("dcp", "dcp_word"):
+            alt_identity["fixed_block_limit"] = int(call.get("block_limit", 0))
+        alternatives[name] = alt_identity
+    if len(sizes) != 1:
+        raise ValueError("collective alternatives disagree on payload size")
+    size = sizes.pop()
+    identity = dict(
+        version=2,
+        operation=query.operation,
+        world_size=query.world_size,
+        inplace=query.inplace,
+        alternatives=alternatives,
+    )
+    return _grid_bucket(size, identity, varying_knobs=("blocks",))
 
 
 def _island_bucket(query):
@@ -629,13 +739,8 @@ def _island_bucket(query):
             if tensor is None:
                 continue
             shape, strides = tensor["shape"], tensor["stride"]
-            if len(shape) != len(strides):
+            if not _is_contiguous_layout(shape, strides):
                 return None
-            contiguous_stride = 1
-            for extent, stride in zip(reversed(shape), reversed(strides)):
-                if extent != 1 and stride != contiguous_stride:
-                    return None
-                contiguous_stride *= extent
             if prod(shape) * 2 != size:
                 return None
             del tensor["shape"], tensor["stride"]
@@ -647,6 +752,8 @@ def _island_bucket(query):
 
 
 def _bucket(query):
+    if query.operation == "all_gather_heads":
+        return _all_gather_heads_bucket(query)
     if query.operation != "all_reduce":
         return None
     if any(name in query.alternatives for name in ISLAND_VARIANTS):
@@ -685,12 +792,18 @@ def _bucket(query):
             alternatives[name]["has_addend"] = True
         if call.get("has_live_rows", False):
             alternatives[name]["has_live_rows"] = True
+            if _is_trimmed_wide_plain(call):
+                alternatives[name]["trimmed_wide"] = True
         if int(setup.get("payload_ready_max_blocks", 36)) > 36:
             alternatives[name]["payload_ready_max_blocks"] = int(
                 setup["payload_ready_max_blocks"]
             )
         if "visible_sms" in setup:
             alternatives[name]["visible_sms"] = int(setup["visible_sms"])
+        if int(setup.get("max_concurrent_channels", 1)) > 1:
+            alternatives[name]["max_concurrent_channels"] = int(
+                setup["max_concurrent_channels"]
+            )
     if len(sizes) != 1:
         raise ValueError("collective alternatives disagree on payload size")
     size = sizes.pop()
@@ -705,7 +818,7 @@ def _bucket(query):
         identity["row_elems"] = call["row_elems"]
         if call["transport"] == "pull":
             identity["twoshot_transport"] = "pull"
-    return _grid_bucket(size, dict(version=2, **identity))
+    return _grid_bucket(size, dict(version=2, **identity), varying_knobs=("blocks",))
 
 
 TUNING = TuningContract(

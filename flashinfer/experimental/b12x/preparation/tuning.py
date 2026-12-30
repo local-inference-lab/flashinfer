@@ -272,12 +272,20 @@ class CollectiveGrid:
 
 @dataclass(frozen=True, kw_only=True)
 class CollectiveBucket:
-    """Compatible collective queries sharing a complete interval-winning configuration."""
+    """Compatible collective queries sharing calibration across payload intervals.
+
+    When ``varying_knobs`` is empty, queries in a calibration family must expose
+    the exact same eligible assignment set. Runtime-bound knobs listed in
+    ``varying_knobs`` (such as payload-derived launch block counts) are projected
+    away when forming calibration families while keeping exact eligible sets in
+    peer catalog agreement and cache validation.
+    """
 
     identity: Mapping[str, object]
     size_bytes: int
     limit: int
     grid: CollectiveGrid
+    varying_knobs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, Mapping) or not self.identity:
@@ -292,6 +300,18 @@ class CollectiveBucket:
             raise TypeError("collective bucket grid must be a CollectiveGrid")
         if self.size_bytes > self.grid.upper_bytes:
             raise ValueError("collective payload exceeds its grid interval")
+        if isinstance(self.varying_knobs, (str, bytes)):
+            raise TypeError(
+                "collective bucket varying_knobs must be a sequence of identifier names, not str/bytes"
+            )
+        varying = tuple(self.varying_knobs)
+        if any(
+            not isinstance(name, str) or not name.isidentifier() for name in varying
+        ):
+            raise ValueError("collective bucket varying_knobs must be identifier names")
+        if len(set(varying)) != len(varying):
+            raise ValueError("collective bucket varying_knobs must be unique")
+        object.__setattr__(self, "varying_knobs", varying)
 
 
 _CONTRACT_CALLABLE_FIELDS = (

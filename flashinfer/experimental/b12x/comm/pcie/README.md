@@ -132,17 +132,20 @@ payload writes unless drained or carried in-band with data:
   `_island_gather_cute`, `_vocab_argmax_cute`).
 
 Default-effort tuning groups compatible FP16 and BF16 plain all-reduce
-payloads and contiguous BF16 IslandRS payloads by transfer size. It uses
-sixteen intervals per power-of-two size range, with a minimum interval width of
-16 bytes. Within a preparation batch, the largest compatible payload in each
-interval represents that interval. The smallest representative and the largest
-representative in each power-of-four size band race the complete eligible
-catalog. Other representatives race
-the union of the best eight configurations from each bracketing full search.
-Every remaining shape adopts its interval representative's complete winning
-configuration, including the transport and launch geometry. On a cache miss,
-it binds that configuration and validates every benchmark input producer on
-all ranks before saving the selection, with no timed race.
+payloads, contiguous BF16 IslandRS payloads, and contiguous `all_gather_heads`
+payloads by transfer size. It uses sixteen intervals per power-of-two size
+range, with a minimum interval width of 16 bytes. Within a preparation batch,
+the largest compatible payload in each interval represents that interval. The
+smallest representative and the largest representative in each power-of-four
+size band race the complete eligible catalog. Other representatives race the
+union of the best eight configurations from each bracketing full search. When a
+bucket declares runtime-only `varying_knobs` (such as `blocks`, whose shape-derived
+CTA counts differ across payloads), calibration matches exact parent choices that
+are eligible locally and projects absent parent choices or shape-specific derived
+variants across the varying knob. Every remaining shape adopts its interval
+representative's winning configuration on exact match—or runs a small fallback
+race over any shape-specific derived variants in the winning family—and validates
+every benchmark input producer on all ranks before saving the selection.
 The complete catalog remains available for program discovery and rank agreement.
 
 Calibration shortlists are saved with their representative selections. Exact
@@ -150,12 +153,14 @@ selections include the calibration's program-aware cache identity and retained
 choices, so a changed calibration cannot reuse an incompatible selection. Fine
 interval records include their bracketing or interval representative's decisions.
 Request labels do not affect cache identity. Calibration groups retain the ordered ranks,
-GPU identities, eligible configurations, layouts, aliasing, and owner geometry.
+GPU identities, eligible non-varying configuration families, layouts, aliasing,
+transport thresholds, and owner geometry.
 Audit effort measures the unrestricted catalog. Explicit pins and disabled
 tuning bypass calibration. Caller-supplied benchmark contexts and dependent
-requests do not share built-in calibration. Fused arithmetic and DCP operations
-retain their shape-specific searches. Check performance within each bucket
-against audit races when changing transport kernels or bucket boundaries.
+requests do not share built-in calibration. Fused arithmetic and other DCP
+operations (such as `lse_reduce_scatter`) retain their shape-specific searches.
+Check performance within each bucket against audit races when changing
+transport kernels or bucket boundaries.
 
 Hierarchical collectives, DMA rings, FP8 sequence-parallel transports, paired gathers,
 and owner/top-k exchanges retain their native fixed declarations. Transport
