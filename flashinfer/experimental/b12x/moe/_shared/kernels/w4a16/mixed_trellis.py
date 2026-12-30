@@ -2794,38 +2794,41 @@ def compile_mixed_trellis(
     return result
 
 
-def compile_mixed_trellis3(
+_MIXED_TRELLIS_TIER_WORDS = {3: "three", 4: "four"}
+
+
+def _compile_mixed_trellis_tiered(
     *,
+    tier_num_experts: tuple[int, ...],
+    tier_bits_in: tuple[int | float, ...],
+    kernel_cls: type[W4A16MixedTrellisKernel],
+    result_cls: type[MixedTrellisCompileResult],
+    cache: dict[tuple[object, ...], MixedTrellisCompileResult],
+    cache_name: str,
     size_m: int,
     hidden_size: int,
     intermediate_size: int,
-    tier0_num_experts: int,
-    tier1_num_experts: int,
-    tier2_num_experts: int,
     top_k: int,
     max_m_blocks: int,
     sms: int,
     max_shared_mem: int,
     force_tile_config: tuple[int, int, int, int],
-    tier0_bits: int | float = 3,
-    tier1_bits: int | float = 4,
-    tier2_bits: int | float = 5,
-    trellis_codebook: str = "mcg",
-    moe_block_size: int = 8,
-    rotation_input_dtype: str = "bf16",
-    route_ids_dtype: torch.dtype = torch.int32,
-    broadcast_suh: bool = False,
-    broadcast_svh: bool = False,
-    route_num_experts: int | None = None,
-    reserve_sms: int = 0,
-    activation: str = "silu",
-    relu2_clamp_scale: float | None = None,
-    pipeline_stages: int | None = None,
-    raw_routes: bool = False,
-    output_dtype: str | None = None,
-) -> MixedTrellis3CompileResult:
-    """Compile the dedicated three-bitrate cooperative Trellis grid."""
-
+    trellis_codebook: str,
+    moe_block_size: int,
+    rotation_input_dtype: str,
+    route_ids_dtype: torch.dtype,
+    broadcast_suh: bool,
+    broadcast_svh: bool,
+    route_num_experts: int | None,
+    reserve_sms: int,
+    activation: str,
+    relu2_clamp_scale: float | None,
+    pipeline_stages: int | None,
+    raw_routes: bool,
+    output_dtype: str | None,
+) -> MixedTrellisCompileResult:
+    tier_count = len(tier_num_experts)
+    tier_word = _MIXED_TRELLIS_TIER_WORDS[tier_count]
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if route_ids_dtype not in (torch.int32, torch.int64):
         raise TypeError("mixed Trellis route IDs must be int32 or int64")
@@ -2839,38 +2842,35 @@ def compile_mixed_trellis3(
     trellis_codebook = str(trellis_codebook).lower()
     if trellis_codebook not in ("mcg", MUL1):
         raise ValueError(
-            "three-tier mixed Trellis supports only the MCG or MUL1 codebook; "
+            f"{tier_word}-tier mixed Trellis supports only the MCG or MUL1 codebook; "
             f"got {trellis_codebook!r}"
         )
-    counts = tuple(
-        int(value)
-        for value in (
-            tier0_num_experts,
-            tier1_num_experts,
-            tier2_num_experts,
-        )
-    )
+    counts = tuple(int(value) for value in tier_num_experts)
     if any(value <= 0 or value > _MAX_TIER_EXPERTS for value in counts):
         raise ValueError(
-            f"three-tier mixed Trellis requires each tier to contain 1..{_MAX_TIER_EXPERTS} slots"
+            f"{tier_word}-tier mixed Trellis requires each tier to contain "
+            f"1..{_MAX_TIER_EXPERTS} slots"
         )
     allowed_bits = (
         TRELLIS256_INTEGER_BITS if trellis_codebook == "mcg" else TRELLIS256_BITS
     )
     bits = tuple(
-        normalize_trellis_bits(value, allowed=allowed_bits)
-        for value in (tier0_bits, tier1_bits, tier2_bits)
+        normalize_trellis_bits(value, allowed=allowed_bits) for value in tier_bits_in
     )
     for b in bits:
         validate_codebook_bits(trellis_codebook, b)
     if trellis_codebook == "mcg":
-        if set(bits) != {3, 4, 5}:
-            raise ValueError(
-                "three-tier mixed Trellis requires one K3, one K4, and one K5 tier"
-            )
-    elif len(set(bits)) != 3:
+        if tier_count == 3:
+            if set(bits) != {3, 4, 5}:
+                raise ValueError(
+                    "three-tier mixed Trellis requires one K3, one K4, and one K5 tier"
+                )
+        elif any(b < 3 for b in bits):
+            raise ValueError("MCG mixed Trellis requires at least K3")
+    if len(set(bits)) != tier_count:
         raise ValueError(
-            f"three-tier mixed Trellis requires three distinct bitrates, got {bits}"
+            f"{tier_word}-tier mixed Trellis requires {tier_word} distinct bitrates, "
+            f"got {bits}"
         )
     fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (
         int(value) for value in force_tile_config
@@ -2922,11 +2922,12 @@ def compile_mixed_trellis3(
             small_m_occupancy=1,
         )
 
-    kernel = W4A16MixedTrellis3Kernel(
+    kernel = kernel_cls(
         driver=make_kernel(total_experts, bits[0]),
-        tier0=make_kernel(counts[0], bits[0]),
-        tier1=make_kernel(counts[1], bits[1]),
-        tier2=make_kernel(counts[2], bits[2]),
+        **{
+            f"tier{index}": make_kernel(counts[index], bits[index])
+            for index in range(tier_count)
+        },
     )
     if kernel.shared_words * 4 > int(max_shared_mem):
         raise ValueError(
@@ -2935,7 +2936,7 @@ def compile_mixed_trellis3(
         )
     device = int(torch.cuda.current_device())
     compile_key = (
-        "mixed_trellis3",
+        cache_name,
         kernel.__cache_key__,
         str(route_ids_dtype),
         int(size_m),
@@ -2958,15 +2959,16 @@ def compile_mixed_trellis3(
         output_dtype=output_dtype,
         raw_routes=raw_routes,
     )
-    cached = _CACHE3.get(cache_key)
+    cached = cache.get(cache_key)
     if cached is not None:
         return attach_programs(
             replace(
                 cached,
                 topk_sum=topk_sum,
-                tier0_num_experts=counts[0],
-                tier1_num_experts=counts[1],
-                tier2_num_experts=counts[2],
+                **{
+                    f"tier{index}_num_experts": counts[index]
+                    for index in range(tier_count)
+                },
                 sms=int(sms),
                 broadcast_suh=bool(broadcast_suh),
                 broadcast_svh=bool(broadcast_svh),
@@ -3002,13 +3004,12 @@ def compile_mixed_trellis3(
         hidden_size * compile_rows,
         4 * 256 * moe_block_size * 256,
     )
+    count_args = tuple(Int32(count) for count in counts)
     compile_args = (
         make_ptr(rotation_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
         tensor(cutlass_dtype, compile_rows * hidden_size),
         tensor(cutlass_dtype, compile_rows * hidden_size),
-        *tier_args(),
-        *tier_args(),
-        *tier_args(),
+        *(arg for _ in range(tier_count) for arg in tier_args()),
         tensor(cutlass_dtype, compile_rows * fc1_cols),
         tensor(cutlass_dtype, compile_rows * intermediate_size),
         tensor(fc2_cutlass_dtype, compile_rows * hidden_size),
@@ -3024,21 +3025,13 @@ def compile_mixed_trellis3(
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(counts[0]),
-        Int32(counts[1]),
-        Int32(counts[2]),
-        Int32(counts[0]),
-        Int32(counts[1]),
-        Int32(counts[2]),
+        *count_args,
+        *count_args,
         1,
         1,
         current_cuda_stream(),
-        Int32(counts[0]),
-        Int32(counts[1]),
-        Int32(counts[2]),
-        Int32(counts[0]),
-        Int32(counts[1]),
-        Int32(counts[2]),
+        *count_args,
+        *count_args,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -3047,25 +3040,21 @@ def compile_mixed_trellis3(
         kernel,
         *compile_args,
         compile_spec=KernelCompileSpec.from_key(
-            "moe.w4a16.mixed_trellis3",
-            W4A16MixedTrellis3Kernel.ABI_VERSION,
+            f"moe.w4a16.{cache_name}",
+            kernel_cls.ABI_VERSION,
             compile_key,
         ),
         dsl_compile_options=OptLevel(2),
     )
-    result = MixedTrellis3CompileResult(
+    result = result_cls(
         compiled=compiled,
         topk_sum=topk_sum,
         size_m=int(size_m),
         hidden_size=int(hidden_size),
         intermediate_size=int(intermediate_size),
         top_k=int(top_k),
-        tier0_num_experts=counts[0],
-        tier1_num_experts=counts[1],
-        tier2_num_experts=counts[2],
-        tier0_bits=bits[0],
-        tier1_bits=bits[1],
-        tier2_bits=bits[2],
+        **{f"tier{index}_num_experts": counts[index] for index in range(tier_count)},
+        **{f"tier{index}_bits": bits[index] for index in range(tier_count)},
         trellis_codebook=trellis_codebook,
         fc1_tile_k=fc1_tile_k,
         fc1_tile_n=fc1_tile_n,
@@ -3089,8 +3078,71 @@ def compile_mixed_trellis3(
         relu2_clamp_scale=relu2_clamp_scale,
     )
     result = attach_programs(result, compiled, topk_sum)
-    _CACHE3[cache_key] = result
+    cache[cache_key] = result
     return result
+
+
+def compile_mixed_trellis3(
+    *,
+    size_m: int,
+    hidden_size: int,
+    intermediate_size: int,
+    tier0_num_experts: int,
+    tier1_num_experts: int,
+    tier2_num_experts: int,
+    top_k: int,
+    max_m_blocks: int,
+    sms: int,
+    max_shared_mem: int,
+    force_tile_config: tuple[int, int, int, int],
+    tier0_bits: int | float = 3,
+    tier1_bits: int | float = 4,
+    tier2_bits: int | float = 5,
+    trellis_codebook: str = "mcg",
+    moe_block_size: int = 8,
+    rotation_input_dtype: str = "bf16",
+    route_ids_dtype: torch.dtype = torch.int32,
+    broadcast_suh: bool = False,
+    broadcast_svh: bool = False,
+    route_num_experts: int | None = None,
+    reserve_sms: int = 0,
+    activation: str = "silu",
+    relu2_clamp_scale: float | None = None,
+    pipeline_stages: int | None = None,
+    raw_routes: bool = False,
+    output_dtype: str | None = None,
+) -> MixedTrellis3CompileResult:
+    """Compile the dedicated three-bitrate cooperative Trellis grid."""
+
+    return _compile_mixed_trellis_tiered(
+        tier_num_experts=(tier0_num_experts, tier1_num_experts, tier2_num_experts),
+        tier_bits_in=(tier0_bits, tier1_bits, tier2_bits),
+        kernel_cls=W4A16MixedTrellis3Kernel,
+        result_cls=MixedTrellis3CompileResult,
+        cache=_CACHE3,
+        cache_name="mixed_trellis3",
+        size_m=size_m,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        max_m_blocks=max_m_blocks,
+        sms=sms,
+        max_shared_mem=max_shared_mem,
+        force_tile_config=force_tile_config,
+        trellis_codebook=trellis_codebook,
+        moe_block_size=moe_block_size,
+        rotation_input_dtype=rotation_input_dtype,
+        route_ids_dtype=route_ids_dtype,
+        broadcast_suh=broadcast_suh,
+        broadcast_svh=broadcast_svh,
+        route_num_experts=route_num_experts,
+        reserve_sms=reserve_sms,
+        activation=activation,
+        relu2_clamp_scale=relu2_clamp_scale,
+        pipeline_stages=pipeline_stages,
+        raw_routes=raw_routes,
+        output_dtype=output_dtype,
+    )
 
 
 def compile_mixed_trellis4(
@@ -3127,278 +3179,40 @@ def compile_mixed_trellis4(
 ) -> MixedTrellis4CompileResult:
     """Compile the dedicated four-bitrate cooperative Trellis grid."""
 
-    effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
-    if route_ids_dtype not in (torch.int32, torch.int64):
-        raise TypeError("mixed Trellis route IDs must be int32 or int64")
-    if int(size_m) * int(top_k) > torch.iinfo(torch.int32).max:
-        raise ValueError("mixed Trellis routed-row count must fit in int32")
-    activation = normalize_moe_activation(activation)
-    is_gated = validate_activation(activation)
-    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
-        activation, relu2_clamp_scale
-    )
-    trellis_codebook = str(trellis_codebook).lower()
-    if trellis_codebook not in ("mcg", MUL1):
-        raise ValueError(
-            "four-tier mixed Trellis supports only the MCG or MUL1 codebook; "
-            f"got {trellis_codebook!r}"
-        )
-    counts = tuple(
-        int(value)
-        for value in (
+    return _compile_mixed_trellis_tiered(
+        tier_num_experts=(
             tier0_num_experts,
             tier1_num_experts,
             tier2_num_experts,
             tier3_num_experts,
-        )
-    )
-    if any(value <= 0 or value > _MAX_TIER_EXPERTS for value in counts):
-        raise ValueError(
-            f"four-tier mixed Trellis requires each tier to contain 1..{_MAX_TIER_EXPERTS} slots"
-        )
-    allowed_bits = (
-        TRELLIS256_INTEGER_BITS if trellis_codebook == "mcg" else TRELLIS256_BITS
-    )
-    bits = tuple(
-        normalize_trellis_bits(value, allowed=allowed_bits)
-        for value in (tier0_bits, tier1_bits, tier2_bits, tier3_bits)
-    )
-    for b in bits:
-        validate_codebook_bits(trellis_codebook, b)
-    if trellis_codebook == "mcg" and any(b < 3 for b in bits):
-        raise ValueError("MCG mixed Trellis requires at least K3")
-    if len(set(bits)) != 4:
-        raise ValueError(
-            f"four-tier mixed Trellis requires four distinct bitrates, got {bits}"
-        )
-    fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (
-        int(value) for value in force_tile_config
-    )
-    if fc1_tile_k < 128:
-        raise ValueError(
-            "mixed Trellis FC1 requires tile_k >= 128; narrower K tiles lose "
-            "large-M cross-tier partial reductions"
-        )
-    total_experts = sum(counts)
-    if route_num_experts is None:
-        route_num_experts = total_experts
-    route_num_experts = int(route_num_experts)
-    if route_num_experts <= 0:
-        raise ValueError("mixed Trellis route_num_experts must be positive")
-    grouped_m8_fc2 = int(moe_block_size) in (32, 64)
-
-    def make_kernel(num_experts: int, trellis_bits: int | float) -> W4A16FusedMoeKernel:
-        return W4A16FusedMoeKernel(
-            size_m=size_m,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            num_experts=num_experts,
-            top_k=top_k,
-            activation=activation,
-            relu2_clamp_scale=relu2_clamp_scale,
-            apply_router_weight_on_input=False,
-            zero_fc2_output=False,
-            fc1_tile_n=fc1_tile_n,
-            fc1_tile_k=fc1_tile_k,
-            fc2_tile_n=fc2_tile_n,
-            fc2_tile_k=fc2_tile_k,
-            moe_block_size=moe_block_size,
-            max_m_blocks=max_m_blocks,
-            fc2_moe_block_size=(8 if grouped_m8_fc2 else moe_block_size),
-            fc2_schedule_route_block_factor=(2 if grouped_m8_fc2 else 1),
-            element_dtype="fp16",
-            weight_layout="trellis_t256",
-            scale_format="e4m3_k32",
-            w13_layout="trellis_t256_proj" if is_gated else "packed",
-            trellis_bits=trellis_bits,
-            trellis_codebook=trellis_codebook,
-            intermediate_rotation=True,
-            full_rotation=True,
-            rotation_input_dtype=rotation_input_dtype,
-            broadcast_suh=broadcast_suh,
-            schedule_whole_tiles=True,
-            pipeline_stages=pipeline_stages,
-            small_m_occupancy=1,
-        )
-
-    kernel = W4A16MixedTrellis4Kernel(
-        driver=make_kernel(total_experts, bits[0]),
-        tier0=make_kernel(counts[0], bits[0]),
-        tier1=make_kernel(counts[1], bits[1]),
-        tier2=make_kernel(counts[2], bits[2]),
-        tier3=make_kernel(counts[3], bits[3]),
-    )
-    if kernel.shared_words * 4 > int(max_shared_mem):
-        raise ValueError(
-            "mixed Trellis shared-memory requirement exceeds the device limit: "
-            f"required={kernel.shared_words * 4} limit={int(max_shared_mem)}"
-        )
-    device = int(torch.cuda.current_device())
-    compile_key = (
-        "mixed_trellis4",
-        kernel.__cache_key__,
-        str(route_ids_dtype),
-        int(size_m),
-        int(max_m_blocks),
-    )
-    cache_key = (device, compile_key)
-    fc2_output_dtype = kernel.driver.fc2_output_dtype
-    fc2_cutlass_dtype = _cutlass_element_dtype(fc2_output_dtype)
-    topk_sum = compile_w4a16_topk_sum(
-        m=size_m,
-        topk=top_k,
+        ),
+        tier_bits_in=(tier0_bits, tier1_bits, tier2_bits, tier3_bits),
+        kernel_cls=W4A16MixedTrellis4Kernel,
+        result_cls=MixedTrellis4CompileResult,
+        cache=_CACHE4,
+        cache_name="mixed_trellis4",
+        size_m=size_m,
         hidden_size=hidden_size,
-        element_dtype=fc2_output_dtype,
-        full_rotation=True,
-        num_experts=total_experts,
-        route_num_experts=route_num_experts,
-        route_ids_dtype=route_ids_dtype,
-        use_expert_map=True,
-        broadcast_svh=broadcast_svh,
-        output_dtype=output_dtype,
-        raw_routes=raw_routes,
-    )
-    cached = _CACHE4.get(cache_key)
-    if cached is not None:
-        return attach_programs(
-            replace(
-                cached,
-                topk_sum=topk_sum,
-                tier0_num_experts=counts[0],
-                tier1_num_experts=counts[1],
-                tier2_num_experts=counts[2],
-                tier3_num_experts=counts[3],
-                sms=int(sms),
-                broadcast_suh=bool(broadcast_suh),
-                broadcast_svh=bool(broadcast_svh),
-                reserve_sms=int(reserve_sms),
-            ),
-            cached.compiled,
-            topk_sum,
-        )
-
-    compile_m = _fake_m_for_specialization(size_m)
-    compile_rows = compile_m * top_k
-    fc1_cols = (2 if is_gated else 1) * intermediate_size
-    cutlass_dtype = cutlass.Float16
-    rotation_dtype = _cutlass_element_dtype(rotation_input_dtype)
-
-    def tensor(dtype, elements: int, *, align: int = 16):
-        return cute.runtime.make_fake_compact_tensor(
-            dtype, (max(int(elements), 1),), assumed_align=align
-        )
-
-    def tier_args():
-        return (
-            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        )
-
-    scratch_elements = max(
-        fc1_cols * compile_rows,
-        hidden_size * compile_rows,
-        4 * 256 * moe_block_size * 256,
-    )
-    compile_args = (
-        make_ptr(rotation_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        *tier_args(),
-        *tier_args(),
-        *tier_args(),
-        *tier_args(),
-        tensor(cutlass_dtype, compile_rows * fc1_cols),
-        tensor(cutlass_dtype, compile_rows * intermediate_size),
-        tensor(fc2_cutlass_dtype, compile_rows * hidden_size),
-        tensor(cutlass.Int32, moe_block_size),
-        tensor(cutlass.Int32, 1),
-        tensor(cutlass.Int32, 1, align=4),
-        make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
-        tensor(cutlass.Float32, scratch_elements),
-        tensor(cutlass.Float32, scratch_elements),
-        tensor(cutlass.Int32, 4 * 256 + 2),
-        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(counts[0]),
-        Int32(counts[1]),
-        Int32(counts[2]),
-        Int32(counts[3]),
-        Int32(counts[0]),
-        Int32(counts[1]),
-        Int32(counts[2]),
-        Int32(counts[3]),
-        1,
-        1,
-        current_cuda_stream(),
-        Int32(counts[0]),
-        Int32(counts[1]),
-        Int32(counts[2]),
-        Int32(counts[3]),
-        Int32(counts[0]),
-        Int32(counts[1]),
-        Int32(counts[2]),
-        Int32(counts[3]),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=kernel, cache_key=cache_key
-    )
-    compiled = b12x_compile(
-        kernel,
-        *compile_args,
-        compile_spec=KernelCompileSpec.from_key(
-            "moe.w4a16.mixed_trellis4",
-            W4A16MixedTrellis4Kernel.ABI_VERSION,
-            compile_key,
-        ),
-        dsl_compile_options=OptLevel(2),
-    )
-    result = MixedTrellis4CompileResult(
-        compiled=compiled,
-        topk_sum=topk_sum,
-        size_m=int(size_m),
-        hidden_size=int(hidden_size),
-        intermediate_size=int(intermediate_size),
-        top_k=int(top_k),
-        tier0_num_experts=counts[0],
-        tier1_num_experts=counts[1],
-        tier2_num_experts=counts[2],
-        tier3_num_experts=counts[3],
-        tier0_bits=bits[0],
-        tier1_bits=bits[1],
-        tier2_bits=bits[2],
-        tier3_bits=bits[3],
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        max_m_blocks=max_m_blocks,
+        sms=sms,
+        max_shared_mem=max_shared_mem,
+        force_tile_config=force_tile_config,
         trellis_codebook=trellis_codebook,
-        fc1_tile_k=fc1_tile_k,
-        fc1_tile_n=fc1_tile_n,
-        fc2_tile_k=fc2_tile_k,
-        fc2_tile_n=fc2_tile_n,
-        moe_block_size=int(moe_block_size),
-        fc2_moe_block_size=int(kernel.driver.fc2.moe_block_size),
-        fc2_schedule_route_block_factor=int(
-            kernel.driver.fc2.schedule_route_block_factor
-        ),
-        max_m_blocks=int(max_m_blocks),
-        blocks_per_sm=int(kernel.blocks_per_sm),
-        sms=int(sms),
-        shared_memory_bytes=int(kernel.shared_words * 4),
-        rotation_input_dtype=str(rotation_input_dtype),
+        moe_block_size=moe_block_size,
+        rotation_input_dtype=rotation_input_dtype,
         route_ids_dtype=route_ids_dtype,
-        broadcast_suh=bool(broadcast_suh),
-        broadcast_svh=bool(broadcast_svh),
-        reserve_sms=int(reserve_sms),
+        broadcast_suh=broadcast_suh,
+        broadcast_svh=broadcast_svh,
+        route_num_experts=route_num_experts,
+        reserve_sms=reserve_sms,
         activation=activation,
         relu2_clamp_scale=relu2_clamp_scale,
+        pipeline_stages=pipeline_stages,
+        raw_routes=raw_routes,
+        output_dtype=output_dtype,
     )
-    result = attach_programs(result, compiled, topk_sum)
-    _CACHE4[cache_key] = result
-    return result
 
 
 _MIXED_TRELLIS_OUTPUT_DTYPES: dict[str, torch.dtype] = {

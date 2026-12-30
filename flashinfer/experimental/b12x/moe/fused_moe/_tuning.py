@@ -502,15 +502,20 @@ def _uniform_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
 
 def _mixed_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
     """Whether a Trellis query uses projection-mixed full-rotation W4A16 storage."""
-    is_mixed_granularity = (
-        query.trellis_tier_bits is not None
-        and query.trellis_rate_granularity in ("per_expert", "per_expert_projection")
-    ) or (
-        query.trellis_tier_bits is None
-        and query.trellis_codebook in (None, "mcg")
-        and query.trellis_rate_granularity == "per_expert_projection"
+    if not _trellis_w4a16_tunable_base(query):
+        return False
+    return bool(
+        (
+            query.trellis_tier_bits is not None
+            and query.trellis_rate_granularity
+            in ("per_expert", "per_expert_projection")
+        )
+        or (
+            query.trellis_tier_bits is None
+            and query.trellis_codebook in (None, "mcg")
+            and query.trellis_rate_granularity == "per_expert_projection"
+        )
     )
-    return bool(_trellis_w4a16_tunable_base(query) and is_mixed_granularity)
 
 
 def _validate_w4a16_launch(query, config):
