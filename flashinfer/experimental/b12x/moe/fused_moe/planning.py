@@ -575,6 +575,10 @@ def plan_weights(
             source_format=source.source_format,
         )
         expert = config.transform.expert
+        if expert.kind == "intermediate_hadamard" and not is_gated_moe_activation(
+            activation.nonlinearity
+        ):
+            raise ValueError("intermediate Hadamard requires a gated activation")
         if source.extent is not None:
             if source.extent.intermediate_size != geometry.intermediate_size:
                 raise ValueError(

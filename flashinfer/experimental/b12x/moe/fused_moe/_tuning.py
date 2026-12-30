@@ -467,14 +467,8 @@ def _split_packed_projections_supported(query):
     )
 
 
-def _uniform_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
-    """Whether a Trellis query uses uniform 16x16 full-rotation W4A16 storage.
-
-    Uniform ``trellis_t256`` weights store independent 16x16 tiles without
-    pair-mode or intermediate-Hadamard tile coupling, so FC1/FC2 CTA tile
-    shapes, route block sizes, and pipeline depths can be selected per regime
-    without repacking weights.
-    """
+def _trellis_w4a16_tunable_base(query: MoeDecodeQuery) -> bool:
+    """Shared eligibility for tunable full-rotation Trellis W4A16 queries."""
     return bool(
         query.source_format in ("b12x_trellis", "exl3")
         and (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
@@ -484,12 +478,25 @@ def _uniform_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
         )
         and query.w4a16_weight_layout in (None, "trellis_t256")
         and query.w4a16_scale_format in (None, "e4m3_k32")
-        and query.trellis_rate_granularity in (None, "uniform")
         and not query.trellis_pair_kinds
-        and not query.trellis_tier_bits
         and not query.intermediate_hadamard
         and query.hidden_size % 128 == 0
         and query.intermediate_size % 128 == 0
+    )
+
+
+def _uniform_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
+    """Whether a Trellis query uses uniform 16x16 full-rotation W4A16 storage.
+
+    Uniform ``trellis_t256`` weights store independent 16x16 tiles without
+    pair-mode or intermediate-Hadamard tile coupling, so FC1/FC2 CTA tile
+    shapes, route block sizes, and pipeline depths can be selected per regime
+    without repacking weights.
+    """
+    return bool(
+        _trellis_w4a16_tunable_base(query)
+        and query.trellis_rate_granularity in (None, "uniform")
+        and not query.trellis_tier_bits
     )
 
 
@@ -503,21 +510,7 @@ def _mixed_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
         and query.trellis_codebook in (None, "mcg")
         and query.trellis_rate_granularity == "per_expert_projection"
     )
-    return bool(
-        query.source_format in ("b12x_trellis", "exl3")
-        and (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
-        and (
-            is_gated_moe_activation(query.activation)
-            or query.activation in ("relu2", CLAMPED_RELU2)
-        )
-        and query.w4a16_weight_layout in (None, "trellis_t256")
-        and query.w4a16_scale_format in (None, "e4m3_k32")
-        and is_mixed_granularity
-        and not query.trellis_pair_kinds
-        and not query.intermediate_hadamard
-        and query.hidden_size % 128 == 0
-        and query.intermediate_size % 128 == 0
-    )
+    return bool(_trellis_w4a16_tunable_base(query) and is_mixed_granularity)
 
 
 def _validate_w4a16_launch(query, config):
@@ -535,6 +528,9 @@ def _validate_w4a16_launch(query, config):
     is_uniform_trellis = _uniform_trellis_w4a16_tunable(query)
     is_mixed_trellis = _mixed_trellis_w4a16_tunable(query)
     is_trellis = is_uniform_trellis or is_mixed_trellis
+    resolved_mixed_tier_bits = (
+        _resolved_mixed_trellis_tier_bits(query) if is_mixed_trellis else None
+    )
     if config.backend != "w4a16" or not (
         is_block_codec
         or is_trellis
@@ -580,9 +576,8 @@ def _validate_w4a16_launch(query, config):
     if is_mixed_trellis:
         if tiles[0] < 128:
             raise ValueError("mixed Trellis FC1 requires tile_k >= 128")
-        if block > mixed_trellis_max_route_block_size(
-            _resolved_mixed_trellis_tier_bits(query)
-        ):
+        assert resolved_mixed_tier_bits is not None
+        if block > mixed_trellis_max_route_block_size(resolved_mixed_tier_bits):
             raise ValueError(
                 "mixed Trellis route-block size exceeds cooperative tier budget"
             )
@@ -613,7 +608,7 @@ def _validate_w4a16_launch(query, config):
         "e4m3_k32" if is_trellis else (query.w4a16_scale_format or "e4m3_k16")
     )
     weight_bits = (
-        mixed_trellis_max_planner_bits(_resolved_mixed_trellis_tier_bits(query))
+        mixed_trellis_max_planner_bits(resolved_mixed_tier_bits)
         if is_mixed_trellis
         else trellis_planner_weight_bits(query.trellis_bits or 3)
         if is_uniform_trellis

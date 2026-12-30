@@ -12902,7 +12902,20 @@ def _bind_projection_mixed_trellis_from_views(
             output_cast_target = output[:m]
             output_tensor = tensors["full_rotation_output"][:m]
         else:
-            output_tensor = output
+            if (
+                output.device != a.device
+                or output.ndim != 2
+                or int(output.shape[1]) != core_plan.k
+                or int(output.shape[0]) < m
+                or not output.is_contiguous()
+                or int(output.data_ptr()) % 16
+            ):
+                raise ValueError(
+                    "projection-mixed output must be contiguous, 16-byte-aligned "
+                    f"and have live or capacity shape float32[>={m},{core_plan.k}] "
+                    f"on {a.device}"
+                )
+            output_tensor = output[:m]
         if (
             tuple(output_tensor.shape) != (m, core_plan.k)
             or output_tensor.dtype != torch.float32

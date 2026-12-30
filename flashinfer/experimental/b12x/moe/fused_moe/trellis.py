@@ -823,6 +823,22 @@ def _projection_prepared(
     alloc = torch.empty if allocate is None else allocate
     dummy_scale = alloc((4,), dtype=torch.uint8, device=target_device)
     dummy_scale.zero_()
+    w2_counts = [
+        max(len(memberships[idx][2] if is_gated else memberships[idx][1]), 1)
+        for idx in range(n_tiers)
+    ]
+    w2_strides = [((count + 3) // 4) * 4 for count in w2_counts]
+    combined_w2_global = alloc(
+        (sum(w2_strides),), dtype=torch.float32, device=target_device
+    )
+    combined_w2_global.fill_(1.0)
+    tier_w2_gs = []
+    w2_offset = 0
+    for count, stride in zip(w2_counts, w2_strides, strict=True):
+        tier_w2_gs.append(combined_w2_global[w2_offset : w2_offset + count])
+        w2_offset += stride
+    shared_w13_global = alloc((num_experts,), dtype=torch.float32, device=target_device)
+    shared_w13_global.fill_(1.0)
     shared_workspace: torch.Tensor | None = None
     tiers: list[PreparedW4A16MoeWeights] = []
     for tier_index, bit in enumerate(resolved_tiers):
@@ -906,7 +922,8 @@ def _projection_prepared(
             fc2_pair_kind=None,
             fc1_pair_modes=None,
             fc2_pair_modes=None,
-            allocate=None,
+            global_scale=shared_w13_global,
+            allocate=allocate,
         )
         del gate, down, w13
         if is_gated:
@@ -915,22 +932,6 @@ def _projection_prepared(
             shared_workspace = prepared.workspace
         tiers.append(prepared)
 
-    w2_counts = [
-        max(len(memberships[idx][2] if is_gated else memberships[idx][1]), 1)
-        for idx in range(n_tiers)
-    ]
-    w2_strides = [((count + 3) // 4) * 4 for count in w2_counts]
-    combined_w2_global = alloc(
-        (sum(w2_strides),), dtype=torch.float32, device=target_device
-    )
-    combined_w2_global.fill_(1.0)
-    tier_w2_gs = []
-    w2_offset = 0
-    for count, stride in zip(w2_counts, w2_strides, strict=True):
-        tier_w2_gs.append(combined_w2_global[w2_offset : w2_offset + count])
-        w2_offset += stride
-    shared_w13_global = alloc((num_experts,), dtype=torch.float32, device=target_device)
-    shared_w13_global.fill_(1.0)
     combined_w13, tier_w13 = _coalesce_payloads(
         tuple(tier.w13 for tier in tiers), allocate=allocate
     )
@@ -1105,6 +1106,8 @@ def prepare_trellis_weights(
     from b12x.moe._shared.kernels.w4a16.host import validate_activation
 
     is_gated = validate_activation(activation)
+    if config.transform.expert.kind == "intermediate_hadamard" and not is_gated:
+        raise ValueError("intermediate Hadamard requires a gated activation")
     projections = 3 if is_gated else 2
     rate_tensor = (
         weights.rate.contiguous()

@@ -2514,6 +2514,7 @@ def _finalize_prepared_trellis_weights(
     intermediate_hadamard: bool = False,
     fc1_cpu_descriptors: torch.Tensor | None = None,
     fc2_cpu_descriptors: torch.Tensor | None = None,
+    global_scale: torch.Tensor | None = None,
     allocate=None,
 ) -> PreparedW4A16MoeWeights:
     """Shared validation and construction tail of the trellis preparers."""
@@ -2620,8 +2621,19 @@ def _finalize_prepared_trellis_weights(
             name="fc2 P33_P43 descriptors",
             cpu_descriptors=fc2_cpu_descriptors,
         )
-    global_scale = alloc((num_experts,), dtype=torch.float32, device=device)
-    global_scale.fill_(1.0)
+    if global_scale is None:
+        global_scale = alloc((num_experts,), dtype=torch.float32, device=device)
+        global_scale.fill_(1.0)
+    elif (
+        global_scale.device != device
+        or global_scale.dtype != torch.float32
+        or tuple(global_scale.shape) != (int(num_experts),)
+        or not global_scale.is_contiguous()
+    ):
+        raise ValueError(
+            "global_scale must be contiguous float32 "
+            f"[{int(num_experts)}] on the weight device"
+        )
     is_gated = up_suh is not None
     return PreparedW4A16MoeWeights(
         w13=w13.view(torch.int32) if w13.dtype == torch.int16 else w13,
