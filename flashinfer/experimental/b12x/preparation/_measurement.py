@@ -21,6 +21,9 @@ from .types import _prime, _close_all, call_scope
 # Surviving candidates complete three scored rounds within the leader margin.
 SURVIVOR_ROUNDS = 3
 ELIMINATION_MARGIN = 1.10
+# Multi-candidate collective screening tolerates wider cross-rank Round-0
+# jitter than local races (0/133 false eliminations on 4-GPU PCIe ledgers).
+COLLECTIVE_ELIMINATION_MARGIN = 1.20
 DEFAULT_SAMPLES = 2
 ROUND_BUDGET_US = 256.0
 # Each cold sample triggers a full-L2 DRAM sweep before the timed call.
@@ -624,6 +627,7 @@ def measure_race_steps(
     rounds=7,
     compilation_active=None,
     eliminate=False,
+    elimination_margin: float = ELIMINATION_MARGIN,
     champion=False,
     sample_observer=None,
     adaptive_repeats=True,
@@ -644,6 +648,13 @@ def measure_race_steps(
     """
     if type(rounds) is not int or rounds <= 0:
         raise ValueError("race rounds must be positive")
+    if (
+        isinstance(elimination_margin, bool)
+        or not isinstance(elimination_margin, (int, float))
+        or not math.isfinite(elimination_margin)
+        or elimination_margin <= 1.0
+    ):
+        raise ValueError("elimination_margin must be a finite number greater than 1.0")
     if score_fns is not None:
         score_fns = tuple(score_fns)
         if len(score_fns) != len(prepared.timers):
@@ -787,7 +798,7 @@ def measure_race_steps(
             active = [
                 index
                 for index in active
-                if best[index] <= ELIMINATION_MARGIN * leader
+                if best[index] <= elimination_margin * leader
                 or (champion and index == 0)
             ]
             prepared.active_count = len(active)

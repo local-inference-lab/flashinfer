@@ -217,10 +217,16 @@ validation error or cancellation stops the group at that boundary. Each rank
 queues one sample behind a stream gate; the coordinator releases it after every
 rank reports readiness. An untimed replay precedes input production and the
 timed replay to absorb rank-release skew. Each sample drains before submission
-of the next sample. Corresponding event samples reduce with **maximum across
-ranks** before repeat sizing, elimination, and winner selection. The tournament
-retains a champion and one challenger, bounding candidate operand residency to
-two fixtures plus graph/event and cache-eviction storage.
+of the next sample. Corresponding event samples reduce with **maximum across ranks** before
+repeat sizing, elimination, and winner selection. Larger collective catalogs screen the carried champion against bounded batches
+of challengers (up to eight per batch, throttled post-bind/pre-capture by
+private trial fixture bytes against a 128 MiB per-rank budget—falling back to
+pairwise when individual fixtures exceed 64 MiB, which still requires two
+resident fixtures, with transient pre-deferral bind residency bounded by at
+most one extra fixture—and staying pairwise for small or unknown-footprint
+unbucketed races) using three-round screening with a 1.20× elimination margin,
+then confirm dethroned batch winners and close runners-up in sequential
+pairwise Student-t playoffs with at most two resident fixtures.
 
 `PreparationProgress.ready_collective_tuning` carries
 `CollectiveTuningRequirement(key, ranks, step, payload)`. An embedding coordinator

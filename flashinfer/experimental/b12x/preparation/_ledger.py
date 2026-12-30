@@ -83,6 +83,8 @@ class RaceLedger:
         shard_count,
         local_indices,
         restored,
+        race_batch=None,
+        elimination_margin=None,
     ):
         self.job = job
         self.obligation = obligation
@@ -91,6 +93,8 @@ class RaceLedger:
         self.shard_count = shard_count
         self.local_indices = list(local_indices)
         self.restored = dict(restored)
+        self._race_batch = race_batch
+        self._elimination_margin = elimination_margin
         self.started_wall = time.time()
         self.started = time.perf_counter()
         self.phase_seconds = defaultdict(float)
@@ -133,12 +137,16 @@ class RaceLedger:
         """Return a ``measure_race_steps`` sample observer keyed by candidate index."""
         indices = [trial.index for trial in trials]
         rounds = self._playoff_rounds if playoff else self._rounds
+        offsets = {}
         if playoff:
             for index in indices:
-                rounds[index] = {}
+                existing = rounds.get(index)
+                offsets[index] = (max(existing) + 1) if existing else 0
 
         def observe(position, turn, repetition, samples):
-            cell = rounds[indices[position]].setdefault(turn, [0, 0.0, 0.0, 0])
+            cand_index = indices[position]
+            recorded_turn = turn + offsets.get(cand_index, 0)
+            cell = rounds[cand_index].setdefault(recorded_turn, [0, 0.0, 0.0, 0])
             cell[0] += len(samples)
             cell[1] += math.fsum(samples)
             cell[2] += math.fsum(value * value for value in samples)
@@ -291,10 +299,16 @@ class RaceLedger:
                     session.rounds, collective=self.kind == "collective"
                 ),
                 "samples": session.samples,
-                "race_batch": session.race_batch,
+                "race_batch": (
+                    session.race_batch if self._race_batch is None else self._race_batch
+                ),
                 "cache_policy": session.cache_policy,
                 "compile_workers": session.compile_workers,
-                "elimination_margin": ELIMINATION_MARGIN,
+                "elimination_margin": (
+                    ELIMINATION_MARGIN
+                    if self._elimination_margin is None
+                    else self._elimination_margin
+                ),
                 "survivor_rounds": SURVIVOR_ROUNDS,
                 "round_budget_us": ROUND_BUDGET_US,
                 "cold_round_max_samples": COLD_ROUND_MAX_SAMPLES,
