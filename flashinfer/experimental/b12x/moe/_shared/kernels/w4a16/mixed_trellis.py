@@ -413,6 +413,74 @@ class W4A16MixedTrellisKernel:
             )
 
     @cute.jit
+    def _emit_tier_dispatch(
+        self,
+        is_fc1: cutlass.Constexpr,
+        tier_id: cutlass.Constexpr,
+        tier: Int32,
+        gemm: cutlass.Constexpr,
+        local_expert: Int32,
+        a_flat: cute.Tensor,
+        a_alt_flat: cute.Tensor,
+        b_flat: cute.Tensor,
+        c_flat: cute.Tensor,
+        scales_flat: cute.Tensor,
+        global_scale: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        topk_weights: cute.Tensor,
+        c_tmp: cute.Tensor,
+        locks: cute.Tensor,
+        trellis_lut_addr: Int64,
+        smem_base: Int32,
+        tid: Int32,
+        route_block_idx: Int32,
+        output_n_tile: Int32,
+        reduce_k_tile: Int32,
+        reduce_tile_count: Int32,
+        reduce_slice_count: Int32,
+        reduce_slice_idx: Int32,
+        lock_slot: Int32,
+        active_size_m: Int32,
+        gate_experts: Int32,
+        up_experts: Int32,
+        fc2_experts: Int32,
+    ):
+        if cutlass.const_expr(is_fc1):
+            in_bounds = local_expert < gate_experts
+            if cutlass.const_expr(self.driver.activation_is_gated):
+                fc1_half_tiles = Int32(self.driver.fc1.n_tiles // 2)
+                if output_n_tile >= fc1_half_tiles:
+                    in_bounds = local_expert < up_experts
+        else:
+            in_bounds = local_expert < fc2_experts
+        if tier == Int32(tier_id) and in_bounds:
+            self._dispatch_tier_gemm(
+                gemm,
+                a_flat,
+                a_alt_flat,
+                b_flat,
+                c_flat,
+                scales_flat,
+                global_scale,
+                packed_route_indices,
+                topk_weights,
+                c_tmp,
+                locks,
+                trellis_lut_addr,
+                smem_base,
+                tid,
+                route_block_idx,
+                local_expert,
+                output_n_tile,
+                reduce_k_tile,
+                reduce_tile_count,
+                reduce_slice_count,
+                reduce_slice_idx,
+                lock_slot,
+                active_size_m,
+            )
+
+    @cute.jit
     def _emit_tier_tile(
         self,
         is_fc1: cutlass.Constexpr,
@@ -479,81 +547,68 @@ class W4A16MixedTrellisKernel:
             if descriptor >= Int32(0):
                 tier = descriptor >> Int32(_TIER_SHIFT)
                 local_expert = descriptor & Int32(_LOCAL_EXPERT_MASK)
-                # FC1 is bounded by the tier's FC1 slot count; FC2 by its own
-                # independent count, since per-projection membership lets the
-                # two differ. Both remain real bounds.
-                if cutlass.const_expr(is_fc1):
-                    tier0_in_bounds = local_expert < tier0_gate_experts
-                    if output_n_tile >= fc1_half_tiles:
-                        tier0_in_bounds = local_expert < tier0_up_experts
-                else:
-                    tier0_in_bounds = local_expert < tier0_fc2_experts
-                if tier == Int32(0) and tier0_in_bounds:
-                    if cutlass.const_expr(is_fc1):
-                        gemm = self.tier0.fc1
-                    else:
-                        gemm = self.tier0.fc2
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t0_b_flat,
-                        c_flat,
-                        t0_scales_flat,
-                        t0_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
-                if cutlass.const_expr(is_fc1):
-                    tier1_in_bounds = local_expert < tier1_gate_experts
-                    if output_n_tile >= fc1_half_tiles:
-                        tier1_in_bounds = local_expert < tier1_up_experts
-                else:
-                    tier1_in_bounds = local_expert < tier1_fc2_experts
-                if tier == Int32(1) and tier1_in_bounds:
-                    if cutlass.const_expr(is_fc1):
-                        gemm = self.tier1.fc1
-                    else:
-                        gemm = self.tier1.fc2
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t1_b_flat,
-                        c_flat,
-                        t1_scales_flat,
-                        t1_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    0,
+                    tier,
+                    self.tier0.fc1 if cutlass.const_expr(is_fc1) else self.tier0.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t0_b_flat,
+                    c_flat,
+                    t0_scales_flat,
+                    t0_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier0_gate_experts,
+                    tier0_up_experts,
+                    tier0_fc2_experts,
+                )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    1,
+                    tier,
+                    self.tier1.fc1 if cutlass.const_expr(is_fc1) else self.tier1.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t1_b_flat,
+                    c_flat,
+                    t1_scales_flat,
+                    t1_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier1_gate_experts,
+                    tier1_up_experts,
+                    tier1_fc2_experts,
+                )
 
     @cute.jit
     def __call__(
@@ -1090,120 +1145,99 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
             if descriptor >= Int32(0):
                 tier = descriptor >> Int32(_TIER_SHIFT)
                 local_expert = descriptor & Int32(_LOCAL_EXPERT_MASK)
-
-                if cutlass.const_expr(is_fc1):
-                    t0_in_bounds = local_expert < tier0_gate_experts
-                    if cutlass.const_expr(self.driver.activation_is_gated):
-                        if output_n_tile >= fc1_half_tiles:
-                            t0_in_bounds = local_expert < tier0_up_experts
-                else:
-                    t0_in_bounds = local_expert < tier0_fc2_experts
-                if tier == Int32(0) and t0_in_bounds:
-                    if cutlass.const_expr(is_fc1):
-                        gemm = self.tier0.fc1
-                    else:
-                        gemm = self.tier0.fc2
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t0_b_flat,
-                        c_flat,
-                        t0_scales_flat,
-                        t0_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
-
-                if cutlass.const_expr(is_fc1):
-                    t1_in_bounds = local_expert < tier1_gate_experts
-                    if cutlass.const_expr(self.driver.activation_is_gated):
-                        if output_n_tile >= fc1_half_tiles:
-                            t1_in_bounds = local_expert < tier1_up_experts
-                else:
-                    t1_in_bounds = local_expert < tier1_fc2_experts
-                if tier == Int32(1) and t1_in_bounds:
-                    if cutlass.const_expr(is_fc1):
-                        gemm = self.tier1.fc1
-                    else:
-                        gemm = self.tier1.fc2
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t1_b_flat,
-                        c_flat,
-                        t1_scales_flat,
-                        t1_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
-
-                if cutlass.const_expr(is_fc1):
-                    t2_in_bounds = local_expert < tier2_gate_experts
-                    if cutlass.const_expr(self.driver.activation_is_gated):
-                        if output_n_tile >= fc1_half_tiles:
-                            t2_in_bounds = local_expert < tier2_up_experts
-                else:
-                    t2_in_bounds = local_expert < tier2_fc2_experts
-                if tier == Int32(2) and t2_in_bounds:
-                    if cutlass.const_expr(is_fc1):
-                        gemm = self.tier2.fc1
-                    else:
-                        gemm = self.tier2.fc2
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t2_b_flat,
-                        c_flat,
-                        t2_scales_flat,
-                        t2_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    0,
+                    tier,
+                    self.tier0.fc1 if cutlass.const_expr(is_fc1) else self.tier0.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t0_b_flat,
+                    c_flat,
+                    t0_scales_flat,
+                    t0_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier0_gate_experts,
+                    tier0_up_experts,
+                    tier0_fc2_experts,
+                )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    1,
+                    tier,
+                    self.tier1.fc1 if cutlass.const_expr(is_fc1) else self.tier1.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t1_b_flat,
+                    c_flat,
+                    t1_scales_flat,
+                    t1_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier1_gate_experts,
+                    tier1_up_experts,
+                    tier1_fc2_experts,
+                )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    2,
+                    tier,
+                    self.tier2.fc1 if cutlass.const_expr(is_fc1) else self.tier2.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t2_b_flat,
+                    c_flat,
+                    t2_scales_flat,
+                    t2_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier2_gate_experts,
+                    tier2_up_experts,
+                    tier2_fc2_experts,
+                )
 
     @cute.jit
     def __call__(
@@ -1742,154 +1776,130 @@ class W4A16MixedTrellis4Kernel(W4A16MixedTrellisKernel):
             if descriptor >= Int32(0):
                 tier = descriptor >> Int32(_TIER_SHIFT)
                 local_expert = descriptor & Int32(_LOCAL_EXPERT_MASK)
-
-                if cutlass.const_expr(is_fc1):
-                    t0_in_bounds = local_expert < tier0_gate_experts
-                    if cutlass.const_expr(self.driver.activation_is_gated):
-                        if output_n_tile >= fc1_half_tiles:
-                            t0_in_bounds = local_expert < tier0_up_experts
-                else:
-                    t0_in_bounds = local_expert < tier0_fc2_experts
-                if tier == Int32(0) and t0_in_bounds:
-                    gemm = (
-                        self.tier0.fc1 if cutlass.const_expr(is_fc1) else self.tier0.fc2
-                    )
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t0_b_flat,
-                        c_flat,
-                        t0_scales_flat,
-                        t0_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
-
-                if cutlass.const_expr(is_fc1):
-                    t1_in_bounds = local_expert < tier1_gate_experts
-                    if cutlass.const_expr(self.driver.activation_is_gated):
-                        if output_n_tile >= fc1_half_tiles:
-                            t1_in_bounds = local_expert < tier1_up_experts
-                else:
-                    t1_in_bounds = local_expert < tier1_fc2_experts
-                if tier == Int32(1) and t1_in_bounds:
-                    gemm = (
-                        self.tier1.fc1 if cutlass.const_expr(is_fc1) else self.tier1.fc2
-                    )
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t1_b_flat,
-                        c_flat,
-                        t1_scales_flat,
-                        t1_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
-
-                if cutlass.const_expr(is_fc1):
-                    t2_in_bounds = local_expert < tier2_gate_experts
-                    if cutlass.const_expr(self.driver.activation_is_gated):
-                        if output_n_tile >= fc1_half_tiles:
-                            t2_in_bounds = local_expert < tier2_up_experts
-                else:
-                    t2_in_bounds = local_expert < tier2_fc2_experts
-                if tier == Int32(2) and t2_in_bounds:
-                    gemm = (
-                        self.tier2.fc1 if cutlass.const_expr(is_fc1) else self.tier2.fc2
-                    )
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t2_b_flat,
-                        c_flat,
-                        t2_scales_flat,
-                        t2_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
-
-                if cutlass.const_expr(is_fc1):
-                    t3_in_bounds = local_expert < tier3_gate_experts
-                    if cutlass.const_expr(self.driver.activation_is_gated):
-                        if output_n_tile >= fc1_half_tiles:
-                            t3_in_bounds = local_expert < tier3_up_experts
-                else:
-                    t3_in_bounds = local_expert < tier3_fc2_experts
-                if tier == Int32(3) and t3_in_bounds:
-                    gemm = (
-                        self.tier3.fc1 if cutlass.const_expr(is_fc1) else self.tier3.fc2
-                    )
-                    self._dispatch_tier_gemm(
-                        gemm,
-                        a_flat,
-                        a_alt_flat,
-                        t3_b_flat,
-                        c_flat,
-                        t3_scales_flat,
-                        t3_global_scale,
-                        packed_route_indices,
-                        topk_weights,
-                        c_tmp,
-                        locks,
-                        trellis_lut_addr,
-                        smem_base,
-                        tid,
-                        route_block_idx,
-                        local_expert,
-                        output_n_tile,
-                        reduce_k_tile,
-                        reduce_tile_count,
-                        reduce_slice_count,
-                        reduce_slice_idx,
-                        lock_slot,
-                        active_size_m,
-                    )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    0,
+                    tier,
+                    self.tier0.fc1 if cutlass.const_expr(is_fc1) else self.tier0.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t0_b_flat,
+                    c_flat,
+                    t0_scales_flat,
+                    t0_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier0_gate_experts,
+                    tier0_up_experts,
+                    tier0_fc2_experts,
+                )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    1,
+                    tier,
+                    self.tier1.fc1 if cutlass.const_expr(is_fc1) else self.tier1.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t1_b_flat,
+                    c_flat,
+                    t1_scales_flat,
+                    t1_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier1_gate_experts,
+                    tier1_up_experts,
+                    tier1_fc2_experts,
+                )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    2,
+                    tier,
+                    self.tier2.fc1 if cutlass.const_expr(is_fc1) else self.tier2.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t2_b_flat,
+                    c_flat,
+                    t2_scales_flat,
+                    t2_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier2_gate_experts,
+                    tier2_up_experts,
+                    tier2_fc2_experts,
+                )
+                self._emit_tier_dispatch(
+                    is_fc1,
+                    3,
+                    tier,
+                    self.tier3.fc1 if cutlass.const_expr(is_fc1) else self.tier3.fc2,
+                    local_expert,
+                    a_flat,
+                    a_alt_flat,
+                    t3_b_flat,
+                    c_flat,
+                    t3_scales_flat,
+                    t3_global_scale,
+                    packed_route_indices,
+                    topk_weights,
+                    c_tmp,
+                    locks,
+                    trellis_lut_addr,
+                    smem_base,
+                    tid,
+                    route_block_idx,
+                    output_n_tile,
+                    reduce_k_tile,
+                    reduce_tile_count,
+                    reduce_slice_count,
+                    reduce_slice_idx,
+                    lock_slot,
+                    active_size_m,
+                    tier3_gate_experts,
+                    tier3_up_experts,
+                    tier3_fc2_experts,
+                )
 
     @cute.jit
     def __call__(
@@ -2414,7 +2424,6 @@ _CACHE4: dict[tuple[object, ...], MixedTrellis4CompileResult] = {}
 register_program_cache(_CACHE)
 register_program_cache(_CACHE3)
 register_program_cache(_CACHE4)
-_ROUTE_PACK_WARMED: set[tuple[object, ...]] = set()
 
 
 def _mixed_route_num_experts(
@@ -2428,68 +2437,6 @@ def _mixed_route_num_experts(
             f"map={route_num_experts}, compiled={int(expected_route_num_experts)}"
         )
     return route_num_experts
-
-
-def warmup_mixed_trellis_route_pack(
-    launch: MixedTrellisCompileResult,
-    buffers: MixedTrellisBuffers,
-    *,
-    expert_map: torch.Tensor,
-) -> int:
-    """Materialize every route-pack specialization reachable by ``launch``.
-
-    Route packing buckets token capacity to powers of two. A profile pass at
-    the maximum batch therefore does not cover smaller decode, speculative,
-    or final-prefill-chunk buckets. Load those CUDA modules eagerly while the
-    serving framework is still profiling persistent memory, so KV sizing sees
-    their real driver footprint instead of discovering it under live traffic.
-    """
-    device = buffers.packed_route_indices.device
-    if device.type != "cuda":
-        raise RuntimeError("mixed Trellis route-pack warmup requires CUDA buffers")
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("mixed Trellis route-pack warmup cannot run during capture")
-
-    route_num_experts = _mixed_route_num_experts(
-        expert_map, int(launch.topk_sum.route_num_experts)
-    )
-    warmed = 0
-    pending_keys: list[tuple[object, ...]] = []
-    with torch.cuda.device(device):
-        device_index = int(torch.cuda.current_device())
-        for token_count in route_pack_warmup_token_counts(launch.size_m):
-            key = (
-                device_index,
-                str(launch.route_ids_dtype),
-                int(token_count),
-                int(launch.top_k),
-                route_num_experts,
-                int(launch.moe_block_size),
-                True,
-            )
-            if key in _ROUTE_PACK_WARMED:
-                continue
-            dummy_topk_ids = torch.zeros(
-                (token_count, launch.top_k),
-                dtype=launch.route_ids_dtype,
-                device=device,
-            )
-            pack_topk_routes_by_expert(
-                dummy_topk_ids,
-                launch.moe_block_size,
-                route_num_experts,
-                expert_map=expert_map,
-                packed_route_indices=buffers.packed_route_indices,
-                block_expert_ids=buffers.block_expert_ids,
-                packed_route_count=buffers.packed_route_count,
-                expert_offsets=buffers.expert_offsets,
-                expert_counts=buffers.expert_counts,
-            )
-            pending_keys.append(key)
-            warmed += 1
-        torch.cuda.current_stream(device).synchronize()
-        _ROUTE_PACK_WARMED.update(pending_keys)
-    return warmed
 
 
 def compile_mixed_trellis(
@@ -2518,243 +2465,40 @@ def compile_mixed_trellis(
     raw_routes: bool = False,
     output_dtype: str | None = None,
 ) -> MixedTrellisCompileResult:
-    effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
-    if route_ids_dtype not in (torch.int32, torch.int64):
-        raise TypeError("mixed Trellis route IDs must be int32 or int64")
-    if int(size_m) * int(top_k) > torch.iinfo(torch.int32).max:
-        raise ValueError("mixed Trellis routed-row count must fit in int32")
-    fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (
-        int(value) for value in force_tile_config
-    )
-    trellis_codebook = str(trellis_codebook).lower()
-    if trellis_codebook == "mul1":
-        raise ValueError(
-            "two-tier mixed Trellis does not support the MUL1 codebook; "
-            "use the uniform W4A16 Trellis path"
-        )
-    if fc1_tile_k < 128:
-        raise ValueError(
-            "mixed Trellis FC1 requires tile_k >= 128; narrower K tiles lose "
-            "large-M cross-tier partial reductions"
-        )
-    total_experts = int(tier0_num_experts) + int(tier1_num_experts)
-    if route_num_experts is None:
-        route_num_experts = total_experts
-    route_num_experts = int(route_num_experts)
-    if route_num_experts <= 0:
-        raise ValueError("mixed Trellis route_num_experts must be positive")
-    grouped_m8_fc2 = int(moe_block_size) in (32, 64)
+    """Compile the dedicated two-bitrate cooperative Trellis grid."""
 
-    def make_kernel(num_experts: int, bits: int) -> W4A16FusedMoeKernel:
-        return W4A16FusedMoeKernel(
-            size_m=size_m,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            num_experts=num_experts,
-            top_k=top_k,
-            activation="silu",
-            apply_router_weight_on_input=False,
-            zero_fc2_output=False,
-            fc1_tile_n=fc1_tile_n,
-            fc1_tile_k=fc1_tile_k,
-            fc2_tile_n=fc2_tile_n,
-            fc2_tile_k=fc2_tile_k,
-            moe_block_size=moe_block_size,
-            max_m_blocks=max_m_blocks,
-            fc2_moe_block_size=(8 if grouped_m8_fc2 else moe_block_size),
-            fc2_schedule_route_block_factor=(2 if grouped_m8_fc2 else 1),
-            element_dtype="fp16",
-            weight_layout="trellis_t256",
-            scale_format="e4m3_k32",
-            w13_layout="trellis_t256_proj",
-            trellis_bits=bits,
-            trellis_codebook=trellis_codebook,
-            intermediate_rotation=True,
-            full_rotation=True,
-            rotation_input_dtype=rotation_input_dtype,
-            broadcast_suh=broadcast_suh,
-            schedule_whole_tiles=True,
-            pipeline_stages=pipeline_stages,
-            small_m_occupancy=1,
-        )
-
-    tier0_bits = int(
-        normalize_trellis_bits(tier0_bits, allowed=TRELLIS256_INTEGER_BITS)
-    )
-    tier1_bits = int(
-        normalize_trellis_bits(tier1_bits, allowed=TRELLIS256_INTEGER_BITS)
-    )
-    kernel = W4A16MixedTrellisKernel(
-        driver=make_kernel(total_experts, tier0_bits),
-        tier0=make_kernel(int(tier0_num_experts), tier0_bits),
-        tier1=make_kernel(int(tier1_num_experts), tier1_bits),
-    )
-    # shared_words is the complete dynamically allocated MemRange used by the
-    # cooperative kernel. CUDA permits a launch exactly at the device's
-    # opt-in shared-memory limit; rejecting an additional 512 bytes here
-    # unnecessarily excludes the stock mixed-K tile geometry at block-64.
-    if kernel.shared_words * 4 > int(max_shared_mem):
-        raise ValueError(
-            "mixed Trellis shared-memory requirement exceeds the device limit: "
-            f"required={kernel.shared_words * 4} "
-            f"limit={int(max_shared_mem)}"
-        )
-    device = int(torch.cuda.current_device())
-    compile_key = (
-        "mixed_trellis",
-        kernel.__cache_key__,
-        str(route_ids_dtype),
-        int(size_m),
-        int(max_m_blocks),
-    )
-    cache_key = (device, compile_key)
-    topk_sum = compile_w4a16_topk_sum(
-        m=size_m,
-        topk=top_k,
+    return _compile_mixed_trellis_tiered(
+        tier_num_experts=(tier0_num_experts, tier1_num_experts),
+        tier_bits_in=(tier0_bits, tier1_bits),
+        kernel_cls=W4A16MixedTrellisKernel,
+        result_cls=MixedTrellisCompileResult,
+        cache=_CACHE,
+        cache_name="mixed_trellis",
+        size_m=size_m,
         hidden_size=hidden_size,
-        element_dtype="fp16",
-        full_rotation=True,
-        num_experts=total_experts,
-        route_num_experts=route_num_experts,
-        route_ids_dtype=route_ids_dtype,
-        use_expert_map=True,
-        broadcast_svh=broadcast_svh,
-        output_dtype=output_dtype,
-        raw_routes=raw_routes,
-    )
-    cached = _CACHE.get(cache_key)
-    if cached is not None:
-        # Compilation is independent of an artifact's tier partition. Replace
-        # plan metadata and the top-k launch on every cache lookup so one
-        # artifact cannot leak its partition into another artifact.
-        return attach_programs(
-            replace(
-                cached,
-                topk_sum=topk_sum,
-                tier0_num_experts=int(tier0_num_experts),
-                tier1_num_experts=int(tier1_num_experts),
-                sms=int(sms),
-                broadcast_suh=bool(broadcast_suh),
-                broadcast_svh=bool(broadcast_svh),
-                reserve_sms=int(reserve_sms),
-            ),
-            cached.compiled,
-            topk_sum,
-        )
-
-    compile_m = _fake_m_for_specialization(size_m)
-    compile_rows = compile_m * top_k
-    fc1_cols = 2 * intermediate_size
-    cutlass_dtype = cutlass.Float16
-    rotation_dtype = _cutlass_element_dtype(rotation_input_dtype)
-
-    def tensor(dtype, elements: int, *, align: int = 16):
-        return cute.runtime.make_fake_compact_tensor(
-            dtype, (max(int(elements), 1),), assumed_align=align
-        )
-
-    def tier_args():
-        return (
-            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        )
-
-    scratch_elements = max(
-        fc1_cols * compile_rows,
-        hidden_size * compile_rows,
-        4 * 256 * moe_block_size * 256,
-    )
-    compile_args = (
-        make_ptr(rotation_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        *tier_args(),
-        *tier_args(),
-        tensor(cutlass_dtype, compile_rows * fc1_cols),
-        tensor(cutlass_dtype, compile_rows * intermediate_size),
-        tensor(cutlass_dtype, compile_rows * hidden_size),
-        tensor(cutlass.Int32, moe_block_size),
-        tensor(cutlass.Int32, 1),
-        tensor(cutlass.Int32, 1, align=4),
-        make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
-        tensor(cutlass.Float32, scratch_elements),
-        tensor(cutlass.Float32, scratch_elements),
-        tensor(cutlass.Int32, 4 * 256 + 2),
-        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        Int32(tier0_num_experts),
-        Int32(tier1_num_experts),
-        # FC2 counts are independent artifact data; trace with the FC1 values.
-        Int32(tier0_num_experts),
-        Int32(tier1_num_experts),
-        1,
-        1,
-        current_cuda_stream(),
-        # Gate-count trace placeholders (keyword-only, last in the signature);
-        # real counts ride each launch.
-        Int32(tier0_num_experts),
-        Int32(tier1_num_experts),
-        # Up-count trace placeholders; real counts ride each launch too.
-        Int32(tier0_num_experts),
-        Int32(tier1_num_experts),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=kernel, cache_key=cache_key
-    )
-    compiled = b12x_compile(
-        kernel,
-        *compile_args,
-        compile_spec=KernelCompileSpec.from_key(
-            "moe.w4a16.mixed_trellis",
-            W4A16MixedTrellisKernel.ABI_VERSION,
-            compile_key,
-        ),
-        dsl_compile_options=OptLevel(2),
-    )
-    result = MixedTrellisCompileResult(
-        compiled=compiled,
-        topk_sum=topk_sum,
-        size_m=int(size_m),
-        hidden_size=int(hidden_size),
-        intermediate_size=int(intermediate_size),
-        top_k=int(top_k),
-        tier0_num_experts=int(tier0_num_experts),
-        tier1_num_experts=int(tier1_num_experts),
-        tier0_bits=int(tier0_bits),
-        tier1_bits=int(tier1_bits),
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        max_m_blocks=max_m_blocks,
+        sms=sms,
+        max_shared_mem=max_shared_mem,
+        force_tile_config=force_tile_config,
         trellis_codebook=trellis_codebook,
-        fc1_tile_k=fc1_tile_k,
-        fc1_tile_n=fc1_tile_n,
-        fc2_tile_k=fc2_tile_k,
-        fc2_tile_n=fc2_tile_n,
-        moe_block_size=int(moe_block_size),
-        fc2_moe_block_size=int(kernel.driver.fc2.moe_block_size),
-        fc2_schedule_route_block_factor=int(
-            kernel.driver.fc2.schedule_route_block_factor
-        ),
-        max_m_blocks=int(max_m_blocks),
-        blocks_per_sm=int(kernel.blocks_per_sm),
-        sms=int(sms),
-        shared_memory_bytes=int(kernel.shared_words * 4),
-        rotation_input_dtype=str(rotation_input_dtype),
+        moe_block_size=moe_block_size,
+        rotation_input_dtype=rotation_input_dtype,
         route_ids_dtype=route_ids_dtype,
-        broadcast_suh=bool(broadcast_suh),
-        broadcast_svh=bool(broadcast_svh),
-        reserve_sms=int(reserve_sms),
+        broadcast_suh=broadcast_suh,
+        broadcast_svh=broadcast_svh,
+        route_num_experts=route_num_experts,
+        reserve_sms=reserve_sms,
+        activation="silu",
+        relu2_clamp_scale=None,
+        pipeline_stages=pipeline_stages,
+        raw_routes=raw_routes,
+        output_dtype=output_dtype,
     )
-    result = attach_programs(result, compiled, topk_sum)
-    _CACHE[cache_key] = result
-    return result
 
 
-_MIXED_TRELLIS_TIER_WORDS = {3: "three", 4: "four"}
+_MIXED_TRELLIS_TIER_WORDS = {2: "two", 3: "three", 4: "four"}
 
 
 def _compile_mixed_trellis_tiered(
@@ -2800,6 +2544,11 @@ def _compile_mixed_trellis_tiered(
         activation, relu2_clamp_scale
     )
     trellis_codebook = str(trellis_codebook).lower()
+    if tier_count == 2 and trellis_codebook == MUL1:
+        raise ValueError(
+            "two-tier mixed Trellis does not support the MUL1 codebook; "
+            "use the uniform W4A16 Trellis path"
+        )
     if trellis_codebook not in ("mcg", MUL1):
         raise ValueError(
             f"{tier_word}-tier mixed Trellis supports only the MCG or MUL1 codebook; "
@@ -3744,24 +3493,6 @@ def _validate_mixed_trellis_tier_storage(
             )
 
 
-def _mixed_trellis_projection_counts(
-    name: str,
-    values: tuple[int, int] | None,
-    defaults: tuple[int, int],
-) -> tuple[int, int]:
-    if values is None:
-        return defaults
-    if (
-        not isinstance(values, tuple)
-        or len(values) != 2
-        or any(
-            not isinstance(value, int) or isinstance(value, bool) for value in values
-        )
-    ):
-        raise TypeError(f"mixed Trellis {name} must contain two integer counts")
-    return tuple(int(value) for value in values)
-
-
 def _mixed_trellis_tier_pointers(tier: MixedTrellisTier) -> tuple[object, ...]:
     return (
         make_ptr(
@@ -3816,164 +3547,21 @@ def bind_mixed_trellis(
 ) -> MixedTrellisBinding:
     """Validate immutable K3/K4 artifacts and bind their launch pointers."""
 
-    _require_capture_safe_descriptor_metadata(descriptor_map)
-    if (gate_experts is None) != (up_experts is None):
-        raise ValueError(
-            "mixed Trellis projection-tight storage requires paired "
-            "gate_experts/up_experts"
-        )
-    counts = (
-        int(launch.tier0_num_experts),
-        int(launch.tier1_num_experts),
-    )
-    gate_counts = _mixed_trellis_projection_counts("gate_experts", gate_experts, counts)
-    up_counts = _mixed_trellis_projection_counts("up_experts", up_experts, counts)
     tiers = (tier0, tier1)
-    bits = (launch.tier0_bits, launch.tier1_bits)
-    device = tier0.w13.device
-    for tier_id, (tier, expected_experts, tier_bits) in enumerate(
-        zip(tiers, counts, bits, strict=True)
-    ):
-        actual_experts = int(tier.num_experts)
-        if actual_experts != expected_experts:
-            raise ValueError(
-                f"mixed Trellis tier{tier_id} has {actual_experts} experts, "
-                f"expected the launch-plan count {expected_experts}"
-            )
-        tier_codebook = str(tier.trellis_codebook).lower()
-        if tier_codebook != launch.trellis_codebook:
-            raise ValueError(
-                f"mixed Trellis tier{tier_id} uses codebook {tier_codebook!r}, "
-                f"expected the launch-plan codebook {launch.trellis_codebook!r}"
-            )
-        _validate_mixed_trellis_tier_storage(
-            name=f"tier{tier_id}",
-            tier=tier,
-            expected_experts=expected_experts,
-            bits=tier_bits,
-            hidden_size=launch.hidden_size,
-            intermediate_size=launch.intermediate_size,
-            device=device,
-            gate_experts=gate_counts[tier_id],
-            up_experts=up_counts[tier_id],
-        )
-
-    total_experts = sum(counts)
-    route_num_experts = _mixed_route_num_experts(
-        global_to_combined, int(launch.topk_sum.route_num_experts)
-    )
-    for name, mapping, expected_entries in (
-        ("global_to_combined", global_to_combined, route_num_experts),
-        ("descriptor_map", descriptor_map, 3 * total_experts),
-    ):
-        if (
-            mapping.dtype != torch.int32
-            or mapping.device != device
-            or not mapping.is_contiguous()
-            or int(mapping.numel()) != expected_entries
-        ):
-            raise ValueError(
-                f"mixed Trellis {name} must be contiguous int32 on {device} "
-                f"with {expected_entries} elements"
-            )
-    _check_descriptor_projection_counts(
-        descriptor_map,
-        total_experts,
-        gate_counts=gate_counts,
-        up_counts=up_counts,
-    )
-    for name, table, expected_elements in (
-        (
-            "intermediate rotations",
-            rotations.intermediate,
-            total_experts * 3 * launch.intermediate_size,
-        ),
-        (
-            "gate SUH",
-            rotations.gate_suh,
-            (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
-        ),
-        (
-            "up SUH",
-            rotations.up_suh,
-            (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
-        ),
-        (
-            "down SVH",
-            rotations.down_svh,
-            (1 if launch.broadcast_svh else total_experts) * launch.hidden_size,
-        ),
-    ):
-        if (
-            table.dtype != torch.float16
-            or table.device != device
-            or not table.is_contiguous()
-            or int(table.numel()) != expected_elements
-            or int(table.data_ptr()) % 16 != 0
-        ):
-            raise ValueError(
-                f"mixed Trellis {name} must be contiguous fp16 on {device} "
-                f"with {expected_elements} elements and at least 16-byte alignment"
-            )
-
     return MixedTrellisBinding(
         launch=launch,
         tiers=tiers,
         global_to_combined=global_to_combined,
         descriptor_map=descriptor_map,
         rotations=rotations,
-        gate_counts=gate_counts,
-        up_counts=up_counts,
-        fc2_counts=tuple(int(tier.w2_global_scale.numel()) for tier in tiers),
-        total_experts=total_experts,
-        route_num_experts=route_num_experts,
-        device=device,
-        tier_pointers=tuple(_mixed_trellis_tier_pointers(tier) for tier in tiers),
-        descriptor_map_ptr=make_ptr(
-            cutlass.Int32,
-            descriptor_map.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        intermediate_rotations_ptr=make_ptr(
-            cutlass.Float16,
-            rotations.intermediate.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        gate_suh_ptr=make_ptr(
-            cutlass.Float16,
-            rotations.gate_suh.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        up_suh_ptr=make_ptr(
-            cutlass.Float16,
-            rotations.up_suh.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        global_to_combined_ptr=make_ptr(
-            cutlass.Int32,
-            global_to_combined.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        down_svh_ptr=make_ptr(
-            cutlass.Float16,
-            rotations.down_svh.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        trellis_lut_ptr=make_ptr(
-            cutlass.Uint8,
-            (
-                _trellis256_execution_lut(device, launch.trellis_codebook).data_ptr()
-                if codebook_requires_lut(launch.trellis_codebook)
-                else rotations.gate_suh.data_ptr()
-            ),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
+        **_bind_mixed_trellis_artifacts(
+            tiers,
+            global_to_combined,
+            descriptor_map,
+            rotations,
+            launch,
+            gate_experts=gate_experts,
+            up_experts=up_experts,
         ),
     )
 
@@ -4572,5 +4160,4 @@ __all__ = [
     "run_bound_mixed_trellis",
     "run_bound_mixed_trellis3",
     "run_bound_mixed_trellis4",
-    "warmup_mixed_trellis_route_pack",
 ]

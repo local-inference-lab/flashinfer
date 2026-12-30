@@ -309,6 +309,156 @@ def test_gpu_ergo_raw_routes_relu2_mul1_parity_and_cudagraph(
 
 
 @pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
+def test_gpu_ergo_raw_routes_pool_arena_materialize_and_bind() -> None:
+    """The W4A16 arena pool key/materialization/prewarm path binds routes outputs."""
+    from b12x.moe.fused_moe._impl import (
+        allocate_tp_moe_workspace_pool,
+        b12x_moe_fp4,
+        build_tp_moe_fp4_binding,
+        materialize_tp_moe_arena_workspaces,
+        TPMoEScratchCaps,
+    )
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig
+
+    device = torch.device("cuda")
+    tier_bits, uniform = (3,), True
+    num_experts, hidden, inter, top_k, m = 16, 256, 256, 4, 5
+    codes, rate, in_sc, inter_sc, out_sc, raw_up, raw_dn, up_bits_list, dn_bits_list = (
+        _build_ergo_synthetic_layer(
+            num_experts=num_experts,
+            hidden=hidden,
+            inter=inter,
+            tier_bits=tier_bits,
+            seed=2026 + num_experts + hidden + m + len(tier_bits),
+            uniform=uniform,
+        )
+    )
+    src = TrellisSource(
+        config=_mul1_config("uniform"),
+        uniform_bits=tier_bits[0],
+        extent=TrellisExtent(
+            global_intermediate_size=inter * 4,
+            first_slot=0,
+            slot_count=inter // 32,
+        ),
+    )
+    wp = fused_moe.plan_weights(
+        source=src,
+        activation=ActivationSpec(
+            mode=ActivationMode.A16,
+            nonlinearity="relu2",
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=MoEGeometry(
+            num_experts=num_experts, hidden_size=hidden, intermediate_size=inter
+        ),
+    )
+    pe = fused_moe.prepare_weights(
+        plan=wp,
+        weights=TrellisWeights(
+            codes=codes,
+            rate=rate,
+            input_scales=ScaleFactors(vectors=in_sc),
+            intermediate_scales=ScaleFactors(vectors=inter_sc),
+            output_scales=ScaleFactors(vectors=out_sc),
+        ),
+        device=device,
+    )
+    assert fused_moe.supports_route_output(pe)
+
+    gen = torch.Generator(device="cpu").manual_seed(4242)
+    x = (torch.randn((m, hidden), generator=gen) * 0.05).to(
+        device=device, dtype=torch.bfloat16
+    )
+    ids = torch.stack(
+        [
+            torch.randperm(num_experts, generator=gen, dtype=torch.int32)[:top_k]
+            for _ in range(m)
+        ]
+    ).to(device=device)
+    ids[0, -1] = -1
+    w = torch.ones((m, top_k), dtype=torch.float32, device=device)
+    out = torch.full(
+        (m, top_k, hidden), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    decode_config = MoeDecodeConfig(
+        backend="w4a16",
+        route_planner="internal",
+        max_active_clusters=None,
+        w4a16_route_mode="packed",
+    )
+    caps = TPMoEScratchCaps(
+        weight_plan=wp._impl,
+        max_tokens=m,
+        num_topk=top_k,
+        device=device,
+        decode_config=decode_config,
+        quant_mode="w4a16",
+        output_layout="routes",
+        core_token_counts=(m,),
+    )
+    pool = allocate_tp_moe_workspace_pool()
+    materialize_tp_moe_arena_workspaces(pool, caps=caps)
+    workspace = next(iter(pool.workspaces.values()))
+    assert workspace.raw_routes is True
+    assert workspace.full_rotation_output is None
+    binding = build_tp_moe_fp4_binding(
+        scratch=pool,
+        a=x,
+        experts=pe._impl,
+        topk_weights=w,
+        topk_ids=ids,
+        output=out,
+        input_scales_static=True,
+        quant_mode="w4a16",
+        decode_config=decode_config,
+    )
+    assert binding.output_layout == "routes"
+    assert binding.output.shape == (m, top_k, hidden)
+    b12x_moe_fp4(binding=binding)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[0, -1], torch.zeros_like(out[0, -1]))
+    out_eager = out.clone()
+
+    graph = torch.cuda.CUDAGraph()
+    out.fill_(float("nan"))
+    with torch.cuda.graph(graph):
+        b12x_moe_fp4(binding=binding)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(out, out_eager)
+
+    lut = _mul1_lut_fp16(device)
+    h128 = _hadamard_128(device)
+    in_sc_d, inter_sc_d, out_sc_d = (
+        in_sc.to(device),
+        inter_sc.to(device),
+        out_sc.to(device),
+    )
+    checked = 0
+    for t in range(min(m, 2)):
+        for r in range(min(top_k, 3)):
+            e = int(ids[t, r].item())
+            if e < 0:
+                continue
+            w_up = _dequantize_mul1_matrix(
+                raw_up[e], up_bits_list[e], in_sc_d[e], inter_sc_d[e, 0], lut, h128
+            )
+            w_dn = _dequantize_mul1_matrix(
+                raw_dn[e], dn_bits_list[e], inter_sc_d[e, 1], out_sc_d[e], lut, h128
+            )
+            z = F.relu(x[t].float() @ w_up.transpose(0, 1))
+            y_ref = (z * z) @ w_dn.transpose(0, 1)
+            y_got = out[t, r].float()
+            rel = (y_got - y_ref).norm() / y_ref.norm().clamp_min(1e-6)
+            assert float(rel) < 2e-2, f"t={t} r={r} e={e} rel_err={float(rel)}"
+            checked += 1
+    assert checked > 0
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
 @pytest.mark.parametrize(
     "tier_bits,uniform",
     [

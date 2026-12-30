@@ -40,7 +40,6 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     make_mixed_trellis3_buffers,
     run_bound_mixed_trellis,
     run_bound_mixed_trellis3,
-    warmup_mixed_trellis_route_pack,
 )
 from b12x.moe._shared.kernels.w4a16.prepare import (
     prepare_trellis256_moe_weights,
@@ -80,6 +79,9 @@ def test_mixed_kernel_uses_runtime_expert_bounds() -> None:
     emit_source = textwrap.dedent(
         inspect.getsource(W4A16MixedTrellisKernel._emit_tier_tile)
     )
+    dispatch_source = textwrap.dedent(
+        inspect.getsource(W4A16MixedTrellisKernel._emit_tier_dispatch)
+    )
     kernel_source = textwrap.dedent(inspect.getsource(W4A16MixedTrellisKernel.kernel))
     call_parameters = inspect.signature(W4A16MixedTrellisKernel.__call__).parameters
 
@@ -92,14 +94,23 @@ def test_mixed_kernel_uses_runtime_expert_bounds() -> None:
     assert "self.tier1.num_experts" not in emit_source
     assert "self.total_experts" not in emit_source
     assert "self.total_experts" not in kernel_source
+    assert "self.total_experts" not in dispatch_source
     for projection in ("fc2", "gate", "up"):
-        assert f"local_expert < tier0_{projection}_experts" in emit_source
-        assert f"local_expert < tier1_{projection}_experts" in emit_source
+        for tier in range(2):
+            name = f"tier{tier}_{projection}_experts"
+            assert f"local_expert < {name}" not in emit_source
+            assert name in emit_source
+    assert "local_expert < gate_experts" in dispatch_source
+    assert "local_expert < up_experts" in dispatch_source
+    assert "local_expert < fc2_experts" in dispatch_source
 
 
 def test_three_tier_kernel_uses_projection_specific_k3_k4_k5_bounds() -> None:
     emit_source = textwrap.dedent(
         inspect.getsource(W4A16MixedTrellis3Kernel._emit_tier_tile3)
+    )
+    dispatch_source = textwrap.dedent(
+        inspect.getsource(W4A16MixedTrellisKernel._emit_tier_dispatch)
     )
     call_parameters = inspect.signature(W4A16MixedTrellis3Kernel.__call__).parameters
 
@@ -108,7 +119,11 @@ def test_three_tier_kernel_uses_projection_specific_k3_k4_k5_bounds() -> None:
         for projection in ("fc2", "gate", "up"):
             name = f"tier{tier}_{projection}_experts"
             assert name in call_parameters
-            assert f"local_expert < {name}" in emit_source
+            assert name in emit_source
+            assert f"local_expert < {name}" not in emit_source
+    assert "local_expert < gate_experts" in dispatch_source
+    assert "local_expert < up_experts" in dispatch_source
+    assert "local_expert < fc2_experts" in dispatch_source
 
 
 def test_mixed_runtime_rejects_invalid_raw_tier_storage() -> None:
@@ -869,7 +884,11 @@ def test_projection_padded_launch_uses_exact_route_namespace() -> None:
 
     assert launch.topk_sum.num_experts == 7
     assert launch.topk_sum.route_num_experts == 6
-    assert warmup_mixed_trellis_route_pack(launch, buffers, expert_map=route_map) > 0
+    assert buffers.packed_route_indices.numel() >= max_packed_route_slots(
+        2 * 3,
+        launch.moe_block_size,
+        route_map.numel(),
+    )
 
 
 @pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")

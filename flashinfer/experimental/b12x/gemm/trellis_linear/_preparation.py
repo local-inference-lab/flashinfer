@@ -58,6 +58,14 @@ def query_from_weight(
     rate_axis = weight.trellis_rate_axis
     layout = "native" if pair_kind is None else f"{str(pair_kind).lower()}_{rate_axis}"
     dtype = _dtype_name(input_dtype)
+    in_tree_transform = False
+    if hadamard_128 is not None:
+        supplied = (
+            hadamard_128
+            if callable(hadamard_128)
+            else getattr(hadamard_128, "had_r_128", None)
+        )
+        in_tree_transform = bool(getattr(supplied, "_b12x_in_tree_hadamard_128", False))
     return TrellisQuery(
         max_rows=int(max_rows),
         in_features=int(weight.in_features),
@@ -73,6 +81,7 @@ def query_from_weight(
         output_mode=output_mode,
         c_tmp_mode=c_tmp_mode,
         transform_mode="supplied" if hadamard_128 is not None else "extension",
+        in_tree_transform=in_tree_transform,
         gemm_output_provided=gemm_output_provided,
         input_f16_provided=input_f16_provided,
         rotated_f16_provided=rotated_f16_provided,
@@ -121,7 +130,7 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
                 dense_route_fast_path=True,
             )
         }
-        if query.transform_mode == "extension":
+        if query.transform_mode == "extension" or query.in_tree_transform:
             from b12x.moe._shared.kernels.w4a16.kernel.hadamard128 import (
                 compile_w4a16_hadamard128,
             )
@@ -583,6 +592,7 @@ def plan(
     invocation = FrozenMapping(invocation)
     if invocation:
         raise ValueError("Trellis invocation semantics belong in TrellisQuery")
+    in_tree_transform = False
     if hadamard_128 is not None:
         supplied = (
             hadamard_128
@@ -591,11 +601,16 @@ def plan(
         )
         if not callable(supplied):
             raise TypeError("hadamard_128 must be callable or expose had_r_128")
+        in_tree_transform = bool(getattr(supplied, "_b12x_in_tree_hadamard_128", False))
     if query.transform_mode != (
         "supplied" if hadamard_128 is not None else "extension"
     ):
         raise ValueError(
             "Trellis transform metadata differs from the supplied transform"
+        )
+    if query.in_tree_transform != in_tree_transform:
+        raise ValueError(
+            "Trellis in-tree transform metadata differs from the supplied transform"
         )
     if query.c_tmp_mode != ("provided" if c_tmp is not None else "internal"):
         raise ValueError("Trellis c_tmp metadata differs from the supplied workspace")
@@ -722,7 +737,12 @@ def plan(
             if not codebook_requires_lut(query.codebook)
             else _trellis256_execution_lut(resolved_device, query.codebook)
         )
-        if hadamard_128 is None:
+        supplied_had128 = (
+            None if hadamard_128 is None else _resolve_exl3_hadamard_128(hadamard_128)
+        )
+        if supplied_had128 is None or bool(
+            getattr(supplied_had128, "_b12x_in_tree_hadamard_128", False)
+        ):
             from b12x.moe._shared.kernels.w4a16.kernel.hadamard128 import (
                 make_in_tree_hadamard_128,
             )
@@ -735,7 +755,7 @@ def plan(
             )
             extra_deps = (pre_launcher, post_launcher)
         else:
-            resolved_had128 = _resolve_exl3_hadamard_128(hadamard_128)
+            resolved_had128 = supplied_had128
             extra_deps = ()
         return _TrellisExecutionState(
             query=query,

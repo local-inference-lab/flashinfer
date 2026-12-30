@@ -2579,12 +2579,13 @@ def _finalize_prepared_trellis_weights(
             "dummy_scale must be contiguous aligned uint8[4] on the weight device"
         )
     if workspace is None:
-        ws_tmp = _make_workspace(device, max_blocks_per_sm=4)
         if allocate is not None:
-            workspace = allocate(ws_tmp.shape, dtype=ws_tmp.dtype, device=device)
-            workspace.copy_(ws_tmp)
+            sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+            workspace = allocate(
+                (max(sms * 4 + 2, 0),), dtype=torch.int32, device=device
+            ).zero_()
         else:
-            workspace = ws_tmp
+            workspace = _make_workspace(device, max_blocks_per_sm=4)
     elif (
         workspace.device != device
         or workspace.dtype != torch.int32

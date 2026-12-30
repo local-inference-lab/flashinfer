@@ -378,4 +378,5 @@ def make_in_tree_hadamard_128(
             )
 
     had_r_128._b12x_supports_bf16_io = True
+    had_r_128._b12x_in_tree_hadamard_128 = True
     return had_r_128

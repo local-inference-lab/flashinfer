@@ -83,6 +83,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _resolve_trellis_small_m_occupancy,
     _w4a16_small_m_splitk_enabled,
 )
+from b12x.moe._shared.kernels.w4a16.kernel.activation import canonical_clamped_relu2
 from b12x.moe._shared.kernels.w4a16.kernel.gemm import W4A16GemmKernel
 
 
@@ -3020,22 +3021,18 @@ class W4A16FusedMoeKernel:
                     if cutlass.const_expr(self.has_relu2_clamp):
                         cscale = cutlass.Float32(self.relu2_clamp_scale)
                         inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
-                        ig0 = cutlass.BFloat16(
-                            cscale
-                            * cute.math.tanh(ig0 * inv_cscale, fastmath=self.fast_math)
-                        ).to(cutlass.Float32)
-                        ig1 = cutlass.BFloat16(
-                            cscale
-                            * cute.math.tanh(ig1 * inv_cscale, fastmath=self.fast_math)
-                        ).to(cutlass.Float32)
-                        ig2 = cutlass.BFloat16(
-                            cscale
-                            * cute.math.tanh(ig2 * inv_cscale, fastmath=self.fast_math)
-                        ).to(cutlass.Float32)
-                        ig3 = cutlass.BFloat16(
-                            cscale
-                            * cute.math.tanh(ig3 * inv_cscale, fastmath=self.fast_math)
-                        ).to(cutlass.Float32)
+                        ig0 = canonical_clamped_relu2(
+                            ig0, cscale, inv_cscale, self.fast_math
+                        )
+                        ig1 = canonical_clamped_relu2(
+                            ig1, cscale, inv_cscale, self.fast_math
+                        )
+                        ig2 = canonical_clamped_relu2(
+                            ig2, cscale, inv_cscale, self.fast_math
+                        )
+                        ig3 = canonical_clamped_relu2(
+                            ig3, cscale, inv_cscale, self.fast_math
+                        )
                     z = cutlass.Float32(0.0)
                     if ig0 < z:
                         ig0 = z
@@ -3045,24 +3042,14 @@ class W4A16FusedMoeKernel:
                         ig2 = z
                     if ig3 < z:
                         ig3 = z
-                    if cutlass.const_expr(not self.rotation_input_is_fp16):
-                        h0 = cutlass.BFloat16(ig0 * ig0).to(cutlass.Float32)
-                        h1 = cutlass.BFloat16(ig1 * ig1).to(cutlass.Float32)
-                        h2 = cutlass.BFloat16(ig2 * ig2).to(cutlass.Float32)
-                        h3 = cutlass.BFloat16(ig3 * ig3).to(cutlass.Float32)
-                        a0 = h0 * sd0
-                        a1 = h1 * sd1
-                        a2 = h2 * sd2
-                        a3 = h3 * sd3
-                    else:
-                        h0 = cutlass.Float16(ig0 * ig0).to(cutlass.Float32)
-                        h1 = cutlass.Float16(ig1 * ig1).to(cutlass.Float32)
-                        h2 = cutlass.Float16(ig2 * ig2).to(cutlass.Float32)
-                        h3 = cutlass.Float16(ig3 * ig3).to(cutlass.Float32)
-                        a0 = cutlass.Float16(h0 * sd0).to(cutlass.Float32)
-                        a1 = cutlass.Float16(h1 * sd1).to(cutlass.Float32)
-                        a2 = cutlass.Float16(h2 * sd2).to(cutlass.Float32)
-                        a3 = cutlass.Float16(h3 * sd3).to(cutlass.Float32)
+                    h0 = self._cast_elem(ig0 * ig0).to(cutlass.Float32)
+                    h1 = self._cast_elem(ig1 * ig1).to(cutlass.Float32)
+                    h2 = self._cast_elem(ig2 * ig2).to(cutlass.Float32)
+                    h3 = self._cast_elem(ig3 * ig3).to(cutlass.Float32)
+                    a0 = self._cast_elem(h0 * sd0).to(cutlass.Float32)
+                    a1 = self._cast_elem(h1 * sd1).to(cutlass.Float32)
+                    a2 = self._cast_elem(h2 * sd2).to(cutlass.Float32)
+                    a3 = self._cast_elem(h3 * sd3).to(cutlass.Float32)
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_base = Int64(row) * isz64 + col0
                 self._store_elem_quad(activated_bf16_flat, out_base, o0, o1, o2, o3)
@@ -3566,9 +3553,7 @@ class W4A16FusedMoeKernel:
                 if cutlass.const_expr(self.has_relu2_clamp):
                     cscale = cutlass.Float32(self.relu2_clamp_scale)
                     inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
-                    x = cutlass.BFloat16(
-                        cscale * cute.math.tanh(x * inv_cscale, fastmath=self.fast_math)
-                    ).to(cutlass.Float32)
+                    x = canonical_clamped_relu2(x, cscale, inv_cscale, self.fast_math)
                 if x < cutlass.Float32(0.0):
                     x = cutlass.Float32(0.0)
                 activated_bf16_flat[idx] = self._cast_elem(x * x)

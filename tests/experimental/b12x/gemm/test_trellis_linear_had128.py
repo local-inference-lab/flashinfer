@@ -396,6 +396,97 @@ def test_trellis_linear_mul1_bf16_gemm_output_overflow() -> None:
     assert float(rel) < 2e-2, f"rel_err={float(rel)}"
 
 
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
+def test_trellis_linear_supplied_in_tree_had128_is_precompiled_for_frozen_capture() -> (
+    None
+):
+    """A supplied in-tree callable must carry its precompiled pre/post launchers."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device="cpu").manual_seed(9010)
+    k, n, bits, m = 512, 256, 5, 16
+    tile_words = trellis_tile_i16(bits)
+    trellis = torch.randint(
+        -32768, 32767, (k // 16, n // 16, tile_words), generator=gen, dtype=torch.int16
+    ).to(device=device)
+    suh = torch.ones((k,), dtype=torch.float16, device=device)
+    svh = torch.ones((n,), dtype=torch.float16, device=device)
+    weight = trellis_linear.prepare_weight(
+        trellis, suh, svh, codebook="mul1", params_dtype=torch.float16
+    )
+    x = (torch.randn((m, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    rotated_f16 = torch.empty((m, k), dtype=torch.float16, device=device)
+    gemm_output = torch.empty((m, n), dtype=torch.float16, device=device)
+
+    had = make_in_tree_hadamard_128()
+    query = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=torch.bfloat16,
+        output_mode="provided",
+        c_tmp_mode="internal",
+        hadamard_128=had,
+        gemm_output_provided=True,
+        input_f16_provided=False,
+        rotated_f16_provided=True,
+        output_f16_provided=False,
+    )
+    assert query.transform_mode == "supplied"
+    assert query.in_tree_transform is True
+    pl = trellis_linear.plan(query, weight=weight, hadamard_128=had)
+
+    def _make_call(state):
+        return PreparedCall(
+            run=lambda: state.run(
+                x,
+                output=out,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+            ),
+            produce=lambda: None,
+        )
+
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare(
+            (
+                pl.request(
+                    name="tl_supplied_in_tree_had128",
+                    prepare_call=_make_call,
+                ),
+            )
+        )
+        state = require_prepared(pl, "gemm.trellis_linear", device)
+        assert len(state.__b12x_dependencies__) == 3  # gemm + had128_pre + had128_post
+        with kernel_resolution_guard("supplied in-tree Hadamard-128 frozen capture"):
+            state.run(
+                x,
+                output=out,
+                gemm_output=gemm_output,
+                rotated_f16=rotated_f16,
+            )
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out).all()
+            out_eager = out.clone()
+
+            graph = torch.cuda.CUDAGraph()
+            out.fill_(float("nan"))
+            with torch.cuda.graph(graph):
+                state.run(
+                    x,
+                    output=out,
+                    gemm_output=gemm_output,
+                    rotated_f16=rotated_f16,
+                )
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(out).all()
+            assert torch.equal(out, out_eager)
+
+
 def test_clear_w4a16_kernel_cache_clears_had128_and_resolve_rejects_none() -> None:
     from b12x.moe._shared.kernels.w4a16.kernel.execution import (
         _resolve_exl3_hadamard_128,

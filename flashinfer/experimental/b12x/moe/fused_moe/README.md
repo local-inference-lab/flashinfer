@@ -492,6 +492,43 @@ compile jobs, binds, and raises
 arms. Attaching a runtime to experts that carry a descriptor rebinds them and
 requires the same identity.
 
+## Mixed-tier Trellis MoE and W4A16 route outputs
+
+`TrellisSource.tier_bits` selects projection-tiered mixed-width Trellis MoE.
+It accepts two to four distinct canonical rates with `per_expert` or
+`per_expert_projection` granularity and is mutually exclusive with
+`uniform_bits`. Two-rate declarations resolve to a three-tier execution plan;
+the dedicated two-tier `compile_mixed_trellis` API rejects MUL1, while three-
+and four-tier MUL1 plans are supported for both gated activations and ungated
+`relu2`/`clamped_relu2` (with `relu2_clamp_scale`). MCG tiers require at least
+K3, 2- and 3-tier MCG plans are capped at K3/K4/K5, and 4-tier MCG plans may
+include K6. Projection-tiered MUL1 ungated plans use the canonical
+`clamped_relu2` rounding (`bf16(scale * tanh(x / scale))`, ReLU, then square in
+the FP16 element precision).
+
+W4A16 full-rotation Trellis plans can expose unweighted route outputs with
+`ExecutionCapacity(output_layout="routes")`. Route outputs are always
+caller-owned: the binding requires a contiguous `[>= m, top_k, hidden]` tensor
+on the input device with either the activation dtype or FP32, and no eager
+allocation is made for a missing buffer even outside capture. Invalid route
+entries (negative or unmapped route IDs) are unspecified; consumers must mask
+them with the route IDs before applying weights. For the prepared-plan path,
+`plan_execution(...)` declares `output_layout="routes"` and
+`bind(..., output=route_output)` accepts the 3-D buffer. For the pool/arena
+path, materialize the workspace with `TPMoEScratchCaps(output_layout="routes")`
+through `materialize_tp_moe_arena_workspaces` and bind the resulting workspace
+with the same 3-D `output` (the pool key includes the output layout, and the
+routes workspace carries preplanned routed top-k sum launches for the
+activation and FP32 output dtypes).
+
+Ungated full-rotation Trellis MoE (including mixed-tier MUL1 and EXL3 route
+outputs) defaults its FC2 C matrix to BF16 (`fc2_output_dtype="bf16"`) even
+though the GEMM operands and intermediate caches are FP16; `zero_fc2_output`
+writes BF16 zeros accordingly. The ungated activation squares ReLU(clamped)
+values in FP16 element precision and rounds the post-scale product back to FP16
+before the intermediate Hadamard, matching the canonical references. Gated
+plans retain the activation-dtype C matrix unless explicitly overridden.
+
 CPU contract checks:
 
 ```sh

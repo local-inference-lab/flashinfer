@@ -121,6 +121,15 @@ class TrellisSource:
     preparation verifies it against the rate tensor. Omitting it retains the
     native config's K3 LUT or K3/K4/K5 projection-tiered MCG contract.
 
+    ``tier_bits`` declares a mixed-rate bundle: two to four distinct canonical
+    bitrates, mutually exclusive with ``uniform_bits``, and requiring
+    ``per_expert`` or ``per_expert_projection`` rate granularity. Entries must
+    pass the codebook's bit validation: MCG requires at least K3, and 2- and
+    3-tier MCG plans are capped at K3/K4/K5 while 4-tier MCG plans may include
+    K6. MUL1 accepts its canonical integer and half-bit rates; two-rate
+    declarations are expanded to a three-tier execution plan, while the
+    dedicated two-tier mixed-Trellis compile API itself rejects MUL1.
+
     ``source_format`` names the *container* the tensors come from. Both values
     describe the same v2 config contract; they select the prepared layout:
     ``b12x_trellis`` produces the W4A16 trellis-native bundle, ``trellismx``

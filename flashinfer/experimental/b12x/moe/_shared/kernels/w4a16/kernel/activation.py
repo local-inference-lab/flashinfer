@@ -24,6 +24,20 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
 )
 
 
+@cute.jit
+def canonical_clamped_relu2(
+    x: cutlass.Float32,
+    scale: cutlass.Float32,
+    inv_scale: cutlass.Float32,
+    fast_math: cutlass.Constexpr,
+):
+    """Round ``scale * tanh(x / scale)`` to BF16 before ReLU and squaring."""
+
+    return cutlass.BFloat16(
+        scale * cute.math.tanh(x * inv_scale, fastmath=fast_math)
+    ).to(cutlass.Float32)
+
+
 class W4A16ActivationKernel:
     def __init__(
         self,
@@ -212,9 +226,7 @@ class W4A16ActivationKernel:
                 if cutlass.const_expr(self.has_relu2_clamp):
                     cscale = cutlass.Float32(self.relu2_clamp_scale)
                     inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
-                    x = cutlass.BFloat16(
-                        cscale * cute.math.tanh(x * inv_cscale, fastmath=self.fast_math)
-                    ).to(cutlass.Float32)
+                    x = canonical_clamped_relu2(x, cscale, inv_cscale, self.fast_math)
                 if x < cutlass.Float32(0.0):
                     x = cutlass.Float32(0.0)
                 activated_flat[idx] = self._cast_elem(x * x)
