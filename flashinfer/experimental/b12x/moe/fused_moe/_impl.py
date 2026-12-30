@@ -5867,11 +5867,12 @@ def _plan_core_workspace(
                 raise ValueError(
                     f"trellis_bits must be one of {TRELLIS256_BITS}, got {trellis_bits!r}"
                 ) from exc
-            trellis_tile_config = trellis_tile_config or (
-                (64, 256, 64, 256)
-                if (int(k) % 256 == 0 and int(n) % 256 == 0)
-                else (64, 128, 64, 128)
-            )
+            if not projection_mixed_trellis:
+                trellis_tile_config = trellis_tile_config or (
+                    (64, 256, 64, 256)
+                    if (int(k) % 256 == 0 and int(n) % 256 == 0)
+                    else (64, 128, 64, 128)
+                )
             if trellis_pair_kinds and (
                 trellis_bits != 3 or is_half_bit_trellis(trellis_bits) or int(n) != 256
             ):

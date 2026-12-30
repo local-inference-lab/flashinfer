@@ -9,8 +9,8 @@ from typing import TypeAlias
 from .._shared.trellis_codebooks import (
     TRELLIS256_BITS,
     is_canonical_trellis_bits,
-    normalize_trellis_bits,
     validate_codebook_bits,
+    validate_trellis_tier_bits,
 )
 from .config import RateGranularity, TrellisConfig
 
@@ -181,31 +181,11 @@ class TrellisSource:
                 raise TypeError(
                     "TrellisSource.tier_bits must be a tuple of canonical bitrates"
                 )
-            raw_tiers = tuple(self.tier_bits)
-            if not 2 <= len(raw_tiers) <= 4:
-                raise ValueError(
-                    f"tier_bits must contain 2, 3, or 4 distinct bitrates; got {raw_tiers!r}"
-                )
-            norm_list: list[int | float] = []
-            for bit in raw_tiers:
-                if not is_canonical_trellis_bits(bit):
-                    raise ValueError(
-                        f"tier_bits entries must be in {TRELLIS256_BITS}, got {bit!r}"
-                    )
-                cb = normalize_trellis_bits(bit)
-                validate_codebook_bits(self.config.codebook.value, cb)
-                if self.config.codebook.value == "mcg":
-                    if cb < 3:
-                        raise ValueError("MCG trellis execution requires at least K3")
-                    if len(raw_tiers) in (2, 3) and cb > 5:
-                        raise ValueError(
-                            "2- and 3-tier mixed MCG trellis execution supports only K3, K4, and K5"
-                        )
-                norm_list.append(cb)
-            if len(set(norm_list)) != len(norm_list):
-                raise ValueError(
-                    f"tier_bits must not contain duplicates; got {raw_tiers!r}"
-                )
+            tier_bits = validate_trellis_tier_bits(
+                self.config.codebook.value,
+                self.tier_bits,
+                require_canonical=True,
+            )
             if self.config.rate.granularity not in (
                 RateGranularity.PER_EXPERT,
                 RateGranularity.PER_EXPERT_PROJECTION,
@@ -213,7 +193,7 @@ class TrellisSource:
                 raise ValueError(
                     "tier_bits requires per_expert or per_expert_projection rate granularity"
                 )
-            object.__setattr__(self, "tier_bits", tuple(sorted(norm_list)))
+            object.__setattr__(self, "tier_bits", tier_bits)
         if self.extent is not None and not isinstance(self.extent, TrellisExtent):
             raise TypeError("TrellisSource.extent must be a TrellisExtent or None")
 

@@ -33,6 +33,7 @@ from b12x._lib.quant.iq2_xs import iq2_xs_execution_lut
 from b12x.moe._shared.kernels.activations import is_gated_moe_activation
 from b12x._lib.utils.pointers import make_ptr
 from b12x.moe._shared.kernels.activations import (
+    GATED_MOE_ACTIVATIONS,
     normalize_moe_activation,
     normalize_relu2_clamp_scale_for_activation,
 )
@@ -41,7 +42,6 @@ from b12x._lib.program_cache import register_program_cache
 from contextlib import nullcontext
 from dataclasses import replace
 import torch
-from b12x.moe._shared.kernels.w4a16.host import validate_activation
 from b12x.moe._shared.kernels.w4a16.kernel.buffers import _rot_scales_dummy
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _COMPACT_BLOCK_LAYOUTS,
@@ -169,7 +169,7 @@ def compile_w4a16_fused_moe(
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     device = int(torch.cuda.current_device()) if torch.cuda.is_available() else None
     activation = normalize_moe_activation(activation)
-    is_gated = validate_activation(activation)
+    is_gated = activation in GATED_MOE_ACTIVATIONS
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
         activation,
         swiglu_limit,
@@ -1022,6 +1022,8 @@ def _w4a16_fused_moe_launch_flat(
     activation_amax_arg = (
         activation_amax if activation_amax is not None else w13_global_scale
     ).view(-1)
+    norm_activation = normalize_moe_activation(activation)
+    is_gated = norm_activation in GATED_MOE_ACTIVATIONS
     if intermediate_rotation:
         if rot_scales is None:
             raise ValueError("intermediate_rotation launch requires rot_scales")
@@ -1033,11 +1035,9 @@ def _w4a16_fused_moe_launch_flat(
         ):
             raise ValueError("rot_scales must be contiguous fp16 on the input device")
         rot_rows = int(num_experts) if full_rotation else int(m) * int(topk)
-        rot_width = (
-            6
-            if intermediate_hadamard
-            else (3 if validate_activation(activation) else 2)
-        ) * int(intermediate_size)
+        rot_width = (6 if intermediate_hadamard else (3 if is_gated else 2)) * int(
+            intermediate_size
+        )
         min_rot_elems = rot_rows * rot_width
         if int(rot_scales.numel()) < min_rot_elems:
             raise ValueError(
@@ -1056,10 +1056,9 @@ def _w4a16_fused_moe_launch_flat(
         raise ValueError(
             "exact projection-major trellis_t256 rotation requires a_input_up"
         )
-    launch_is_gated_early = validate_activation(activation)
     if (
         full_rotation
-        and launch_is_gated_early
+        and is_gated
         and not external_input_boundary
         and a_input_up is None
     ):
@@ -1068,7 +1067,7 @@ def _w4a16_fused_moe_launch_flat(
         a_input_up = a_input
     if (
         full_rotation
-        and launch_is_gated_early
+        and is_gated
         and not external_input_boundary
         and not intermediate_hadamard
         and a_input_up.data_ptr() == a_input.data_ptr()
@@ -1086,7 +1085,6 @@ def _w4a16_fused_moe_launch_flat(
         )
     if rotation_input is None:
         rotation_input = a_input
-    norm_activation = normalize_moe_activation(activation)
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
         norm_activation,
         swiglu_limit,
@@ -1107,14 +1105,13 @@ def _w4a16_fused_moe_launch_flat(
     )
     broadcast_suh = False
     if full_rotation:
-        launch_is_gated = validate_activation(activation)
-        if suh_gate_table is None or (launch_is_gated and suh_up_table is None):
+        if suh_gate_table is None or (is_gated and suh_up_table is None):
             raise ValueError(
                 "full_rotation launch requires suh_gate_table and suh_up_table"
-                if launch_is_gated
+                if is_gated
                 else "ungated full_rotation launch requires suh_gate_table"
             )
-        if not launch_is_gated and suh_up_table is not None:
+        if not is_gated and suh_up_table is not None:
             raise ValueError(
                 "ungated full_rotation launch does not accept suh_up_table"
             )
@@ -1124,7 +1121,7 @@ def _w4a16_fused_moe_launch_flat(
             )
         suh_gate_arg = suh_gate_table.reshape(-1)
         broadcast_suh = suh_gate_arg.numel() == hidden_size
-        if launch_is_gated:
+        if is_gated:
             assert suh_up_table is not None
             if suh_up_table.data_ptr() % 8 != 0:
                 raise ValueError(
@@ -1274,11 +1271,7 @@ def _w4a16_fused_moe_launch_flat(
     w2_scale_ptr = int(w2_scale_i32.data_ptr())
     _exec_descriptor_keepalive: list[object] = []
     if weight_layout == "trellis_t256":
-        fc1_n = (
-            2 * int(intermediate_size)
-            if is_gated_moe_activation(norm_activation)
-            else int(intermediate_size)
-        )
+        fc1_n = 2 * int(intermediate_size) if is_gated else int(intermediate_size)
         w13_min, w13_max, w13_step = _trellis256_payload_byte_bounds(
             num_experts=int(num_experts),
             size_k=int(hidden_size),

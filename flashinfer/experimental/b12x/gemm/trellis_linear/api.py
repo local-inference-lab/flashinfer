@@ -92,7 +92,16 @@ def run(
     c_tmp: Optional[torch.Tensor] = None,
     weight: Optional[PreparedWeight] = None,
 ) -> torch.Tensor:
-    """Run a session-prepared exact-M Trellis declaration."""
+    """Run a session-prepared exact-M Trellis declaration.
+
+    Workspace tensors declared as provided in the query must be passed with
+    matching presence here.  ``c_tmp`` is required only for ``c_tmp_mode="call"``
+    queries (contiguous, 16-byte-aligned float32 on the plan device with at
+    least the planned ``trellis_linear.c_tmp`` element count); ``internal`` and
+    ``provided`` plans reject a ``c_tmp`` argument.  The optional ``weight``
+    overrides the plan's prepared weight when it is a ``PreparedWeight`` with
+    matching device and declaration metadata.
+    """
     state = require_prepared(plan, "gemm.trellis_linear", x.device)
     return state.run(
         x,

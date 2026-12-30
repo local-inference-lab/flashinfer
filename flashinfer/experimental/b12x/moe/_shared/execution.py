@@ -40,6 +40,7 @@ from .trellis_codebooks import (
     is_half_bit_trellis as _is_half_bit_trellis,
     normalize_trellis_bits as _normalize_trellis_bits,
     validate_codebook_bits as _validate_trellis_codebook_bits,
+    validate_trellis_tier_bits as _validate_trellis_tier_bits,
 )
 
 #: The ``trellismx`` container's decode law and coupled-boundary blocks.  Its
@@ -408,8 +409,18 @@ class MoEWeightPreparationPlan:
             if codebook == "mcg" and bits == 2:
                 raise ValueError("MCG Trellis weights require trellis_bits>=3")
             object.__setattr__(self, "trellis_codebook", codebook)
+            granularity = (
+                "uniform"
+                if self.trellis_rate_granularity is None
+                else str(self.trellis_rate_granularity).lower()
+            )
+            tiered = self.trellis_tier_bits is not None or (
+                codebook == _TRELLIS_MCG and granularity == "per_expert_projection"
+            )
             default_tile_config = (
-                (64, 256, 64, 256)
+                (128, 128, 128, 128)
+                if tiered
+                else (64, 256, 64, 256)
                 if (self.hidden_size % 256 == 0 and self.intermediate_size % 256 == 0)
                 else (64, 128, 64, 128)
             )
@@ -423,11 +434,6 @@ class MoEWeightPreparationPlan:
                 )
             object.__setattr__(self, "trellis_bits", bits)
             object.__setattr__(self, "trellis_tile_config", tile_config)
-            granularity = (
-                "uniform"
-                if self.trellis_rate_granularity is None
-                else str(self.trellis_rate_granularity).lower()
-            )
             pair_kinds = (
                 None
                 if self.trellis_pair_kinds is None
@@ -518,33 +524,16 @@ class MoEWeightPreparationPlan:
                     raise ValueError(
                         f"trellis_tier_bits requires codebook 'mcg' or 'mul1'; got {codebook!r}"
                     )
-                raw_tiers = tuple(
-                    _normalize_trellis_bits(v) for v in self.trellis_tier_bits
+                tier_bits = _validate_trellis_tier_bits(
+                    codebook, self.trellis_tier_bits
                 )
-                if not 2 <= len(raw_tiers) <= 4 or len(set(raw_tiers)) != len(
-                    raw_tiers
-                ):
-                    raise ValueError(
-                        f"trellis_tier_bits must contain 2..4 distinct bitrates; got {raw_tiers!r}"
-                    )
-                for tb in raw_tiers:
-                    _validate_trellis_codebook_bits(codebook, tb)
+                for tb in tier_bits:
                     if _is_half_bit_trellis(tb) and self.quant_modes != frozenset(
                         {"w4a16"}
                     ):
                         raise ValueError(
                             f"half-bit Trellis tier rate {tb} bpw requires W4A16-only quant_modes"
                         )
-                    if codebook == "mcg":
-                        if tb < 3:
-                            raise ValueError(
-                                "MCG Trellis weights require trellis_bits>=3"
-                            )
-                        if len(raw_tiers) in (2, 3) and tb > 5:
-                            raise ValueError(
-                                "2- and 3-tier mixed MCG Trellis execution supports only K3, K4, and K5"
-                            )
-                tier_bits = tuple(sorted(raw_tiers))
             blocks = (
                 None
                 if self.intermediate_hadamard_blocks is None

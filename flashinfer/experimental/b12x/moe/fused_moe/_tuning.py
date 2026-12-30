@@ -20,6 +20,7 @@ from b12x.moe._shared.trellis_codebooks import (
     mixed_trellis_max_planner_bits,
     mixed_trellis_max_route_block_size,
     trellis_planner_weight_bits,
+    validate_trellis_tier_bits,
 )
 
 from dataclasses import dataclass, replace
@@ -806,15 +807,15 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
             "MoE trellis_pair_kinds must be a non-empty tuple of non-empty strings"
         )
     if query.trellis_tier_bits is not None:
-        if (
-            not isinstance(query.trellis_tier_bits, tuple)
-            or not 2 <= len(query.trellis_tier_bits) <= 4
-            or any(not is_canonical_trellis_bits(v) for v in query.trellis_tier_bits)
-            or len(set(query.trellis_tier_bits)) != len(query.trellis_tier_bits)
-        ):
+        if not isinstance(query.trellis_tier_bits, tuple):
             raise ValueError(
                 "MoE trellis_tier_bits must be a tuple of 2..4 distinct canonical bitrates"
             )
+        validate_trellis_tier_bits(
+            query.trellis_codebook or "mcg",
+            query.trellis_tier_bits,
+            require_canonical=True,
+        )
     if query.intermediate_hadamard_blocks is not None and (
         not isinstance(query.intermediate_hadamard_blocks, tuple)
         or len(query.intermediate_hadamard_blocks) != 2

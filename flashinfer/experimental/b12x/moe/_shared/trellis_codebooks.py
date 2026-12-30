@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import TypeAlias
 
 TrellisBits: TypeAlias = int | float
@@ -350,3 +350,50 @@ def validate_codebook_bits(codebook: str, bits: TrellisBits) -> None:
             f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
             f"got codebook {codebook!r}"
         )
+
+
+def validate_trellis_tier_bits(
+    codebook: str,
+    tier_bits: Iterable[TrellisBits],
+    *,
+    require_canonical: bool = False,
+) -> tuple[int | float, ...]:
+    """Validate and sort a mixed-Trellis tier bitrate tuple.
+
+    A tier bundle contains two to four distinct bitrates, and each bitrate must
+    be defined for ``codebook``.  ``mcg`` requires at least K3, and 2- and
+    3-tier MCG bundles are capped at K3/K4/K5 while 4-tier bundles may include
+    K6.  With ``require_canonical`` each entry must already carry its canonical
+    type before validation; otherwise integer-valued and half-integer numeric
+    forms are normalized first.
+    """
+
+    raw_tiers = tuple(tier_bits)
+    if require_canonical:
+        for bit in raw_tiers:
+            if not is_canonical_trellis_bits(bit):
+                raise ValueError(
+                    f"tier_bits entries must be canonical bitrates in "
+                    f"{TRELLIS256_BITS}, got {bit!r}"
+                )
+    normalized = tuple(normalize_trellis_bits(bit) for bit in raw_tiers)
+    if not 2 <= len(normalized) <= 4:
+        raise ValueError(
+            f"tier_bits must contain 2, 3, or 4 distinct bitrates; got {raw_tiers!r}"
+        )
+    if len(set(normalized)) != len(normalized):
+        raise ValueError(
+            "tier_bits must contain 2, 3, or 4 distinct bitrates and must not "
+            f"contain duplicates; got {raw_tiers!r}"
+        )
+    for bit in normalized:
+        validate_codebook_bits(codebook, bit)
+        if codebook == MCG:
+            if bit < 3:
+                raise ValueError("MCG Trellis weights require trellis_bits>=3")
+            if len(normalized) in (2, 3) and bit > 5:
+                raise ValueError(
+                    "2- and 3-tier mixed MCG Trellis execution supports only "
+                    "K3, K4, and K5"
+                )
+    return tuple(sorted(normalized))
