@@ -3041,14 +3041,27 @@ class W4A16FusedMoeKernel:
                         ig2 = z
                     if ig3 < z:
                         ig3 = z
-                    h0 = self._cast_elem(ig0 * ig0).to(cutlass.Float32)
-                    h1 = self._cast_elem(ig1 * ig1).to(cutlass.Float32)
-                    h2 = self._cast_elem(ig2 * ig2).to(cutlass.Float32)
-                    h3 = self._cast_elem(ig3 * ig3).to(cutlass.Float32)
-                    a0 = self._cast_elem(h0 * sd0).to(cutlass.Float32)
-                    a1 = self._cast_elem(h1 * sd1).to(cutlass.Float32)
-                    a2 = self._cast_elem(h2 * sd2).to(cutlass.Float32)
-                    a3 = self._cast_elem(h3 * sd3).to(cutlass.Float32)
+                    # Keep BF16 range for BF16 rotation inputs so post-ReLU^2
+                    # intermediates > 65,504 do not overflow to Inf/NaN before
+                    # multiplying by down input scale sd (dn_suh).
+                    if cutlass.const_expr(self.rotation_input_dtype != "fp16"):
+                        h0 = cutlass.BFloat16(ig0 * ig0).to(cutlass.Float32)
+                        h1 = cutlass.BFloat16(ig1 * ig1).to(cutlass.Float32)
+                        h2 = cutlass.BFloat16(ig2 * ig2).to(cutlass.Float32)
+                        h3 = cutlass.BFloat16(ig3 * ig3).to(cutlass.Float32)
+                        a0 = h0 * sd0
+                        a1 = h1 * sd1
+                        a2 = h2 * sd2
+                        a3 = h3 * sd3
+                    else:
+                        h0 = cutlass.Float16(ig0 * ig0).to(cutlass.Float32)
+                        h1 = cutlass.Float16(ig1 * ig1).to(cutlass.Float32)
+                        h2 = cutlass.Float16(ig2 * ig2).to(cutlass.Float32)
+                        h3 = cutlass.Float16(ig3 * ig3).to(cutlass.Float32)
+                        a0 = cutlass.Float16(h0 * sd0).to(cutlass.Float32)
+                        a1 = cutlass.Float16(h1 * sd1).to(cutlass.Float32)
+                        a2 = cutlass.Float16(h2 * sd2).to(cutlass.Float32)
+                        a3 = cutlass.Float16(h3 * sd3).to(cutlass.Float32)
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_base = Int64(row) * isz64 + col0
                 self._store_elem_quad(activated_bf16_flat, out_base, o0, o1, o2, o3)
