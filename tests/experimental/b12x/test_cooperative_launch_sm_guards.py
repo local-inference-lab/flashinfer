@@ -677,6 +677,8 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
     monkeypatch.setattr(b12x_device.torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(b12x_device, "get_active_sm_count", _fake_get_active_sm_count)
 
+    dev = torch.device("cuda", 0)
+
     def _make_buffers():
         return SimpleNamespace(
             rotation_gate=torch.zeros(16, dtype=torch.bfloat16),
@@ -692,7 +694,9 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
             fc1_scratch=torch.zeros(16, dtype=torch.float32),
             fc2_scratch=torch.zeros(16, dtype=torch.float32),
             workspace=torch.zeros(1024, dtype=torch.int32),
-            output=torch.zeros((1, 128), dtype=torch.bfloat16),
+            output=_FakeCudaTensor(
+                torch.zeros((1, 128), dtype=torch.bfloat16), device=dev
+            ),
         )
 
     launch2 = SimpleNamespace(
@@ -820,7 +824,6 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
         trellis_lut_ptr=0,
     )
 
-    dev = torch.device("cuda", 0)
     x = _FakeCudaTensor(torch.zeros((1, 128), dtype=torch.bfloat16), device=dev)
     topk_ids = _FakeCudaTensor(torch.zeros((1, 2), dtype=torch.int32), device=dev)
     topk_weights = _FakeCudaTensor(torch.ones((1, 2), dtype=torch.float32), device=dev)

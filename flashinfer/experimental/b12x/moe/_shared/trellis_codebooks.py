@@ -190,8 +190,13 @@ def mixed_trellis_max_planner_bits(
     return int(default)
 
 
+MIXED_TRELLIS_DEFAULT_MAX_ROUTE_BLOCK_SIZE = 48
+
+
 def mixed_trellis_max_route_block_size(
-    tier_bits: Sequence[TrellisBits] | None, *, default: int = 48
+    tier_bits: Sequence[TrellisBits] | None,
+    *,
+    default: int = MIXED_TRELLIS_DEFAULT_MAX_ROUTE_BLOCK_SIZE,
 ) -> int:
     """Maximum packed route block size supported by mixed-Trellis shared memory."""
 

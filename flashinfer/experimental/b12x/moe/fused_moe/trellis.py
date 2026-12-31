@@ -1109,11 +1109,7 @@ def prepare_trellis_weights(
     if config.transform.expert.kind == "intermediate_hadamard" and not is_gated:
         raise ValueError("intermediate Hadamard requires a gated activation")
     projections = 3 if is_gated else 2
-    rate_tensor = (
-        weights.rate.contiguous()
-        if weights.rate.device.type == "cuda"
-        else weights.rate.to(device=device).contiguous()
-    )
+    rate_tensor = weights.rate.contiguous()
     rates = _local_rate_matrix(
         config,
         rate_tensor,

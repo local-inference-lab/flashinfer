@@ -128,6 +128,7 @@ from b12x.moe._shared.trellis_codebooks import TRELLIS256_BITS
 from b12x.moe._shared.trellis_codebooks import is_half_bit_trellis
 from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from b12x.moe._shared.trellis_codebooks import (
+    MIXED_TRELLIS_DEFAULT_MAX_ROUTE_BLOCK_SIZE,
     mixed_trellis_max_planner_bits,
     mixed_trellis_max_route_block_size,
     trellis_planner_weight_bits,
@@ -196,7 +197,9 @@ _W4A8_CONVERT_SCRATCH_MB_DEFAULT = 64
 # these views keep the historical local names.
 _FP4_SOURCE_FORMATS = {name: name for name in _EXECUTION_SOURCE_FORMATS}
 _TRELLIS_SOURCE_FORMATS = frozenset(_EXECUTION_TRELLIS_SOURCE_FORMATS)
-_PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE = 48
+_PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE = (
+    MIXED_TRELLIS_DEFAULT_MAX_ROUTE_BLOCK_SIZE
+)
 _W4A16_SCALE_FORMATS = {
     "iq2_xs": "iq2_xs",
     "iq2_xxs": "iq2_xxs",
@@ -5922,9 +5925,7 @@ def _plan_core_workspace(
                 if w4a16_block_size_m is not None
                 else select_route_block_size_m(token_capacity, topk, route_E)
             )
-            max_mixed_bsm = mixed_trellis_max_route_block_size(
-                resolved_tiers, default=_PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE
-            )
+            max_mixed_bsm = mixed_trellis_max_route_block_size(resolved_tiers)
             block_size_m = min(block_size_m, max_mixed_bsm)
             route_slots_capacity = max_packed_route_slots(
                 routed_capacity,
@@ -13404,13 +13405,9 @@ def _resolve_trellis_route_block_size(
             caps.weight_plan.trellis_codebook or "mcg",
             caps.weight_plan.trellis_tier_bits,
         )
-        max_mixed_bsm = mixed_trellis_max_route_block_size(
-            resolved_tier_bits,
-            default=_PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE,
-        )
+        max_mixed_bsm = mixed_trellis_max_route_block_size(resolved_tier_bits)
     else:
         resolved_tier_bits = None
-        max_mixed_bsm = _PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE
     candidates = route_block_sizes_for_capacity(
         max_tokens=max(token_counts),
         topk=caps.num_topk,

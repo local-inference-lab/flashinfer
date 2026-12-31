@@ -126,6 +126,24 @@ def test_three_tier_kernel_uses_projection_specific_k3_k4_k5_bounds() -> None:
     assert "local_expert < fc2_experts" in dispatch_source
 
 
+def test_mixed_output_buffer_rejects_wrong_device() -> None:
+    """Raw CUDA top-k-sum pointers are only valid for buffers on binding.device."""
+
+    launch = SimpleNamespace(
+        hidden_size=128,
+        top_k=2,
+        topk_sum=SimpleNamespace(raw_routes=False, output_dtype="bf16"),
+    )
+    buffers = SimpleNamespace(output=torch.zeros((1, 128), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="mixed Trellis output must be on cuda:0"):
+        mixed_trellis_module._validate_mixed_trellis_output_buffer(
+            buffers,
+            launch,
+            m=1,
+            device=torch.device("cuda", 0),
+        )
+
+
 def test_mixed_runtime_rejects_invalid_raw_tier_storage() -> None:
     device = torch.device("cpu")
     experts, hidden, intermediate, bits = 2, 128, 128, 3
@@ -854,6 +872,25 @@ def test_compile_mixed_trellis3_rejects_unqualified_formats(
             tier1_bits=bits[1],
             tier2_bits=bits[2],
             trellis_codebook=codebook,
+        )
+
+
+def test_compile_mixed_trellis_rejects_two_tier_mcg_k6() -> None:
+    with pytest.raises(ValueError, match="supports only K3, K4, and K5"):
+        compile_mixed_trellis(
+            size_m=1,
+            hidden_size=128,
+            intermediate_size=128,
+            tier0_num_experts=1,
+            tier1_num_experts=1,
+            top_k=1,
+            max_m_blocks=3,
+            sms=1,
+            max_shared_mem=1,
+            force_tile_config=(128, 128, 128, 128),
+            tier0_bits=3,
+            tier1_bits=6,
+            trellis_codebook="mcg",
         )
 
 

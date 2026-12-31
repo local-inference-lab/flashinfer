@@ -50,11 +50,11 @@ from b12x.moe._shared.trellis_codebooks import (
     codebook_requires_lut,
     MUL1,
     TRELLIS256_BITS,
-    TRELLIS256_INTEGER_BITS,
     is_half_bit_trellis,
     normalize_trellis_bits,
     trellis_tile_u32,
     validate_codebook_bits,
+    validate_trellis_tier_bits,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _LUT_E4M3_VALUE_TABLE_ENTRIES,
@@ -2553,27 +2553,14 @@ def _compile_mixed_trellis_tiered(
             f"{tier_word}-tier mixed Trellis requires each tier to contain "
             f"1..{_MAX_TIER_EXPERTS} slots"
         )
-    allowed_bits = (
-        TRELLIS256_INTEGER_BITS if trellis_codebook == "mcg" else TRELLIS256_BITS
-    )
-    bits = tuple(
-        normalize_trellis_bits(value, allowed=allowed_bits) for value in tier_bits_in
-    )
-    for b in bits:
-        validate_codebook_bits(trellis_codebook, b)
-    if trellis_codebook == "mcg":
-        if tier_count == 3:
-            if set(bits) != {3, 4, 5}:
-                raise ValueError(
-                    "three-tier mixed Trellis requires one K3, one K4, and one K5 tier"
-                )
-        elif any(b < 3 for b in bits):
-            raise ValueError("MCG mixed Trellis requires at least K3")
-    if len(set(bits)) != tier_count:
+    # Preserve the caller's tier order, since the tier expert counts and
+    # kernel arguments follow it; validate_trellis_tier_bits sorts internally.
+    bits = tuple(normalize_trellis_bits(value) for value in tier_bits_in)
+    if trellis_codebook == "mcg" and tier_count == 3 and set(bits) != {3, 4, 5}:
         raise ValueError(
-            f"{tier_word}-tier mixed Trellis requires {tier_word} distinct bitrates, "
-            f"got {bits}"
+            "three-tier mixed Trellis requires one K3, one K4, and one K5 tier"
         )
+    validate_trellis_tier_bits(trellis_codebook, bits)
     fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (
         int(value) for value in force_tile_config
     )
@@ -2944,12 +2931,17 @@ def _validate_mixed_trellis_output_buffer(
     launch: MixedTrellisCompileResult | MixedTrellis3CompileResult,
     *,
     m: int,
+    device: torch.device,
 ) -> None:
     raw_routes, output_dtype, torch_dtype = _mixed_trellis_output_spec(launch)
     output = buffers.output
     if output.dtype != torch_dtype:
         raise TypeError(
             f"mixed Trellis output must be {torch_dtype}, got {output.dtype}"
+        )
+    if output.device != device:
+        raise ValueError(
+            f"mixed Trellis output must be on {device}, got {output.device}"
         )
     if not output.is_contiguous():
         raise ValueError("mixed Trellis output must be contiguous")
@@ -3919,7 +3911,7 @@ def _run_bound_mixed_trellis_ntier(
             raise ValueError(f"mixed Trellis {name} must be contiguous")
     if int(x.data_ptr()) % 16 != 0:
         raise ValueError("mixed Trellis input must have at least 16-byte alignment")
-    _validate_mixed_trellis_output_buffer(buffers, launch, m=m)
+    _validate_mixed_trellis_output_buffer(buffers, launch, m=m, device=binding.device)
 
     required_route_slots = max_packed_route_slots(
         m * launch.top_k, launch.moe_block_size, binding.route_num_experts

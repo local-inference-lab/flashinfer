@@ -3173,6 +3173,10 @@ def _tuning_parameters(query, device):
     w4a16_values = {}
     is_uniform_trellis = _uniform_trellis_w4a16_tunable(query)
     is_mixed_trellis = _mixed_trellis_w4a16_tunable(query)
+    resolved_mixed_tier_bits = (
+        _resolved_mixed_trellis_tier_bits(query) if is_mixed_trellis else None
+    )
+    max_mixed_bsm = mixed_trellis_max_route_block_size(resolved_mixed_tier_bits)
     if (
         query.source_format == "nrv2"
         and query.quant_mode == "multi"
@@ -3236,9 +3240,6 @@ def _tuning_parameters(query, device):
             a + b
             for a, b in product(fc1_mixed_tiles, _W4A16_MOE_TILES)
             if a[0] * a[1] == b[0] * b[1]
-        )
-        max_mixed_bsm = mixed_trellis_max_route_block_size(
-            _resolved_mixed_trellis_tier_bits(query)
         )
         blocks = (
             (query.w4a16_block_size_m,)
@@ -3556,9 +3557,7 @@ def _tuning_parameters(query, device):
     if is_mixed_trellis:
         from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
 
-        _max_mbsm = mixed_trellis_max_route_block_size(
-            _resolved_mixed_trellis_tier_bits(query)
-        )
+        _max_mbsm = max_mixed_bsm
         _mixed_default_bsm = min(
             query.w4a16_block_size_m
             if query.w4a16_block_size_m is not None
