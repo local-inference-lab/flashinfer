@@ -96,6 +96,7 @@ def _weight(device: str = "cuda", dtype: torch.dtype = torch.float16):
 def _query(
     *,
     output_mode: str = "provided",
+    c_tmp_mode: str = "provided",
     provided: tuple[str, ...] = (),
     dtype: torch.dtype = torch.float16,
 ) -> TrellisQuery:
@@ -111,7 +112,7 @@ def _query(
         bits=3,
         weight_layout="native",
         output_mode=output_mode,
-        c_tmp_mode="provided",
+        c_tmp_mode=c_tmp_mode,
         transform_mode="supplied",
         **{f"{name}_provided": name in provided for name in SCRATCH_NAMES},
     )
@@ -179,17 +180,28 @@ def _scratch(
 def _prepared_case(
     *,
     output_mode: str = "provided",
+    c_tmp_mode: str = "provided",
+    c_tmp_elements: int | None = None,
     provided: tuple[str, ...] = (),
     dtype: torch.dtype = torch.float16,
     device: str = "cuda",
     shared: bool = False,
 ):
-    query = _query(output_mode=output_mode, provided=provided, dtype=dtype)
+    query = _query(
+        output_mode=output_mode,
+        c_tmp_mode=c_tmp_mode,
+        provided=provided,
+        dtype=dtype,
+    )
     plan = _make_plan(query, shared=shared)
     weight = _weight(device=device, dtype=dtype)
     launch = _W4A16GemmLaunch(
         kernel=_UnavailableKernel(),
-        c_tmp=torch.zeros(64, dtype=torch.float32, device=device),
+        c_tmp=(
+            None
+            if c_tmp_mode == "call"
+            else torch.zeros(64, dtype=torch.float32, device=device)
+        ),
     )
     state_args = dict(
         query=query,
@@ -201,6 +213,7 @@ def _prepared_case(
         grid_cap=GRID_CAP,
         c_tmp_owner=None,
         plan_handle=plan.handle,
+        c_tmp_elements=c_tmp_elements,
     )
     state = trellis_preparation._TrellisExecutionState(**state_args)
     prepared = _install_prepared(plan, state)
@@ -242,6 +255,56 @@ def test_prepared_plan_trace_emits_one_plan_handle_op() -> None:
     assert "data_ptr" not in str(exported.graph_module.graph)
     assert result.shape == (M, N)
     assert result.dtype == torch.float16
+
+
+def test_call_mode_c_tmp_and_weight_override_trace_without_data_ptr() -> None:
+    torch._dynamo.reset()
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        case = _prepared_case(c_tmp_mode="call", c_tmp_elements=64)
+        alt_weight = _weight(device="cuda", dtype=torch.float16)
+        call_c_tmp = torch.zeros(64, dtype=torch.float32, device="cuda")
+
+        def forward(source: torch.Tensor, c_tmp: torch.Tensor) -> torch.Tensor:
+            return trellis_api.run(
+                source,
+                plan=case.plan,
+                output=case.output,
+                c_tmp=c_tmp,
+                weight=alt_weight,
+            )
+
+        exported = torch._dynamo.export(forward)(case.x, call_c_tmp)
+        compiled_fn = torch.compile(forward, fullgraph=True, backend="eager")
+        compiled_result = compiled_fn(case.x, call_c_tmp)
+
+    assert "data_ptr" not in str(exported.graph_module.graph)
+    op = torch.ops.b12x.trellis_dense_run.default
+    calls = [
+        node
+        for node in exported.graph_module.graph.nodes
+        if node.op == "call_function" and node.target is op
+    ]
+    assert len(calls) == 1
+    placeholders = [
+        node for node in exported.graph_module.graph.nodes if node.op == "placeholder"
+    ]
+    assert len(placeholders) == 2
+    assert calls[0].args[7] is placeholders[1]
+    assert compiled_result.shape == (M, N)
+    assert compiled_result.dtype == torch.float16
+
+
+def test_call_mode_requires_positive_c_tmp_elements_and_validates_required() -> None:
+    with pytest.raises(ValueError, match="requires a positive c_tmp_elements count"):
+        _prepared_case(c_tmp_mode="call", c_tmp_elements=None, device="cpu")
+    with pytest.raises(ValueError, match="requires a positive c_tmp_elements count"):
+        _prepared_case(c_tmp_mode="call", c_tmp_elements=0, device="cpu")
+    with pytest.raises(ValueError, match="non-negative c_tmp_elements count"):
+        trellis_preparation._validate_dense_c_tmp(
+            torch.zeros(64, dtype=torch.float32),
+            torch.device("cpu"),
+            None,
+        )
 
 
 def test_fake_shape_and_dtype_for_functional_out_and_workspace_variants() -> None:

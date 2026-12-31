@@ -21,6 +21,7 @@ from b12x.preparation import (
     require_prepared,
     validate_fake_plan_handle,
 )
+from b12x.preparation._tracing import safe_data_ptr
 from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
 from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from ._tuning import TUNING, TrellisConfig, TrellisQuery
@@ -217,6 +218,13 @@ class _TrellisExecutionState:
     def __post_init__(self) -> None:
         if self.c_tmp_elements is None and self.launch.c_tmp is not None:
             object.__setattr__(self, "c_tmp_elements", int(self.launch.c_tmp.numel()))
+        if self.query.c_tmp_mode == "call" and (
+            self.c_tmp_elements is None or int(self.c_tmp_elements) <= 0
+        ):
+            raise ValueError(
+                "Trellis execution state with c_tmp_mode='call' requires a positive "
+                "c_tmp_elements count"
+            )
 
     @property
     def __b12x_dependencies__(self):
@@ -261,13 +269,21 @@ class _TrellisExecutionState:
                 or c_tmp.device != self.device
                 or c_tmp.dtype != torch.float32
                 or not c_tmp.is_contiguous()
-                or int(c_tmp.data_ptr()) % 16
+                or self.c_tmp_elements is None
                 or c_tmp.numel() < self.c_tmp_elements
             ):
                 raise ValueError(
                     "call-time Trellis c_tmp must be contiguous 16-byte-aligned float32 "
                     f"on {self.device} with at least {self.c_tmp_elements} elements"
                 )
+            if not torch.compiler.is_compiling():
+                c_tmp_ptr = safe_data_ptr(c_tmp)
+                if c_tmp_ptr is not None and c_tmp_ptr % 16:
+                    raise ValueError(
+                        "call-time Trellis c_tmp must be contiguous 16-byte-aligned "
+                        f"float32 on {self.device} with at least "
+                        f"{self.c_tmp_elements} elements"
+                    )
             launch = _W4A16GemmLaunch(kernel=self.launch.kernel, c_tmp=c_tmp)
         else:
             if c_tmp is not None:
@@ -336,7 +352,7 @@ def _dense_weight_with_runtime_tensors(weight, **tensors):
     return rebound
 
 
-def _validate_dense_c_tmp(c_tmp: torch.Tensor, device, required: int) -> None:
+def _validate_dense_c_tmp(c_tmp: torch.Tensor, device, required: int | None) -> None:
     """Apply the plan.memory() c_tmp checks at kernel launch time."""
     if not isinstance(c_tmp, torch.Tensor):
         raise ValueError("Trellis c_tmp must be a tensor")
@@ -350,6 +366,10 @@ def _validate_dense_c_tmp(c_tmp: torch.Tensor, device, required: int) -> None:
         raise ValueError("Trellis c_tmp is not contiguous")
     if int(c_tmp.data_ptr()) % 16:
         raise ValueError("Trellis c_tmp address is not 16-byte aligned")
+    if required is None or int(required) < 0:
+        raise ValueError(
+            f"Trellis launch requires a non-negative c_tmp_elements count, got {required!r}"
+        )
     if c_tmp.numel() < required:
         raise ValueError(
             f"Trellis c_tmp has {c_tmp.numel()} elements, fewer than the "
