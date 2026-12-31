@@ -359,13 +359,17 @@ def _run_trellis256_dense_current_device(
     if not callable(hadamard_128):
         raise TypeError("prepared Trellis transform must be callable")
 
-    gemm_out_dtype = (
-        torch.bfloat16
-        if getattr(launch.kernel, "output_dtype", None) == "bf16"
-        else compute_dtype
-    )
+    kernel_out = getattr(launch.kernel, "output_dtype", None)
+    if kernel_out is None:
+        gemm_out_dtype = compute_dtype
+    elif kernel_out == "bf16":
+        gemm_out_dtype = torch.bfloat16
+    elif kernel_out == "fp16":
+        gemm_out_dtype = torch.float16
+    else:
+        raise ValueError(f"unsupported prepared Trellis output_dtype {kernel_out!r}")
     gemm_out_cutlass_dtype = (
-        cutlass.BFloat16 if gemm_out_dtype == torch.bfloat16 else cutlass_dtype
+        cutlass.BFloat16 if gemm_out_dtype == torch.bfloat16 else cutlass.Float16
     )
     gemm_output = _trellis_dense_buffer(
         "gemm_output",

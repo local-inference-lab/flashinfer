@@ -806,12 +806,6 @@ class W4A16MixedTrellisKernel:
                 (suh_rows * cutlass.Int64(self.hidden_size),), stride=(1,)
             ),
         )
-        trellis_lut = cute.make_tensor(
-            trellis_lut_ptr,
-            layout=cute.make_layout(
-                (Int64(_LUT_E4M3_VALUE_TABLE_ENTRIES),), stride=(1,)
-            ),
-        )
         rotation_input = cute.make_tensor(
             rotation_input_ptr,
             layout=cute.make_layout(

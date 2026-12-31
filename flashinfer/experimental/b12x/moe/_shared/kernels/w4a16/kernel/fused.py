@@ -990,9 +990,9 @@ class W4A16FusedMoeKernel:
         rot_rows = Int64(active_m) * Int64(self.top_k)
         if cutlass.const_expr(self.full_rotation):
             rot_rows = expert_count
-        rot_width = 3 * self.intermediate_size
-        if cutlass.const_expr(self.intermediate_hadamard):
-            rot_width = 6 * self.intermediate_size
+        rot_width = (
+            6 if self.intermediate_hadamard else (3 if self.activation_is_gated else 2)
+        ) * self.intermediate_size
         rot_scales_flat = cute.make_tensor(
             rot_scales_ptr,
             layout=cute.make_layout(

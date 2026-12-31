@@ -714,9 +714,9 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
             compiled=lambda *a, **kw: None,
             num_experts=8,
             route_num_experts=8,
+            output_dtype="bf16",
         ),
         hidden_size=128,
-        output_dtype="bf16",
     )
     binding2 = SimpleNamespace(
         launch=launch2,
@@ -725,7 +725,7 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
         global_to_combined=None,
         global_to_combined_ptr=0,
         down_svh_ptr=0,
-        tier_pointers=((0, 0, 0, 0, 0, 0), (0, 0, 0, 0, 0, 0)),
+        tier_pointers=(0,) * 12,
         descriptor_map_ptr=0,
         intermediate_rotations_ptr=0,
         gate_suh_ptr=0,
@@ -756,9 +756,9 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
             compiled=lambda *a, **kw: None,
             num_experts=8,
             route_num_experts=8,
+            output_dtype="bf16",
         ),
         hidden_size=128,
-        output_dtype="bf16",
     )
     binding3 = SimpleNamespace(
         launch=launch3,
@@ -767,11 +767,7 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
         global_to_combined=None,
         global_to_combined_ptr=0,
         down_svh_ptr=0,
-        tier_pointers=(
-            (0, 0, 0, 0, 0, 0),
-            (0, 0, 0, 0, 0, 0),
-            (0, 0, 0, 0, 0, 0),
-        ),
+        tier_pointers=(0,) * 18,
         descriptor_map_ptr=0,
         intermediate_rotations_ptr=0,
         gate_suh_ptr=0,
@@ -802,9 +798,9 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
             compiled=lambda *a, **kw: None,
             num_experts=8,
             route_num_experts=8,
+            output_dtype="bf16",
         ),
         hidden_size=128,
-        output_dtype="bf16",
     )
     binding4 = SimpleNamespace(
         launch=launch4,
@@ -813,7 +809,7 @@ def test_w4a16_mixed_trellis_guards_cooperative_sms(
         global_to_combined=None,
         global_to_combined_ptr=0,
         down_svh_ptr=0,
-        tier_pointers=((0, 0, 0, 0, 0, 0),) * 4,
+        tier_pointers=(0,) * 24,
         descriptor_map_ptr=0,
         intermediate_rotations_ptr=0,
         gate_suh_ptr=0,

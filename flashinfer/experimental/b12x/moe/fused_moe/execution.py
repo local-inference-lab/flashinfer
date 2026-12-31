@@ -102,6 +102,9 @@ def supports_route_output(
         effective == frozenset({"w4a16"})
         and impl.source_format in ("b12x_trellis", "exl3")
         and not impl.intermediate_hadamard
+        and impl.trellis_pair_kinds is None
+        and impl.hidden_size % 128 == 0
+        and impl.intermediate_size % 128 == 0
     ):
         return True
     return (
@@ -182,7 +185,8 @@ def plan_execution(
             activation_mode=activation_mode,
         ):
             raise ValueError(
-                "expert-scale route outputs require NVFP4 A4, MXFP4 A8, or MXFP8 A8 preparation"
+                "expert-scale route outputs require NVFP4 A4, MXFP4 A8, MXFP8 A8, "
+                "or full-rotation W4A16 Trellis preparation"
             )
         from ._preparation import plan
 

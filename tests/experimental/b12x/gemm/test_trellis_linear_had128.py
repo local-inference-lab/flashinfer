@@ -585,7 +585,7 @@ def test_trellis_linear_c_tmp_mode_call_rejects_plan_time_buffer() -> None:
             weight=weight,
             c_tmp=torch.empty((16,), dtype=torch.float32),
         )
-    assert _TrellisExecutionState.__dataclass_fields__["c_tmp_elements"].default == 0
+    assert _TrellisExecutionState.__dataclass_fields__["c_tmp_elements"].default is None
 
 
 @pytest.mark.skipif(not _sm12x_available(), reason="requires SM120/SM121 CUDA device")
@@ -803,6 +803,7 @@ def test_trellis_linear_weight_override_validation() -> None:
             hadamard_128=SimpleNamespace(),
             grid_cap=1,
             c_tmp_owner=None,
+            plan_handle=0,
             c_tmp_elements=16,
         )
 
@@ -811,6 +812,75 @@ def test_trellis_linear_weight_override_validation() -> None:
 
     with pytest.raises(TypeError, match="PreparedTrellis256DenseWeight"):
         state_fp16.run(x, output=out, c_tmp=c_tmp, weight="not-a-weight")
+
+    # Verify explicit output_dtype="fp16" on a bf16-compute kernel allocates fp16
+    # gemm_output, and invalid output_dtype fails closed.
+    if _sm12x_available():
+        from b12x.moe._shared.kernels.w4a16.kernel.execution import (
+            _run_trellis256_dense_current_device,
+        )
+
+        seen_gemm_dtypes: list[torch.dtype] = []
+
+        class _StopAfterAlloc(RuntimeError):
+            pass
+
+        def _capture_had(src, dst, pre, post, scale):
+            del src, dst, pre, post, scale
+            raise _StopAfterAlloc
+
+        gpu_dev = torch.device("cuda", torch.cuda.current_device())
+        w_bf16_gpu = _make_weight(params_dtype=torch.bfloat16, device=str(gpu_dev))
+        x_gpu = torch.zeros((16, 128), dtype=torch.bfloat16, device=gpu_dev)
+        out_gpu = torch.empty((16, 128), dtype=torch.bfloat16, device=gpu_dev)
+        gemm_fp16_gpu = torch.empty((16, 128), dtype=torch.float16, device=gpu_dev)
+        c_tmp_gpu = torch.empty((16,), dtype=torch.float32, device=gpu_dev)
+        fp16_out_kernel = W4A16GemmCompileResult(
+            compiled=object(),
+            tile_n=128,
+            tile_k=128,
+            moe_block_size=16,
+            max_m_blocks=1,
+            blocks_per_sm=1,
+            weight_layout="trellis_t256",
+            w13_layout="packed",
+            dense_route_fast_path=True,
+            trellis_bits=3,
+            trellis_codebook="mul1",
+            size_n=128,
+            size_k=128,
+            num_experts=1,
+            element_dtype="bf16",
+            output_dtype="fp16",
+        )
+        with pytest.raises(_StopAfterAlloc):
+            _run_trellis256_dense_current_device(
+                x_gpu,
+                w_bf16_gpu,
+                launch=_W4A16GemmLaunch(kernel=fp16_out_kernel, c_tmp=c_tmp_gpu),
+                execution_lut=None,
+                grid_cap=1,
+                output=out_gpu,
+                gemm_output=gemm_fp16_gpu,
+                hadamard_128=_capture_had,
+            )
+        seen_gemm_dtypes.append(gemm_fp16_gpu.dtype)
+        assert seen_gemm_dtypes == [torch.float16]
+
+        bad_out_kernel = dc_replace(fp16_out_kernel, output_dtype="fp32")
+        with pytest.raises(
+            ValueError, match="unsupported prepared Trellis output_dtype"
+        ):
+            _run_trellis256_dense_current_device(
+                x_gpu,
+                w_bf16_gpu,
+                launch=_W4A16GemmLaunch(kernel=bad_out_kernel, c_tmp=c_tmp_gpu),
+                execution_lut=None,
+                grid_cap=1,
+                output=out_gpu,
+                gemm_output=gemm_fp16_gpu,
+                hadamard_128=_capture_had,
+            )
 
     for bad in (
         _make_weight(params_dtype=torch.bfloat16),

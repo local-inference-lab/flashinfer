@@ -213,7 +213,6 @@ class _TrellisExecutionState:
     # to the size of the launch buffer they were built with.
     c_tmp_elements: int | None = None
     extra_dependencies: tuple[object, ...] = ()
-    c_tmp_elements: int = 0
 
     def __post_init__(self) -> None:
         if self.c_tmp_elements is None and self.launch.c_tmp is not None:
@@ -834,7 +833,6 @@ def plan(
             plan_handle=current_plan().handle,
             c_tmp_elements=int(elements),
             extra_dependencies=extra_deps,
-            c_tmp_elements=int(elements),
         )
 
     return Plan(
