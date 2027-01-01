@@ -2129,10 +2129,19 @@ def _sm121_csf_default_config(
         if not _csf_inline_eligible(query, config):
             return config
         # Wide-expert scale planes spill SM121 L2 even at low active token
-        # counts; smaller experts keep expanded scales resident in L2.
-        if query.intermediate_size >= 1024 and (
-            query.hidden_size >= 7168
-            or (query.hidden_size >= 6144 and query.num_tokens >= 8)
+        # counts; smaller experts, and wide experts whose routed scale planes
+        # fit, keep expanded scales resident in L2.
+        from ._impl import _nvfp4_routed_scale_bytes
+
+        routed_bytes, _ = _nvfp4_routed_scale_bytes(query)
+        if (
+            query.intermediate_size >= 1024
+            and (
+                query.hidden_size >= 7168
+                or (query.hidden_size >= 6144 and query.num_tokens >= 8)
+            )
+            and routed_bytes
+            > resolve_l2_cache_bytes(device, compute_capability=(12, 1))
         ):
             return replace(config, csf_inline_scales=True)
         return config

@@ -145,8 +145,9 @@ defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 `num_tokens >= 33` on hybrid plans (`a4_prefill=None`); standard packed W4A16
 through `32 * num_experts` routed rows from `num_tokens >= 33` (NVFP4) or
 `num_tokens >= 16` (MXFP4 `fp4_e8m0_k32`); `micro` `nvfp4_decode_tc` with
-`intermediate_size >= 1024` and `hidden_size >= 7168` (`num_tokens >= 1`) or
-`hidden_size >= 6144` (`num_tokens >= 8`); `dynamic` NVFP4 and non-compact
+`intermediate_size >= 1024` and `hidden_size >= 7168` or `hidden_size >= 6144`
+(`num_tokens >= 8`) when the routed scale planes (`routed_rows` times the
+expanded scale bytes of one expert) exceed device L2; `dynamic` NVFP4 and non-compact
 BF16 `w4a8_mx` for `num_tokens >= 8`, `dynamic_tile_m in {16, 32}`, and
 `routed_rows <= dynamic_tile_m * num_experts`; and `dynamic` `w4a8_mx` M128
 (`silu`/`situ`, BF16 and prequantized MXFP8) for `num_tokens >= 8` through
@@ -158,7 +159,32 @@ eligible on SM121 via explicit config override or tuning, while untuned SM121
 defaults engage Phase-2-only `csf_inline_phase2=True` at `num_tokens >= 24`
 (and gated activations engage `csf_inline_phase2=True` at `num_tokens >= 3072`
 above the applicable inline cutoff—`128 * num_experts` for L2-resident scale
-planes or `256 * num_experts` for L2-spilling M128 scale planes). On SM121 `dynamic` NVFP4 grouped
+planes or `256 * num_experts` for L2-spilling M128 scale planes). Untuned SM121
+NVFP4 CSF decode can keep the grouped `dynamic` backend with inline scales
+instead of switching to `nvfp4_decode_tc`. This requires 8 to 32 tokens, more
+than 32 routed rows and at most 16 routed rows per expert on average. The
+routed scale footprint (counting each route separately) must reach twice
+device L2 and the whole expanded table must exceed L2.
+
+The backend selector runs first. At eight tokens, micro-eligible shapes with
+`hidden_size <= 6144` and `top_k` of 5, 6 or 7 (40, 48 or 56 rows) keep
+`nvfp4_decode_tc` even above the scale threshold. At `top_k=8` they reach
+the 64-row dynamic boundary.
+
+For non-deterministic token output in this band, grouped M16 uses the Triton
+route planner at the capacities in `_SM121_CSF_TRITON_TOKENS`. The table
+covers GB10 shapes where Triton reduced median latency on random, Zipf and
+`spec_block8` routes in both the original sweep and a second sweep with
+fresh seeds. Other capacities keep the internal planner. Both planners
+remain tuning candidates where supported.
+
+Routes that repeat within eight-token blocks (`spec_block8`) can keep the
+active scales in L2 even when the estimate exceeds it. For workloads with
+this pattern, tune on representative routes before graph capture.
+`nvfp4_decode_tc` remains a candidate. A prepared plan cannot distinguish
+different routing distributions at the same capacity during replay.
+
+On SM121 `dynamic` NVFP4 grouped
 token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
 control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
 for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted

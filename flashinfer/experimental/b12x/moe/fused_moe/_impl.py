@@ -39,6 +39,7 @@ from b12x._lib.utils.device import (
     effective_cooperative_sms,
     get_active_sm_count,
 )
+from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 from b12x._lib.utils.pointers import make_ptr
 from cutlass.cutlass_dsl import Int32
 from b12x.moe._shared.routing import (
@@ -4106,6 +4107,66 @@ _CURRENT_DISPATCH_STAGE: str | None = None
 _DIRECT_MICRO_SHAPE_ATTR = "_b12x_direct_micro_shape"
 
 
+def _nvfp4_routed_scale_bytes(query: MoeDecodeQuery) -> tuple[int, int]:
+    """Return NVFP4 expanded block-scale bytes for the routed rows, counted
+    without expert reuse, and for the whole expert table."""
+    w1_rows = moe_activation_w1_rows(query.activation, query.intermediate_size)
+    per_expert = (w1_rows + query.intermediate_size) * query.hidden_size // 16
+    return query.routed_rows * per_expert, query.num_experts * per_expert
+
+
+# GB10 grouped M16 decode. Use the external planner only where all three
+# routing patterns (random, Zipf and spec_block8) improved on both the
+# benchmark inputs and fresh seeds. Keys are (experts, H, I, top_k).
+_SM121_CSF_TRITON_TOKENS = {
+    (128, 2048, 768, 8): (24, 32),
+    (128, 2048, 1024, 8): (24, 32),
+    (128, 4096, 768, 8): (16, 24, 32),
+    (256, 2560, 512, 8): (32,),
+    (256, 2560, 640, 8): (24, 32),
+    (256, 6144, 1024, 2): (24, 32),
+    (256, 6144, 1024, 4): (12, 16, 24, 32),
+    (256, 6144, 1024, 8): (8, 12, 24, 32),
+    (256, 7168, 1024, 2): (24, 32),
+    (256, 7168, 1024, 4): (10, 24, 32),
+    (256, 7168, 1024, 8): (8, 12, 16, 24, 32),
+    (256, 7168, 2048, 2): (24, 32),
+    (256, 7168, 2048, 4): (9, 10, 16),
+    (288, 4096, 1024, 8): (8, 12, 16, 24, 32),
+    (512, 2560, 640, 10): (24, 32),
+}
+
+
+def _sm121_nvfp4_csf_dynamic_band(
+    query: MoeDecodeQuery, device: DeviceIdentity | None
+) -> bool:
+    """Whether SM121 CSF decode defaults to dynamic with inline scales.
+
+    ``nvfp4_decode_tc`` either expands CSF scales first or decodes them inline
+    for each 8-token chunk. Cold-L2 GB10 replays measured both behind inline
+    ``dynamic`` on random and skewed routes once the routed scale planes reach
+    twice the L2 and the expert table does not fit in it. Routes that repeat
+    across an 8-token block touch fewer experts and can still favor
+    ``nvfp4_decode_tc`` near that bound; routing is unknown at plan time.
+    The caller requires the dynamic backend. Micro-eligible eight-token
+    shapes with 40, 48 or 56 routed rows still use ``nvfp4_decode_tc``.
+    Direct routing is excluded: it does not group rows by expert, so rows that
+    share an expert each read and decode its weights again.
+    """
+    if (
+        device is None
+        or not query.csf_inline_scales
+        or not query.csf_inline_scales_versioned
+        or query.num_tokens < 8
+        or query.routed_rows <= _DIRECT_ROUTING_MAX_ROUTED_ROWS
+        or query.routed_rows > 16 * query.num_experts
+    ):
+        return False
+    l2_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
+    routed_bytes, table_bytes = _nvfp4_routed_scale_bytes(query)
+    return routed_bytes >= 2 * l2_bytes and table_bytes > l2_bytes
+
+
 def _sm120_nvfp4_decode_tc_default_band(query: MoeDecodeQuery) -> bool:
     return (
         query.routed_rows <= _SM120_NVFP4_DECODE_TC_DEFAULT_MAX_ROUTED_ROWS
@@ -4813,6 +4874,7 @@ def _heuristic_moe_decode_config(
         if device is not None
         else _current_compute_capability()
     )
+    sm121_csf_triton = False
     if (
         capability in ((12, 0), (12, 1))
         and query.activation == "silu"
@@ -4826,7 +4888,24 @@ def _heuristic_moe_decode_config(
     ):
         from ._tuning import _nvfp4_decode_tc_query_supported
 
-        if _nvfp4_decode_tc_query_supported(query, device):
+        decode_tc_supported = _nvfp4_decode_tc_query_supported(query, device)
+        sm121_csf_decode = (
+            capability == (12, 1)
+            and decode_tc_supported
+            and backend == "dynamic"
+            and _sm121_nvfp4_csf_dynamic_band(query, device)
+        )
+        if sm121_csf_decode:
+            shape = (
+                query.num_experts,
+                query.hidden_size,
+                query.intermediate_size,
+                query.top_k,
+            )
+            sm121_csf_triton = query.num_tokens in _SM121_CSF_TRITON_TOKENS.get(
+                shape, ()
+            )
+        if decode_tc_supported and not sm121_csf_decode:
             chunk_groups = 1
             if (
                 capability == (12, 0)
@@ -5053,7 +5132,7 @@ def _heuristic_moe_decode_config(
         route_planner = "triton"
     elif (
         backend == "dynamic"
-        and capability == (12, 0)
+        and (capability == (12, 0) or sm121_csf_triton)
         and query.quant_mode == "nvfp4"
         and query.output_layout == "token"
         and _dynamic_external_route_plan_supported(
@@ -5063,6 +5142,9 @@ def _heuristic_moe_decode_config(
             planned_tile_m=dynamic_tile_m,
             dynamic_route_mode=dynamic_route_mode,
             deterministic_output=bool(query.deterministic_output),
+            work_source=query.controls.get("dynamic_work_source")
+            if sm121_csf_triton
+            else None,
         )
     ):
         route_planner = "triton"

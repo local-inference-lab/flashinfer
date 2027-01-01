@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Paired cold-L2 SM120 NVFP4 decode MoE benchmark for the default selection.
+"""Paired cold-L2 SM12x NVFP4 decode MoE benchmark for the default selection.
 
 For every token count this compares two untuned default selections on the
 same prepared experts, routes, and inputs:
@@ -17,19 +17,26 @@ Optional ``-g`` arms pin ``nvfp4_decode_tc`` to explicit ``chunk_groups``.
 Each arm is captured into its own CUDA graph. Rounds replay the arms in
 A-B-B-A order with a full L2 flush before every replay, and the median per
 arm is reported. ``-c csf`` prepares compressed (CSF) block scales so the
-scale-expansion versus inline-CSF default is measured end to end.
+scale-expansion versus inline-CSF default is measured end to end. ``-r``
+selects the routing pattern: ``random`` draws independent routes per token,
+``zipf`` skews them toward popular experts, and ``spec_block8`` correlates the
+tokens of each 8-token speculative block. ``max_c`` is the largest number of
+rows on one expert and ``rows>8`` the share of rows on experts with more than 8.
 
 Examples:
     python benchmarks/experimental/b12x/benchmark_nvfp4_decode_tc_chunk_groups.py
     python benchmarks/experimental/b12x/benchmark_nvfp4_decode_tc_chunk_groups.py \
         -s e128_k4096_i768 -c csf -g 1 2 4
+    python benchmarks/experimental/b12x/benchmark_nvfp4_decode_tc_chunk_groups.py \
+        -s e256_k2560_i512 -m 9 16 24 32 -r random zipf spec_block8 -g 1 2
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import itertools
 
 import torch
 
@@ -43,6 +50,8 @@ class Shape:
 
 
 SHAPES: dict[str, Shape] = {
+    # Qwen4-35B-A3B expert geometry, one rank.
+    "e256_k2560_i512": Shape(256, 2560, 512, 8),
     "e256_k2560_i640": Shape(256, 2560, 640, 8),
     # Qwen3-30B-A3B expert geometry, one rank.
     "e128_k2048_i768": Shape(128, 2048, 768, 8),
@@ -50,7 +59,17 @@ SHAPES: dict[str, Shape] = {
     "e128_k4096_i768": Shape(128, 4096, 768, 8),
     # Granite-3.0-3B-A800M expert geometry (hidden size below 2048), one rank.
     "e40_k1536_i512": Shape(40, 1536, 512, 8),
+    "e128_k2048_i1024": Shape(128, 2048, 1024, 8),
+    # Wide experts, whose CSF scale planes spill SM121 L2 at small M.
+    "e256_k6144_i1024": Shape(256, 6144, 1024, 8),
+    "e256_k7168_i1024": Shape(256, 7168, 1024, 8),
+    "e256_k7168_i2048": Shape(256, 7168, 2048, 8),
+    "e288_k4096_i1024": Shape(288, 4096, 1024, 8),
+    # Qwen3.8 expert geometry, one rank.
+    "e512_k2560_i640": Shape(512, 2560, 640, 10),
 }
+
+ROUTES = ("random", "zipf", "spec_block8")
 
 DEFAULT_TOKENS = (1, 4, 8, 16, 32, 64, 128, 192, 256, 320)
 
@@ -83,6 +102,21 @@ def _parse_args() -> argparse.Namespace:
         help="Prepared block-scale storage.",
     )
     parser.add_argument(
+        "-k",
+        dest="top_k",
+        type=int,
+        default=None,
+        help="Override the routed experts per token of every shape.",
+    )
+    parser.add_argument(
+        "-r",
+        dest="routes",
+        nargs="+",
+        choices=ROUTES,
+        default=("random",),
+        help="Routing patterns to measure.",
+    )
+    parser.add_argument(
         "-g",
         dest="chunk_groups",
         nargs="*",
@@ -90,6 +124,12 @@ def _parse_args() -> argparse.Namespace:
         choices=(1, 2, 4),
         default=(),
         help="Extra arms pinning nvfp4_decode_tc to these chunk_groups.",
+    )
+    parser.add_argument(
+        "-i",
+        dest="inline",
+        action="store_true",
+        help="With -c csf, measure each -g arm with expanded and inline scales.",
     )
     parser.add_argument(
         "-n", dest="rounds", type=int, default=30, help="Paired A-B-B-A rounds."
@@ -104,7 +144,10 @@ def _parse_args() -> argparse.Namespace:
         default=256,
         help="L2 flush buffer size in MiB.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.inline and args.scales != "csf":
+        parser.error("-i requires -c csf")
+    return args
 
 
 @contextlib.contextmanager
@@ -175,6 +218,24 @@ def _make_experts(shape: Shape, scales: str, device: torch.device):
             scale_scratch=(torch.empty_like(w1_s), torch.empty_like(w2_s)),
         )
     return fused_moe.prepare_weights(plan=plan, weights=weights)
+
+
+def _make_topk_ids(
+    kind: str, m: int, shape: Shape, device: torch.device, gen: torch.Generator
+) -> torch.Tensor:
+    e = shape.num_experts
+    if kind == "random":
+        logits = torch.rand((m, e), device=device, generator=gen)
+    else:
+        logits = torch.randn((m, e), device=device, generator=gen)
+        if kind == "zipf":
+            ranks = torch.arange(1, e + 1, dtype=torch.float32, device=device)
+            logits = logits * 0.55 + ranks.pow(-1.1) * 4.5
+        else:
+            blocks = torch.randn(((m + 7) // 8, e), device=device, generator=gen)
+            logits = logits * 0.45 + blocks.repeat_interleave(8, dim=0)[:m] * 1.35
+            logits[:, :16] += 2.4
+    return logits.topk(shape.top_k, dim=-1).indices.to(torch.int32).contiguous()
 
 
 class _Arm:
@@ -303,17 +364,22 @@ def main() -> None:
         f"scales={args.scales} rounds={args.rounds} l2_flush={args.l2_flush_mib}MiB"
     )
     header = (
-        f"{'shape':<16} {'M':>4} {'R':>5} {'base_cfg':<18} {'base_us':>8} "
+        f"{'shape':<16} {'routes':<11} {'M':>4} {'R':>5} {'max_c':>5} "
+        f"{'rows>8':>6} {'base_cfg':<18} {'base_us':>8} "
         f"{'default_cfg':<18} {'default_us':>10} {'speedup':>8}"
     )
     for cg in args.chunk_groups:
         header += f" {f'cg{cg}_us':>8}"
+        if args.inline:
+            header += f" {f'cg{cg}i_us':>8}"
     header += f" {'min_cos':>8}"
     print(header)
     for shape_name in args.shapes:
         shape = SHAPES[shape_name]
+        if args.top_k is not None:
+            shape = replace(shape, top_k=args.top_k)
         experts = _make_experts(shape, args.scales, device)
-        for m in args.tokens:
+        for m, routes in itertools.product(args.tokens, args.routes):
             gen = torch.Generator(device=device).manual_seed(4321 + m)
             x = (
                 torch.randn(
@@ -324,12 +390,9 @@ def main() -> None:
                 )
                 * 0.25
             )
-            topk_ids = (
-                torch.rand((m, shape.num_experts), device=device, generator=gen)
-                .topk(shape.top_k, dim=-1)
-                .indices.to(torch.int32)
-                .contiguous()
-            )
+            topk_ids = _make_topk_ids(routes, m, shape, device, gen)
+            counts = torch.bincount(topk_ids.flatten())
+            rows_over_8 = float(counts[counts > 8].sum() / topk_ids.numel())
             topk_weights = torch.softmax(
                 torch.randn(
                     (m, shape.top_k), dtype=torch.float32, device=device, generator=gen
@@ -341,10 +404,17 @@ def main() -> None:
                 _Arm("base", experts, inputs, "base", device),
                 _Arm("default", experts, inputs, None, device),
             ]
-            for cg in args.chunk_groups:
+            for cg, inline in itertools.product(
+                args.chunk_groups, (False, True) if args.inline else (None,)
+            ):
+                if inline is None:
+                    inline = bool(
+                        arms[1].config.csf_inline_scales
+                        and arms[1].config.nvfp4_decode_tc
+                    )
                 arms.append(
                     _Arm(
-                        f"cg{cg}",
+                        f"cg{cg}i" if inline else f"cg{cg}",
                         experts,
                         inputs,
                         MoeDecodeConfig(
@@ -353,10 +423,7 @@ def main() -> None:
                             max_active_clusters=None,
                             nvfp4_decode_tc=True,
                             nvfp4_decode_tc_chunk_groups=cg,
-                            csf_inline_scales=bool(
-                                arms[1].config.csf_inline_scales
-                                and arms[1].config.nvfp4_decode_tc
-                            ),
+                            csf_inline_scales=inline,
                         ),
                         device,
                     )
@@ -373,7 +440,8 @@ def main() -> None:
                 base_us = _median(arms[0].times_us)
                 default_us = _median(arms[1].times_us)
                 line = (
-                    f"{shape_name:<16} {m:>4} {m * shape.top_k:>5} "
+                    f"{shape_name:<16} {routes:<11} {m:>4} {m * shape.top_k:>5} "
+                    f"{int(counts.max()):>5} {rows_over_8:>6.1%} "
                     f"{arms[0].describe():<18} {base_us:>8.1f} "
                     f"{arms[1].describe():<18} {default_us:>10.1f} "
                     f"{base_us / default_us:>7.3f}x"
