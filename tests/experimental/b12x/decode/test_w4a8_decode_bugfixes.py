@@ -180,18 +180,42 @@ def test_router_sqrtsoftplus_fastmath_and_mxfp8_min_amax_invariants() -> None:
     router_src = _read_decode_source("_wo_router.py")
     router_tree = ast.parse(router_src)
 
-    fastmath_true_lines: list[int] = []
-    for node in ast.walk(router_tree):
-        if isinstance(node, ast.Call):
+    # Scope fastmath=False check to router score/sqrtsoftplus functions so future
+    # unrelated helpers in _wo_router.py are not falsely blocked.
+    router_fns = [
+        fn
+        for fn in ast.walk(router_tree)
+        if isinstance(fn, ast.FunctionDef)
+        and (
+            fn.name.startswith("router_")
+            or "sqrtsoftplus" in ast.unparse(fn)
+            or "log1p" in ast.unparse(fn)
+        )
+    ]
+    assert router_fns, "Expected router functions in _wo_router.py"
+    fastmath_true_sites: list[tuple[str, int]] = []
+    sqrtsoftplus_checked_calls = 0
+    for fn in router_fns:
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
             for kw in node.keywords:
-                if (
-                    kw.arg == "fastmath"
-                    and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is True
-                ):
-                    fastmath_true_lines.append(node.lineno)
-    assert not fastmath_true_lines, (
-        f"Found fastmath=True in _wo_router.py at lines {fastmath_true_lines}"
+                if kw.arg == "fastmath" and isinstance(kw.value, ast.Constant):
+                    if kw.value.value is True:
+                        fastmath_true_sites.append((fn.name, node.lineno))
+                    elif kw.value.value is False and fn_name in ("log1p", "sqrt"):
+                        sqrtsoftplus_checked_calls += 1
+    assert not fastmath_true_sites, (
+        f"Found fastmath=True in _wo_router.py router functions: {fastmath_true_sites}"
+    )
+    assert sqrtsoftplus_checked_calls >= 10, (
+        f"Expected >=10 log1p/sqrt fastmath=False calls across router sqrtsoftplus paths, "
+        f"found {sqrtsoftplus_checked_calls}"
     )
 
     mhc_tree = ast.parse(_read_decode_source("_mhc_norm.py"))

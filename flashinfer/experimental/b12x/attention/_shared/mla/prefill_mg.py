@@ -6061,20 +6061,27 @@ def _write_epilogue_lse_pair(
         if lo_valid:
             sink0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
             if lse0 != Float32(_NEG_INF):
-                m0 = fmax_f32(lse0, sink0)
-                lse0 = m0 + _log2_approx_ftz_f32(
-                    Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
-                )
+                if (lse0 == lse0) and (sink0 == sink0):
+                    m0 = fmax_f32(lse0, sink0)
+                    lse0 = m0 + _log2_approx_ftz_f32(
+                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
+                    )
+                else:
+                    lse0 = lse0 + sink0
             else:
                 lse0 = sink0
         if cutlass.const_expr(valid_hpb > 8):
             if hi_valid:
                 sink1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(LOG2_E)
                 if lse1 != Float32(_NEG_INF):
-                    m1 = fmax_f32(lse1, sink1)
-                    lse1 = m1 + _log2_approx_ftz_f32(
-                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
-                    )
+                    if (lse1 == lse1) and (sink1 == sink1):
+                        m1 = fmax_f32(lse1, sink1)
+                        lse1 = m1 + _log2_approx_ftz_f32(
+                            Float32(1.0)
+                            + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
+                        )
+                    else:
+                        lse1 = lse1 + sink1
                 else:
                     lse1 = sink1
     if lo_valid:

@@ -2906,24 +2906,33 @@ def s7_epilogue_h24(
             lse2 = _log2_approx_ftz_f32(gsum2) + gmax2
         if cutlass.const_expr(epilogue_mode == EPILOGUE_FINAL_BF16 and has_attn_sink):
             if lse0 != Float32(_NEG_INF):
-                m0 = fmax_f32(lse0, sink0)
-                lse0 = m0 + _log2_approx_ftz_f32(
-                    Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
-                )
+                if (lse0 == lse0) and (sink0 == sink0):
+                    m0 = fmax_f32(lse0, sink0)
+                    lse0 = m0 + _log2_approx_ftz_f32(
+                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
+                    )
+                else:
+                    lse0 = lse0 + sink0
             else:
                 lse0 = sink0
             if lse1 != Float32(_NEG_INF):
-                m1 = fmax_f32(lse1, sink1)
-                lse1 = m1 + _log2_approx_ftz_f32(
-                    Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
-                )
+                if (lse1 == lse1) and (sink1 == sink1):
+                    m1 = fmax_f32(lse1, sink1)
+                    lse1 = m1 + _log2_approx_ftz_f32(
+                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
+                    )
+                else:
+                    lse1 = lse1 + sink1
             else:
                 lse1 = sink1
             if lse2 != Float32(_NEG_INF):
-                m2 = fmax_f32(lse2, sink2)
-                lse2 = m2 + _log2_approx_ftz_f32(
-                    Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse2, sink2) - m2)
-                )
+                if (lse2 == lse2) and (sink2 == sink2):
+                    m2 = fmax_f32(lse2, sink2)
+                    lse2 = m2 + _log2_approx_ftz_f32(
+                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse2, sink2) - m2)
+                    )
+                else:
+                    lse2 = lse2 + sink2
             else:
                 lse2 = sink2
         out_lse[gid] = lse0
