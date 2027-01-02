@@ -31,6 +31,12 @@ from torch.torch_version import TorchVersion
 from torch.torch_version import __version__ as torch_version
 import inspect
 
+from ._device_constants import (
+    active_scope,
+    copy_to_device_constant,
+    get_device_constant,
+    normalize_device,
+)
 from .api_logging import (
     experimental_auto_backends_allowed,
     warn_experimental_backend_once,
@@ -257,7 +263,17 @@ _cache_buf_retired: List[torch.Tensor] = []
 def _get_cache_buf(
     name: str, num_bytes: int, device: torch.device, zero_init: bool = False
 ) -> torch.Tensor:
-    """Return the process-wide ``name`` scratch buffer, grown to ``num_bytes``."""
+    """Return the ``name`` scratch buffer, grown to ``num_bytes``.
+
+    When an exporter binds a ``persistent_constant_allocator`` scope (such as
+    Ignition ``CoreStorage``), allocate mutable scratch call-locally in the
+    caller's active memory pool rather than caching it in the persistent scope
+    or in process-global ``_cache_buf``.
+    """
+    if active_scope().allocator is not None:
+        if zero_init:
+            return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+        return torch.empty(num_bytes, dtype=torch.uint8, device=device)
     key = (name, device)
     buf = _cache_buf.get(key)
     if buf is None or buf.size(0) < num_bytes:
@@ -292,7 +308,16 @@ def _get_stream_cache_buf(
     Under CUDA graph capture the key is the capture stream, so graphs captured
     on one stream share the buffer. That is safe only for stateless scratch and
     only if those graphs never replay concurrently.
+
+    When an exporter binds a ``persistent_constant_allocator`` scope (such as
+    Ignition ``CoreStorage``), allocate mutable scratch call-locally in the
+    caller's active memory pool instead of escaping into a bare default
+    ``torch.cuda.MemPool()`` or pinning it in the persistent scope.
     """
+    if active_scope().allocator is not None:
+        if zero_init:
+            return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+        return torch.empty(num_bytes, dtype=torch.uint8, device=device)
     index = device.index
     if index is None:
         index = torch.cuda.current_device()
@@ -332,6 +357,17 @@ def _get_range_buf(seq_len: int, device: torch.device) -> torch.Tensor:
 def _get_cache_alibi_slopes_buf(
     num_qo_heads: int, device: torch.device
 ) -> torch.Tensor:
+    if active_scope().allocator is not None:
+        return get_device_constant(
+            "alibi_slopes",
+            device,
+            lambda dev, alloc: copy_to_device_constant(
+                get_alibi_slopes(num_qo_heads, device="cpu"),
+                dev,
+                allocate=alloc,
+            ),
+            key=(num_qo_heads,),
+        )
     key = (f"alibi_slopes_{num_qo_heads}", device)
     buf = _cache_buf.get(key)
     if buf is None:

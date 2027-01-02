@@ -63,7 +63,7 @@ def _contains_cuda_tensor(value: object) -> bool:
 
 
 class DeviceConstantScope:
-    """Isolated constant cache paired with an optional persistent tensor allocator."""
+    """Isolated constant cache paired with an optional persistent allocator."""
 
     def __init__(self, allocator: ConstantAllocator | None = None) -> None:
         self._allocator: ConstantAllocator | None = allocator
