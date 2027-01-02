@@ -962,6 +962,7 @@ def _run_triton_reference(
         num_warps=4,
         num_stages=1,
         enable_fp_fusion=False,
+        enable_reflect_ftz=False,
     )
     return q_ref, s_ref, alpha_ref
 
@@ -1470,6 +1471,7 @@ def test_blockscaled_quantize_cute_swiglu_limit_and_round_silu(
         num_warps=4,
         num_stages=1,
         enable_fp_fusion=False,
+        enable_reflect_ftz=False,
     )
 
     q_out = torch.full((m * stored_k,), 0x55, dtype=torch.uint8, device=device)

@@ -705,6 +705,7 @@ def test_route_quant_pack_exact(score, renormalize, experts, topk):
             HasLiveCount=True,
             num_warps=4 if experts <= 256 else 8,
             enable_fp_fusion=False,
+            enable_reflect_ftz=False,
         )
         _quantize[(m,)](
             source,

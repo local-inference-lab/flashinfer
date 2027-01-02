@@ -3895,6 +3895,7 @@ def compile_route_topk(query_payload, ordinal):
             HAS_VALID_TOKENS=query.has_valid_tokens,
             USE_PDL=use_pdl,
             num_warps=4 if block_e <= 512 else 8,
+            enable_reflect_ftz=False,
             grid=(query.num_tokens,),
         )
 

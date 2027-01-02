@@ -7,6 +7,7 @@ from contextlib import nullcontext
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.cuda.libdevice as libdevice
 
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 
@@ -54,7 +55,7 @@ def _quantize(
         if SWIGLU_LIMIT is not None:
             gate = tl.minimum(gate, SWIGLU_LIMIT)
             up = tl.minimum(tl.maximum(up, -SWIGLU_LIMIT), SWIGLU_LIMIT)
-        activated = gate * tl.div_rn(1.0, 1.0 + tl.exp(-gate))
+        activated = gate * tl.math.div_rn(1.0, 1.0 + libdevice.exp(-gate))
         if ROUND_SILU:
             activated = activated.to(tl.bfloat16).to(tl.float32)
         x = (activated * up).to(tl.bfloat16).to(tl.float32)
@@ -186,6 +187,7 @@ def launch(kernel, args, constants, grid, *, device, num_warps=4, num_stages=3):
                 num_warps=num_warps,
                 num_stages=num_stages,
                 enable_fp_fusion=False,
+                enable_reflect_ftz=False,
             )
         if (
             compiled.metadata.global_scratch_size

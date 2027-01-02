@@ -7,6 +7,7 @@ from types import MappingProxyType
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.cuda.libdevice as libdevice
 from triton.runtime.jit import MockTensor
 
 from b12x._lib.compile_plan import attach_programs, load_programs
@@ -329,13 +330,15 @@ def _gemm(
                 if not ClampAfter:
                     gate = tl.minimum(gate, Limit)
             if Activation == "swigluoai_uninterleave":
-                gate = gate * tl.div_rn(1.0, 1.0 + tl.exp(-SiluAlpha * gate))
+                gate = gate * tl.math.div_rn(
+                    1.0, 1.0 + libdevice.exp(-SiluAlpha * gate)
+                )
                 up = up + SiluBeta
             elif Activation == "geglu":
                 inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
-                gate = gate * tl.div_rn(1.0, 1.0 + tl.exp(-2.0 * inner))
+                gate = gate * tl.math.div_rn(1.0, 1.0 + libdevice.exp(-2.0 * inner))
             else:
-                gate = gate * tl.div_rn(1.0, 1.0 + tl.exp(-gate))
+                gate = gate * tl.math.div_rn(1.0, 1.0 + libdevice.exp(-gate))
             if ClampAfter and Limit is not None:
                 gate = tl.minimum(gate, Limit)
             acc = gate * up
@@ -650,6 +653,7 @@ def compile_programs(query, config, ordinal):
                 grid=(1, 1),
                 num_warps=c.warps,
                 enable_fp_fusion=False,
+                enable_reflect_ftz=False,
                 **gemm_options,
             )
             for fc1, k, n in (
@@ -709,6 +713,7 @@ def compile_programs(query, config, ordinal):
                     grid=(1,),
                     num_warps=4 if q.route_experts <= 256 else 8,
                     enable_fp_fusion=False,
+                    enable_reflect_ftz=False,
                 )
             else:
                 route = compile_route_topk(asdict(_route_query(q)), ordinal)

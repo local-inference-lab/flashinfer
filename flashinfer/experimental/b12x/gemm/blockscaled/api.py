@@ -66,6 +66,11 @@ from ._quantize import _scale_offset as mxfp8_scale_offset
 
 def quantize_warmup(*args, **kwargs):
     """Warm up the blockscaled activation quantizer without launching."""
+    if kwargs.get("enable_reflect_ftz") is True:
+        raise ValueError(
+            "blockscaled quantize requires enable_reflect_ftz=False to match launch()"
+        )
+    kwargs["enable_reflect_ftz"] = False
     return _quantize_kernel.warmup(*args, **kwargs)
 
 

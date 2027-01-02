@@ -232,6 +232,7 @@ def test_unprepared_route_preserves_jit_arguments(monkeypatch, sm_version):
         "HAS_VALID_TOKENS": False,
         "USE_PDL": sm_version >= 120,
         "num_warps": 4,
+        "enable_reflect_ftz": False,
     }
 
 

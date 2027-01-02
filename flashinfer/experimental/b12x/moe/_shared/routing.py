@@ -1231,11 +1231,11 @@ class _WarpRouteTopK384K6Kernel:
             self.score_func == "sqrtsoftplus" or self.score_func == "sigmoid"
         ):
             if cutlass.const_expr(self.renormalize):
-                # Binary-tree SHFL.BFLY over lanes 0..7 matches Triton TOPK_BLOCK=8.
+                # Binary-tree SHFL.BFLY over lanes 0..7 (4 -> 2 -> 1) matches Triton TOPK_BLOCK=8.
                 sum_w = chosen_score
                 for stage in cutlass.range_constexpr(3):
                     sum_w = sum_w + cute.arch.shuffle_sync_bfly(
-                        sum_w, offset=1 << stage
+                        sum_w, offset=4 >> stage
                     )
                 denom = sum_w + Float32(1e-20)
                 chosen_weight = div_rn_f32(chosen_score, denom)
@@ -1249,7 +1249,7 @@ class _WarpRouteTopK384K6Kernel:
             for stage in cutlass.range_constexpr(3):
                 max_val = fmax_f32(
                     max_val,
-                    cute.arch.shuffle_sync_bfly(max_val, offset=1 << stage),
+                    cute.arch.shuffle_sync_bfly(max_val, offset=4 >> stage),
                 )
             finite_u32 = _is_finite_f32_u32(max_val)
             safe_max = _selp_f32_ne0_u32(finite_u32, max_val, Float32(0.0))
@@ -1262,7 +1262,7 @@ class _WarpRouteTopK384K6Kernel:
             )
             denom = exp_logit
             for stage in cutlass.range_constexpr(3):
-                denom = denom + cute.arch.shuffle_sync_bfly(denom, offset=1 << stage)
+                denom = denom + cute.arch.shuffle_sync_bfly(denom, offset=4 >> stage)
             pos_denom_u32 = _is_gt0_f32_u32(denom, zero_f32)
             safe_denom = _selp_f32_ne0_u32(pos_denom_u32, denom, Float32(1.0))
             chosen_weight = _selp_f32_ne0_u32(
@@ -1611,6 +1611,7 @@ def _compile_cute_route_common(
     top_k: int,
     min_tokens: int,
     is_bf16: bool,
+    spec_version: int = 1,
     check_frozen: bool = False,
 ):
     cache_key = (int(ordinal), key)
@@ -1647,7 +1648,7 @@ def _compile_cute_route_common(
             Float32(1.0),
             Int32(int(min_tokens)),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(spec_name, 1, key),
+            compile_spec=KernelCompileSpec.from_key(spec_name, spec_version, key),
         )
     if not planning():
         cache[cache_key] = compiled
@@ -1821,7 +1822,7 @@ def _compile_cute_route_topk_hist(
             Int32(_CUTE_ROUTE_MIN_TOKENS),
             Int32(1),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.cute_route_topk_hist", 1, key),
+            compile_spec=KernelCompileSpec.from_key("moe.cute_route_topk_hist", 2, key),
         )
     if not planning():
         _CUTE_ROUTE_TOPK_HIST_CACHE[cache_key] = compiled
@@ -1863,6 +1864,7 @@ def _compile_cute_route_topk(
         top_k=_CUTE_ROUTE_TOP_K,
         min_tokens=_CUTE_ROUTE_MIN_TOKENS,
         is_bf16=is_bf16,
+        spec_version=2,
     )
 
 
@@ -2220,14 +2222,22 @@ def _route_topk_values(
     )
     logits = logits.to(tl.float32)
     if SCORE_FUNC == "sqrtsoftplus":
-        scores = tl.sqrt(
-            tl.maximum(logits, 0.0) + libdevice.log1p(tl.exp(-tl.abs(logits)))
+        scores = tl.math.sqrt_rn(
+            tl.maximum(logits, 0.0) + libdevice.log1p(libdevice.exp(-tl.abs(logits)))
         )
     elif SCORE_FUNC == "sigmoid":
-        scores = tl.sigmoid(logits)
+        scores = tl.math.div_rn(1.0, 1.0 + libdevice.exp(-logits))
     elif HAS_CORRECTION_BIAS or HAS_IMAGE_BIAS:
-        exp_logits = tl.exp(logits - tl.max(logits, axis=0))
-        scores = exp_logits / tl.sum(exp_logits, axis=0)
+        # Match _WarpRouteTopK384K6Kernel and PyTorch F.softmax: preserve NaN / non-finite
+        # rows as NaN scores (unfilled -1 slots) instead of scrubbing NaN logits to 0.0.
+        row_max = tl.max(logits, axis=0)
+        exp_logits = tl.where(
+            expert_offsets < num_experts,
+            libdevice.exp(logits - row_max),
+            0.0,
+        )
+        denom = tl.sum(exp_logits, axis=0)
+        scores = tl.math.div_rn(exp_logits, denom)
     else:
         scores = logits
     selection_scores = scores
@@ -2289,7 +2299,9 @@ def _route_topk_values(
             topk_mask & ~unfilled, tl.gather(scores, safe_ids, axis=0), 0.0
         )
         if RENORMALIZE and (TOP_K > 1 or SCORE_FUNC == "sigmoid"):
-            topk_weights /= tl.sum(topk_weights, axis=0) + 1e-20
+            topk_weights = tl.math.div_rn(
+                topk_weights, tl.sum(topk_weights, axis=0) + 1e-20
+            )
     elif RENORMALIZE:
         # Unfilled slots carry a NaN logit; leave them out of the softmax so
         # they cannot poison the filled slots' weights. Guard non-finite
@@ -2301,10 +2313,12 @@ def _route_topk_values(
         finite_max = (max_val - max_val) == 0.0
         safe_max = tl.where(finite_max, max_val, 0.0)
         shifted = masked_logits - safe_max
-        exp_logits = tl.where(filled & finite_max, tl.exp(shifted), 0.0)
+        exp_logits = tl.where(filled & finite_max, libdevice.exp(shifted), 0.0)
         denom = tl.sum(exp_logits, axis=0)
         safe_denom = tl.where(denom > 0.0, denom, 1.0)
-        topk_weights = tl.where(denom > 0.0, exp_logits / safe_denom, 0.0)
+        topk_weights = tl.where(
+            denom > 0.0, tl.math.div_rn(exp_logits, safe_denom), 0.0
+        )
     else:
         topk_weights = topk_logits
     topk_weights = tl.where(unfilled, 0.0, topk_weights)
@@ -2756,6 +2770,7 @@ def route_topk(
         HAS_VALID_TOKENS=num_valid_tokens is not None,
         USE_PDL=use_pdl,
         num_warps=4 if block_e <= 512 else 8,
+        enable_reflect_ftz=False,
     )
 
 
