@@ -35,6 +35,7 @@ from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
 from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_small_grid_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
 _CUTE_ROUTE_EXPERTS = 384
@@ -44,6 +45,7 @@ _CUTE_ROUTE_K16_TOP_K = 16
 _CUTE_ROUTE_MIN_TOKENS = (
     256  # M<256 stays on Triton+PDL; M>=256 gets 1.82-1.91x CuTeDSL win
 )
+_ROUTE_TOPK_CONSUME_PDL_MAX_TOKENS = 128
 _CUTE_ROUTE_K16_MIN_TOKENS = 256
 _CUTE_ROUTE_HIST_MAX_TOKENS = (
     1024  # Gate fused hist off for M>=1024 (128-CTA cap + serial SMEM atomics regress)
@@ -2084,6 +2086,43 @@ class _CuteRouteTopKLauncher:
         )
 
 
+def _check_route_topk_pdl_args(args, kwargs, *, caller: str) -> None:
+    if not bool(kwargs.get("launch_pdl", False)):
+        return
+    if "CONSUME_PDL" in kwargs:
+        consume_pdl = bool(kwargs["CONSUME_PDL"])
+    else:
+        consume_idx = _route_topk_triton_kernel.arg_names.index("CONSUME_PDL")
+        consume_pdl = bool(args[consume_idx]) if len(args) > consume_idx else False
+    if not consume_pdl:
+        raise ValueError(f"{caller} requires CONSUME_PDL=True whenever launch_pdl=True")
+
+
+def _verify_compiled_route_topk_pdl_launcher(launcher) -> None:
+    """Fail-closed check that a launch_pdl=True compiled launcher belongs to
+    ``_route_topk_triton_kernel`` and was compiled with ``CONSUME_PDL=True``."""
+    src = getattr(launcher, "src", None)
+    if getattr(src, "fn", None) is not _route_topk_triton_kernel:
+        raise ValueError(
+            "compiled route_topk launcher sets launch_pdl=True but is not a compiled _route_topk_triton_kernel"
+        )
+    constants = getattr(src, "constants", None)
+    if not isinstance(constants, dict):
+        raise ValueError(
+            "compiled route_topk launcher sets launch_pdl=True without verifiable src.constants"
+        )
+    consume_idx = _route_topk_triton_kernel.arg_names.index("CONSUME_PDL")
+    consume_val = None
+    for key in ((consume_idx,), consume_idx):
+        if key in constants:
+            consume_val = constants[key]
+            break
+    if not bool(consume_val):
+        raise ValueError(
+            "compiled route_topk launcher sets launch_pdl=True without CONSUME_PDL=True"
+        )
+
+
 class _RouteTopKKernelDispatch:
     """Wrapper around Triton _route_topk_triton_kernel enabling prefill CuTeDSL preparation."""
 
@@ -2091,12 +2130,23 @@ class _RouteTopKKernelDispatch:
         self._triton_kernel = triton_kernel
 
     def __getitem__(self, grid):
-        return self._triton_kernel[grid]
+        launcher = self._triton_kernel[grid]
+
+        def _checked_launch(*args, **kwargs):
+            _check_route_topk_pdl_args(args, kwargs, caller="_route_topk_kernel")
+            return launcher(*args, **kwargs)
+
+        return _checked_launch
+
+    def run(self, *args, **kwargs):
+        _check_route_topk_pdl_args(args, kwargs, caller="_route_topk_kernel.run")
+        return self._triton_kernel.run(*args, **kwargs)
 
     def __getattr__(self, name):
         return getattr(self._triton_kernel, name)
 
     def warmup(self, *args, **kwargs):
+        _check_route_topk_pdl_args(args, kwargs, caller="_route_topk_kernel.warmup")
         grid = kwargs.get("grid")
         num_tokens = int(grid[0]) if isinstance(grid, (tuple, list)) and grid else 0
         if len(args) >= 16 and args[0] in (torch.bfloat16, torch.float32):
@@ -2341,10 +2391,14 @@ def _route_topk_triton_kernel(
     HAS_IMAGE_BIAS: tl.constexpr,
     HAS_VALID_TOKENS: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    CONSUME_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     topk_offsets = tl.arange(0, TOPK_BLOCK)
     topk_mask = topk_offsets < TOP_K
+
+    if CONSUME_PDL:
+        tl.extra.cuda.gdc_wait()
 
     if HAS_VALID_TOKENS:
         if pid >= tl.load(num_valid_tokens_ptr):
@@ -2644,6 +2698,15 @@ def route_topk(
         _launcher = None
     if _launcher is not None:
         # Compiled Triton launchers take the full positional source signature.
+        launcher_consume_pdl = bool(
+            getattr(getattr(_launcher, "metadata", None), "launch_pdl", False)
+        )
+        if launcher_consume_pdl and not getattr(_launcher, "_b12x_pdl_verified", False):
+            _verify_compiled_route_topk_pdl_launcher(_launcher)
+            try:
+                setattr(_launcher, "_b12x_pdl_verified", True)
+            except (AttributeError, TypeError):
+                pass
         _launcher[(num_tokens, 1, 1)](
             *args,
             block_e,
@@ -2655,6 +2718,7 @@ def route_topk(
             image_correction_bias is not None and image_mask is not None,
             num_valid_tokens is not None,
             use_pdl,
+            launcher_consume_pdl,
         )
         return
     if _can_use_cute_route_topk(
@@ -2744,6 +2808,16 @@ def route_topk(
             )
             run_compiled(compiled, runtime_args)
         return
+    consume_pdl = bool(
+        use_pdl
+        and sm120_small_grid_pdl_enabled(
+            router_logits.device,
+            num_tokens=num_tokens,
+            max_tokens=_ROUTE_TOPK_CONSUME_PDL_MAX_TOKENS,
+            env_var="B12X_ROUTE_TOPK_PDL",
+            default=True,
+        )
+    )
     _route_topk_kernel[(num_tokens,)](
         *args,
         BLOCK_E=block_e,
@@ -2755,7 +2829,9 @@ def route_topk(
         HAS_IMAGE_BIAS=image_correction_bias is not None and image_mask is not None,
         HAS_VALID_TOKENS=num_valid_tokens is not None,
         USE_PDL=use_pdl,
+        CONSUME_PDL=consume_pdl,
         num_warps=4 if block_e <= 512 else 8,
+        launch_pdl=consume_pdl,
     )
 
 

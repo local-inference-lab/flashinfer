@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -129,8 +130,24 @@ class _TensorMetadata:
 
 
 class _CompiledLauncher:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        launch_pdl: bool | None = None,
+        verified_pdl: bool = True,
+        fn=None,
+    ):
         self.calls = []
+        if launch_pdl is not None:
+            self.metadata = SimpleNamespace(launch_pdl=launch_pdl)
+            if launch_pdl and verified_pdl:
+                consume_idx = routing._route_topk_triton_kernel.arg_names.index(
+                    "CONSUME_PDL"
+                )
+                self.src = SimpleNamespace(
+                    fn=routing._route_topk_triton_kernel if fn is None else fn,
+                    constants={(consume_idx,): True},
+                )
 
     def __getitem__(self, grid):
         def run(*args, stream=None):
@@ -142,8 +159,9 @@ class _CompiledLauncher:
 @pytest.mark.parametrize("score_func", ["softmax", "sqrtsoftplus", "sigmoid"])
 @pytest.mark.parametrize("with_bias", [False, True])
 @pytest.mark.parametrize("sm_version", [90, 120])
+@pytest.mark.parametrize("launcher_pdl", [None, False, True])
 def test_prepared_route_uses_complete_positional_abi(
-    monkeypatch, score_func, with_bias, sm_version
+    monkeypatch, score_func, with_bias, sm_version, launcher_pdl
 ):
     monkeypatch.setattr(routing, "get_sm_version", lambda _dev: sm_version)
     logits = _TensorMetadata((7, 384), torch.bfloat16, (400, 1))
@@ -153,7 +171,7 @@ def test_prepared_route_uses_complete_positional_abi(
     bias = _TensorMetadata((384,), torch.float32, (1,)) if with_bias else None
     image_bias = _TensorMetadata((384,), torch.float32, (1,)) if with_bias else None
     mask = _TensorMetadata((7,), torch.bool, (1,)) if with_bias else None
-    launcher = _CompiledLauncher()
+    launcher = _CompiledLauncher(launch_pdl=launcher_pdl)
     routing.route_topk(
         logits,
         selected,
@@ -197,6 +215,7 @@ def test_prepared_route_uses_complete_positional_abi(
                 with_bias,
                 False,
                 sm_version >= 120,
+                bool(launcher_pdl),
             ),
             None,
         )
@@ -205,14 +224,19 @@ def test_prepared_route_uses_complete_positional_abi(
 
 @pytest.mark.parametrize("sm_version", [90, 120])
 def test_unprepared_route_preserves_jit_arguments(monkeypatch, sm_version):
+    from b12x._lib.utils import pdl as pdl_mod
+
     calls = []
 
     class JitLauncher:
         def __getitem__(self, grid):
             return lambda *args, **kwargs: calls.append((grid, args, kwargs))
 
+    monkeypatch.delenv("B12X_ROUTE_TOPK_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
     monkeypatch.setattr(routing, "_route_topk_kernel", JitLauncher())
     monkeypatch.setattr(routing, "get_sm_version", lambda _dev: sm_version)
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: sm_version)
     logits = _TensorMetadata((1, 128), torch.float32, (128, 1))
     selected = _TensorMetadata((1, 2), torch.float32, (2, 1))
     ids = _TensorMetadata((1, 2), torch.int32, (2, 1))
@@ -231,8 +255,184 @@ def test_unprepared_route_preserves_jit_arguments(monkeypatch, sm_version):
         "HAS_IMAGE_BIAS": False,
         "HAS_VALID_TOKENS": False,
         "USE_PDL": sm_version >= 120,
+        "CONSUME_PDL": sm_version >= 120,
         "num_warps": 4,
+        "launch_pdl": sm_version >= 120,
     }
+
+
+def test_unprepared_route_pdl_toggles_and_large_grid_cap(monkeypatch):
+    from b12x._lib.utils import pdl as pdl_mod
+
+    calls = []
+
+    class JitLauncher:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: calls.append((grid, args, kwargs))
+
+    monkeypatch.setattr(routing, "_route_topk_kernel", JitLauncher())
+    monkeypatch.setattr(routing, "get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: 120)
+
+    def _call(num_tokens: int):
+        calls.clear()
+        logits = _TensorMetadata((num_tokens, 128), torch.float32, (128, 1))
+        selected = _TensorMetadata((num_tokens, 2), torch.float32, (2, 1))
+        ids = _TensorMetadata((num_tokens, 2), torch.int32, (2, 1))
+        weights = _TensorMetadata((num_tokens, 2), torch.float32, (2, 1))
+        routing.route_topk(logits, selected, ids, weights, renormalize=False)
+        return calls[0][2]
+
+    monkeypatch.delenv("B12X_ROUTE_TOPK_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    opts = _call(128)
+    assert opts["USE_PDL"] is True
+    assert opts["CONSUME_PDL"] is True
+    assert opts["launch_pdl"] is True
+
+    # Grids > 128 disable consumer PDL while retaining producer USE_PDL to avoid
+    # SM oversubscription against the preceding router GEMM on SM120.
+    opts = _call(129)
+    assert opts["USE_PDL"] is True
+    assert opts["CONSUME_PDL"] is False
+    assert opts["launch_pdl"] is False
+
+    # Op-specific toggle overrides default.
+    monkeypatch.setenv("B12X_ROUTE_TOPK_PDL", "0")
+    opts = _call(8)
+    assert opts["USE_PDL"] is True
+    assert opts["CONSUME_PDL"] is False
+    assert opts["launch_pdl"] is False
+
+    # Global consumer toggle also disables consumer PDL when op-specific is unset.
+    monkeypatch.delenv("B12X_ROUTE_TOPK_PDL", raising=False)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    opts = _call(8)
+    assert opts["USE_PDL"] is True
+    assert opts["CONSUME_PDL"] is False
+    assert opts["launch_pdl"] is False
+
+    # Op-specific toggle takes precedence over global toggle.
+    monkeypatch.setenv("B12X_ROUTE_TOPK_PDL", "1")
+    opts = _call(8)
+    assert opts["USE_PDL"] is True
+    assert opts["CONSUME_PDL"] is True
+    assert opts["launch_pdl"] is True
+
+
+def test_route_topk_pdl_verifier_rejects_foreign_or_unverified_launchers(monkeypatch):
+    """Fail-closed verification rejects foreign src.fn, missing CONSUME_PDL, and launch_pdl mismatch."""
+    monkeypatch.setattr(routing, "get_sm_version", lambda _dev: 120)
+    logits = _TensorMetadata((4, 128), torch.float32, (128, 1))
+    selected = _TensorMetadata((4, 2), torch.float32, (2, 1))
+    ids = _TensorMetadata((4, 2), torch.int32, (2, 1))
+    weights = _TensorMetadata((4, 2), torch.float32, (2, 1))
+
+    # 1. Valid cubin-only (no PTX) launcher belonging to _route_topk_triton_kernel passes.
+    good = _CompiledLauncher(launch_pdl=True, verified_pdl=True)
+    routing.route_topk(
+        logits, selected, ids, weights, renormalize=False, _launcher=good
+    )
+    assert getattr(good, "_b12x_pdl_verified", False) is True
+
+    # 2. Foreign kernel with truthy constant at index 26 must be rejected fail-closed.
+    foreign = _CompiledLauncher(launch_pdl=True, verified_pdl=True, fn=object())
+    with pytest.raises(ValueError, match="_route_topk_triton_kernel"):
+        routing.route_topk(
+            logits, selected, ids, weights, renormalize=False, _launcher=foreign
+        )
+
+    # 3. Missing src / missing CONSUME_PDL=True must be rejected fail-closed.
+    unverified = _CompiledLauncher(launch_pdl=True, verified_pdl=False)
+    with pytest.raises(ValueError, match="_route_topk_triton_kernel"):
+        routing.route_topk(
+            logits, selected, ids, weights, renormalize=False, _launcher=unverified
+        )
+
+    consume_idx = routing._route_topk_triton_kernel.arg_names.index("CONSUME_PDL")
+    false_consume = _CompiledLauncher(launch_pdl=True, verified_pdl=False)
+    false_consume.src = SimpleNamespace(
+        fn=routing._route_topk_triton_kernel,
+        constants={(consume_idx,): False},
+    )
+    with pytest.raises(ValueError, match="CONSUME_PDL=True"):
+        routing.route_topk(
+            logits, selected, ids, weights, renormalize=False, _launcher=false_consume
+        )
+
+    # 4. _RouteTopKKernelDispatch rejects launch_pdl=True without CONSUME_PDL=True.
+    with pytest.raises(ValueError, match="CONSUME_PDL=True"):
+        routing._route_topk_kernel[(4,)](CONSUME_PDL=False, launch_pdl=True)
+    with pytest.raises(ValueError, match="CONSUME_PDL=True"):
+        routing._route_topk_kernel.warmup(CONSUME_PDL=False, launch_pdl=True, grid=(4,))
+
+
+def test_compile_route_topk_pdl_context_key_and_eager_verification(monkeypatch):
+    """compile_route_topk isolates PDL cache keys and verifies launchers eagerly before freeze."""
+    from contextlib import nullcontext
+    from b12x._lib.program_cache import PreparationProgramCache
+    from b12x._lib.utils import pdl as pdl_mod
+    from b12x.moe.fused_moe import _preparation
+    from b12x.moe.fused_moe._tuning import MoeRouteQuery
+    from b12x.preparation import _discovery
+
+    warmup_kwargs: list[dict[str, object]] = []
+
+    class _FakeKernel:
+        def warmup(self, *args, **kwargs):
+            warmup_kwargs.append(dict(kwargs))
+            return _CompiledLauncher(
+                launch_pdl=bool(kwargs.get("launch_pdl", False)),
+                verified_pdl=True,
+            )
+
+    monkeypatch.setattr(_preparation, "get_sm_version", lambda _ord: 120)
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _ord: 120)
+    monkeypatch.setattr(routing, "_route_topk_kernel", _FakeKernel())
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+
+    query = MoeRouteQuery(
+        num_tokens=8,
+        num_experts=384,
+        top_k=6,
+        logits_dtype="bfloat16",
+        logits_row_stride=384,
+        topk_row_stride=6,
+        ids_row_stride=6,
+        weights_row_stride=6,
+        renormalize=True,
+        score_func="sqrtsoftplus",
+        has_correction_bias=True,
+        has_image_correction_bias=False,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        routed_scaling_factor=1.0,
+    )
+    payload = _preparation.ROUTE_TUNING.encode_query(query)
+    cache = PreparationProgramCache()
+    with cache.activate():
+        monkeypatch.setenv("B12X_ROUTE_TOPK_PDL", "1")
+        l_on = _preparation.compile_route_topk(payload, 0)
+        assert getattr(l_on, "_b12x_pdl_verified", False) is True
+        assert warmup_kwargs[-1]["CONSUME_PDL"] is True
+        assert warmup_kwargs[-1]["launch_pdl"] is True
+        # Cached hit does not re-compile
+        assert _preparation.compile_route_topk(payload, 0) is l_on
+        assert len(warmup_kwargs) == 1
+
+        # Toggling B12X_ROUTE_TOPK_PDL=0 misses cache and compiles CONSUME_PDL=False
+        monkeypatch.setenv("B12X_ROUTE_TOPK_PDL", "0")
+        l_off = _preparation.compile_route_topk(payload, 0)
+        assert l_off is not l_on
+        assert warmup_kwargs[-1]["CONSUME_PDL"] is False
+        assert warmup_kwargs[-1]["launch_pdl"] is False
+        assert len(warmup_kwargs) == 2
+
+    # Discovery env helper reflects active B12X_*_PDL toggles cleanly
+    monkeypatch.setenv("B12X_ROUTE_TOPK_PDL", "0")
+    assert ("B12X_ROUTE_TOPK_PDL", "0") in _discovery._active_pdl_env()
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert ("B12X_SM120_CONSUMER_PDL", "0") in _discovery._active_pdl_env()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

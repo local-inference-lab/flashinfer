@@ -57,6 +57,17 @@ def _active_triton_libdevice() -> tuple[str | None, str | None]:
     )
 
 
+def _active_pdl_env() -> tuple[tuple[str, str], ...]:
+    """Return active SM120 PDL override env vars that alter compiled program hashes."""
+    return tuple(
+        sorted(
+            (k, v)
+            for k, v in os.environ.items()
+            if k.startswith("B12X_") and k.endswith("_PDL")
+        )
+    )
+
+
 def _compiler_context(compute_capability):
     from cutlass import cute
     from triton import knobs
@@ -76,6 +87,7 @@ def _compiler_context(compute_capability):
         tuple(sorted(get_cache_invalidating_env_vars().items())),
         None if hook is None else hook()[0],
         _active_triton_libdevice(),
+        _active_pdl_env(),
     )
 
 

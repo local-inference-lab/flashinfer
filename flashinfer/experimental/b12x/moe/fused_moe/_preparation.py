@@ -17,7 +17,10 @@ from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import effective_cooperative_sms, get_active_sm_count
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import (
+    sm120_consumer_pdl_enabled,
+    sm120_small_grid_pdl_enabled,
+)
 from b12x.preparation._efficiency import capture_autotune_effort
 from b12x.preparation.types import (
     FrozenMapping,
@@ -3854,11 +3857,35 @@ def compile_dynamic_route_plan(payload, ordinal):
         )
 
 
-@program_cache(scope="preparation")
+def _route_topk_pdl_context_key(query_payload, ordinal):
+    from b12x.moe._shared.routing import _ROUTE_TOPK_CONSUME_PDL_MAX_TOKENS
+
+    num_tokens = int(dict(query_payload)["num_tokens"])
+    use_pdl = get_sm_version(ordinal) >= 120
+    consume_pdl = bool(
+        use_pdl
+        and sm120_small_grid_pdl_enabled(
+            ordinal,
+            num_tokens=num_tokens,
+            max_tokens=_ROUTE_TOPK_CONSUME_PDL_MAX_TOKENS,
+            env_var="B12X_ROUTE_TOPK_PDL",
+            default=True,
+        )
+    )
+    return (use_pdl, consume_pdl)
+
+
+@program_cache(scope="preparation", context_key=_route_topk_pdl_context_key)
 def compile_route_topk(query_payload, ordinal):
     """Compile the exact Triton route program from immutable ABI metadata."""
     import triton
-    from b12x.moe._shared.routing import _route_topk_kernel
+    from b12x._lib.compile_plan import planning
+    from b12x.moe._shared.routing import (
+        _CuteRouteTopKLauncher,
+        _ROUTE_TOPK_CONSUME_PDL_MAX_TOKENS,
+        _route_topk_kernel,
+        _verify_compiled_route_topk_pdl_launcher,
+    )
     from ._tuning import MoeRouteQuery
 
     query = MoeRouteQuery(**dict(query_payload))
@@ -3866,8 +3893,18 @@ def compile_route_topk(query_payload, ordinal):
     block_e = triton.next_power_of_2(query.num_experts)
     topk_block = triton.next_power_of_2(query.top_k)
     use_pdl = get_sm_version(ordinal) >= 120
+    consume_pdl = bool(
+        use_pdl
+        and sm120_small_grid_pdl_enabled(
+            ordinal,
+            num_tokens=int(query.num_tokens),
+            max_tokens=_ROUTE_TOPK_CONSUME_PDL_MAX_TOKENS,
+            env_var="B12X_ROUTE_TOPK_PDL",
+            default=True,
+        )
+    )
     with torch.cuda.device(ordinal):
-        return _route_topk_kernel.warmup(
+        launcher = _route_topk_kernel.warmup(
             getattr(torch, query.logits_dtype),
             torch.float32,
             torch.int32,
@@ -3894,9 +3931,23 @@ def compile_route_topk(query_payload, ordinal):
             HAS_IMAGE_BIAS=query.has_image_correction_bias,
             HAS_VALID_TOKENS=query.has_valid_tokens,
             USE_PDL=use_pdl,
+            CONSUME_PDL=consume_pdl,
             num_warps=4 if block_e <= 512 else 8,
+            launch_pdl=consume_pdl,
             grid=(query.num_tokens,),
         )
+    if (
+        consume_pdl
+        and not planning()
+        and not isinstance(launcher, _CuteRouteTopKLauncher)
+        and bool(getattr(getattr(launcher, "metadata", None), "launch_pdl", False))
+    ):
+        _verify_compiled_route_topk_pdl_launcher(launcher)
+        try:
+            setattr(launcher, "_b12x_pdl_verified", True)
+        except (AttributeError, TypeError):
+            pass
+    return launcher
 
 
 @dataclass(frozen=True)

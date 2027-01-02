@@ -52,7 +52,12 @@ from b12x._lib.runtime_control import (
 from b12x._lib.utils.l2 import device_l2_cache_bytes_scope
 from ._cache import SelectionCache, _json, cache_identity, digest
 from ._efficiency import AutotuneEffort, capture_autotune_effort
-from ._discovery import discovery_key, discovery_record, restore_discovery
+from ._discovery import (
+    _active_pdl_env,
+    discovery_key,
+    discovery_record,
+    restore_discovery,
+)
 from ._measurement import (
     COLLECTIVE_MAX_ROUNDS,
     DEFAULT_SAMPLES,
@@ -2582,6 +2587,7 @@ class PreparationJob:
             _device_cache_key(self.session.device),
             effort,
             dep_configs,
+            _active_pdl_env(),
         )
         if self.session._scratch_limit is None:
             return base

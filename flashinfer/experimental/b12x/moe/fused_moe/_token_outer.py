@@ -29,6 +29,7 @@ from .execution import RoutingSpec
 from ._preparation import (
     _FusedMoeCapacityState,
     _RouteTopKState,
+    _route_topk_pdl_context_key,
     compile_route_topk,
 )
 from ._tuning import MoeRouteQuery, ROUTE_TUNING
@@ -561,7 +562,15 @@ def _compile_config_payload(config: Config) -> dict[str, object]:
     return asdict(replace(config, fuse_tasks=False))
 
 
-@program_cache(scope="preparation")
+def _token_outer_pdl_context_key(query, config, ordinal):
+    q = Query(**dict(query))
+    c = Config(**dict(config))
+    if q.route_experts and not c.fuse_routing:
+        return _route_topk_pdl_context_key(asdict(_route_query(q)), ordinal)
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_token_outer_pdl_context_key)
 def compile_programs(query, config, ordinal):
     q, c = Query(**query), Config(**config)
     rows = q.tokens * q.top_k
