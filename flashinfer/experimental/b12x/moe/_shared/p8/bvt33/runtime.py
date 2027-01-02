@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import torch
 import cutlass
@@ -61,6 +61,18 @@ from b12x.moe._shared.p8.bvt33.kernels_decode import (
     dec_w1_n16_smem_u32,
     dec_w2_smem_u32,
 )
+from b12x.moe._shared.p8.bvt33.dual_atom_decode import (
+    BVT33_DUAL_ATOM_MAX_TOKENS,
+    DUAL_FLAG_ACCUMULATE,
+    DUAL_FLAG_PER_ROUTE_OUT,
+    DUAL_FLAG_PREPACKED_INPUT,
+    DUAL_FLAG_SKIP_NEGATIVE,
+    _bvt33_dual_atom_scratch_layout,
+    compile_bvt33_dual_atom_program,
+    compile_bvt33_mask_inactive_program,
+    init_bvt33_dual_atom_sync,
+    launch_bvt33_dual_atom_decode,
+)
 from b12x.moe._shared.p8.bvt33.kernels_prefill import (
     WS_FC1_BASE_SMEM_U32,
     WS_FC2_BASE_SMEM_U32,
@@ -94,6 +106,7 @@ from b12x.moe._shared.p8.bvt33.tuning import (
 BVT33_COMPILE_VERSION = 37
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
+BVT33_MULTI_ATOM_PROGRAM_FACTORY = __name__ + ":compile_bvt33_multi_atom_programs"
 
 
 def _ptr_addr(addr: int):
@@ -323,6 +336,9 @@ class Bvt33ProgramSpec:
     csf_inline_scales: bool = False
     rp2_stride: int = 0
     direct_tokens: int = 128
+    external_stream_pool: bool = False
+    num_atoms: int = 1
+    dual_atom_max_m: int = 4
 
 
 @dataclass(frozen=True)
@@ -348,6 +364,7 @@ class Bvt33CompiledPrograms:
     dec_w1_n16_splitk: Any = None
     dec_w1_splitk_reduce: Any = None
     dec_w1_n16_reuse: Any = None
+    mask_inactive: Any = None
 
     def __post_init__(self):
         # Active CTAs per SM of both W1 programs, by device.
@@ -392,6 +409,13 @@ class Bvt33CompiledPrograms:
         return stock
 
 
+@dataclass(frozen=True)
+class Bvt33MultiAtomCompiledPrograms:
+    atom_programs: Bvt33CompiledPrograms
+    dual_atom_decode: Any = None
+    dual_atom_target_ctas_per_sm: int = 1
+
+
 @program_cache
 def _compile_bvt33_bundle(
     experts: int,
@@ -415,6 +439,7 @@ def _compile_bvt33_bundle(
     need_prefill: bool,
     ordinal: int = 0,
     route_out_fp16: bool = False,
+    external_stream_pool: bool = False,
 ) -> Bvt33CompiledPrograms:
     dev_idx = int(ordinal)
     with torch.cuda.device(dev_idx):
@@ -982,6 +1007,13 @@ def _compile_bvt33_bundle(
                 [route_grp_128, ws_fc1, ws_fc2, zero_f32, cast_f32, cast_f32_accum]
             )
 
+    mask_inactive = None
+    if external_stream_pool:
+        mask_inactive = compile_bvt33_mask_inactive_program(
+            experts, use_pdl, ordinal=dev_idx
+        )
+        progs.append(mask_inactive)
+
     bundle = Bvt33CompiledPrograms(
         prep_a=prep_a,
         route_grp_16=route_grp_16,
@@ -1004,6 +1036,7 @@ def _compile_bvt33_bundle(
         cast_f32_accum=cast_f32_accum,
         reduce_topk=reduce_topk,
         reduce_topk_accum=reduce_topk_accum,
+        mask_inactive=mask_inactive,
     )
     if dec_w1_n8 is not None:
         progs.append(dec_w1_n8)
@@ -1036,6 +1069,7 @@ def _bvt33_bundle_key(spec: Bvt33ProgramSpec, ordinal: int) -> tuple:
         bool(spec.dec_w1_pre_expand_x),
         int(spec.m16_w2_max_regs),
         bool(spec.route_out_fp16),
+        bool(spec.external_stream_pool),
     )
 
 
@@ -1077,7 +1111,57 @@ def compile_bvt33_programs(
         need_prefill=need_prefill,
         ordinal=int(ordinal),
         route_out_fp16=bool(spec.route_out_fp16),
+        external_stream_pool=bool(spec.external_stream_pool),
     )
+
+
+def compile_bvt33_multi_atom_programs(
+    spec: Bvt33ProgramSpec,
+    tokens: int,
+    ordinal: int = 0,
+    *,
+    force_prefill: bool = False,
+) -> Bvt33MultiAtomCompiledPrograms:
+    """Compile fused dual-atom decode kernel plus single-atom fallback/prefill bundle."""
+    atom_progs = compile_bvt33_programs(
+        spec,
+        int(tokens),
+        int(ordinal),
+        force_prefill=force_prefill,
+    )
+    dual_prog = None
+    target_ctas = 1
+    progs_to_attach: list[Any] = [atom_progs]
+    if (
+        int(spec.num_atoms) == 2
+        and str(spec.tile_layout) == "hyb_n32k64"
+        and spec.arm in ("auto", "dec_n16")
+    ):
+        dual_prog, target_ctas = compile_bvt33_dual_atom_program(
+            spec.experts,
+            spec.topk,
+            spec.hidden,
+            spec.intermediate,
+            spec.apply_h128_in,
+            spec.apply_h128_mid,
+            spec.gated,
+            spec.activation,
+            spec.clamp_scale,
+            spec.lut_entries,
+            spec.per_rate_lut,
+            spec.sign_xor_mode,
+            spec.use_noalloc,
+            spec.use_pdl,
+            spec.rate_s_bits_packed,
+            ordinal=int(ordinal),
+        )
+        progs_to_attach.append(dual_prog)
+    bundle = Bvt33MultiAtomCompiledPrograms(
+        atom_programs=atom_progs,
+        dual_atom_decode=dual_prog,
+        dual_atom_target_ctas_per_sm=int(target_ctas),
+    )
+    return attach_programs(bundle, *progs_to_attach)
 
 
 def _bvt33_scratch_layout(
@@ -1090,6 +1174,7 @@ def _bvt33_scratch_layout(
     regime1_max_m: int = 1024,
     route_out_fp16: bool = False,
     arm: str = "auto",
+    include_masked_ids: bool = False,
 ) -> tuple[dict[str, tuple[int, int]], int]:
     M = max(1, int(tokens))
     R = M * topk
@@ -1143,6 +1228,8 @@ def _bvt33_scratch_layout(
     alloc("d_tile_cnt", max_tiles * 4)
     alloc("d_meta", 16 * 4)
     alloc("d_w1_splitk", min(R, 16) * 4 * 2 * I * 4)
+    if include_masked_ids:
+        alloc("d_masked_ids", R * 4)
     return offsets, max(cur, BVT32_ARENA_ALIGNMENT)
 
 
@@ -1158,7 +1245,7 @@ def bvt33_capacity_scratch_nbytes(spec: Bvt33ProgramSpec, tokens: int) -> int:
         gated=spec.gated,
     )
     eff = min(max(1, int(tokens)), chunk_cap)
-    return _bvt33_scratch_layout(
+    single_nb = _bvt33_scratch_layout(
         spec.experts,
         spec.hidden,
         spec.intermediate,
@@ -1167,7 +1254,44 @@ def bvt33_capacity_scratch_nbytes(spec: Bvt33ProgramSpec, tokens: int) -> int:
         regime1_max_m=spec.regime1_max_m,
         route_out_fp16=spec.route_out_fp16,
         arm=spec.arm,
+        include_masked_ids=bool(getattr(spec, "external_stream_pool", False)),
     )[1]
+    if int(getattr(spec, "num_atoms", 1)) > 1:
+        dual_m = min(
+            max(1, int(tokens)),
+            int(getattr(spec, "dual_atom_max_m", BVT33_DUAL_ATOM_MAX_TOKENS)),
+        )
+        dual_nb = _bvt33_dual_atom_scratch_layout(
+            spec.experts,
+            spec.hidden,
+            spec.intermediate,
+            spec.topk,
+            dual_m,
+        )[1]
+        multi_route_nb = 0
+        if spec.arm not in ("ws_fp16", "ws_f32"):
+            ro_m = (
+                eff
+                if _needs_full_route_out(spec.route_out_fp16, spec.arm)
+                else min(eff, max(1, int(spec.regime1_max_m)))
+            )
+            ro_single_nb = _bvt33_scratch_layout(
+                spec.experts,
+                spec.hidden,
+                spec.intermediate,
+                spec.topk,
+                ro_m,
+                regime1_max_m=spec.regime1_max_m,
+                route_out_fp16=spec.route_out_fp16,
+                arm=spec.arm,
+                include_masked_ids=bool(getattr(spec, "external_stream_pool", False)),
+            )[1]
+            acc_off = (ro_single_nb + BVT32_ARENA_ALIGNMENT - 1) & ~(
+                BVT32_ARENA_ALIGNMENT - 1
+            )
+            multi_route_nb = acc_off + ro_m * spec.topk * spec.hidden * 2
+        return max(single_nb, dual_nb, multi_route_nb)
+    return single_nb
 
 
 class Bvt33Pair8kNativeTPMoE:
@@ -1214,6 +1338,7 @@ class Bvt33Pair8kNativeTPMoE:
         m16_w1_4w_min_m: int | None = None,
         deterministic_prefill: bool = False,
         route_out_fp16: bool | None = None,
+        external_stream_pool: bool = False,
     ):
         self.layer = int(layer)
         self.tp_rank = int(tp_rank)
@@ -1341,25 +1466,71 @@ class Bvt33Pair8kNativeTPMoE:
             )
         self.sidecar_manifest_sha256: str = ""
 
+        self.external_stream_pool = bool(external_stream_pool)
         dev = self.device
-        self.w1_codes = (
-            tensors["w1_codes"].to(device=dev, dtype=torch.uint8).contiguous()
-        )
-        self.w1_expert_offsets = (
-            tensors["w1_expert_offsets"].to(device=dev, dtype=torch.int64).contiguous()
-        )
+        if self.external_stream_pool:
+            w1c_raw = tensors.get("w1_codes")
+            w2c_raw = tensors.get("w2_codes")
+            if w1c_raw is None:
+                self.w1_codes = torch.zeros((16,), dtype=torch.uint8, device=dev)
+            else:
+                self.w1_codes = (
+                    w1c_raw.to(device=dev, dtype=torch.uint8).contiguous().reshape(-1)
+                )
+                if self.w1_codes.numel() < 16 or (self.w1_codes.numel() % 2) != 0:
+                    self.w1_codes = torch.zeros((16,), dtype=torch.uint8, device=dev)
+            if w2c_raw is None:
+                self.w2_codes = self.w1_codes
+            else:
+                self.w2_codes = (
+                    w2c_raw.to(device=dev, dtype=torch.uint8).contiguous().reshape(-1)
+                )
+                if self.w2_codes.numel() < 16 or (self.w2_codes.numel() % 2) != 0:
+                    self.w2_codes = self.w1_codes
+            w1o_raw = tensors.get("w1_expert_offsets")
+            w2o_raw = tensors.get("w2_expert_offsets")
+            self.w1_expert_offsets = (
+                torch.full((self.experts,), -1, dtype=torch.int64, device=dev)
+                if w1o_raw is None
+                else w1o_raw.to(device=dev, dtype=torch.int64).contiguous()
+            )
+            self.w2_expert_offsets = (
+                torch.full((self.experts,), -1, dtype=torch.int64, device=dev)
+                if w2o_raw is None
+                else w2o_raw.to(device=dev, dtype=torch.int64).contiguous()
+            )
+        else:
+            self.w1_codes = (
+                tensors["w1_codes"].to(device=dev, dtype=torch.uint8).contiguous()
+            )
+            self.w1_expert_offsets = (
+                tensors["w1_expert_offsets"]
+                .to(device=dev, dtype=torch.int64)
+                .contiguous()
+            )
+            self.w2_codes = (
+                tensors["w2_codes"].to(device=dev, dtype=torch.uint8).contiguous()
+            )
+            self.w2_expert_offsets = (
+                tensors["w2_expert_offsets"]
+                .to(device=dev, dtype=torch.int64)
+                .contiguous()
+            )
+        if tuple(self.w1_expert_offsets.shape) != (self.experts,):
+            raise ValueError(
+                f"w1_expert_offsets must have shape ({self.experts},), "
+                f"got {tuple(self.w1_expert_offsets.shape)}"
+            )
+        if tuple(self.w2_expert_offsets.shape) != (self.experts,):
+            raise ValueError(
+                f"w2_expert_offsets must have shape ({self.experts},), "
+                f"got {tuple(self.w2_expert_offsets.shape)}"
+            )
         self.w1_expert_rates = (
             tensors["w1_expert_rates"].to(device=dev, dtype=torch.uint8).contiguous()
         )
         self.w1_row_scales = (
             tensors["w1_row_scales"].to(device=dev, dtype=torch.float16).contiguous()
-        )
-
-        self.w2_codes = (
-            tensors["w2_codes"].to(device=dev, dtype=torch.uint8).contiguous()
-        )
-        self.w2_expert_offsets = (
-            tensors["w2_expert_offsets"].to(device=dev, dtype=torch.int64).contiguous()
         )
         self.w2_expert_rates = (
             tensors["w2_expert_rates"].to(device=dev, dtype=torch.uint8).contiguous()
@@ -1606,10 +1777,79 @@ class Bvt33Pair8kNativeTPMoE:
             m16_w1_4w_min_m=self.m16_w1_4w_min_m,
             route_out_fp16=self.route_out_fp16,
             deterministic_prefill=self.deterministic_prefill,
+            external_stream_pool=self.external_stream_pool,
         )
 
     @property
+    def is_external_stream_pool(self) -> bool:
+        return self.external_stream_pool
+
+    @property
+    def lut_u16(self) -> torch.Tensor:
+        return self.pair8k_lut_u8.view(torch.uint16)
+
+    @property
+    def hidden_size(self) -> int:
+        return self.hidden
+
+    @property
+    def inter_local(self) -> int:
+        return self.intermediate
+
+    @property
+    def total_inter(self) -> int:
+        return self.intermediate
+
+    @property
+    def num_experts(self) -> int:
+        return self.experts
+
+    @property
+    def num_atoms(self) -> int:
+        return 1
+
+    def bind_external_stream_pool(self, device_pool: torch.Tensor) -> None:
+        """Bind shared external device pool slab zero-copy for dynamic offload streaming."""
+        if not self.external_stream_pool:
+            raise ValueError(
+                "bind_external_stream_pool requires Bvt33Pair8kNativeTPMoE(external_stream_pool=True)"
+            )
+        if not isinstance(device_pool, torch.Tensor):
+            raise TypeError(
+                f"device_pool must be a torch.Tensor, got {type(device_pool).__name__}"
+            )
+        if device_pool.device != self.device:
+            raise ValueError(
+                f"device_pool lives on {device_pool.device}, expected {self.device}"
+            )
+        if not device_pool.is_contiguous():
+            raise ValueError("device_pool must be contiguous")
+        nbytes = int(device_pool.numel()) * int(device_pool.element_size())
+        if nbytes < 16 or (nbytes % 2) != 0:
+            raise ValueError(
+                f"device_pool must be at least 16 bytes and even-sized, got {nbytes} B"
+            )
+        if self._has_real_storage(device_pool) and (device_pool.data_ptr() % 16) != 0:
+            raise ValueError("device_pool must be 16-byte aligned")
+        pool_u8 = device_pool.view(torch.uint8).reshape(-1)
+        self.w1_codes = pool_u8
+        self.w2_codes = pool_u8
+        self._static_ptrs_key = None
+
+    @property
     def persistent_tensors(self) -> tuple[str, ...]:
+        if self.external_stream_pool:
+            return (
+                "w1_expert_offsets",
+                "w1_expert_rates",
+                "w1_row_scales",
+                "w2_expert_offsets",
+                "w2_expert_rates",
+                "w2_row_scales",
+                "pair8k_lut_u8",
+                "gate_up_suh",
+                "down_svh",
+            )
         return (
             "w1_codes",
             "w1_expert_offsets",
@@ -1755,9 +1995,21 @@ class Bvt33Pair8kNativeTPMoE:
         return self._static_ptrs
 
     def _get_scratch_ptrs(
-        self, base_addr: int, M: int, route_out_fp16: bool, arm: str
+        self,
+        base_addr: int,
+        M: int,
+        route_out_fp16: bool,
+        arm: str,
+        include_masked_ids: bool = False,
     ) -> tuple[dict[str, tuple[int, int]], int, dict]:
-        ck = (base_addr, M, self.regime1_max_m, route_out_fp16, arm)
+        ck = (
+            base_addr,
+            M,
+            self.regime1_max_m,
+            route_out_fp16,
+            arm,
+            bool(include_masked_ids),
+        )
         hit = self._scratch_ptr_cache.get(ck)
         if hit is not None:
             return hit
@@ -1770,6 +2022,7 @@ class Bvt33Pair8kNativeTPMoE:
             regime1_max_m=self.regime1_max_m,
             route_out_fp16=route_out_fp16,
             arm=arm,
+            include_masked_ids=bool(include_masked_ids),
         )
         ptrs = {name: _ptr_addr(base_addr + o) for name, (o, _) in offs.items()}
         entry = (offs, req, ptrs)
@@ -1828,6 +2081,7 @@ class Bvt33Pair8kNativeTPMoE:
         prepacked_input: bool,
         per_route_out: bool,
         accumulate_output: bool = False,
+        skip_negative_offsets: bool | None = None,
         config=None,
         reserve_sms: int = 0,
         force_regime: int = -1,
@@ -1897,9 +2151,20 @@ class Bvt33Pair8kNativeTPMoE:
         progs = self._require_programs(
             M, spec=eff_spec, force_prefill=(regime == 2), bundle_key=bkey
         )
+        eff_skip_neg = (
+            self.external_stream_pool
+            if skip_negative_offsets is None
+            else bool(skip_negative_offsets)
+        )
         scratch_nbytes = scratch.numel() * scratch.element_size()
         scratch_base = scratch.data_ptr()
-        offs, req, sptrs = self._get_scratch_ptrs(scratch_base, M, route_out_fp16, arm)
+        offs, req, sptrs = self._get_scratch_ptrs(
+            scratch_base,
+            M,
+            route_out_fp16,
+            arm,
+            include_masked_ids=(self.external_stream_pool or eff_skip_neg),
+        )
         if scratch_nbytes < req:
             raise ValueError(
                 f"Bvt33 scratch too small for M={M}: {scratch_nbytes} < {req}"
@@ -1946,6 +2211,18 @@ class Bvt33Pair8kNativeTPMoE:
                 )
 
             p_ids = _ptr(ids_c)
+            if eff_skip_neg:
+                mask_prog = progs.mask_inactive
+                if mask_prog is None:
+                    ordinal = (
+                        int(self.device.index) if self.device.index is not None else 0
+                    )
+                    mask_prog = compile_bvt33_mask_inactive_program(
+                        self.experts, eff_spec.use_pdl, ordinal=ordinal
+                    )
+                p_masked = sptrs["d_masked_ids"]
+                mask_prog(p_ids, p_w1o, p_w2o, p_masked, Int32(R), stream)
+                p_ids = p_masked
 
             if regime == 0:
                 p_act = sptrs["d_act_raw"]
@@ -2461,10 +2738,20 @@ class Bvt33Pair8kNativeTPMoE:
         config=None,
         reserve_sms: int = 0,
         prepacked_input: bool = True,
+        skip_negative_offsets: bool | None = None,
     ) -> tuple[torch.Tensor, bool]:
         """Stage-2 entry for persistent_decode (returns FP16 [M, topk, H] route_output, True)."""
         del topk_weights
         validate_reserve_sms(reserve_sms)
+        if int(topk_ids.shape[0]) == 0:
+            return (
+                torch.empty(
+                    (0, self.topk, self.hidden),
+                    dtype=torch.float16,
+                    device=self.device,
+                ),
+                True,
+            )
         route_buf = self._run_chunk(
             None,
             topk_ids,
@@ -2473,6 +2760,7 @@ class Bvt33Pair8kNativeTPMoE:
             scratch=scratch,
             prepacked_input=prepacked_input,
             per_route_out=True,
+            skip_negative_offsets=skip_negative_offsets,
             config=config,
             reserve_sms=reserve_sms,
         )
@@ -2489,6 +2777,8 @@ class Bvt33Pair8kNativeTPMoE:
         config=None,
         reserve_sms: int = 0,
         skip_zero_scatter: bool = False,
+        accumulate_output: bool | None = None,
+        skip_negative_offsets: bool | None = None,
         force_regime: int = -1,
         force_m16_w1: str = "",
         force_dec_n_rep: int = 0,
@@ -2496,10 +2786,18 @@ class Bvt33Pair8kNativeTPMoE:
     ) -> torch.Tensor:
         validate_reserve_sms(reserve_sms)
         M = int(x.shape[0])
-        acc = bool(skip_zero_scatter)
+        if accumulate_output is not None:
+            if skip_zero_scatter and not bool(accumulate_output):
+                raise ValueError(
+                    "Bvt33Pair8kNativeTPMoE received conflicting skip_zero_scatter=True "
+                    "and accumulate_output=False"
+                )
+            acc = bool(accumulate_output)
+        else:
+            acc = bool(skip_zero_scatter)
         if acc and output is None:
             raise ValueError(
-                "Bvt33Pair8kNativeTPMoE skip_zero_scatter=True requires a caller-owned output tensor"
+                "Bvt33Pair8kNativeTPMoE accumulate_output/skip_zero_scatter=True requires a caller-owned output tensor"
             )
         out = (
             output
@@ -2541,6 +2839,7 @@ class Bvt33Pair8kNativeTPMoE:
                 prepacked_input=False,
                 per_route_out=False,
                 accumulate_output=acc,
+                skip_negative_offsets=skip_negative_offsets,
                 config=config,
                 reserve_sms=reserve_sms,
                 force_regime=force_regime,
@@ -2559,8 +2858,787 @@ class Bvt33Pair8kNativeTPMoE:
                 prepacked_input=False,
                 per_route_out=False,
                 accumulate_output=acc,
+                skip_negative_offsets=skip_negative_offsets,
                 config=config,
                 reserve_sms=reserve_sms,
+                force_regime=force_regime,
+                force_m16_w1=force_m16_w1,
+                force_dec_n_rep=force_dec_n_rep,
+                force_dec_split_k=force_dec_split_k,
+            )
+        return out
+
+
+class Bvt33Pair8kMultiAtomTPMoE:
+    """Canonical multi-atom (e.g. LCM=2 for TP=1) Pure-CuTeDSL BVT33 PAIR8K MoE Runtime.
+
+    Combines ``C`` canonical ``Bvt33Pair8kNativeTPMoE`` atoms that share identical
+    per-expert rate tables and codebook LUT while retaining independent per-atom
+    row scales (``0-ULP`` fidelity for independent PTQ/QAD per TP shard).
+
+    Execution dispatch:
+      - ``num_atoms == 2``, ``tile_layout == "hyb_n32k64"``, ``1 <= M <= dual_atom_max_m``:
+        runs the single-launch persistent ``Bvt33DualAtomDecodeKernel`` (shared input
+        prep ONCE, 2x N-tile FC1, fused FP32 dual-atom FC2 + Top-K weighted sum,
+        64-bit pool addressing, instant early exit on all-negative-offset passes).
+      - ``M > dual_atom_max_m`` (prefill) or ``num_atoms != 2`` or legacy layouts:
+        executes ``atoms[0](..., accumulate_output=acc)`` followed by
+        ``atoms[1..C-1](..., accumulate_output=True)`` reusing warp-specialized
+        prefill kernels cleanly.
+    """
+
+    is_v9_e2m1: bool = True
+    is_bvt32: bool = True
+    is_bvt33_pair8k: bool = True
+    is_bvt33_multi_atom: bool = True
+    full_coupled: bool = True
+    deterministic_output: bool = True
+    swiglu_clamp_after_silu: bool = False
+    scale_format: str = "sfb127-fp16-row"
+
+    def __init__(
+        self,
+        atoms: Sequence[Bvt33Pair8kNativeTPMoE],
+        *,
+        tp_rank: int = 0,
+        world_size: int = 1,
+        dual_atom_max_m: int = 4,
+        use_pdl: bool | None = None,
+    ):
+        atom_tuple = tuple(atoms)
+        if not atom_tuple:
+            raise ValueError("Bvt33Pair8kMultiAtomTPMoE requires at least one atom")
+        for idx, atom in enumerate(atom_tuple):
+            if not isinstance(atom, Bvt33Pair8kNativeTPMoE):
+                raise TypeError(
+                    f"atoms[{idx}] must be Bvt33Pair8kNativeTPMoE, "
+                    f"got {type(atom).__name__}"
+                )
+        ref = atom_tuple[0]
+        check_attrs = (
+            "device",
+            "hidden",
+            "intermediate",
+            "experts",
+            "topk",
+            "gated",
+            "activation",
+            "clamp_scale",
+            "codec_contract",
+            "lut_entries",
+            "num_luts",
+            "per_rate_lut",
+            "sign_xor_mode",
+            "tile_layout",
+            "rate_s_bits",
+            "rate_s_bits_packed",
+            "apply_h128_in",
+            "apply_h128_mid",
+            "w2_output_h512_fused",
+            "codebook_lut_sha256",
+            "external_stream_pool",
+        )
+        for idx, atom in enumerate(atom_tuple[1:], start=1):
+            for attr in check_attrs:
+                if getattr(atom, attr) != getattr(ref, attr):
+                    raise ValueError(
+                        f"Bvt33Pair8kMultiAtomTPMoE atoms[{idx}].{attr}="
+                        f"{getattr(atom, attr)!r} != atoms[0].{attr}="
+                        f"{getattr(ref, attr)!r}"
+                    )
+            if (
+                tuple(atom.w1_expert_rates.shape) != tuple(ref.w1_expert_rates.shape)
+                or atom.w1_expert_rates.dtype != ref.w1_expert_rates.dtype
+            ):
+                raise ValueError(
+                    f"Bvt33Pair8kMultiAtomTPMoE atoms[{idx}].w1_expert_rates shape/dtype mismatch"
+                )
+            if (
+                tuple(atom.w2_expert_rates.shape) != tuple(ref.w2_expert_rates.shape)
+                or atom.w2_expert_rates.dtype != ref.w2_expert_rates.dtype
+            ):
+                raise ValueError(
+                    f"Bvt33Pair8kMultiAtomTPMoE atoms[{idx}].w2_expert_rates shape/dtype mismatch"
+                )
+            if (
+                Bvt33Pair8kNativeTPMoE._has_real_storage(ref.w1_expert_rates)
+                and Bvt33Pair8kNativeTPMoE._has_real_storage(atom.w1_expert_rates)
+                and ref.w1_expert_rates.data_ptr() != atom.w1_expert_rates.data_ptr()
+            ):
+                if not bool(torch.equal(ref.w1_expert_rates, atom.w1_expert_rates)):
+                    raise ValueError(
+                        f"Bvt33Pair8kMultiAtomTPMoE atoms[{idx}].w1_expert_rates differs from atoms[0]"
+                    )
+            if (
+                Bvt33Pair8kNativeTPMoE._has_real_storage(ref.w2_expert_rates)
+                and Bvt33Pair8kNativeTPMoE._has_real_storage(atom.w2_expert_rates)
+                and ref.w2_expert_rates.data_ptr() != atom.w2_expert_rates.data_ptr()
+            ):
+                if not bool(torch.equal(ref.w2_expert_rates, atom.w2_expert_rates)):
+                    raise ValueError(
+                        f"Bvt33Pair8kMultiAtomTPMoE atoms[{idx}].w2_expert_rates differs from atoms[0]"
+                    )
+        if not (1 <= int(dual_atom_max_m) <= BVT33_DUAL_ATOM_MAX_TOKENS):
+            raise ValueError(
+                f"dual_atom_max_m must be in [1, {BVT33_DUAL_ATOM_MAX_TOKENS}], "
+                f"got {dual_atom_max_m}"
+            )
+
+        self.atoms: tuple[Bvt33Pair8kNativeTPMoE, ...] = atom_tuple
+        self.num_atoms: int = len(atom_tuple)
+        self.layer: int = int(ref.layer)
+        self.tp_rank: int = int(tp_rank)
+        self.world_size: int = int(world_size)
+        self.device: torch.device = ref.device
+        self.experts: int = int(ref.experts)
+        self.num_experts: int = self.experts
+        self.hidden: int = int(ref.hidden)
+        self.hidden_size: int = self.hidden
+        self.inter_local: int = int(ref.intermediate)
+        self.total_inter: int = self.num_atoms * self.inter_local
+        self.intermediate: int = self.total_inter
+        self.topk: int = int(ref.topk)
+        self.gated: bool = bool(ref.gated)
+        self.activation: str = str(ref.activation)
+        self.swiglu_limit: float = float(ref.swiglu_limit)
+        self.clamp_scale: float = float(ref.clamp_scale)
+        self.codec_contract: str = str(ref.codec_contract)
+        self.lut_entries: int = int(ref.lut_entries)
+        self.num_luts: int = int(ref.num_luts)
+        self.per_rate_lut: bool = bool(ref.per_rate_lut)
+        self.sign_xor_mode: str = str(ref.sign_xor_mode)
+        self.tile_layout: str = str(ref.tile_layout)
+        self.rate_s_bits = ref.rate_s_bits
+        self.rate_s_bits_packed: int = int(ref.rate_s_bits_packed)
+        self.rate_set: tuple[str, ...] = tuple(ref.rate_set)
+        self.codebook: str = str(ref.codebook)
+        self.alphabet: str = str(ref.alphabet)
+        self.codebook_lut_sha256: str = str(ref.codebook_lut_sha256)
+        self.pair8k_lut_sha256: str = str(ref.pair8k_lut_sha256)
+        self.apply_h128_in: bool = bool(ref.apply_h128_in)
+        self.apply_h128_mid: bool = bool(ref.apply_h128_mid)
+        self.w2_output_h512_fused: bool = bool(ref.w2_output_h512_fused)
+        self.external_stream_pool: bool = bool(ref.external_stream_pool)
+        self.use_pdl: bool = bool(ref.use_pdl if use_pdl is None else use_pdl)
+        self.use_noalloc: bool = bool(ref.use_noalloc)
+        self.dual_atom_max_m: int = int(dual_atom_max_m)
+        self.sidecar_manifest_sha256: str = str(ref.sidecar_manifest_sha256)
+
+        self.w1_offsets_atoms: tuple[torch.Tensor, ...] = tuple(
+            a.w1_expert_offsets for a in atom_tuple
+        )
+        self.w2_offsets_atoms: tuple[torch.Tensor, ...] = tuple(
+            a.w2_expert_offsets for a in atom_tuple
+        )
+        self.w1_scales_atoms: tuple[torch.Tensor, ...] = tuple(
+            a.w1_row_scales for a in atom_tuple
+        )
+        self.w2_scales_atoms: tuple[torch.Tensor, ...] = tuple(
+            a.w2_row_scales for a in atom_tuple
+        )
+        self.w1_expert_rates: torch.Tensor = ref.w1_expert_rates
+        self.w2_expert_rates: torch.Tensor = ref.w2_expert_rates
+        self.pair8k_lut_u8: torch.Tensor = ref.pair8k_lut_u8
+        self.gate_up_suh: torch.Tensor = ref.gate_up_suh
+        self.down_svh: torch.Tensor = ref.down_svh
+
+        self._dual_sync_buf: torch.Tensor = init_bvt33_dual_atom_sync(self.device)
+        self._dual_compiled_by_key: dict[tuple, tuple[Any, int]] = {}
+        self._dual_measured_bpsm: dict[tuple, int | None] = {}
+        self._dual_scratch_cache: dict[
+            tuple, tuple[dict[str, tuple[int, int]], int, dict]
+        ] = {}
+
+    @property
+    def is_external_stream_pool(self) -> bool:
+        return self.external_stream_pool
+
+    @property
+    def lut_u16(self) -> torch.Tensor:
+        return self.pair8k_lut_u8.view(torch.uint16)
+
+    @property
+    def w1_codes(self) -> torch.Tensor:
+        return self.atoms[0].w1_codes
+
+    @property
+    def w2_codes(self) -> torch.Tensor:
+        return self.atoms[0].w2_codes
+
+    @property
+    def w1_expert_offsets(self) -> torch.Tensor:
+        return self.w1_offsets_atoms[0]
+
+    @property
+    def w2_expert_offsets(self) -> torch.Tensor:
+        return self.w2_offsets_atoms[0]
+
+    @property
+    def w1_row_scales(self) -> torch.Tensor:
+        return self.w1_scales_atoms[0]
+
+    @property
+    def w2_row_scales(self) -> torch.Tensor:
+        return self.w2_scales_atoms[0]
+
+    @property
+    def resident_nbytes(self) -> int:
+        seen: set[tuple[torch.device, int, int]] = set()
+        total = 0
+
+        def _add_tensor(t: torch.Tensor) -> None:
+            nonlocal total
+            nb = int(t.numel()) * int(t.element_size())
+            if Bvt33Pair8kNativeTPMoE._has_real_storage(t):
+                key = (t.device, int(t.data_ptr()), nb)
+                if key in seen:
+                    return
+                seen.add(key)
+            total += nb
+
+        for atom in self.atoms:
+            for attr in atom.persistent_tensors:
+                _add_tensor(getattr(atom, attr))
+        _add_tensor(self._dual_sync_buf)
+        return total
+
+    @property
+    def program_spec(self) -> Bvt33ProgramSpec:
+        ref = self.atoms[0]
+        return Bvt33ProgramSpec(
+            experts=self.experts,
+            hidden=self.hidden,
+            intermediate=self.inter_local,
+            topk=self.topk,
+            apply_h128_in=self.apply_h128_in,
+            apply_h128_mid=self.apply_h128_mid,
+            gated=self.gated,
+            activation=self.activation,
+            clamp_scale=self.clamp_scale,
+            lut_entries=self.lut_entries,
+            per_rate_lut=self.per_rate_lut,
+            sign_xor_mode=self.sign_xor_mode,
+            tile_layout=self.tile_layout,
+            rate_s_bits_packed=self.rate_s_bits_packed,
+            use_pdl=self.use_pdl,
+            use_noalloc=self.use_noalloc,
+            dec_w1_pre_expand_x=ref.dec_w1_pre_expand_x,
+            m16_w2_ctas_per_sm=ref.m16_w2_ctas_per_sm,
+            m16_w2_max_regs=ref.m16_w2_max_regs,
+            regime0_max_r=ref.regime0_max_r,
+            regime1_max_m=ref.regime1_max_m,
+            m16_w1_4w_min_m=ref.m16_w1_4w_min_m,
+            route_out_fp16=ref.route_out_fp16,
+            deterministic_prefill=ref.deterministic_prefill,
+            external_stream_pool=self.external_stream_pool,
+            num_atoms=self.num_atoms,
+            dual_atom_max_m=self.dual_atom_max_m,
+        )
+
+    def launch_spec(self, config=None) -> Bvt33ProgramSpec:
+        spec = self.program_spec
+        if config is None:
+            return spec
+        return bvt33_launch_spec(spec, config)
+
+    def bind_external_stream_pool(self, device_pool: torch.Tensor) -> None:
+        """Bind shared external device pool slab zero-copy across all atoms."""
+        if not self.external_stream_pool:
+            raise ValueError(
+                "bind_external_stream_pool requires atoms built with external_stream_pool=True"
+            )
+        for atom in self.atoms:
+            atom.bind_external_stream_pool(device_pool)
+
+    def scratch_specs(
+        self,
+        device: torch.device,
+        max_tokens: int | None = None,
+        config=None,
+        *,
+        tokens: int | None = None,
+    ) -> tuple:
+        eff_tokens = max_tokens if max_tokens is not None else tokens
+        if eff_tokens is None:
+            raise TypeError("scratch_specs requires max_tokens (or tokens)")
+        eff_spec = self.launch_spec(config)
+        return (
+            scratch_buffer_spec(
+                "trellismx_p8",
+                nbytes=bvt33_capacity_scratch_nbytes(eff_spec, int(eff_tokens)),
+                device=device,
+                alignment=BVT32_ARENA_ALIGNMENT,
+            ),
+        )
+
+    def _dual_prog_key(self, spec: Bvt33ProgramSpec) -> tuple:
+        ordinal = int(self.device.index) if self.device.index is not None else 0
+        return (
+            ordinal,
+            spec.experts,
+            spec.topk,
+            spec.hidden,
+            spec.intermediate,
+            spec.apply_h128_in,
+            spec.apply_h128_mid,
+            bool(spec.gated),
+            str(spec.activation),
+            float(spec.clamp_scale),
+            int(spec.lut_entries),
+            bool(spec.per_rate_lut),
+            str(spec.sign_xor_mode),
+            bool(spec.use_noalloc),
+            bool(spec.use_pdl),
+            int(spec.rate_s_bits_packed),
+        )
+
+    def install_compiled_programs(
+        self,
+        programs: Bvt33MultiAtomCompiledPrograms | Bvt33CompiledPrograms,
+        tokens: int = 0,
+        config=None,
+    ) -> None:
+        eff_spec = self.launch_spec(config)
+        if isinstance(programs, Bvt33MultiAtomCompiledPrograms):
+            if programs.dual_atom_decode is not None:
+                dkey = self._dual_prog_key(eff_spec)
+                self._dual_compiled_by_key[dkey] = (
+                    programs.dual_atom_decode,
+                    int(programs.dual_atom_target_ctas_per_sm),
+                )
+            for atom in self.atoms:
+                atom.install_compiled_programs(
+                    programs.atom_programs, tokens=tokens, config=config
+                )
+        else:
+            for atom in self.atoms:
+                atom.install_compiled_programs(programs, tokens=tokens, config=config)
+
+    def _require_dual_program(self, spec: Bvt33ProgramSpec) -> tuple[Any, int, tuple]:
+        dkey = self._dual_prog_key(spec)
+        hit = self._dual_compiled_by_key.get(dkey)
+        if hit is not None:
+            return hit[0], hit[1], dkey
+        ordinal = int(self.device.index) if self.device.index is not None else 0
+        prog, target_ctas = compile_bvt33_dual_atom_program(
+            spec.experts,
+            spec.topk,
+            spec.hidden,
+            spec.intermediate,
+            spec.apply_h128_in,
+            spec.apply_h128_mid,
+            spec.gated,
+            spec.activation,
+            spec.clamp_scale,
+            spec.lut_entries,
+            spec.per_rate_lut,
+            spec.sign_xor_mode,
+            spec.use_noalloc,
+            spec.use_pdl,
+            spec.rate_s_bits_packed,
+            ordinal=ordinal,
+        )
+        self._dual_compiled_by_key[dkey] = (prog, int(target_ctas))
+        return prog, int(target_ctas), dkey
+
+    def _get_dual_scratch_ptrs(
+        self, base_addr: int, M: int
+    ) -> tuple[dict[str, tuple[int, int]], int, dict]:
+        ck = (base_addr, M)
+        hit = self._dual_scratch_cache.get(ck)
+        if hit is not None:
+            return hit
+        offs, req = _bvt33_dual_atom_scratch_layout(
+            self.experts,
+            self.hidden,
+            self.inter_local,
+            self.topk,
+            M,
+        )
+        ptrs = {name: _ptr_addr(base_addr + o) for name, (o, _) in offs.items()}
+        entry = (offs, req, ptrs)
+        if len(self._dual_scratch_cache) >= 32:
+            self._dual_scratch_cache.clear()
+        self._dual_scratch_cache[ck] = entry
+        return entry
+
+    def _can_use_dual_atom_kernel(self, M: int) -> bool:
+        m = int(M)
+        return (
+            self.num_atoms == 2
+            and self.tile_layout == "hyb_n32k64"
+            and 1 <= m <= self.dual_atom_max_m
+            and m * self.topk <= 128
+        )
+
+    def scratch_views(
+        self, tokens: int, scratch: torch.Tensor, config=None
+    ) -> dict[str, torch.Tensor]:
+        M = max(1, int(tokens))
+        eff_spec = self.launch_spec(config)
+        if self._can_use_dual_atom_kernel(M) and eff_spec.arm in ("auto", "dec_n16"):
+            offs, req = _bvt33_dual_atom_scratch_layout(
+                self.experts, self.hidden, self.inter_local, self.topk, M
+            )
+            if scratch.numel() * scratch.element_size() < req:
+                raise ValueError(
+                    f"Bvt33 dual-atom scratch too small: "
+                    f"{scratch.numel() * scratch.element_size()} < {req}"
+                )
+            raw = scratch.view(torch.uint8)
+            pa_off, pa_nb = offs["packed_a"]
+            sf_off, sf_nb = offs["scale_flat"]
+            ro_off, ro_nb = offs["route_output"]
+            return {
+                "packed_a": raw[pa_off : pa_off + pa_nb].view(M, self.hidden),
+                "scale_flat": raw[sf_off : sf_off + sf_nb].view(M, self.hidden // 32),
+                "route_output": raw[ro_off : ro_off + ro_nb]
+                .view(torch.float16)
+                .view(M, self.topk, self.hidden),
+                "gate_up_suh": self.gate_up_suh,
+                "down_svh": self.down_svh,
+                "supports_prepacked_input": True,
+                "p8_input_mode": "bvt32_h128",
+                "rp2_stride": 0,
+                "fp16_route_output": True,
+            }
+        return self.atoms[0].scratch_views(M, scratch)
+
+    def _launch_dual_atom(
+        self,
+        x: torch.Tensor | None,
+        topk_weights: torch.Tensor | None,
+        topk_ids: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        scratch: torch.Tensor,
+        config=None,
+        reserve_sms: int = 0,
+        accumulate_output: bool = False,
+        skip_negative_offsets: bool = False,
+        prepacked_input: bool = False,
+        per_route_out: bool = False,
+    ) -> torch.Tensor:
+        validate_reserve_sms(reserve_sms)
+        M = int(topk_ids.shape[0])
+        eff_spec = self.launch_spec(config)
+        prog, target_ctas, dkey = self._require_dual_program(eff_spec)
+        scratch_nbytes = scratch.numel() * scratch.element_size()
+        offs, req, sptrs = self._get_dual_scratch_ptrs(scratch.data_ptr(), M)
+        if scratch_nbytes < req:
+            raise ValueError(
+                f"Bvt33 dual-atom scratch too small for M={M}: {scratch_nbytes} < {req}"
+            )
+        ids_c = (
+            topk_ids
+            if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous())
+            else topk_ids.to(torch.int32).contiguous()
+        )
+        if topk_weights is not None:
+            wts_c = (
+                topk_weights
+                if (
+                    topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+                )
+                else topk_weights.to(torch.float32).contiguous()
+            )
+            p_wts = _ptr(wts_c)
+        elif per_route_out:
+            p_wts = sptrs["d_meta"]
+        else:
+            raise ValueError(
+                "Bvt33Pair8kMultiAtomTPMoE dual-atom decode requires topk_weights "
+                "when per_route_out=False"
+            )
+        if prepacked_input:
+            p_x = sptrs["packed_a"]
+        else:
+            assert x is not None
+            x_c = x if x.is_contiguous() else x.contiguous()
+            p_x = _ptr(x_c)
+
+        a0, a1 = self.atoms[0], self.atoms[1]
+        flags = 0
+        if accumulate_output:
+            flags |= DUAL_FLAG_ACCUMULATE
+        if skip_negative_offsets:
+            flags |= DUAL_FLAG_SKIP_NEGATIVE
+        if prepacked_input:
+            flags |= DUAL_FLAG_PREPACKED_INPUT
+        if per_route_out:
+            flags |= DUAL_FLAG_PER_ROUTE_OUT
+
+        ptr_args = (
+            p_x,
+            p_wts,
+            _ptr(ids_c),
+            _ptr(a0.w1_codes),
+            _ptr(a0.w1_expert_offsets),
+            _ptr(a0.w1_row_scales),
+            _ptr(a0.w2_codes),
+            _ptr(a0.w2_expert_offsets),
+            _ptr(a0.w2_row_scales),
+            _ptr(a1.w1_codes),
+            _ptr(a1.w1_expert_offsets),
+            _ptr(a1.w1_row_scales),
+            _ptr(a1.w2_codes),
+            _ptr(a1.w2_expert_offsets),
+            _ptr(a1.w2_row_scales),
+            _ptr(self.w1_expert_rates),
+            _ptr(self.w2_expert_rates),
+            _ptr(self.pair8k_lut_u8),
+            _ptr(out),
+            sptrs["packed_a"],
+            sptrs["scale_flat"],
+            sptrs["d_act_dual"],
+            sptrs["d_active_routes"],
+            sptrs["d_meta"],
+            _ptr(self._dual_sync_buf),
+        )
+        with torch.cuda.device(self.device):
+            stream = current_cuda_stream()
+            bpsm = launch_bvt33_dual_atom_decode(
+                prog,
+                target_ctas_per_sm=target_ctas,
+                device=self.device,
+                reserve_sms=reserve_sms,
+                measured_bpsm=self._dual_measured_bpsm.get(dkey),
+                ptr_args=ptr_args,
+                m_tokens=M,
+                flags=flags,
+                stream=stream,
+            )
+            if bpsm is not None:
+                self._dual_measured_bpsm[dkey] = bpsm
+        return out
+
+    def run_routed_fc1_fc2(
+        self,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        *,
+        scratch: torch.Tensor,
+        config=None,
+        reserve_sms: int = 0,
+        prepacked_input: bool = True,
+        skip_negative_offsets: bool | None = None,
+    ) -> tuple[torch.Tensor, bool]:
+        """Stage-2 entry for 3-stage persistent_decode (returns FP16 [M, topk, H], True)."""
+        validate_reserve_sms(reserve_sms)
+        M = int(topk_ids.shape[0])
+        if M == 0:
+            return (
+                torch.empty(
+                    (0, self.topk, self.hidden),
+                    dtype=torch.float16,
+                    device=self.device,
+                ),
+                True,
+            )
+        eff_skip_neg = (
+            self.external_stream_pool
+            if skip_negative_offsets is None
+            else bool(skip_negative_offsets)
+        )
+        eff_spec = self.launch_spec(config)
+        if self._can_use_dual_atom_kernel(M) and eff_spec.arm in ("auto", "dec_n16"):
+            offs, req = _bvt33_dual_atom_scratch_layout(
+                self.experts, self.hidden, self.inter_local, self.topk, M
+            )
+            if scratch.numel() * scratch.element_size() < req:
+                raise ValueError(
+                    f"Bvt33 dual-atom scratch too small for M={M}: "
+                    f"{scratch.numel() * scratch.element_size()} < {req}"
+                )
+            ro_off, ro_nb = offs["route_output"]
+            route_buf = (
+                scratch.view(torch.uint8)[ro_off : ro_off + ro_nb]
+                .view(torch.float16)
+                .view(M, self.topk, self.hidden)
+            )
+            self._launch_dual_atom(
+                None,
+                topk_weights,
+                topk_ids,
+                route_buf,
+                scratch=scratch,
+                config=config,
+                reserve_sms=reserve_sms,
+                accumulate_output=False,
+                skip_negative_offsets=eff_skip_neg,
+                prepacked_input=prepacked_input,
+                per_route_out=True,
+            )
+            return route_buf, True
+
+        if self.num_atoms == 1:
+            return self.atoms[0].run_routed_fc1_fc2(
+                topk_weights,
+                topk_ids,
+                scratch=scratch,
+                config=config,
+                reserve_sms=reserve_sms,
+                prepacked_input=prepacked_input,
+                skip_negative_offsets=eff_skip_neg,
+            )
+
+        a0 = self.atoms[0]
+        _, single_req = _bvt33_scratch_layout(
+            self.experts,
+            self.hidden,
+            self.inter_local,
+            self.topk,
+            M,
+            regime1_max_m=a0.regime1_max_m,
+            route_out_fp16=eff_spec.route_out_fp16,
+            arm=eff_spec.arm,
+            include_masked_ids=(self.external_stream_pool or eff_skip_neg),
+        )
+        acc_off = (single_req + BVT32_ARENA_ALIGNMENT - 1) & ~(
+            BVT32_ARENA_ALIGNMENT - 1
+        )
+        acc_nb = M * self.topk * self.hidden * 2
+        total_req = acc_off + acc_nb
+        scratch_nbytes = scratch.numel() * scratch.element_size()
+        if scratch_nbytes < total_req:
+            raise ValueError(
+                f"Bvt33 multi-atom per-route scratch too small for M={M}: "
+                f"{scratch_nbytes} < {total_req}"
+            )
+        acc_buf = (
+            scratch.view(torch.uint8)[acc_off : acc_off + acc_nb]
+            .view(torch.float16)
+            .view(M, self.topk, self.hidden)
+        )
+        a0._run_chunk(
+            None,
+            topk_ids,
+            None,
+            acc_buf,
+            scratch=scratch,
+            prepacked_input=prepacked_input,
+            per_route_out=True,
+            skip_negative_offsets=eff_skip_neg,
+            config=config,
+            reserve_sms=reserve_sms,
+        )
+        for atom in self.atoms[1:]:
+            ri, _ = atom.run_routed_fc1_fc2(
+                topk_weights,
+                topk_ids,
+                scratch=scratch,
+                config=config,
+                reserve_sms=reserve_sms,
+                prepacked_input=prepacked_input,
+                skip_negative_offsets=eff_skip_neg,
+            )
+            acc_buf.add_(ri)
+        return acc_buf, True
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        output: torch.Tensor | None = None,
+        *,
+        scratch: torch.Tensor,
+        config=None,
+        reserve_sms: int = 0,
+        skip_zero_scatter: bool = False,
+        accumulate_output: bool | None = None,
+        skip_negative_offsets: bool | None = None,
+        force_dual_atom: bool | None = None,
+        force_regime: int = -1,
+        force_m16_w1: str = "",
+        force_dec_n_rep: int = 0,
+        force_dec_split_k: int = 0,
+    ) -> torch.Tensor:
+        validate_reserve_sms(reserve_sms)
+        M = int(x.shape[0])
+        if accumulate_output is not None:
+            if skip_zero_scatter and not bool(accumulate_output):
+                raise ValueError(
+                    "Bvt33Pair8kMultiAtomTPMoE received conflicting skip_zero_scatter=True "
+                    "and accumulate_output=False"
+                )
+            acc = bool(accumulate_output)
+        else:
+            acc = bool(skip_zero_scatter)
+        if acc and output is None:
+            raise ValueError(
+                "Bvt33Pair8kMultiAtomTPMoE accumulate_output/skip_zero_scatter=True "
+                "requires a caller-owned output tensor"
+            )
+        out = (
+            output
+            if output is not None
+            else torch.empty((M, self.hidden), dtype=torch.bfloat16, device=self.device)
+        )
+        if M == 0:
+            return out
+        Bvt33Pair8kNativeTPMoE._validate_real_storage_guards(
+            x, topk_ids, topk_weights, out, scratch
+        )
+        eff_spec = self.launch_spec(config)
+        eff_skip_neg = (
+            self.external_stream_pool
+            if skip_negative_offsets is None
+            else bool(skip_negative_offsets)
+        )
+        if force_dual_atom is True and not self._can_use_dual_atom_kernel(M):
+            raise ValueError(
+                f"force_dual_atom=True requires num_atoms==2, tile_layout=='hyb_n32k64', "
+                f"1 <= M <= {self.dual_atom_max_m}, and M * topk <= 128; got "
+                f"num_atoms={self.num_atoms}, tile_layout={self.tile_layout!r}, "
+                f"M={M}, topk={self.topk}"
+            )
+        use_dual = (
+            self._can_use_dual_atom_kernel(M)
+            and force_regime < 0
+            and force_dual_atom is not False
+            and (force_dual_atom is True or eff_spec.arm in ("auto", "dec_n16"))
+        )
+        if use_dual:
+            return self._launch_dual_atom(
+                x,
+                topk_weights,
+                topk_ids,
+                out,
+                scratch=scratch,
+                config=config,
+                reserve_sms=reserve_sms,
+                accumulate_output=acc,
+                skip_negative_offsets=eff_skip_neg,
+                prepacked_input=False,
+                per_route_out=False,
+            )
+        self.atoms[0](
+            x,
+            topk_weights,
+            topk_ids,
+            out,
+            scratch=scratch,
+            config=config,
+            reserve_sms=reserve_sms,
+            accumulate_output=acc,
+            skip_negative_offsets=eff_skip_neg,
+            force_regime=force_regime,
+            force_m16_w1=force_m16_w1,
+            force_dec_n_rep=force_dec_n_rep,
+            force_dec_split_k=force_dec_split_k,
+        )
+        for atom in self.atoms[1:]:
+            atom(
+                x,
+                topk_weights,
+                topk_ids,
+                out,
+                scratch=scratch,
+                config=config,
+                reserve_sms=reserve_sms,
+                accumulate_output=True,
+                skip_negative_offsets=eff_skip_neg,
                 force_regime=force_regime,
                 force_m16_w1=force_m16_w1,
                 force_dec_n_rep=force_dec_n_rep,

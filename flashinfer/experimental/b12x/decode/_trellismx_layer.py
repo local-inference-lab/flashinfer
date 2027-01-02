@@ -35,6 +35,7 @@ for bit-exact E4M3/FP16 boundary parity across TP4, TP3, TP2, and TP1.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -283,120 +284,138 @@ def _trellismx_input_h512_chunk_cta(
     When ``p8_input_mode == "rp2"``, also writes the second-order residual carrier
     ``x_lo = v - dq(x_hi)`` at row ``row + rp2_stride`` matching ``P8NativeTPMoE``.
     """
-    offset = cidx * Int32(_H512_CHUNK)
-    y_t = cute.make_tensor(
-        y_norm_ptr,
-        cute.make_layout((Int64(1) << Int64(36),)),
-    )
-    row_off = Int64(row) * Int64(hidden_size)
-    # Step 1: BF16 -> FP32 in SMEM (bvt32_h128 skips FP16 truncation, H512, gate_up_suh; keeps H128 + K32_PERM).
-    for i in cutlass.range_constexpr(_H512_CHUNK // int(threads)):
-        j = tid + Int32(i * int(threads))
-        if const_expr(p8_input_mode == "bvt32_h128"):
-            smem_h512[j] = Float32(y_t[row_off + Int64(offset + j)])
-        else:
-            smem_h512[j] = Float32(Float16(y_t[row_off + Int64(offset + j)]))
-    cute.arch.sync_threads()
-
-    if const_expr(p8_input_mode != "bvt32_h128"):
-        # Step 2: Exact normalized H512 (div.rn.f32 by SQRT512_F32).
-        _hadamard_shared_cta(smem_h512, _H512_CHUNK, _H512_CHUNK, tid, threads)
-
-        # Step 3: Exact non-contracting mul.rn.f32 by gate_up_suh.
+    if const_expr(p8_input_mode == "bf16_norm"):
+        src_base = Int64(y_norm_ptr.toint())
+        dst_base = Int64(packed_a_ptr.toint())
+        if dst_base != src_base:
+            chunk_bytes = Int64(_H512_CHUNK * 2)
+            row_bytes = Int64(row) * Int64(hidden_size * 2) + Int64(cidx) * chunk_bytes
+            if tid < Int32(64):
+                off_b = row_bytes + Int64(tid << Int32(4))
+                v0, v1, v2, v3 = ld_global_v4_u32(src_base + off_b)
+                st_global_v4_u32(dst_base + off_b, v0, v1, v2, v3)
+        cute.arch.sync_threads()
+    else:
+        offset = cidx * Int32(_H512_CHUNK)
+        y_t = cute.make_tensor(
+            y_norm_ptr,
+            cute.make_layout((Int64(1) << Int64(36),)),
+        )
+        row_off = Int64(row) * Int64(hidden_size)
+        # Step 1: BF16 -> FP32 in SMEM (bvt32_h128 skips FP16 truncation, H512, gate_up_suh; keeps H128 + K32_PERM).
         for i in cutlass.range_constexpr(_H512_CHUNK // int(threads)):
             j = tid + Int32(i * int(threads))
-            smem_h512[j] = _mul_rn_f32(
-                smem_h512[j], Float32(gate_up_suh[Int64(offset + j)])
-            )
+            if const_expr(p8_input_mode == "bvt32_h128"):
+                smem_h512[j] = Float32(y_t[row_off + Int64(offset + j)])
+            else:
+                smem_h512[j] = Float32(Float16(y_t[row_off + Int64(offset + j)]))
         cute.arch.sync_threads()
 
-    # Step 4: Exact normalized H128 (div.rn.f32 by SQRT128_F32).
-    _hadamard_shared_cta(smem_h512, _H512_CHUNK, 128, tid, threads)
+        if const_expr(p8_input_mode != "bvt32_h128"):
+            # Step 2: Exact normalized H512 (div.rn.f32 by SQRT512_F32).
+            _hadamard_shared_cta(smem_h512, _H512_CHUNK, _H512_CHUNK, tid, threads)
 
-    # Step 5: Parallel 8-thread-per-K32-block quantization (128 threads = 16 blocks x 8 lanes).
-    # Exact bitwise K32_PERMUTATION for (4*sub + 0..3): base_p + (0, 1, 8, 9).
-    blocks = _H512_CHUNK // 32  # 16
-    mx_blocks_per_row = hidden_size // 32
-    pa_base_i64 = Int64(packed_a_ptr.toint())
-    if tid < Int32(128):
-        blk = tid >> Int32(3)  # 0..15
-        sub = tid & Int32(7)  # 0..7
-        base = blk * Int32(32)
-        i0 = sub << Int32(2)
-        base_p = (
-            ((i0 & Int32(4)) ^ ((i0 & Int32(16)) >> Int32(2)))
-            | ((i0 & Int32(8)) >> Int32(2))
-            | (i0 & Int32(16))
-        )
-        v0 = smem_h512[base + base_p]
-        v1 = smem_h512[base + base_p + Int32(1)]
-        v2 = smem_h512[base + base_p + Int32(8)]
-        v3 = smem_h512[base + base_p + Int32(9)]
-        amax = fmax_f32(
-            fmax_f32(fabs_f32(v0), fabs_f32(v1)),
-            fmax_f32(fabs_f32(v2), fabs_f32(v3)),
-        )
-        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=4))
-        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
+            # Step 3: Exact non-contracting mul.rn.f32 by gate_up_suh.
+            for i in cutlass.range_constexpr(_H512_CHUNK // int(threads)):
+                j = tid + Int32(i * int(threads))
+                smem_h512[j] = _mul_rn_f32(
+                    smem_h512[j], Float32(gate_up_suh[Int64(offset + j)])
+                )
+            cute.arch.sync_threads()
 
-        exponent = _ue8m0_exponent_s32(_div_rn_f32(amax, Float32(_E4M3_MAX_F32)))
-        scale = _pow2_s32(exponent)
-        if amax <= Float32(0.0):
-            scale = Float32(1.0)
-            exponent = Int32(0)
+        # Step 4: Exact normalized H128 (div.rn.f32 by SQRT128_F32).
+        _hadamard_shared_cta(smem_h512, _H512_CHUNK, 128, tid, threads)
 
-        blk_idx = Int64(row) * Int64(mx_blocks_per_row) + Int64(
-            cidx * Int32(blocks) + blk
-        )
-        if sub == Int32(0):
-            scale_flat_u8[blk_idx] = Uint8(exponent + Int32(127))
-
-        w16_lo = _e4m3x2_rn_f32(_div_rn_f32(v1, scale), _div_rn_f32(v0, scale))
-        w16_hi = _e4m3x2_rn_f32(_div_rn_f32(v3, scale), _div_rn_f32(v2, scale))
-        w32 = (w16_lo & Uint32(0xFFFF)) | ((w16_hi & Uint32(0xFFFF)) << Uint32(16))
-        byte_base = blk_idx * Int64(32)
-        st_global_u32(pa_base_i64 + byte_base + Int64(sub << Int32(2)), w32)
-
-        if const_expr(p8_input_mode == "rp2"):
-            h0, h1, h2, h3 = cvt_e4m3x4_to_f32x4(w32)
-            d0 = _sub_rn_f32(v0, _mul_rn_f32(h0, scale))
-            d1 = _sub_rn_f32(v1, _mul_rn_f32(h1, scale))
-            d2 = _sub_rn_f32(v2, _mul_rn_f32(h2, scale))
-            d3 = _sub_rn_f32(v3, _mul_rn_f32(h3, scale))
-            rp2_amax = fmax_f32(
-                fmax_f32(fabs_f32(d0), fabs_f32(d1)),
-                fmax_f32(fabs_f32(d2), fabs_f32(d3)),
+        # Step 5: Parallel 8-thread-per-K32-block quantization (128 threads = 16 blocks x 8 lanes).
+        # Exact bitwise K32_PERMUTATION for (4*sub + 0..3): base_p + (0, 1, 8, 9).
+        blocks = _H512_CHUNK // 32  # 16
+        mx_blocks_per_row = hidden_size // 32
+        pa_base_i64 = Int64(packed_a_ptr.toint())
+        if tid < Int32(128):
+            blk = tid >> Int32(3)  # 0..15
+            sub = tid & Int32(7)  # 0..7
+            base = blk * Int32(32)
+            i0 = sub << Int32(2)
+            base_p = (
+                ((i0 & Int32(4)) ^ ((i0 & Int32(16)) >> Int32(2)))
+                | ((i0 & Int32(8)) >> Int32(2))
+                | (i0 & Int32(16))
             )
-            rp2_amax = fmax_f32(
-                rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=4)
+            v0 = smem_h512[base + base_p]
+            v1 = smem_h512[base + base_p + Int32(1)]
+            v2 = smem_h512[base + base_p + Int32(8)]
+            v3 = smem_h512[base + base_p + Int32(9)]
+            amax = fmax_f32(
+                fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+                fmax_f32(fabs_f32(v2), fabs_f32(v3)),
             )
-            rp2_amax = fmax_f32(
-                rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=2)
-            )
-            rp2_amax = fmax_f32(
-                rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=1)
-            )
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=4))
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
 
-            rp2_exp = _ue8m0_exponent_s32(_div_rn_f32(rp2_amax, Float32(_E4M3_MAX_F32)))
-            rp2_sc = _pow2_s32(rp2_exp)
-            if rp2_amax <= Float32(0.0):
-                rp2_sc = Float32(1.0)
-                rp2_exp = Int32(0)
+            exponent = _ue8m0_exponent_s32(_div_rn_f32(amax, Float32(_E4M3_MAX_F32)))
+            scale = _pow2_s32(exponent)
+            if amax <= Float32(0.0):
+                scale = Float32(1.0)
+                exponent = Int32(0)
 
-            rp2_blk = blk_idx + Int64(rp2_stride * mx_blocks_per_row)
+            blk_idx = Int64(row) * Int64(mx_blocks_per_row) + Int64(
+                cidx * Int32(blocks) + blk
+            )
             if sub == Int32(0):
-                scale_flat_u8[rp2_blk] = Uint8(rp2_exp + Int32(127))
-            rw16_lo = _e4m3x2_rn_f32(_div_rn_f32(d1, rp2_sc), _div_rn_f32(d0, rp2_sc))
-            rw16_hi = _e4m3x2_rn_f32(_div_rn_f32(d3, rp2_sc), _div_rn_f32(d2, rp2_sc))
-            rw32 = (rw16_lo & Uint32(0xFFFF)) | (
-                (rw16_hi & Uint32(0xFFFF)) << Uint32(16)
-            )
-            st_global_u32(
-                pa_base_i64 + rp2_blk * Int64(32) + Int64(sub << Int32(2)),
-                rw32,
-            )
-    cute.arch.sync_threads()
+                scale_flat_u8[blk_idx] = Uint8(exponent + Int32(127))
+
+            w16_lo = _e4m3x2_rn_f32(_div_rn_f32(v1, scale), _div_rn_f32(v0, scale))
+            w16_hi = _e4m3x2_rn_f32(_div_rn_f32(v3, scale), _div_rn_f32(v2, scale))
+            w32 = (w16_lo & Uint32(0xFFFF)) | ((w16_hi & Uint32(0xFFFF)) << Uint32(16))
+            byte_base = blk_idx * Int64(32)
+            st_global_u32(pa_base_i64 + byte_base + Int64(sub << Int32(2)), w32)
+
+            if const_expr(p8_input_mode == "rp2"):
+                h0, h1, h2, h3 = cvt_e4m3x4_to_f32x4(w32)
+                d0 = _sub_rn_f32(v0, _mul_rn_f32(h0, scale))
+                d1 = _sub_rn_f32(v1, _mul_rn_f32(h1, scale))
+                d2 = _sub_rn_f32(v2, _mul_rn_f32(h2, scale))
+                d3 = _sub_rn_f32(v3, _mul_rn_f32(h3, scale))
+                rp2_amax = fmax_f32(
+                    fmax_f32(fabs_f32(d0), fabs_f32(d1)),
+                    fmax_f32(fabs_f32(d2), fabs_f32(d3)),
+                )
+                rp2_amax = fmax_f32(
+                    rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=4)
+                )
+                rp2_amax = fmax_f32(
+                    rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=2)
+                )
+                rp2_amax = fmax_f32(
+                    rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=1)
+                )
+
+                rp2_exp = _ue8m0_exponent_s32(
+                    _div_rn_f32(rp2_amax, Float32(_E4M3_MAX_F32))
+                )
+                rp2_sc = _pow2_s32(rp2_exp)
+                if rp2_amax <= Float32(0.0):
+                    rp2_sc = Float32(1.0)
+                    rp2_exp = Int32(0)
+
+                rp2_blk = blk_idx + Int64(rp2_stride * mx_blocks_per_row)
+                if sub == Int32(0):
+                    scale_flat_u8[rp2_blk] = Uint8(rp2_exp + Int32(127))
+                rw16_lo = _e4m3x2_rn_f32(
+                    _div_rn_f32(d1, rp2_sc), _div_rn_f32(d0, rp2_sc)
+                )
+                rw16_hi = _e4m3x2_rn_f32(
+                    _div_rn_f32(d3, rp2_sc), _div_rn_f32(d2, rp2_sc)
+                )
+                rw32 = (rw16_lo & Uint32(0xFFFF)) | (
+                    (rw16_hi & Uint32(0xFFFF)) << Uint32(16)
+                )
+                st_global_u32(
+                    pa_base_i64 + rp2_blk * Int64(32) + Int64(sub << Int32(2)),
+                    rw32,
+                )
+        cute.arch.sync_threads()
 
 
 @cute.jit
@@ -430,8 +449,12 @@ def _trellismx_output_h512_reduce_and_push_cta(
     sh_sense_addr: Int64 = Int64(0),
     sh_sense_tag: Int32 = Int32(0),
     v9_direct_fp16: cutlass.Constexpr[bool] = False,
+    direct_bf16_output: cutlass.Constexpr[bool] = False,
 ) -> tuple[Uint32, Uint32, Uint32, Uint32]:
     """Bit-exact P8CoupledTopKSum + [H128 * down_svh] + outer_h512 + Shared + Tile-Pair AR push.
+
+    When ``direct_bf16_output=True``, ``route_output_ptr`` points to a pre-reduced
+    ``[M, hidden_size]`` BF16 tensor (skipping top-k weighted reduction and Hadamard).
 
     Returns ``(p0, p1, p2, p3)`` in warps 0 and 1 (covering tile ``2*cidx`` and
     ``2*cidx + 1``) so zero-barrier PostFfn can proceed directly into
@@ -443,36 +466,51 @@ def _trellismx_output_h512_reduce_and_push_cta(
     elem_bytes = 2 if const_expr(fp16_route_output) else 4
     route_stride_bytes = Int64(hidden_size * elem_bytes)
 
-    if tid < Int32(128):
-        t_col = tid * Int32(4)  # 128 threads x 4 = 512 elements
-        a0, a1, a2, a3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-        for k in cutlass.range_constexpr(top_k):
-            p_idx = row_base_pair + Int64(k)
-            eid = Int32(topk_ids[p_idx])
-            wk = Float32(topk_weights[p_idx])
-            if eid >= Int32(0) and eid < Int32(experts) and wk != Float32(0.0):
-                ptr = (
-                    r_base_i64
-                    + p_idx * route_stride_bytes
-                    + Int64(col_base + t_col) * Int64(elem_bytes)
-                )
-                if const_expr(fp16_route_output):
-                    u0, u1 = _p8_ld_global_cs_v2_u32(ptr)
-                    v0, v1, v2, v3 = _p8_unpack_f16x4_to_f32x4(u0, u1)
-                else:
-                    v0, v1, v2, v3 = _p8_ld_global_cs_v4_f32(ptr)
-                a0 = _add_rn_f32(a0, _mul_rn_f32(wk, v0))
-                a1 = _add_rn_f32(a1, _mul_rn_f32(wk, v1))
-                a2 = _add_rn_f32(a2, _mul_rn_f32(wk, v2))
-                a3 = _add_rn_f32(a3, _mul_rn_f32(wk, v3))
+    if const_expr(direct_bf16_output):
+        if tid < Int32(128):
+            t_col = tid * Int32(4)
+            ptr = r_base_i64 + (
+                Int64(row) * Int64(hidden_size) + Int64(col_base + t_col)
+            ) * Int64(2)
+            u0, u1 = _p8_ld_global_cs_v2_u32(ptr)
+            a0, a1 = unpack_bf16x2(u0)
+            a2, a3 = unpack_bf16x2(u1)
+            smem_h512[t_col + Int32(0)] = a0
+            smem_h512[t_col + Int32(1)] = a1
+            smem_h512[t_col + Int32(2)] = a2
+            smem_h512[t_col + Int32(3)] = a3
+        cute.arch.sync_threads()
+    else:
+        if tid < Int32(128):
+            t_col = tid * Int32(4)  # 128 threads x 4 = 512 elements
+            a0, a1, a2, a3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+            for k in cutlass.range_constexpr(top_k):
+                p_idx = row_base_pair + Int64(k)
+                eid = Int32(topk_ids[p_idx])
+                wk = Float32(topk_weights[p_idx])
+                if eid >= Int32(0) and eid < Int32(experts) and wk != Float32(0.0):
+                    ptr = (
+                        r_base_i64
+                        + p_idx * route_stride_bytes
+                        + Int64(col_base + t_col) * Int64(elem_bytes)
+                    )
+                    if const_expr(fp16_route_output):
+                        u0, u1 = _p8_ld_global_cs_v2_u32(ptr)
+                        v0, v1, v2, v3 = _p8_unpack_f16x4_to_f32x4(u0, u1)
+                    else:
+                        v0, v1, v2, v3 = _p8_ld_global_cs_v4_f32(ptr)
+                    a0 = _add_rn_f32(a0, _mul_rn_f32(wk, v0))
+                    a1 = _add_rn_f32(a1, _mul_rn_f32(wk, v1))
+                    a2 = _add_rn_f32(a2, _mul_rn_f32(wk, v2))
+                    a3 = _add_rn_f32(a3, _mul_rn_f32(wk, v3))
 
-        smem_h512[t_col + Int32(0)] = a0
-        smem_h512[t_col + Int32(1)] = a1
-        smem_h512[t_col + Int32(2)] = a2
-        smem_h512[t_col + Int32(3)] = a3
-    cute.arch.sync_threads()
+            smem_h512[t_col + Int32(0)] = a0
+            smem_h512[t_col + Int32(1)] = a1
+            smem_h512[t_col + Int32(2)] = a2
+            smem_h512[t_col + Int32(3)] = a3
+        cute.arch.sync_threads()
 
-    if const_expr(not v9_direct_fp16):
+    if const_expr((not v9_direct_fp16) and (not direct_bf16_output)):
         if const_expr(fp16_route_output):
             # Linear pre-H128 FP16 route path: H128 -> * down_svh -> outer_h512.
             _hadamard_shared_cta(smem_h512, _H512_CHUNK, 128, tid, threads)
@@ -633,6 +671,19 @@ class TrellisMXDecodeScratchLayout:
             nbytes=self.total_bytes,
             device=torch.device(device),
             alignment=SCRATCH_ALIGN_BYTES,
+        )
+
+    def ffn_norm_view(
+        self, scratch: torch.Tensor, rows: int, hidden_size: int
+    ) -> torch.Tensor:
+        """Return zero-copy BF16 ``[rows, hidden_size]`` view of ``y_ffn_norm`` in scratch."""
+        m = int(rows)
+        h = int(hidden_size)
+        return (
+            scratch.view(torch.uint8)
+            .narrow(0, self.y_ffn_norm_off, m * h * 2)
+            .view(torch.bfloat16)
+            .view(m, h)
         )
 
 
@@ -2968,6 +3019,7 @@ class TrellisMXPostFfnKernel:
         num_banks: int = LAMPORT_NUM_BANKS,
         use_pdl: bool = True,
         v9_direct_fp16: bool = False,
+        direct_bf16_output: bool = False,
     ) -> None:
         if epilogue_mode not in VALID_EPILOGUE_MODES:
             raise ValueError(f"invalid epilogue_mode {epilogue_mode!r}")
@@ -3030,6 +3082,7 @@ class TrellisMXPostFfnKernel:
         self.num_banks = int(num_banks)
         self.use_pdl = bool(use_pdl)
         self.v9_direct_fp16 = bool(v9_direct_fp16)
+        self.direct_bf16_output = bool(direct_bf16_output)
 
         # Dual-occupancy GB202 regime matching Stage 1!
         self.is_small_m = self.max_tokens <= GB202_SMALL_M_MAX_TOKENS
@@ -3230,7 +3283,11 @@ class TrellisMXPostFfnKernel:
 
         fn_dt = BFloat16 if const_expr(self.fn_is_bf16) else Float32
         norm_dt = BFloat16 if const_expr(self.norm_is_bf16) else Float32
-        route_dt = Float16 if const_expr(self.fp16_route_output) else Float32
+        route_dt = (
+            BFloat16
+            if const_expr(self.direct_bf16_output)
+            else (Float16 if const_expr(self.fp16_route_output) else Float32)
+        )
 
         base_epoch_init = ld_global_acquire_i32(
             Int64(scratch_ptr.toint()) + Int64(layout.epoch_post_off)
@@ -3474,6 +3531,7 @@ class TrellisMXPostFfnKernel:
                         ),
                         sh_sense_tag=replay_tag,
                         v9_direct_fp16=self.v9_direct_fp16,
+                        direct_bf16_output=self.direct_bf16_output,
                     )
                     tile_w = cidx * Int32(2) + warp
                     x0, x1, x2, x3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
@@ -3734,6 +3792,7 @@ class TrellisMXPostFfnKernel:
                         threads=self.threads,
                         store_mlp_local=True,
                         v9_direct_fp16=self.v9_direct_fp16,
+                        direct_bf16_output=self.direct_bf16_output,
                     )
                     hi += grid_ctas
                 _persistent_grid_barrier(
@@ -4010,6 +4069,7 @@ class TrellisMXPostFfnKernel:
                             ),
                             sh_sense_tag=replay_tag,
                             v9_direct_fp16=self.v9_direct_fp16,
+                            direct_bf16_output=self.direct_bf16_output,
                         )
                         hi += h_workers
                     if tid < Int32(64):
@@ -4401,6 +4461,7 @@ class TrellisMXPostFfnKernel:
                         threads=self.threads,
                         store_mlp_local=True,
                         v9_direct_fp16=self.v9_direct_fp16,
+                        direct_bf16_output=self.direct_bf16_output,
                     )
                     hi += grid_ctas
                 _persistent_grid_barrier(
@@ -4862,10 +4923,11 @@ def compile_trellismx_decode_pre_ffn(
         attn_bias: torch.Tensor,
         ffn_norm_w: torch.Tensor,
         router_w: torch.Tensor,
-        gate_up_suh: torch.Tensor,
-        p8_packed_a: torch.Tensor,
-        p8_scale_flat: torch.Tensor,
         scratch: torch.Tensor,
+        gate_up_suh: torch.Tensor | None = None,
+        p8_packed_a: torch.Tensor | None = None,
+        p8_scale_flat: torch.Tensor | None = None,
+        out_ffn_norm: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         cos_sin: torch.Tensor | None = None,
         token_scale: torch.Tensor | None = None,
@@ -4954,22 +5016,36 @@ def compile_trellismx_decode_pre_ffn(
             f"TrellisMXPreFfnKernel {kernel.p8_input_mode} "
             f"(rp2_stride={kernel.rp2_stride}, rows={m})"
         )
-        req_pa_bytes = req_p8_rows * int(kernel.hidden_size)
-        _validate_contiguous_output_buffer(
-            p8_packed_a,
-            name="p8_packed_a",
-            required_bytes=req_pa_bytes,
-            align_bytes=4,
-            label=p8_label,
-        )
-        req_sf_bytes = req_p8_rows * (int(kernel.hidden_size) // 32)
-        _validate_contiguous_output_buffer(
-            p8_scale_flat,
-            name="p8_scale_flat",
-            required_bytes=req_sf_bytes,
-            align_bytes=1,
-            label=p8_label,
-        )
+        if kernel.p8_input_mode == "bf16_norm":
+            if out_ffn_norm is not None:
+                _validate_contiguous_output_buffer(
+                    out_ffn_norm,
+                    name="out_ffn_norm",
+                    required_bytes=m * int(kernel.hidden_size) * 2,
+                    align_bytes=16,
+                    label=p8_label,
+                )
+        else:
+            if gate_up_suh is None or p8_packed_a is None or p8_scale_flat is None:
+                raise ValueError(
+                    f"{p8_label} requires gate_up_suh, p8_packed_a, and p8_scale_flat"
+                )
+            req_pa_bytes = req_p8_rows * int(kernel.hidden_size)
+            _validate_contiguous_output_buffer(
+                p8_packed_a,
+                name="p8_packed_a",
+                required_bytes=req_pa_bytes,
+                align_bytes=4,
+                label=p8_label,
+            )
+            req_sf_bytes = req_p8_rows * (int(kernel.hidden_size) // 32)
+            _validate_contiguous_output_buffer(
+                p8_scale_flat,
+                name="p8_scale_flat",
+                required_bytes=req_sf_bytes,
+                align_bytes=1,
+                label=p8_label,
+            )
         target_dev = (
             resid_in.device
             if resid_in.device.type == "cuda"
@@ -5053,9 +5129,15 @@ def compile_trellismx_decode_pre_ffn(
             _p(num_valid_tokens, fb),
             _p(sh_gu_w, fb),
             _p(sh_gu_s, fb),
-            int(gate_up_suh.data_ptr()),
-            int(p8_packed_a.data_ptr()),
-            int(p8_scale_flat.data_ptr()),
+            _p(gate_up_suh, fb),
+            (
+                int(out_ffn_norm.data_ptr())
+                if out_ffn_norm is not None
+                else int(scratch.data_ptr()) + int(layout.y_ffn_norm_off)
+            )
+            if kernel.p8_input_mode == "bf16_norm"
+            else int(p8_packed_a.data_ptr()),
+            _p(p8_scale_flat, fb),
         )
         with cuda_device_context(target_dev):
             run_compiled(
@@ -5116,6 +5198,9 @@ def compile_trellismx_decode_pre_ffn(
 
     run.kernel = kernel
     run.layout = layout
+    run.ffn_norm_view = functools.partial(
+        layout.ffn_norm_view, hidden_size=kernel.hidden_size
+    )
     run.measured_blocks_per_sm = measured_bpsm
     run._refresh_measured_bpsm = _refresh_measured_bpsm
     return attach_programs(run, compiled)
@@ -5149,7 +5234,14 @@ def _compile_trellismx_decode_post_ffn_cubin(
     num_banks: int = LAMPORT_NUM_BANKS,
     use_pdl: bool = True,
     v9_direct_fp16: bool = False,
+    direct_bf16_output: bool = False,
 ):
+    """Compile and return a launcher for ``TrellisMXPostFfnKernel``.
+
+    When ``direct_bf16_output=True``, ``run(..., route_output=...)`` expects a
+    pre-reduced ``[M, hidden_size]`` ``torch.bfloat16`` tensor and skips top-k
+    weighted reduction and Hadamard transforms.
+    """
     eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
         world_size=world_size,
         rank=0,
@@ -5184,6 +5276,7 @@ def _compile_trellismx_decode_post_ffn_cubin(
         num_banks=num_banks,
         use_pdl=use_pdl,
         v9_direct_fp16=v9_direct_fp16,
+        direct_bf16_output=direct_bf16_output,
     )
     fake_args = (
         *(
@@ -5222,7 +5315,7 @@ def _compile_trellismx_decode_post_ffn_cubin(
         num_banks,
         use_pdl,
         v9_direct_fp16,
-    )
+    ) + ((bool(direct_bf16_output),) if direct_bf16_output else ())
     with torch.cuda.device(ordinal):
         compiled = b12x_compile(
             kernel,
@@ -5275,7 +5368,14 @@ def compile_trellismx_decode_post_ffn(
     num_banks: int = LAMPORT_NUM_BANKS,
     use_pdl: bool = True,
     v9_direct_fp16: bool = False,
+    direct_bf16_output: bool = False,
 ):
+    """Compile and return a launcher for ``TrellisMXPostFfnKernel``.
+
+    When ``direct_bf16_output=True``, ``run(..., route_output=...)`` expects a
+    pre-reduced ``[M, hidden_size]`` ``torch.bfloat16`` tensor and skips top-k
+    weighted reduction and Hadamard transforms.
+    """
     eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
         world_size=world_size,
         rank=rank,
@@ -5308,6 +5408,7 @@ def compile_trellismx_decode_post_ffn(
         num_banks=num_banks,
         use_pdl=use_pdl,
         v9_direct_fp16=v9_direct_fp16,
+        direct_bf16_output=direct_bf16_output,
     )
     compiled = bundle.compiled
     kernel = bundle.kernel
@@ -5332,8 +5433,8 @@ def compile_trellismx_decode_post_ffn(
     def run(
         *,
         route_output: torch.Tensor,
-        down_svh: torch.Tensor,
         resid_out: torch.Tensor,
+        down_svh: torch.Tensor | None = None,
         scratch: torch.Tensor,
         rows: int,
         sh_down_w: torch.Tensor | None = None,
@@ -5443,16 +5544,34 @@ def compile_trellismx_decode_post_ffn(
             dual_ar=False,
             use_pdl=kernel.use_pdl,
         )
+        if (
+            not kernel.direct_bf16_output
+            and not kernel.v9_direct_fp16
+            and down_svh is None
+        ):
+            raise ValueError(
+                "TrellisMXPostFfnKernel requires down_svh unless direct_bf16_output=True or v9_direct_fp16=True"
+            )
+        if kernel.direct_bf16_output and route_output.dtype != torch.bfloat16:
+            raise ValueError(
+                "TrellisMXPostFfnKernel direct_bf16_output=True requires "
+                f"bfloat16 route_output, got {route_output.dtype}"
+            )
         route_bytes = route_output.numel() * route_output.element_size()
         req_route_bytes = (
-            m
-            * int(kernel.top_k)
-            * int(kernel.hidden_size)
-            * (2 if kernel.fp16_route_output else 4)
+            m * int(kernel.hidden_size) * 2
+            if kernel.direct_bf16_output
+            else (
+                m
+                * int(kernel.top_k)
+                * int(kernel.hidden_size)
+                * (2 if kernel.fp16_route_output else 4)
+            )
         )
         if route_bytes < req_route_bytes:
             raise ValueError(
                 f"TrellisMXPostFfnKernel route_output buffer too small for "
+                f"direct_bf16_output={kernel.direct_bf16_output}, "
                 f"fp16_route_output={kernel.fp16_route_output}: "
                 f"{route_bytes} B < required {req_route_bytes} B"
             )
@@ -5515,7 +5634,7 @@ def compile_trellismx_decode_post_ffn(
             int(peer_table_address),
             int(signal_table_address),
             int(route_output.data_ptr()),
-            int(down_svh.data_ptr()),
+            _p(down_svh, fb),
             _p(sh_down_w, fb),
             _p(sh_down_s, fb),
             _p(ffn_fn, fb),

@@ -72,6 +72,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -134,10 +135,14 @@ from b12x.moe._shared.p8.bvt33.tuning import (
     bvt33_launch_spec,
 )
 
+if TYPE_CHECKING:
+    from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kMultiAtomTPMoE
+
 __all__ = [
     "BVT33_BACKEND",
     "BVT33_TUNING",
     "Bvt33LaunchConfig",
+    "Bvt33Pair8kMultiAtomTPMoE",
     "Bvt33Query",
     "P8_BACKEND",
     "P8_OPTION_ATTRIBUTES",
@@ -152,6 +157,8 @@ __all__ = [
     "TrellisMxP8Unavailable",
     "attach_trellismx_p8_runtime",
     "detach_trellismx_p8_runtime",
+    "bvt33_attachment",
+    "prepare_bvt33_external_experts",
     "prepare_trellismx_p8_external_experts",
     "prepare_trellismx_bvt32_experts",
     "release_trellismx_execution_state",
@@ -886,10 +893,29 @@ def trellismx_p8_attachment(
     """What serves ``experts`` through P8: the live attachment, the inert
     descriptor of a deserialized bundle (``.live`` is False), or ``None``."""
 
+    if isinstance(experts, (TrellisMxP8Attachment, TrellisMxP8Descriptor)):
+        return experts
     impl = experts._impl if isinstance(experts, PreparedExperts) else experts
     representation = getattr(impl, "representation", None)
     value = getattr(representation, "value", None)
     return getattr(value, "p8", None)
+
+
+def bvt33_attachment(
+    experts: PreparedExperts
+    | B12XFP4ExpertWeights
+    | TrellisMxP8Attachment
+    | TrellisMxP8Descriptor
+    | None,
+) -> TrellisMxP8Attachment | TrellisMxP8Descriptor | None:
+    """Return the BVT33 PAIR8K attachment/descriptor serving ``experts``, or ``None``."""
+
+    entry = trellismx_p8_attachment(experts)
+    if entry is None:
+        return None
+    if bool(getattr(entry.program_spec(), "is_bvt33_pair8k", False)):
+        return entry
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -2000,32 +2026,26 @@ def prepare_trellismx_p8_external_experts(
     )
 
 
-def prepare_trellismx_bvt32_experts(
+def _assemble_bvt_prepared_experts(
     runtime: object,
     metadata: Mapping[str, object],
     *,
     top_k: int,
-    global_intermediate_size: int | None = None,
-    backend: TrellisMxP8Backend | None = None,
+    global_intermediate_size: int | None,
+    backend: TrellisMxP8Backend | None,
+    program_factory: str,
+    default_alphabet: str,
+    default_codebook: str,
+    default_tp_size: int,
+    pinned_handles: tuple[tuple[str, object], ...] = (),
+    pinned_settings: tuple[tuple[str, object], ...] = (),
+    runtime_label: str = "BVT32",
 ) -> PreparedExperts:
-    """Build and attach a PreparedExperts bundle directly from a Pure-CuTeDSL Bvt32NativeTPMoE runtime."""
-    import uuid
+    """Shared assembly helper for BVT32/BVT33 resident and external-pool ``PreparedExperts``."""
     from ._impl import PreparedWeightLayout, _TRELLISMX_PRE_QUANTIZED_A
     from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
+    from b12x.moe._shared.p8.rates import COMPANDER_SCALE_BY_ALPHABET
 
-    if bool(getattr(runtime, "is_bvt33_pair8k", False)):
-        from b12x.moe._shared.p8.bvt33.runtime import (
-            BVT33_PROGRAM_FACTORY as _bvt_program_factory,
-        )
-    else:
-        from b12x.moe._shared.p8.bvt32.runtime import (
-            BVT32_PROGRAM_FACTORY as _bvt_program_factory,
-        )
-
-    if not bool(getattr(runtime, "is_bvt32", False)):
-        raise ValueError(
-            "prepare_trellismx_bvt32_experts requires a Bvt32NativeTPMoE runtime"
-        )
     if backend is None:
         from .trellismx_p8_runtime import in_tree_p8_backend
 
@@ -2033,21 +2053,25 @@ def prepare_trellismx_bvt32_experts(
 
     experts = int(_attribute(runtime, "experts"))
     hidden = int(_attribute(runtime, "hidden"))
-    local = int(_attribute(runtime, "intermediate"))
+    local = int(getattr(runtime, "total_inter", _attribute(runtime, "intermediate")))
     runtime_topk = int(_attribute(runtime, "topk"))
     if int(top_k) != runtime_topk:
         raise ValueError(
-            f"top_k={int(top_k)} does not match BVT32 runtime topk={runtime_topk}"
+            f"top_k={int(top_k)} does not match {runtime_label} runtime topk={runtime_topk}"
         )
 
-    from b12x.moe._shared.p8.rates import COMPANDER_SCALE_BY_ALPHABET
-
-    runtime_alphabet = str(getattr(runtime, "alphabet", "e2m1"))
+    runtime_alphabet = str(getattr(runtime, "alphabet", default_alphabet))
     if runtime_alphabet not in COMPANDER_SCALE_BY_ALPHABET:
         raise ValueError(
-            f"Unsupported BVT runtime alphabet {runtime_alphabet!r}; expected one of "
+            f"Unsupported {runtime_label} runtime alphabet {runtime_alphabet!r}; expected one of "
             f"{sorted(COMPANDER_SCALE_BY_ALPHABET)!r}"
         )
+    tp_size = int(
+        metadata.get("tp_size", getattr(runtime, "world_size", default_tp_size))
+    )
+    eff_global_inter = (
+        int(global_intermediate_size) if global_intermediate_size is not None else None
+    )
     meta_compat = {
         "schema": "trellismx-p8-coupled-per-expert-rank.v2",
         "law": "procedural-npk",
@@ -2061,7 +2085,7 @@ def prepare_trellismx_bvt32_experts(
         "experts_k4": "0",
         "scale": "ue8m0-k32",
         "rate_set": "k2,p25,k3,k4",
-        "tp_size": str(metadata.get("tp_size", getattr(runtime, "world_size", 2))),
+        "tp_size": str(tp_size),
         "rank": str(metadata.get("rank", getattr(runtime, "tp_rank", 0))),
         "layer": str(metadata.get("layer", getattr(runtime, "layer", 0))),
         "num_experts": str(experts),
@@ -2076,7 +2100,7 @@ def prepare_trellismx_bvt32_experts(
         hidden_size=hidden,
         intermediate_size=local,
         top_k=top_k,
-        global_intermediate_size=global_intermediate_size,
+        global_intermediate_size=eff_global_inter,
     )
     if (
         str(getattr(runtime, "tile_layout", "")) == "hyb_n32k64"
@@ -2144,6 +2168,7 @@ def prepare_trellismx_bvt32_experts(
             activation=new_act,
             _impl=impl_plan,
         )
+
     dev = torch.device(runtime.device)
     unit = torch.ones((experts,), dtype=torch.float32, device=dev)
     gate_suh = runtime.gate_up_suh
@@ -2172,7 +2197,7 @@ def prepare_trellismx_bvt32_experts(
         activation=rt_activation,
         swiglu_limit=rt_swiglu_lim,
         swiglu_clamp_after_silu=False,
-        codebook=str(getattr(runtime, "codebook", "bvt32-e2m1")),
+        codebook=str(getattr(runtime, "codebook", default_codebook)),
         alphabet=meta.alphabet,
         scale_format="fp16-row",
         codec_contract=str(getattr(runtime, "codec_contract", "")),
@@ -2197,21 +2222,23 @@ def prepare_trellismx_bvt32_experts(
         options=TrellisMxP8Options(()),
         _tensors=(),
         _fields=(),
-        _handles=(),
-        _settings=(),
+        _handles=pinned_handles,
+        _settings=pinned_settings,
         resident_nbytes=int(runtime.resident_nbytes),
         token=uuid.uuid4().hex,
-        programs=(_bvt_program_factory, runtime.program_spec),
+        programs=(program_factory, runtime.program_spec),
     )
     w13_view = runtime.w1_codes.view(torch.int16)
     w2_view = runtime.w2_codes.view(torch.int16)
+    w1_s = runtime.w1_row_scales
+    w2_s = runtime.w2_row_scales
     value = _PreparedW4A8TrellisWeights(
         w13=w13_view,
         w2=w2_view,
-        w13_scale=runtime.w1_row_scales,
-        w2_scale=runtime.w2_row_scales,
-        w13_sfb=runtime.w1_row_scales,
-        w2_sfb=runtime.w2_row_scales,
+        w13_scale=w1_s,
+        w2_scale=w2_s,
+        w13_sfb=w1_s,
+        w2_sfb=w2_s,
         intermediate_rotations=gate_suh,
         gate_suh=gate_suh,
         up_suh=gate_suh,
@@ -2251,6 +2278,160 @@ def prepare_trellismx_bvt32_experts(
         representation=representation,
     )
     return PreparedExperts(plan=outer_plan, _impl=impl)
+
+
+def prepare_trellismx_bvt32_experts(
+    runtime: object,
+    metadata: Mapping[str, object],
+    *,
+    top_k: int,
+    global_intermediate_size: int | None = None,
+    backend: TrellisMxP8Backend | None = None,
+) -> PreparedExperts:
+    """Build and attach a PreparedExperts bundle directly from a Pure-CuTeDSL Bvt32NativeTPMoE runtime."""
+    if not bool(getattr(runtime, "is_bvt32", False)):
+        raise ValueError(
+            "prepare_trellismx_bvt32_experts requires a Bvt32NativeTPMoE runtime"
+        )
+    if bool(getattr(runtime, "is_bvt33_pair8k", False)):
+        is_multi = bool(getattr(runtime, "is_bvt33_multi_atom", False)) or (
+            int(getattr(runtime, "num_atoms", 1)) > 1
+        )
+        if is_multi:
+            from b12x.moe._shared.p8.bvt33.runtime import (
+                BVT33_MULTI_ATOM_PROGRAM_FACTORY as _bvt_program_factory,
+            )
+        else:
+            from b12x.moe._shared.p8.bvt33.runtime import (
+                BVT33_PROGRAM_FACTORY as _bvt_program_factory,
+            )
+    else:
+        from b12x.moe._shared.p8.bvt32.runtime import (
+            BVT32_PROGRAM_FACTORY as _bvt_program_factory,
+        )
+    return _assemble_bvt_prepared_experts(
+        runtime,
+        metadata,
+        top_k=top_k,
+        global_intermediate_size=global_intermediate_size,
+        backend=backend,
+        program_factory=_bvt_program_factory,
+        default_alphabet="e2m1",
+        default_codebook="bvt32-e2m1",
+        default_tp_size=2,
+        runtime_label="BVT32",
+    )
+
+
+def prepare_bvt33_external_experts(
+    runtime: object,
+    metadata: Mapping[str, object] | None = None,
+    *,
+    top_k: int | None = None,
+    routed_scaling_factor: float = 1.0,
+    global_intermediate_size: int | None = None,
+    backend: TrellisMxP8Backend | None = None,
+    allow_resident: bool = False,
+) -> PreparedExperts:
+    """Build and attach a ``PreparedExperts`` bundle from an external-pool BVT33 runtime.
+
+    Accepts either a single-atom ``Bvt33Pair8kNativeTPMoE`` (``C=1``, e.g. ``TP=2 pool``)
+    or a multi-atom ``Bvt33Pair8kMultiAtomTPMoE`` (``C=2``, e.g. ``TP=1 pool`` over
+    canonical ``LCM=2`` atoms). Avoids copying or pinning dynamic ``device_pool`` payload
+    bytes while pinning immutable per-layer rate, offset-table, LUT, and scale handles so
+    ``trellismx_p8_attachment(...)`` / ``bvt33_attachment(...)`` and ``fused_moe.plan_execution``
+    work zero-copy with dynamic pool binding and in-place offset table updates.
+    """
+    if not bool(getattr(runtime, "is_bvt33_pair8k", False)):
+        raise ValueError(
+            "prepare_bvt33_external_experts requires a Bvt33Pair8kNativeTPMoE or "
+            "Bvt33Pair8kMultiAtomTPMoE runtime"
+        )
+    is_ext = bool(
+        getattr(
+            runtime,
+            "is_external_stream_pool",
+            getattr(runtime, "external_stream_pool", False),
+        )
+    )
+    if not is_ext and not allow_resident:
+        raise ValueError(
+            "prepare_bvt33_external_experts requires a BVT33 runtime constructed with "
+            "external_stream_pool=True"
+        )
+    rsf = float(routed_scaling_factor)
+    if not math.isfinite(rsf) or rsf != 1.0:
+        raise ValueError(
+            "prepare_bvt33_external_experts does not apply routed_scaling_factor "
+            f"(got {rsf!r}); pass routed_scaling_factor=1.0 and apply routing "
+            "scales via RoutingSpec / router execution"
+        )
+
+    num_atoms = int(getattr(runtime, "num_atoms", 1))
+    is_multi = bool(getattr(runtime, "is_bvt33_multi_atom", False)) or num_atoms > 1
+    if is_multi:
+        from b12x.moe._shared.p8.bvt33.runtime import (
+            BVT33_MULTI_ATOM_PROGRAM_FACTORY as _bvt_program_factory,
+        )
+    else:
+        from b12x.moe._shared.p8.bvt33.runtime import (
+            BVT33_PROGRAM_FACTORY as _bvt_program_factory,
+        )
+
+    runtime_topk = int(_attribute(runtime, "topk"))
+    eff_topk = runtime_topk if top_k is None else int(top_k)
+    meta_in = dict(metadata) if metadata is not None else {}
+    local = int(getattr(runtime, "total_inter", _attribute(runtime, "intermediate")))
+    tp_size = int(meta_in.get("tp_size", getattr(runtime, "world_size", 1)))
+    eff_global_inter = (
+        int(global_intermediate_size)
+        if global_intermediate_size is not None
+        else local * max(1, tp_size)
+    )
+
+    pinned_handles: list[tuple[str, object]] = [
+        ("w1_expert_rates", runtime.w1_expert_rates),
+        ("w2_expert_rates", runtime.w2_expert_rates),
+        ("pair8k_lut_u8", runtime.pair8k_lut_u8),
+    ]
+    if is_multi:
+        pinned_handles.extend(
+            [
+                ("w1_offsets_atoms", runtime.w1_offsets_atoms),
+                ("w2_offsets_atoms", runtime.w2_offsets_atoms),
+                ("w1_scales_atoms", runtime.w1_scales_atoms),
+                ("w2_scales_atoms", runtime.w2_scales_atoms),
+            ]
+        )
+    else:
+        pinned_handles.extend(
+            [
+                ("w1_expert_offsets", runtime.w1_expert_offsets),
+                ("w2_expert_offsets", runtime.w2_expert_offsets),
+                ("w1_row_scales", runtime.w1_row_scales),
+                ("w2_row_scales", runtime.w2_row_scales),
+            ]
+        )
+    pinned_settings: tuple[tuple[str, object], ...] = (
+        ("external_stream_pool", is_ext),
+        ("num_atoms", num_atoms),
+        ("tile_layout", str(getattr(runtime, "tile_layout", ""))),
+        ("sign_xor_mode", str(getattr(runtime, "sign_xor_mode", ""))),
+    )
+    return _assemble_bvt_prepared_experts(
+        runtime,
+        meta_in,
+        top_k=eff_topk,
+        global_intermediate_size=eff_global_inter,
+        backend=backend,
+        program_factory=_bvt_program_factory,
+        default_alphabet="e4m3",
+        default_codebook="bvt33-pair8k-e4m3",
+        default_tp_size=1,
+        pinned_handles=tuple(pinned_handles),
+        pinned_settings=pinned_settings,
+        runtime_label="BVT33",
+    )
 
 
 def _program_declaration(
@@ -3227,6 +3408,9 @@ def plan_p8_execution(
                         routing is not None and routing.deterministic_output is True
                     )
                 ),
+                external_stream_pool=bool(getattr(spec, "external_stream_pool", False)),
+                num_atoms=int(getattr(spec, "num_atoms", 1)),
+                dual_atom_max_m=int(getattr(spec, "dual_atom_max_m", 4)),
             )
             if (
                 query.deterministic_prefill
@@ -3368,3 +3552,11 @@ def plan_p8_execution(
         variants=children,
         _assemble=assemble,
     )
+
+
+def __getattr__(name: str):
+    if name == "Bvt33Pair8kMultiAtomTPMoE":
+        from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kMultiAtomTPMoE
+
+        return Bvt33Pair8kMultiAtomTPMoE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

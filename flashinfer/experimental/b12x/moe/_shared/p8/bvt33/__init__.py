@@ -11,9 +11,33 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "b12x.moe._shared.p8.bvt33.runtime",
         "BVT33_COMPILE_VERSION",
     ),
+    "BVT33_DUAL_ATOM_COMPILE_VERSION": (
+        "b12x.moe._shared.p8.bvt33.dual_atom_decode",
+        "BVT33_DUAL_ATOM_COMPILE_VERSION",
+    ),
+    "BVT33_MULTI_ATOM_PROGRAM_FACTORY": (
+        "b12x.moe._shared.p8.bvt33.runtime",
+        "BVT33_MULTI_ATOM_PROGRAM_FACTORY",
+    ),
     "BVT33_PROGRAM_FACTORY": (
         "b12x.moe._shared.p8.bvt33.runtime",
         "BVT33_PROGRAM_FACTORY",
+    ),
+    "Bvt33DualAtomDecodeKernel": (
+        "b12x.moe._shared.p8.bvt33.dual_atom_decode",
+        "Bvt33DualAtomDecodeKernel",
+    ),
+    "Bvt33MaskInactiveRoutesKernel": (
+        "b12x.moe._shared.p8.bvt33.dual_atom_decode",
+        "Bvt33MaskInactiveRoutesKernel",
+    ),
+    "Bvt33MultiAtomCompiledPrograms": (
+        "b12x.moe._shared.p8.bvt33.runtime",
+        "Bvt33MultiAtomCompiledPrograms",
+    ),
+    "Bvt33Pair8kMultiAtomTPMoE": (
+        "b12x.moe._shared.p8.bvt33.runtime",
+        "Bvt33Pair8kMultiAtomTPMoE",
     ),
     "Bvt33CompiledPrograms": (
         "b12x.moe._shared.p8.bvt33.runtime",
@@ -28,9 +52,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "b12x.moe._shared.p8.bvt33.runtime",
         "bvt33_capacity_scratch_nbytes",
     ),
+    "compile_bvt33_multi_atom_programs": (
+        "b12x.moe._shared.p8.bvt33.runtime",
+        "compile_bvt33_multi_atom_programs",
+    ),
     "compile_bvt33_programs": (
         "b12x.moe._shared.p8.bvt33.runtime",
         "compile_bvt33_programs",
+    ),
+    "init_bvt33_dual_atom_sync": (
+        "b12x.moe._shared.p8.bvt33.dual_atom_decode",
+        "init_bvt33_dual_atom_sync",
     ),
     "BVT33_ARMS": ("b12x.moe._shared.p8.bvt33.tuning", "BVT33_ARMS"),
     "BVT33_BACKEND": ("b12x.moe._shared.p8.bvt33.tuning", "BVT33_BACKEND"),

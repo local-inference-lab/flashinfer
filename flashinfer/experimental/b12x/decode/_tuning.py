@@ -49,6 +49,7 @@ class DecodeLayerQuery:
     p8_input_mode: str = "1plane"
     rp2_stride: int = 0
     fp16_route_output: bool = False
+    direct_bf16_output: bool = False
     rms_eps: float = 1e-20
     hc_eps: float = 1e-6
     norm_eps: float = 1e-6
@@ -147,6 +148,11 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         and not query.fp16_route_output
     ):
         raise ValueError("p8_input_mode='bvt32_h128' requires fp16_route_output=True")
+    if query.direct_bf16_output and query.backend != "trellismx_p8":
+        raise ValueError(
+            "DecodeLayerQuery direct_bf16_output=True is only supported for "
+            f"backend='trellismx_p8', got {query.backend!r}"
+        )
     if query.backend in ("bvt33", "bvt33_ffn"):
         if str(query.tile_layout) != "hyb_n32k64":
             raise ValueError(
@@ -211,7 +217,7 @@ def _parameters(query: DecodeLayerQuery, _device=None) -> dict[str, tuple[object
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=23,
     query_fields=frozenset(DecodeLayerQuery.__dataclass_fields__),
     config_fields=frozenset(DecodeLayerConfig.__dataclass_fields__),

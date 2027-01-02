@@ -336,6 +336,7 @@ def _trellismx_post_kwargs(
         "max_tokens": query.max_tokens,
         "fp16_route_output": query.fp16_route_output,
         "v9_direct_fp16": query.p8_input_mode == "bvt32_h128",
+        "direct_bf16_output": query.direct_bf16_output,
         "transport": transport,
         "wire_mode": eff_wire,
         "epilogue_mode": query.epilogue_mode,

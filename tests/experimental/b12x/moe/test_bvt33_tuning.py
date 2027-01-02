@@ -542,9 +542,99 @@ def test_bvt33_query_distinguishes_all_compile_and_dispatch_spec_fields() -> Non
         ("rate_s_bits_packed", 0x89AABB),
         ("gated", False),
         ("clamp_scale", 0.0),
+        ("external_stream_pool", True),
+        ("num_atoms", 2),
+        ("dual_atom_max_m", 8),
     ):
         alt = Bvt33Query(**{**base_enc, field_name: alt_value})
         assert BVT33_TUNING.encode_query(alt) != base_enc
+
+    # Validate new multi-atom/external-pool query fields.
+    BVT33_TUNING.validate_query(
+        _query(4, tile_layout="hyb_n32k64", num_atoms=2, external_stream_pool=True),
+        _SM120_188,
+    )
+    with pytest.raises(ValueError, match="num_atoms"):
+        BVT33_TUNING.validate_query(_query(4, num_atoms=0), _SM120_188)
+    with pytest.raises(ValueError, match="divisible"):
+        BVT33_TUNING.validate_query(
+            Bvt33Query(**{**base_enc, "intermediate_size": 1153, "num_atoms": 2}),
+            _SM120_188,
+        )
+    with pytest.raises(ValueError, match="dual_atom_max_m"):
+        BVT33_TUNING.validate_query(_query(4, dual_atom_max_m=0), _SM120_188)
+    with pytest.raises(ValueError, match="dual_atom_max_m"):
+        BVT33_TUNING.validate_query(_query(4, dual_atom_max_m=129), _SM120_188)
+    with pytest.raises(TypeError, match="external_stream_pool"):
+        BVT33_TUNING.validate_query(
+            _query(4, external_stream_pool="yes"),  # type: ignore[arg-type]
+            _SM120_188,
+        )
+
+    # Dual-atom hyb_n32k64 at 1 <= M <= dual_atom_max_m resolves auto -> dec_n16
+    # and keeps dec_n16 in choices even when dual_atom_max_m > 16.
+    q_dual = _query(
+        4,
+        tile_layout="hyb_n32k64",
+        sign_xor_mode="hash_msb_d2",
+        num_atoms=2,
+        external_stream_pool=True,
+        dual_atom_max_m=4,
+    )
+    for dev in (_SM121_48, _SM120_188):
+        cfg_d = BVT33_TUNING.default_config(q_dual, dev)
+        assert cfg_d.arm == "dec_n16"
+        assert (
+            _bvt33_equivalence_key(q_dual, dev, Bvt33LaunchConfig(arm="auto"))["arm"]
+            == "dec_n16"
+        )
+        assert cfg_d in [c for _, c in BVT33_TUNING.choices(q_dual, dev)]
+
+    # Verify _bvt33_runtime_auto_arms_for_compact uses inter_local (intermediate_size // num_atoms)
+    # when crossing the 128 MiB L2 weight budget threshold in bvt33_chunk_tokens.
+    from b12x.moe._shared.p8.bvt33.tuning import _bvt33_runtime_auto_arms_for_compact
+
+    # E=64, H=4096, inter_local=512, gated=True -> est_atom = 120 MiB (<=128 MiB -> chunk=2048);
+    # total_inter=1024 -> est_total = 240 MiB (>128 MiB -> chunk=8192).
+    # At num_tokens=2050, chunk=2048 produces remainder 2 (dec_n16), whereas chunk=8192 does not.
+    q_l2_multi = Bvt33Query(
+        backend=BVT33_BACKEND,
+        package="b12x.bvt33",
+        options="default",
+        num_experts=64,
+        hidden_size=4096,
+        intermediate_size=1024,
+        top_k=6,
+        num_tokens=2050,
+        tile_layout="hyb_n32k64",
+        sign_xor_mode="hash_msb_d2",
+        num_atoms=2,
+    )
+    assert _bvt33_runtime_auto_arms_for_compact(q_l2_multi, compact_sm=False) == (
+        "ws_f32",
+        "dec_n16",
+    )
+
+    # Multi-chunk batches delegate to per-atom __call__, so remainder chunks must NOT be
+    # classified as dual-atom dec_n16 when rem * top_k > compact eff_regime0_max_r (24).
+    q_l2_rem_m16 = Bvt33Query(
+        backend=BVT33_BACKEND,
+        package="b12x.bvt33",
+        options="default",
+        num_experts=64,
+        hidden_size=4096,
+        intermediate_size=1024,
+        top_k=8,
+        num_tokens=2052,  # 2048 + rem=4 (4*8=32 > 24 on SM121)
+        tile_layout="hyb_n32k64",
+        sign_xor_mode="hash_msb_d2",
+        num_atoms=2,
+        dual_atom_max_m=4,
+    )
+    assert _bvt33_runtime_auto_arms_for_compact(q_l2_rem_m16, compact_sm=True) == (
+        "ws_f32",
+        "m16_4w",
+    )
 
     # Verify hyb_n32k64 defaults: use_noalloc=True and m16_w1_4w_min_m=48 (valid & in DEFAULT choices)
     q_hyb = _query(32, tile_layout="hyb_n32k64", sign_xor_mode="hash_msb_d2")
