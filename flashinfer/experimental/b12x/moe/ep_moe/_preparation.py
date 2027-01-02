@@ -12,8 +12,11 @@ from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
+    cuda_device_context,
     effective_cooperative_sms,
     get_active_sm_count,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
 )
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import _CompositePlan
@@ -165,7 +168,7 @@ def _compile_arguments(
         if config.tile_config is not None
         else prepared.trellis_tile_config
     )
-    with torch.cuda.device(torch.device("cuda", ordinal)):
+    with cuda_device_context(ordinal):
         device = torch.device("cuda", ordinal)
         props = torch.cuda.get_device_properties(ordinal)
         sms = get_active_sm_count(device) if sm_count is None else int(sm_count)
@@ -254,7 +257,19 @@ def _compile_arguments(
         }
 
 
-@program_cache(scope="preparation")
+def _compile_ep_moe_context_key(
+    _query_payload,
+    _config_payload,
+    _invocation_payload,
+    _weight_payload,
+    ordinal,
+    _sm_count=None,
+):
+    validate_cuda_ordinal(ordinal, label="EP MoE")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_compile_ep_moe_context_key)
 def compile_ep_moe(
     query_payload,
     config_payload,
@@ -264,6 +279,7 @@ def compile_ep_moe(
     sm_count=None,
 ):
     """Compile the real W4A16 EP route/GEMM/reduction launch from metadata only."""
+    ordinal = validate_cuda_ordinal(ordinal, label="EP MoE")
     return _compile_arguments(
         EpMoeQuery(**dict(query_payload)),
         EpMoeConfig.from_config(FrozenMapping(config_payload)),
@@ -527,6 +543,12 @@ def plan(
             )
 
         def materialize(selection, device):
+            ordinal = validate_materialize_ordinal(
+                None if device is None else device.ordinal,
+                plan_device=caps.device,
+                require_cuda_plan_device=False,
+                label="EP MoE",
+            )
             config = selection.config
             route_ids_workspace = (
                 query.route_ids_dtype == "int64" and config.route_mode == "direct"
@@ -542,16 +564,17 @@ def plan(
                 if device is None or getattr(device, "identity", None) is None
                 else int(device.identity.sm_count)
             )
-            programs = compile_ep_moe(
-                compile_query,
-                _compile_config_payload(query, config),
-                compile_invocation,
-                weights,
-                device.ordinal,
-                sm_count,
-            )
-            load_programs(programs)
-            _rot_scales_dummy(torch.device("cuda", device.ordinal))
+            with cuda_device_context(ordinal):
+                programs = compile_ep_moe(
+                    compile_query,
+                    _compile_config_payload(query, config),
+                    compile_invocation,
+                    weights,
+                    ordinal,
+                    sm_count,
+                )
+                load_programs(programs)
+                _rot_scales_dummy(torch.device("cuda", ordinal))
             return _EPState(
                 child_caps,
                 expert_map,

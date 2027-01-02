@@ -951,6 +951,48 @@ def effective_cooperative_sms(
     return active_sms - reserve_sms
 
 
+def validate_cuda_ordinal(ordinal: object, *, label: str = "CUDA") -> int:
+    """Validate an exact non-negative integer CUDA device ordinal."""
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        raise ValueError(
+            f"{label} requires a non-negative integer CUDA ordinal, got {ordinal!r}"
+        )
+    return ordinal
+
+
+def validate_materialize_ordinal(
+    detected_ordinal: object,
+    *,
+    plan_device: object = None,
+    require_cuda_plan_device: bool = True,
+    label: str = "CUDA",
+) -> int:
+    """Validate materialization ordinal and fail closed on invalid or mismatched plan devices."""
+    ordinal = validate_cuda_ordinal(detected_ordinal, label=label)
+    if plan_device is not None:
+        if isinstance(plan_device, bool):
+            raise ValueError(
+                f"{label} plan requires a valid torch.device, got {plan_device!r}"
+            )
+        try:
+            parsed_plan = torch.device(plan_device)
+        except (TypeError, RuntimeError, ValueError) as exc:
+            raise ValueError(
+                f"{label} plan requires a valid torch.device, got {plan_device!r}"
+            ) from exc
+        if require_cuda_plan_device and parsed_plan.type != "cuda":
+            raise ValueError(f"{label} plan requires a CUDA device, got {parsed_plan}")
+        if (
+            parsed_plan.type == "cuda"
+            and parsed_plan.index is not None
+            and int(parsed_plan.index) != ordinal
+        ):
+            raise ValueError(
+                f"{label} materialize ordinal {ordinal} mismatches plan device {parsed_plan}"
+            )
+    return ordinal
+
+
 def cuda_device_context(
     device: torch.device | int | str | None,
 ):

@@ -10,6 +10,11 @@ import torch
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    validate_cuda_ordinal,
+    validate_materialize_ordinal,
+)
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan, PreparedCall
 from ._tuning import BmmConfig, BmmQuery, TUNING
 
@@ -22,24 +27,31 @@ def _compile_query_payload(query: BmmQuery) -> dict[str, object]:
     }
 
 
-@program_cache(scope="preparation")
+def _compile_bmm_context_key(_query_payload, _config_payload, device_ordinal):
+    validate_cuda_ordinal(device_ordinal, label="MXFP8 BMM")
+    return ()
+
+
+@program_cache(scope="preparation", context_key=_compile_bmm_context_key)
 def compile_bmm(query_payload, config_payload, device_ordinal):
     """Resolve the exact production launch used by a prepared BMM."""
     from b12x.gemm._shared import mxfp8_bmm as kernels
 
+    ordinal = validate_cuda_ordinal(device_ordinal, label="MXFP8 BMM")
     query = BmmQuery(**dict(query_payload), autotune_effort="default")
     config = BmmConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
-    return kernels._compile(
-        b_major=kernels._coerce_b_major(query.b_major),
-        groups=query.batch,
-        m=query.max_rows,
-        n=query.out_features,
-        k=query.in_features,
-        device=torch.device("cuda", device_ordinal),
-        schedule=config.schedule,
-    )
+    with cuda_device_context(ordinal):
+        return kernels._compile(
+            b_major=kernels._coerce_b_major(query.b_major),
+            groups=query.batch,
+            m=query.max_rows,
+            n=query.out_features,
+            k=query.in_features,
+            device=torch.device("cuda", ordinal),
+            schedule=config.schedule,
+        )
 
 
 class _BmmBenchmarkFixture:
@@ -115,18 +127,23 @@ def plan(query: BmmQuery, *, invocation=FrozenMapping(), override=None) -> Plan:
         return MemoryRequirements()
 
     def materialize(selection, device):
-        config = selection.config
-        launch = compile_bmm(
-            compile_query,
-            TUNING.encode_config(config),
-            device.ordinal,
+        ordinal = validate_materialize_ordinal(
+            None if device is None else device.ordinal,
+            label="MXFP8 BMM",
         )
-        load_programs(launch)
+        config = selection.config
+        with cuda_device_context(ordinal):
+            launch = compile_bmm(
+                compile_query,
+                TUNING.encode_config(config),
+                ordinal,
+            )
+            load_programs(launch)
         return _BmmExecutionState(
             query,
             config,
             launch,
-            torch.device("cuda", device.ordinal),
+            torch.device("cuda", ordinal),
         )
 
     shared_fixtures: weakref.WeakValueDictionary[torch.device, _BmmBenchmarkFixture] = (
@@ -196,7 +213,8 @@ def plan(query: BmmQuery, *, invocation=FrozenMapping(), override=None) -> Plan:
         def _produce():
             current = fixture
             assert current is not None
-            current.lhs.copy_(current.seed_lhs)
+            with cuda_device_context(device):
+                current.lhs.copy_(current.seed_lhs)
 
         def _close() -> None:
             nonlocal fixture
