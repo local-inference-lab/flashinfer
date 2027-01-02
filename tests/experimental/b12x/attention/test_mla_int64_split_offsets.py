@@ -226,6 +226,7 @@ def test_dense_mla_merge_static_over_2g_elems_emits_64bit_ptx(tmp_path):
         (heads, 1),
         assumed_align=4,
     )
+    attn_sink = make_fake_tensor(cutlass.Float32, (heads,), (1,), assumed_align=4)
     kernel = DenseMlaMergeKernel(num_splits=splits, value_dim=dim, partial_fp32=False)
     ptx = _compile_ptx(
         tmp_path,
@@ -235,6 +236,7 @@ def test_dense_mla_merge_static_over_2g_elems_emits_64bit_ptx(tmp_path):
         partial_lse,
         output,
         final_lse,
+        attn_sink,
         Int32(splits),
         cuda.CUstream(0),
     )

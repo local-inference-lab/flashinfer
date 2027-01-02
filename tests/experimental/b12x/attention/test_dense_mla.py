@@ -1141,3 +1141,70 @@ def test_dense_mla_partial_output_above_2gib_matches_reference(
         ref_lse = torch.logsumexp(scores, dim=-1)
         assert (actual[row].float() - ref_y).abs().max().item() < 2e-2
         assert (lse[row].float() - ref_lse).abs().max().item() < 2e-2
+
+
+@torch.inference_mode()
+def test_attention_sink_true_matches_reference() -> None:
+    """Opt-in ``attention_sink=True`` forward/merge numerics vs the torch reference.
+
+    Exercises the per-head FP32 sink logit through the real GPU forward and
+    split-merge path: the reference is ``dense_mla.reference(...,
+    attention_sink_bias=...)``, and a no-sink reference must differ, proving the
+    sink is wired rather than silently dropped.
+    """
+    device = require_b12x()
+    torch.manual_seed(20260913)
+    query_rows = 2
+    page_size = 64
+    pages = 3
+    sink_bias = (torch.randn(HEADS, device=device) * 0.5).to(torch.float32)
+    plan = dense_mla.plan(
+        dense_mla.Caps(
+            device=device,
+            mode="decode",
+            kv_dtype=torch.bfloat16,
+            num_q_heads=HEADS,
+            page_size=page_size,
+            max_total_q=query_rows,
+            max_batch=query_rows,
+            max_cache_tokens=65,
+            max_page_table_width=2,
+            num_cache_pages=pages,
+            attention_sink=True,
+        )
+    )
+    q = (torch.randn(query_rows, HEADS, QK_DIM, device=device) * 0.1).to(torch.bfloat16)
+    cache = (torch.randn(pages, page_size, QK_DIM, device=device) * 0.1).to(
+        torch.bfloat16
+    )
+    page_table = torch.tensor([[0, 1], [2, 0]], dtype=torch.int32, device=device)
+    cache_seqlens = torch.tensor([64, 65], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.arange(query_rows + 1, dtype=torch.int32, device=device)
+    output = torch.empty(
+        query_rows, HEADS, VALUE_DIM, dtype=torch.bfloat16, device=device
+    )
+    binding = _bind(
+        plan,
+        q=q,
+        kv_cache=cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        attention_sink_bias=sink_bias,
+    )
+    actual_output, actual_lse = dense_mla.run(binding=binding)
+    expected_output, expected_lse = dense_mla.reference(
+        q,
+        cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        attention_sink_bias=sink_bias,
+    )
+    _assert_matches(actual_output, actual_lse, expected_output, expected_lse)
+    no_sink_output, no_sink_lse = dense_mla.reference(
+        q, cache, page_table, cache_seqlens, cu_seqlens_q
+    )
+    assert float((expected_output.float() - no_sink_output.float()).abs().max()) > 1e-3
+    assert float((expected_lse - no_sink_lse).abs().max()) > 1e-3

@@ -809,8 +809,16 @@ def write_partial_or_final(
     fp8: cutlass.Constexpr,
     ln2: cutlass.Constexpr,
     value_dim: cutlass.Constexpr,
+    attn_sink: cute.Tensor,
+    has_attn_sink: cutlass.Constexpr = False,
 ):
-    """Write a normalized split partial, or the final one-split result."""
+    """Write a normalized split partial, or the final one-split result.
+
+    With ``has_attn_sink`` and no split partial, the learned per-head sink
+    logit enters the softmax denominator and the emitted LSE exactly as an
+    extra logit whose value vector is zero. Split partials stay pure token
+    softmax; the merge folds the sink in once so it is never counted per split.
+    """
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
     pair_lane = gid >> Int32(1)
@@ -833,6 +841,25 @@ def write_partial_or_final(
 
     if query_valid != Int32(0) and head_base + gid < Int32(num_heads):
         head = head_base + gid
+        lse = Float32(-Float32.inf)
+        if row_sum != Float32(0.0):
+            lse = log2_approx(row_sum) + row_max
+            if cutlass.const_expr(not has_splits):
+                lse = lse * Float32(ln2)
+        if cutlass.const_expr(has_attn_sink and not has_splits):
+            sink_log2 = Float32(attn_sink[head]) * Float32(1.4426950408889634)
+            token_log2 = Float32(-Float32.inf)
+            if row_sum != Float32(0.0):
+                token_log2 = log2_approx(row_sum) + row_max
+            new_max = fmax_f32(token_log2, sink_log2)
+            if new_max != Float32(-Float32.inf):
+                token_scale = Float32(0.0)
+                if row_sum != Float32(0.0):
+                    token_scale = exp2_approx(token_log2 - new_max)
+                sink_scale = exp2_approx(sink_log2 - new_max)
+                denom = token_scale + sink_scale
+                scale = scale * (token_scale / denom)
+                lse = (new_max + log2_approx(denom)) * Float32(ln2)
         if cutlass.const_expr(has_splits):
             num_splits_i64 = Int64(output.shape[2])
             row_head = Int64(query_row) * Int64(num_heads) + Int64(head)
@@ -859,11 +886,6 @@ def write_partial_or_final(
                     st_global_u32(elem_addr, pack_f32x2_to_bfloat2(v0, v1))
 
         if local_warp == Int32(0) and tid == Int32(0):
-            lse = Float32(-Float32.inf)
-            if row_sum != Float32(0.0):
-                lse = log2_approx(row_sum) + row_max
-                if cutlass.const_expr(not has_splits):
-                    lse = lse * Float32(ln2)
             if cutlass.const_expr(has_splits):
                 lse_offset = (
                     Int64(query_row) * Int64(num_heads) + Int64(head)

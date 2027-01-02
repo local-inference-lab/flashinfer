@@ -50,6 +50,14 @@ COMPRESSED_SPARSE_MLA_C128_PAGE_SIZE = COMPRESSED_SPARSE_MLA_DSV4_PAGE_SIZE // 1
 COMPRESSED_SPARSE_MLA_SWA_TOKENS = 128
 COMPRESSED_SPARSE_MLA_INDEX_TOPK = 512
 
+# Hy4.1-flash: unquantized FP16 latent KV record. Each token stores a 512-dim
+# noPE latent (kv_a_layernorm output) followed by the 64-dim interleaved-RoPE
+# key, 576 FP16 values = 1152 bytes. There is no scale region and no padding.
+HY41_NOPE_DIM = 512
+HY41_ROPE_DIM = 64
+HY41_RECORD_DIM = HY41_NOPE_DIM + HY41_ROPE_DIM
+HY41_RECORD_BYTES = HY41_RECORD_DIM * 2
+
 
 def compressed_sparse_mla_page_nbytes(page_size: int) -> int:
     """Return the padded byte count per compressed-MLA KV page."""
@@ -624,3 +632,101 @@ def _validate_flat_cache(kv_cache: torch.Tensor, *, page_size: int) -> None:
         raise ValueError(
             f"kv_cache page byte width must be {expected} for page_size {page_size}, got {kv_cache.shape[1]}"
         )
+
+
+def hy41_page_nbytes(page_size: int) -> int:
+    """Return the byte width of one Hy4.1 FP16 latent-MLA KV page."""
+    if not isinstance(page_size, int) or isinstance(page_size, bool) or page_size <= 0:
+        raise ValueError(f"page_size must be a positive integer, got {page_size!r}")
+    return page_size * HY41_RECORD_BYTES
+
+
+def pack_hy41_mla_cache_reference(
+    kv_latent: torch.Tensor,
+    kv_rope: torch.Tensor,
+    *,
+    page_size: int,
+    num_pages: int | None = None,
+) -> torch.Tensor:
+    """Pack Hy4.1 FP16 latent rows into the flat ``[pages, page_size*1152]`` uint8 buffer.
+
+    ``kv_latent`` is ``[tokens, 512]`` (``kv_a_layernorm(kv_pass)``) and
+    ``kv_rope`` is ``[tokens, 64]`` (after ``kv_a_layernorm``? no: the shared
+    RoPE key is the raw ``kv_a_proj_with_mqa`` tail, already rotated by callers
+    or stored pre-RoPE; this helper stores values verbatim as FP16).
+    """
+    if kv_latent.ndim != 2 or int(kv_latent.shape[1]) != HY41_NOPE_DIM:
+        raise ValueError(
+            f"kv_latent must be [tokens, {HY41_NOPE_DIM}], got {tuple(kv_latent.shape)}"
+        )
+    if kv_rope.ndim != 2 or int(kv_rope.shape[1]) != HY41_ROPE_DIM:
+        raise ValueError(
+            f"kv_rope must be [tokens, {HY41_ROPE_DIM}], got {tuple(kv_rope.shape)}"
+        )
+    if kv_latent.shape[0] != kv_rope.shape[0]:
+        raise ValueError("kv_latent and kv_rope must have the same token count")
+    hy41_page_nbytes(page_size)
+    tokens = int(kv_latent.shape[0])
+    min_pages = math.ceil(tokens / page_size) if tokens else 0
+    if num_pages is None:
+        num_pages = min_pages
+    if not isinstance(num_pages, int) or isinstance(num_pages, bool):
+        raise ValueError(f"num_pages must be an integer, got {num_pages!r}")
+    if num_pages < min_pages:
+        raise ValueError(
+            f"num_pages {num_pages} cannot hold {tokens} tokens at page_size {page_size}"
+        )
+    record = torch.cat((kv_latent.to(torch.float16), kv_rope.to(torch.float16)), dim=-1)
+    record_bytes = record.contiguous().view(torch.uint8).view(tokens, HY41_RECORD_BYTES)
+    cache = torch.zeros(
+        (num_pages, hy41_page_nbytes(page_size)),
+        dtype=torch.uint8,
+        device=kv_latent.device,
+    )
+    if tokens:
+        view = torch.as_strided(
+            cache,
+            (num_pages, page_size, HY41_RECORD_BYTES),
+            (hy41_page_nbytes(page_size), HY41_RECORD_BYTES, 1),
+        )
+        ids = torch.arange(tokens, dtype=torch.int64, device=kv_latent.device)
+        view[ids // page_size, ids % page_size, :] = record_bytes
+    return cache
+
+
+def unpack_hy41_mla_cache_reference(
+    kv_cache: torch.Tensor, indices: torch.Tensor, *, page_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather FP16 ``(latent [n,512], rope [n,64])`` rows from a Hy4.1 page buffer."""
+    if kv_cache.ndim != 2 or kv_cache.dtype != torch.uint8:
+        raise ValueError("kv_cache must be a flat [pages, page_nbytes] uint8 buffer")
+    expected = hy41_page_nbytes(page_size)
+    if int(kv_cache.shape[1]) != expected:
+        raise ValueError(
+            f"Hy4.1 kv_cache page width must be {expected}, got {kv_cache.shape[1]}"
+        )
+    if indices.ndim != 1:
+        raise ValueError("indices must be rank-1")
+    if indices.device != kv_cache.device:
+        raise ValueError(
+            f"indices and kv_cache must be on the same device, got "
+            f"{indices.device} and {kv_cache.device}"
+        )
+    idx = indices.to(torch.int64)
+    if idx.numel() == 0:
+        empty = torch.empty(
+            (0, HY41_RECORD_DIM), dtype=torch.float16, device=kv_cache.device
+        )
+        return empty[:, :HY41_NOPE_DIM], empty[:, HY41_NOPE_DIM:]
+    if bool((idx < 0).any()):
+        raise ValueError("indices must be non-negative")
+    pages = idx // page_size
+    offsets = idx % page_size
+    if int(pages.max()) >= int(kv_cache.shape[0]):
+        raise ValueError("indices exceed kv_cache page capacity")
+    flat = kv_cache.reshape(-1)
+    base = pages * expected + offsets * HY41_RECORD_BYTES
+    cols = torch.arange(HY41_RECORD_BYTES, device=kv_cache.device, dtype=torch.int64)
+    bytes_rows = flat[base[:, None] + cols[None, :]]
+    values = bytes_rows.contiguous().view(torch.float16).view(-1, HY41_RECORD_DIM)
+    return values[:, :HY41_NOPE_DIM], values[:, HY41_NOPE_DIM:]

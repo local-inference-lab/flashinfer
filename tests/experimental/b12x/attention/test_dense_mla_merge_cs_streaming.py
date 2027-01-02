@@ -190,6 +190,7 @@ def test_dense_mla_merge_emits_ld_global_cs_ptx(
         (heads, 1),
         assumed_align=4,
     )
+    attn_sink = make_fake_tensor(cutlass.Float32, (heads,), (1,), assumed_align=4)
     out_dir = tmp_path / f"ptx_fp32_{int(partial_fp32)}_d{value_dim}"
     out_dir.mkdir(parents=True, exist_ok=True)
     kernel = DenseMlaMergeKernel(
@@ -201,6 +202,7 @@ def test_dense_mla_merge_emits_ld_global_cs_ptx(
         partial_lse,
         output,
         final_lse,
+        attn_sink,
         Int32(splits),
         cuda.CUstream(0),
         options=f"--keep-ptx --gpu-arch {os.environ.get('CUTE_DSL_ARCH', 'sm_120a')} --dump-dir {out_dir}",
@@ -279,6 +281,8 @@ def test_dense_mla_merge_cs_streaming_gpu_parity_and_cudagraph(
         (rows, heads), float("nan"), dtype=torch.float32, device=device
     )
 
+    attn_sink = torch.zeros((heads,), dtype=torch.float32, device=device)
+
     def _make_args(out_t: torch.Tensor, lse_t: torch.Tensor):
         stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
         return (
@@ -286,6 +290,7 @@ def test_dense_mla_merge_cs_streaming_gpu_parity_and_cudagraph(
             _to_cute(partial_lse, cutlass.Float32, align=4, dynamic_layout=True),
             _to_cute(out_t, cutlass.BFloat16, align=16, dynamic_layout=True),
             _to_cute(lse_t, cutlass.Float32, align=4, dynamic_layout=True),
+            _to_cute(attn_sink, cutlass.Float32, align=4, dynamic_layout=True),
             Int32(active_splits),
             stream,
         )
@@ -375,11 +380,13 @@ def test_dense_mla_merge_cs_streaming_sass_and_resource_audit(
             out = torch.empty((8, 64, value_dim), dtype=torch.bfloat16, device=device)
             fl = torch.empty((8, 64), dtype=torch.float32, device=device)
             stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+            attn_sink = torch.zeros((64,), dtype=torch.float32, device=device)
             args = (
                 _to_cute(po, p_cute, align=16, dynamic_layout=True),
                 _to_cute(pl, cutlass.Float32, align=4, dynamic_layout=True),
                 _to_cute(out, cutlass.BFloat16, align=16, dynamic_layout=True),
                 _to_cute(fl, cutlass.Float32, align=4, dynamic_layout=True),
+                _to_cute(attn_sink, cutlass.Float32, align=4, dynamic_layout=True),
                 Int32(8),
                 stream,
             )

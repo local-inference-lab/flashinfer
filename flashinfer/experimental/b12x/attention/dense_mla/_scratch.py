@@ -198,6 +198,10 @@ class Caps:
     physical_record_width: int = K3_ABSORBED_DIM
     window_size: int | None = None
     causal: bool = True
+    # When set, ``bind`` requires a per-head FP32 ``attention_sink_bias``
+    # operand; the learned sink logit participates in the softmax denominator
+    # and LSE but contributes no value vector.
+    attention_sink: bool = False
     use_cuda_graph: bool = False
     budget: Budget | None = None
     # FP32 storage avoids BF16 rounding of normalized split partials before
@@ -210,6 +214,7 @@ class Caps:
         )
         _require_exact_bool("causal", self.causal)
         _require_exact_bool("use_cuda_graph", self.use_cuda_graph)
+        _require_exact_bool("attention_sink", self.attention_sink)
         if self.partial_dtype not in (torch.bfloat16, torch.float32):
             raise TypeError(
                 "dense MLA partial_dtype must be torch.bfloat16 or torch.float32"
@@ -496,6 +501,7 @@ class Scratch:
     v_head_dim: int
     window_size: int | None
     causal: bool
+    attention_sink: bool
     num_splits: int
     chunks_per_split: int
     merge_weight_capacity: int = 1
@@ -523,6 +529,7 @@ class Binding:
     q_scale: torch.Tensor | None
     sm_scale: float
     active_splits: int
+    attention_sink_bias: torch.Tensor | None
     query_quant: static_fp8_quant.Binding | None
     source_q: torch.Tensor | None = None
     _disjoint_cache: list[object] = field(
@@ -1154,6 +1161,7 @@ def _scratch_matches_caps(
         and scratch.v_head_dim == expected_caps.v_head_dim
         and scratch.window_size == expected_caps.window_size
         and scratch.causal == expected_caps.causal
+        and scratch.attention_sink == expected_caps.attention_sink
         and scratch.partial_dtype == expected_caps.partial_dtype
         and scratch.num_splits == authoritative_layout.num_splits
         and scratch.chunks_per_split == authoritative_layout.chunks_per_split
@@ -1248,6 +1256,7 @@ def _validate_binding(
     q_scale: torch.Tensor | None,
     sm_scale: float,
     active_splits: int,
+    attention_sink_bias: torch.Tensor | None = None,
     raw_q: torch.Tensor | None = None,
     revalidating: bool = False,
     expected_caps: Caps | None = None,
@@ -1393,6 +1402,35 @@ def _validate_binding(
     )
     if cache.dtype != _FP8 and (kv_scale_raw is not None or q_scale_raw is not None):
         raise ValueError("BF16 dense MLA does not accept quantization scales")
+    attn_sink_bias_raw: torch.Tensor | None = None
+    if attention_sink_bias is not None:
+        attn_sink_bias_raw = _require_tensor("attention_sink_bias", attention_sink_bias)
+        if not scratch.attention_sink:
+            raise ValueError(
+                "dense MLA plan does not declare an attention sink; "
+                "construct Caps with attention_sink=True"
+            )
+        if attn_sink_bias_raw.dtype != torch.float32:
+            raise TypeError("dense MLA attention_sink_bias must be float32")
+        if tuple(attn_sink_bias_raw.shape) != (scratch.num_q_heads,):
+            raise ValueError(
+                "dense MLA attention_sink_bias must have shape "
+                f"({scratch.num_q_heads},), got {tuple(attn_sink_bias_raw.shape)}"
+            )
+        if attn_sink_bias_raw.device != scratch.device:
+            raise ValueError("attention_sink_bias device does not match dense MLA plan")
+        if int(attn_sink_bias_raw.stride(0)) != 1:
+            raise ValueError("attention_sink_bias must be contiguous")
+        if not _tensor_alignment_ok(attn_sink_bias_raw, 4):
+            raise ValueError("attention_sink_bias must be 4-byte aligned")
+        _storage_bounds(attn_sink_bias_raw, name="attention_sink_bias")
+    elif scratch.attention_sink:
+        raise ValueError(
+            "dense MLA plan declares an attention sink; attention_sink_bias is required"
+        )
+    attention_sink_bias = (
+        None if attn_sink_bias_raw is None else attn_sink_bias_raw.detach()
+    )
 
     sm_scale = _validate_sm_scale(sm_scale)
     active_splits = _require_exact_int("active_splits", active_splits)
@@ -1420,6 +1458,8 @@ def _validate_binding(
         all_operands.append(("kv_scale", kv_scale_raw))
     if q_scale_raw is not None:
         all_operands.append(("q_scale", q_scale_raw))
+    if attn_sink_bias_raw is not None:
+        all_operands.append(("attention_sink_bias", attn_sink_bias_raw))
     writable: list[tuple[str, torch.Tensor]] = [
         ("output", output),
         ("scratch", dense_scratch),
@@ -1497,6 +1537,7 @@ def _validate_binding(
         q_scale=q_scale_raw,
         sm_scale=sm_scale,
         active_splits=active_splits,
+        attention_sink_bias=attention_sink_bias,
         query_quant=query_quant,
         source_q=source_q,
         _disjoint_cache=[snapshot],
@@ -1521,6 +1562,7 @@ def _binding_tracked_tensors(binding: Binding) -> tuple[torch.Tensor | None, ...
         binding.cu_seqlens_q,
         binding.kv_scale,
         binding.q_scale,
+        binding.attention_sink_bias,
         scratch.shared_scratch,
         scratch.final_lse,
         scratch.partial_output,
@@ -1770,6 +1812,7 @@ def revalidate_binding(
         q_scale=binding.q_scale,
         sm_scale=binding.sm_scale,
         active_splits=binding.active_splits,
+        attention_sink_bias=binding.attention_sink_bias,
         raw_q=raw_q,
         revalidating=True,
         expected_caps=expected_caps,
@@ -1856,6 +1899,7 @@ def _materialize(
         v_head_dim=caps.v_head_dim,
         window_size=caps.window_size,
         causal=caps.causal,
+        attention_sink=caps.attention_sink,
         num_splits=layout.num_splits,
         chunks_per_split=layout.chunks_per_split,
         merge_weight_capacity=layout.merge_weight_capacity,
@@ -1950,6 +1994,7 @@ class Plan:
         sm_scale: float = K3_SM_SCALE,
         active_splits: int | None = None,
         lse_output: torch.Tensor | None = None,
+        attention_sink_bias: torch.Tensor | None = None,
     ) -> Binding:
         storage = _extract_scratch_tensor(
             scratch,
@@ -1974,6 +2019,7 @@ class Plan:
                 if active_splits is None
                 else _require_exact_int("active_splits", active_splits)
             ),
+            attention_sink_bias=attention_sink_bias,
         )
 
 

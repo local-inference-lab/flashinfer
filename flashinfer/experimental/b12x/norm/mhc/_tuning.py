@@ -214,7 +214,7 @@ def _projection_default_config(
 def _tf32_eligible(query):
     return (
         query.has_norm_weight
-        and query.hidden_size in (4096, 5120, 7168)
+        and query.hidden_size in (3072, 4096, 5120, 7168)
         and (
             query.operation == "post_pre"
             or (
@@ -891,7 +891,7 @@ def _validate_query(query, device):
         )
     ):
         raise ValueError("mHC dimensions must be positive integers")
-    hidden_sizes = (4096, 5120, 7168)
+    hidden_sizes = (3072, 4096, 5120, 7168)
     if query.hidden_size not in hidden_sizes:
         raise ValueError(f"{query.operation} supports hidden sizes {hidden_sizes}")
     if query.operation in ("pre", "post_pre"):

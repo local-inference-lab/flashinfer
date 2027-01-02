@@ -61,6 +61,7 @@ class DenseMlaQuery:
     num_cache_pages: int
     abi: FrozenMapping
     causal: bool = True
+    attention_sink: bool = False
     partial_dtype: str = "bfloat16"
     max_splits: int | None = None
     max_partial_rows: int | None = None
@@ -81,6 +82,7 @@ class DenseMlaQuery:
             "physical_record_width": self.physical_record_width,
             "window_size": self.window_size,
             "causal": self.causal,
+            "attention_sink": self.attention_sink,
             "use_cuda_graph": self.use_cuda_graph,
             "max_page_table_width": self.max_page_table_width,
             "num_cache_pages": self.num_cache_pages,
@@ -454,6 +456,7 @@ def _validate_query(query: DenseMlaQuery, _device: DeviceIdentity | None) -> Non
     )
     num_cache_pages = _require_exact_int("num_cache_pages", query.num_cache_pages)
     _require_exact_bool("causal", query.causal)
+    _require_exact_bool("attention_sink", query.attention_sink)
     _require_exact_bool("use_cuda_graph", query.use_cuda_graph)
     if query.window_size is not None:
         w = _require_exact_int("window_size", query.window_size)
@@ -592,7 +595,7 @@ def _materialize_tuning(
 
 TUNING = TuningContract(
     component_id="attention.mla",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=24,
     query_fields=frozenset(
         {
@@ -609,6 +612,7 @@ TUNING = TuningContract(
             "physical_record_width",
             "window_size",
             "causal",
+            "attention_sink",
             "use_cuda_graph",
             "max_page_table_width",
             "num_cache_pages",

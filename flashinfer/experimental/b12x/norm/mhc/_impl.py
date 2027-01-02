@@ -31,9 +31,9 @@ MHC_DEFAULT_BLOCK_K = 256
 MHC_DEFAULT_BLOCK_H = 512
 MHC_SOURCE_TILE_H = 128
 MHC_GRAM_BLOCK_H = 1024
-MHC_SUPPORTED_HIDDEN_SIZES = (4096, 5120, 7168)
+MHC_SUPPORTED_HIDDEN_SIZES = (3072, 4096, 5120, 7168)
 MHC_SUPPORTED_RMS_EPS = (1.0e-20, 1.0e-6, 1.0e-5)
-_COLLAPSE_SUPPORTED_HIDDEN_SIZES = (4096, 5120, 7168)
+_COLLAPSE_SUPPORTED_HIDDEN_SIZES = (3072, 4096, 5120, 7168)
 _INPLACE_POST_PRE_BACKENDS = frozenset(("tf32_fused", "tf32_tma", "tf32_gram_proj"))
 
 
@@ -593,7 +593,7 @@ def _supports_fused_mhc_gram(
 
 
 def _supports_mhc_post_hidden(hidden_size: int) -> bool:
-    return int(hidden_size) in (4096, 5120, 7168)
+    return int(hidden_size) in MHC_SUPPORTED_HIDDEN_SIZES
 
 
 @dataclass(frozen=True, kw_only=True)

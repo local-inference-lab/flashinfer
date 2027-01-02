@@ -131,6 +131,12 @@ class B12XSparseMLAScratchCaps:
             self.kv_dtype,
             model_type=requested_model_type,
         )
+        if model_type == ModelType.HY41:
+            raise ValueError(
+                "ModelType.HY41 (FP16 latent record) has no shared sparse-MLA "
+                "decode/extend backend yet; Hy4.1 attention runs through "
+                "compressed_sparse_mla.hy41"
+            )
         if has_extra_cache and model_type != ModelType.GLM_NSA:
             raise ValueError(
                 "sparse MLA dual-bank attention (has_extra_cache=True) requires "

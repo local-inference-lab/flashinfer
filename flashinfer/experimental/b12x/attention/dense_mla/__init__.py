@@ -11,10 +11,15 @@ are planned independently. Supported logical widths are ``(576, 512)`` and
 * value: the logical value prefix of each record.
 
 ``window_size=None`` attends to the full causal context. A positive
-``window_size`` restricts query position ``p`` to the inclusive interval
-``[max(0, p - window_size + 1), p]``. With ``causal=False``, later keys are also
+``window_size`` (e.g. 512 for sliding layers) restricts query position ``p``
+to the inclusive interval ``[max(0, p - window_size + 1), p]``. With ``causal=False``, later keys are also
 visible while the left-window bound remains aligned to the query position.
 The attention scale is caller-provided.
+A BF16 record of ``physical_record_width=576`` (1152 bytes: 512 latent noPE +
+64 RoPE) is the Hy4.1 absorbed lat/rope record; ``Caps.attention_sink=True``
+declares a per-head FP32 ``attention_sink_bias`` operand (``[num_q_heads]``)
+whose logit enters the softmax denominator and LSE but contributes a zero
+value vector.
 BF16 and E4M3 records are supported. For E4M3 cache with BF16 query input,
 ``q_dtype=torch.bfloat16`` plans fixed query-quantization storage in the same
 caller-owned scratch buffer.

@@ -77,6 +77,7 @@ def dense_mla_reference(
     v_head_dim: int | None = None,
     window_size: int | None = None,
     causal: bool = True,
+    attention_sink_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute right-aligned dense MLA with optional causal and left-window masks.
 
@@ -102,6 +103,15 @@ def dense_mla_reference(
         window_size = _require_exact_int("window_size", window_size)
         if window_size <= 0:
             raise ValueError("window_size must be positive or None")
+    sink = None
+    if attention_sink_bias is not None:
+        if attention_sink_bias.dtype != torch.float32:
+            raise TypeError("attention_sink_bias must be float32")
+        if tuple(attention_sink_bias.shape) != (int(q.shape[1]),):
+            raise ValueError("attention_sink_bias must have one logit per query head")
+        if attention_sink_bias.device != q.device:
+            raise ValueError("attention_sink_bias must be on the query device")
+        sink = attention_sink_bias.float()
     cache = _cache_rank3(kv_cache, head_dim=head_dim)
     if q.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         raise TypeError("q must be BF16 or E4M3")
@@ -192,7 +202,10 @@ def dense_mla_reference(
             raise ValueError("cache_seqlens must be non-negative")
         if kv_len == 0:
             output[q_begin:q_end].zero_()
-            lse[q_begin:q_end].fill_(float("-inf"))
+            if sink is not None:
+                lse[q_begin:q_end] = sink
+            else:
+                lse[q_begin:q_end].fill_(float("-inf"))
             continue
         if causal and kv_len < q_len:
             raise ValueError("cache length must include the complete query chunk")
@@ -221,7 +234,10 @@ def dense_mla_reference(
 
         if min_vis_begin is None or max_vis_end <= min_vis_begin:
             output[q_begin:q_end].zero_()
-            lse[q_begin:q_end].fill_(float("-inf"))
+            if sink is not None:
+                lse[q_begin:q_end] = sink
+            else:
+                lse[q_begin:q_end].fill_(float("-inf"))
             continue
 
         first_page = min_vis_begin // page_size
@@ -242,17 +258,27 @@ def dense_mla_reference(
         for local_q, (visible_begin, visible) in enumerate(intervals):
             if visible <= visible_begin:
                 output[q_begin + local_q].zero_()
-                lse[q_begin + local_q].fill_(float("-inf"))
+                if sink is not None:
+                    lse[q_begin + local_q] = sink
+                else:
+                    lse[q_begin + local_q].fill_(float("-inf"))
                 continue
             key = records_raw_f64[visible_begin - base_token : visible - base_token]
             logits = (
                 torch.einsum("hd,kd->hk", q_rows[local_q], key) * combined_score_scale
             ).float()
-            probs = torch.softmax(logits, dim=-1)
+            if sink is not None:
+                # The sink participates in the softmax normalizer and LSE but
+                # contributes a zero value vector.
+                all_logits = torch.cat((logits, sink[:, None]), dim=-1)
+                probs = torch.softmax(all_logits, dim=-1)[..., :-1]
+                lse[q_begin + local_q] = torch.logsumexp(all_logits, dim=-1)
+            else:
+                probs = torch.softmax(logits, dim=-1)
+                lse[q_begin + local_q] = torch.logsumexp(logits, dim=-1)
             output[q_begin + local_q] = (
                 torch.einsum("hk,kd->hd", probs.double(), key[:, :v_head_dim]) * kv_mul
             ).float()
-            lse[q_begin + local_q] = torch.logsumexp(logits, dim=-1)
 
     return output.to(torch.bfloat16), lse
 

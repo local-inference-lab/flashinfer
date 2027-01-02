@@ -72,6 +72,7 @@ class DenseMlaForwardKernel:
         value_dim: int,
         window_size: int | None,
         causal: bool = True,
+        attention_sink: bool = False,
     ):
         if not isinstance(layout, SmemLayout):
             raise TypeError("layout must be SmemLayout")
@@ -84,6 +85,7 @@ class DenseMlaForwardKernel:
         qk_dim = _require_exact_int("qk_dim", qk_dim)
         value_dim = _require_exact_int("value_dim", value_dim)
         causal = _require_exact_bool("causal", causal)
+        attention_sink = _require_exact_bool("attention_sink", attention_sink)
         if window_size is not None:
             window_size = _require_exact_int("window_size", window_size)
             if window_size <= 0 or window_size > _MAX_INT32:
@@ -123,6 +125,7 @@ class DenseMlaForwardKernel:
         self.value_dim = value_dim
         self.window_size = window_size
         self.causal = causal
+        self.has_attn_sink = attention_sink
         self.kv_stages = int(layout.kv_stages)
         self.math_warps = MATH_WARPS_PER_QUERY * self.query_tile
         self.math_threads = self.math_warps * 32
@@ -142,6 +145,7 @@ class DenseMlaForwardKernel:
         partial_lse: cute.Tensor,
         kv_scale: cute.Tensor,
         q_scale: cute.Tensor,
+        attn_sink: cute.Tensor,
         sm_scale_log2: Float32,
         q_stride_row_bytes: Int64,
         q_stride_head_bytes: Int64,
@@ -166,6 +170,7 @@ class DenseMlaForwardKernel:
             partial_lse,
             kv_scale,
             q_scale,
+            attn_sink,
             sm_scale_log2,
             q_stride_row_bytes,
             q_stride_head_bytes,
@@ -210,6 +215,7 @@ class DenseMlaForwardKernel:
         final_lse: cute.Tensor,
         partial_output: cute.Tensor,
         partial_lse: cute.Tensor,
+        attn_sink: cute.Tensor,
         *,
         barrier_id: cutlass.Constexpr,
     ):
@@ -409,6 +415,8 @@ class DenseMlaForwardKernel:
                     fp8=self.fp8,
                     ln2=0.6931471805599453,
                     value_dim=self.value_dim,
+                    attn_sink=attn_sink,
+                    has_attn_sink=self.has_attn_sink,
                 )
             else:
                 write_partial_or_final(
@@ -429,6 +437,8 @@ class DenseMlaForwardKernel:
                     fp8=self.fp8,
                     ln2=0.6931471805599453,
                     value_dim=self.value_dim,
+                    attn_sink=attn_sink,
+                    has_attn_sink=self.has_attn_sink,
                 )
         else:
             write_partial_or_final(
@@ -449,6 +459,8 @@ class DenseMlaForwardKernel:
                 fp8=self.fp8,
                 ln2=0.6931471805599453,
                 value_dim=self.value_dim,
+                attn_sink=attn_sink,
+                has_attn_sink=self.has_attn_sink,
             )
 
     @cute.kernel
@@ -465,6 +477,7 @@ class DenseMlaForwardKernel:
         partial_lse: cute.Tensor,
         kv_scale: cute.Tensor,
         q_scale: cute.Tensor,
+        attn_sink: cute.Tensor,
         sm_scale_log2: Float32,
         q_stride_row_bytes: Int64,
         q_stride_head_bytes: Int64,
@@ -568,6 +581,11 @@ class DenseMlaForwardKernel:
                     self.num_heads
                 ):
                     head_idx = head_base + local_head
+                    empty_lse = Float32(-Float32.inf)
+                    if cutlass.const_expr(self.has_attn_sink):
+                        # With a sink the empty row's softmax is the sink alone:
+                        # zero value output (written above) and LSE = sink logit.
+                        empty_lse = Float32(attn_sink[head_idx])
                     if cutlass.const_expr(self.num_splits > 1):
                         if active_splits > Int32(1):
                             plse_off = elem_offset_3d_i64(
@@ -583,13 +601,13 @@ class DenseMlaForwardKernel:
                             )
                             st_global_f32(
                                 get_ptr_as_int64(final_lse, flse_off),
-                                Float32(-Float32.inf),
+                                empty_lse,
                             )
                     else:
                         flse_off = elem_offset_2d_i64(final_lse, query_row, head_idx)
                         st_global_f32(
                             get_ptr_as_int64(final_lse, flse_off),
-                            Float32(-Float32.inf),
+                            empty_lse,
                         )
                 entry += Int32(self.block_threads)
             _exit_thread()
@@ -741,6 +759,7 @@ class DenseMlaForwardKernel:
                     final_lse,
                     partial_output,
                     partial_lse,
+                    attn_sink,
                     barrier_id=2,
                 )
             elif group == Int32(1):
@@ -770,6 +789,7 @@ class DenseMlaForwardKernel:
                     final_lse,
                     partial_output,
                     partial_lse,
+                    attn_sink,
                     barrier_id=3,
                 )
             elif group == Int32(2):
@@ -799,6 +819,7 @@ class DenseMlaForwardKernel:
                     final_lse,
                     partial_output,
                     partial_lse,
+                    attn_sink,
                     barrier_id=4,
                 )
             else:
@@ -828,6 +849,7 @@ class DenseMlaForwardKernel:
                     final_lse,
                     partial_output,
                     partial_lse,
+                    attn_sink,
                     barrier_id=5,
                 )
 

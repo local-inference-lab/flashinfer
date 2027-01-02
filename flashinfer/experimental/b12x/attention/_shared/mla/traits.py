@@ -35,6 +35,9 @@ class ModelType:
     # latent cache record carries no decoupled RoPE payload.
     GLM_NEXT = 2
     DSV41 = 3  # Heterogeneous full post-RoPE SWA FP8 / main FP4 records.
+    # Hy4.1-flash: 512-dim FP16 latent + 64-dim interleaved-RoPE key per token,
+    # 192+64-dim query/V heads (materialized 256) and per-layer head counts.
+    HY41 = 4
 
 
 class ComputeMode:
@@ -46,6 +49,8 @@ class ScaleFormat:
     UE8M0_BYTE = 0  # DSV4: power-of-2 exponent bytes in an 8B footer.
     ARBITRARY_FP32 = 1  # GLM: arbitrary FP32 inline scales (reference.py).
     NVFP4_E4M3 = 2  # GLM/DS MLA latent: E2M1 data + E4M3 group-16 scales.
+    # HY41: unquantized 576-dim FP16 latent record (512 noPE + 64 RoPE), no scales.
+    FP16_RECORD = 3
 
 
 # DSV4.1 BF16 SMEM row strides inside the double-buffered 64x544B KV stage:
@@ -299,6 +304,50 @@ def make_unified_traits(
             rope_scale_offset=-1,
         )
 
+    if model_type == ModelType.HY41:
+        if scale_format != ScaleFormat.FP16_RECORD or latent_scale_per_token:
+            raise ValueError(
+                "HY41 requires ScaleFormat.FP16_RECORD without per-token scales"
+            )
+        if compute_mode != ComputeMode.BF16:
+            raise ValueError(
+                "HY41 requires ComputeMode.BF16 (FP16 records have no FP8 path); "
+                f"got compute_mode={compute_mode!r}"
+            )
+        if fp8_rope is not None and bool(fp8_rope):
+            raise ValueError("HY41 stores the FP16 RoPE key without FP8 re-encoding")
+        # 576 FP16 values/token: 512 noPE latent + 64 RoPE. The 192+64 query
+        # and 256 value heads are materialized by the recipe's kv_b_proj; the
+        # decision backend kernels do not yet consume this record layout.
+        return UnifiedMLATraits(
+            model_type=ModelType.HY41,
+            compute_mode=ComputeMode.BF16,
+            scale_format=ScaleFormat.FP16_RECORD,
+            d_nope=512,
+            d_rope=64,
+            d_v=512,
+            quant_tile=0,
+            num_scales=0,
+            n_v_chunks=0,
+            nt_per_warp_xv=1,
+            kv_gmem_stride=576 * 2,
+            # 128-bit padded row (like dense MLA's 1168B record) so each
+            # 1152-byte record starts bank-rotated instead of 32-way conflicted.
+            kv_smem_stride=576 * 2 + 16,
+            q_nope_stride=512 * 2,
+            bi=64,
+            hpb=16,
+            block_threads=288,
+            math_threads=256,
+            bulk_tx_bytes=64 * 576 * 2,
+            v_has_rope=False,
+            has_extra_cache=False,
+            fp8_rope=False,
+            rope_gmem_offset=512 * 2,
+            rope_payload_bytes=64 * 2,
+            rope_scale_offset=-1,
+        )
+
     if model_type == ModelType.DSV4:
         if scale_format != ScaleFormat.UE8M0_BYTE:
             raise ValueError(
@@ -522,6 +571,7 @@ def infer_model_type(
             ModelType.GLM_NSA: 576,
             ModelType.GLM_NEXT: 512,
             ModelType.DSV41: 512,
+            ModelType.HY41: 256,
         }.get(model_type)
         if expected_q_head_dim is None:
             raise ValueError(f"unsupported explicit model_type={model_type!r}")
@@ -532,6 +582,8 @@ def infer_model_type(
             )
         if model_type == ModelType.DSV41:
             return (ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3)
+        if model_type == ModelType.HY41:
+            return (ModelType.HY41, ComputeMode.BF16, ScaleFormat.FP16_RECORD)
         if model_type == ModelType.DSV4:
             return (ModelType.DSV4, ComputeMode.FP8, ScaleFormat.UE8M0_BYTE)
         return (model_type, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32)
@@ -540,9 +592,11 @@ def infer_model_type(
         return (ModelType.DSV4, ComputeMode.FP8, ScaleFormat.UE8M0_BYTE)
     if q_head_dim == 576:
         return (ModelType.GLM_NSA, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32)
+    if q_head_dim == 256:
+        return (ModelType.HY41, ComputeMode.BF16, ScaleFormat.FP16_RECORD)
     raise ValueError(
         f"unsupported q_head_dim={q_head_dim!r}; expected 512 (DSV4 or explicit "
-        "GLM_NEXT) or 576 (GLM_NSA)"
+        "GLM_NEXT), 576 (GLM_NSA), or 256 (HY41)"
     )
 
 
@@ -597,6 +651,12 @@ def resolve_unplanned_traits(
         latent_scale_per_token=bool(latent_scale_per_token),
         has_extra_cache=bool(has_extra_cache),
     )
+    if model_type == ModelType.HY41 and int(record_bytes) != int(traits.kv_gmem_stride):
+        raise ValueError(
+            "HY41 FP16 cache record width does not match its recipe: "
+            f"got {int(record_bytes)} bytes, expected "
+            f"{int(traits.kv_gmem_stride)}"
+        )
     if (
         model_type == ModelType.GLM_NEXT
         or (scale_format == ScaleFormat.NVFP4_E4M3 and model_type != ModelType.DSV41)

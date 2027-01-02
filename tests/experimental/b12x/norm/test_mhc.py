@@ -49,11 +49,17 @@ def _outputs(tokens: int, hidden: int, device: torch.device):
     )
 
 
+@pytest.mark.parametrize("hidden", [4096, 3072])
 @pytest.mark.parametrize("tokens", [1, 3, 8])
-def test_mhc_prepared_post_pre_matches_native_rounding(tokens: int) -> None:
-    device, hidden = require_b12x(), 4096
+def test_mhc_prepared_post_pre_matches_native_rounding(
+    tokens: int, hidden: int
+) -> None:
+    device = require_b12x()
     residual, x, fn, scale, bias = make_inputs(
-        tokens=tokens, hidden_size=hidden, seed=91_450 + tokens, device=device
+        tokens=tokens,
+        hidden_size=hidden,
+        seed=91_450 + tokens + hidden,
+        device=device,
     )
     _, previous_post, previous_comb = pre_reference(
         residual, fn, scale, bias, rms_eps=1e-6, hc_eps=1e-6, sinkhorn_iters=20
@@ -116,8 +122,13 @@ def test_mhc_prepared_post_pre_matches_native_rounding(tokens: int) -> None:
             binding=binding,
         )
         expected_residual = post_reference(x, residual, previous_post, previous_comb)
+        # Two-stage oracle: the intermediate residual is BF16, so a single-ulp
+        # rounding tie there is amplified by the projection (~5e-5 on ``post`` at
+        # hidden 3072 / tokens 8).  Check the residual against ``post_reference``,
+        # then check the projection from the *kernel's* residual so the scalar
+        # comparison isolates projection accuracy instead of BF16 tie-breaking.
         expected_y, expected_post, expected_comb = pre_reference(
-            expected_residual,
+            actual[0],
             fn,
             scale,
             bias,

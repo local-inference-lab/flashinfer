@@ -111,6 +111,7 @@ def _forward_cache_key(binding: Binding) -> tuple[object, ...]:
         scratch.v_head_dim,
         scratch.window_size,
         scratch.causal,
+        scratch.attention_sink,
         str(scratch.partial_dtype),
         tuple(int(value) for value in binding.q.stride()),
         tuple(int(value) for value in binding.kv_cache.stride()),
@@ -131,6 +132,7 @@ def _merge_cache_key(binding: Binding) -> tuple[object, ...]:
         scratch.num_q_heads,
         scratch.v_head_dim,
         scratch.merge_weight_capacity,
+        scratch.attention_sink,
         str(scratch.partial_dtype),
         tuple(int(value) for value in binding.output.stride()),
     )
@@ -159,6 +161,7 @@ def _signature(binding: Binding) -> tuple[object, ...]:
         scratch.v_head_dim,
         scratch.window_size,
         scratch.causal,
+        scratch.attention_sink,
         str(scratch.partial_dtype),
         tuple(int(value) for value in binding.q.stride()),
         tuple(int(value) for value in binding.kv_cache.stride()),
@@ -239,6 +242,7 @@ class _MergeLaunch:
 
 def _forward_launch_args(binding: Binding) -> tuple[object, ...]:
     scratch = binding.scratch
+
     q_bytes = _byte_base_pointer(binding.q)
     cache_bytes = _byte_base_pointer(binding.kv_cache)
     page_table = binding.page_table.reshape(-1)
@@ -248,6 +252,11 @@ def _forward_launch_args(binding: Binding) -> tuple[object, ...]:
         scratch.partial_output if scratch.partial_output is not None else output
     )
     partial_lse = scratch.partial_lse if scratch.partial_lse is not None else final_lse
+    attn_sink = (
+        binding.attention_sink_bias
+        if binding.attention_sink_bias is not None
+        else final_lse.reshape(-1).narrow(0, 0, 1)
+    )
     if binding.kv_scale is None or binding.q_scale is None:
         unused_scale_storage = final_lse.reshape(-1).narrow(0, 0, 1)
         kv_scale = (
@@ -307,6 +316,7 @@ def _forward_launch_args(binding: Binding) -> tuple[object, ...]:
         _to_cute(partial_lse, cutlass.Float32, align=4, dynamic_layout=True),
         _to_cute(kv_scale, cutlass.Float32, align=4),
         _to_cute(q_scale, cutlass.Float32, align=4),
+        _to_cute(attn_sink, cutlass.Float32, align=4),
         Float32(float(binding.sm_scale) * _LOG2_E),
         Int64(int(binding.q.stride(0)) * binding.q.element_size()),
         Int64(int(binding.q.stride(1)) * binding.q.element_size()),
@@ -341,12 +351,13 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         value_dim=scratch.v_head_dim,
         window_size=scratch.window_size,
         causal=scratch.causal,
+        attention_sink=scratch.attention_sink,
     )
     output = binding.output
     args = _forward_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.forward",
-        18,
+        19,
         key_field("dtype", "fp8" if fp8 else "bf16"),
         key_field("heads", scratch.num_q_heads),
         key_field("page_size", scratch.page_size),
@@ -357,6 +368,7 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         key_field("v_head_dim", scratch.v_head_dim),
         key_field("window_size", scratch.window_size),
         key_field("causal", scratch.causal),
+        key_field("attention_sink", scratch.attention_sink),
         key_field("record_stride_bytes", layout.record_stride_bytes),
         *_partial_key_fields(scratch),
         tensor_key(
@@ -415,6 +427,13 @@ def _merge_launch_args(binding: Binding) -> tuple[object, ...]:
             dynamic_layout=True,
         ),
         _to_cute(scratch.final_lse, cutlass.Float32, align=4, dynamic_layout=True),
+        _to_cute(
+            binding.attention_sink_bias
+            if binding.attention_sink_bias is not None
+            else scratch.final_lse.reshape(-1).narrow(0, 0, 1),
+            cutlass.Float32,
+            align=4,
+        ),
         Int32(binding.active_splits),
         stream,
     )
@@ -430,14 +449,16 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
         scratch.merge_weight_capacity,
         scratch.v_head_dim,
         partial_fp32=_partial_fp32(scratch),
+        attention_sink=scratch.attention_sink,
     )
     args = _merge_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.merge",
-        9,
+        10,
         key_field("weight_capacity", scratch.merge_weight_capacity),
         key_field("heads", scratch.num_q_heads),
         key_field("v_head_dim", scratch.v_head_dim),
+        key_field("attention_sink", scratch.attention_sink),
         *_partial_key_fields(scratch),
         KeyField(
             "partial_output",
