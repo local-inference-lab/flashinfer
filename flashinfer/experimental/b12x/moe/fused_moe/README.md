@@ -266,6 +266,15 @@ capacity 4 through 8 when `micro_fc1_coalesced=False`). `False` uses a separate
 input-quantization launch. Both support inline or expanded scales when the
 corresponding scale layout is available.
 
+On SM120, experimental compact micro also supports 171-256 planned tokens
+with top-6, K=5120, N=320 and up to 384 experts. Use
+`MoeDecodeConfig("micro", "internal", None, micro_fc1_coalesced=True, micro_fc1_tile_n=64, micro_fc1_pipeline_stages=2)`
+or audit tuning. This path disables split-K and PDL. The default race and
+untuned policy are unchanged. Micro scratch for this geometry reserves
+BF16 route outputs and metadata at the planned capacity, including when
+replaying a shorter batch (about 15 MiB extra at 256 tokens).
+See `test_wide_top6_reuses_planned_workspace` for an executable example.
+
 For grouped split-materialized W4A8 MX M128 and packed-M32 dynamic plans,
 `w4a8_p1_group_n` (`(4, 6, 12)`, default `12`) and `w4a8_p2_group_n`
 (`(4, 8, 10, 16, 20, 40)`, default `8`) control Phase 1 and Phase 2 L2 output

@@ -1184,14 +1184,17 @@ class W4A8CompactCoalesceRoutesKernel:
         use_pdl: bool = False,
         max_split_base_tasks: int = 0,
     ):
-        if max_pairs <= 0 or max_pairs > 1024:
+        if not 1 <= max_pairs <= 1536:
             raise ValueError(
-                f"coalesced compact routing requires 1 <= max_pairs <= 1024, got {max_pairs}"
+                f"coalesced compact routing requires 1 <= max_pairs <= 1536, got {max_pairs}"
             )
-        # Reserve the all-ones expert field so no pair can pack to the sentinel.
-        if not 1 <= num_experts < 1 << 22:
+        # Keep all 22 expert bits on the original path. The wide path needs
+        # one more pair bit. Reserve the all-ones expert field in both cases.
+        self.pair_bits = 11 if max_pairs > 1024 else 10
+        self.pair_mask = (1 << self.pair_bits) - 1
+        if not 1 <= num_experts < 1 << (32 - self.pair_bits):
             raise ValueError(
-                "coalesced compact routing requires 1 <= num_experts < 2**22"
+                f"coalesced compact routing requires 1 <= num_experts < 2**{32 - self.pair_bits}"
             )
         if max_split_base_tasks < 0:
             raise ValueError("max_split_base_tasks must be non-negative")
@@ -1201,12 +1204,13 @@ class W4A8CompactCoalesceRoutesKernel:
         self.max_split_base_tasks = int(max_split_base_tasks)
         n_sort = 1 << (max(self.max_pairs, 32) - 1).bit_length()
         self.n_sort = int(n_sort)
-        self.log_n_sort = int(n_sort.bit_length() - 1)
-        self.threads = self.n_sort
+        self.threads = min(self.n_sort, 1024)
+        self.log_n_sort = self.threads.bit_length() - 1
+        self.tiles = self.n_sort // self.threads
         self.num_warps = self.threads // 32
         self.keys_offset = 0
         self.warp_sums_offset = self.n_sort * 4
-        self.shared_words = (self.warp_sums_offset + 32 * 4 + 3) // 4
+        self.shared_words = self.n_sort + 32 + (self.tiles - 1)
 
     @cute.jit
     def __call__(
@@ -1241,8 +1245,6 @@ class W4A8CompactCoalesceRoutesKernel:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
-        warp = tid >> Int32(5)
-        lane = tid & Int32(31)
         smem = cutlass.utils.SmemAllocator()
 
         @cute.struct
@@ -1259,11 +1261,54 @@ class W4A8CompactCoalesceRoutesKernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
+        # The second 1024-key run has bit 10 set in its logical index, so
+        # the last local stage sorts it descending. Together the two runs
+        # form a bitonic sequence. Never launch more than 1024 threads.
+        for tile in cutlass.range_constexpr(self.tiles):
+            self._sort_tile(
+                topk_ids, num_pairs, keys_base, tid + Int32(tile * self.threads)
+            )
+        if cutlass.const_expr(self.tiles == 2):
+            # One thread owns both ends of a disjoint comparator. Insert a
+            # zero at the stride bit of tid to obtain the lower endpoint.
+            for step in cutlass.range_constexpr(11):
+                stride = 1024 >> step
+                lo = tid + (tid & Int32(-stride))
+                left = keys_base + (lo << Int32(2))
+                right = left + Int32(4 * stride)
+                x = ld_shared_u32(left)
+                y = ld_shared_u32(right)
+                if x > y:
+                    st_shared_u32(left, y)
+                    st_shared_u32(right, x)
+                cute.arch.sync_threads()
+
+        for tile in cutlass.range_constexpr(self.tiles):
+            self._emit_tile(
+                coalesce_meta,
+                num_pairs,
+                keys_base,
+                warp_sums_base,
+                tid + Int32(tile * self.threads),
+                tile,
+            )
+
+        if cutlass.const_expr(self.max_split_base_tasks > 0):
+            z_idx = tid
+            while z_idx < Int32(self.max_split_base_tasks):
+                split_k_arrive[Int64(z_idx)] = Int32(0)
+                z_idx += Int32(self.threads)
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _sort_tile(self, topk_ids, num_pairs, keys_base, tid):
         key = Uint32(0xFFFFFFFF)
         if tid < num_pairs:
             expert = local_expert_id(topk_ids[Int64(tid)], Int32(self.num_experts))
             if expert >= Int32(0):
-                key = (expert.to(Uint32) << Uint32(10)) | tid.to(Uint32)
+                key = (expert.to(Uint32) << Uint32(self.pair_bits)) | tid.to(Uint32)
 
         # In-register warp bitonic sort for stages within 32 lanes (0 barriers!),
         # followed by SMEM merge stages for N > 32.
@@ -1334,19 +1379,38 @@ class W4A8CompactCoalesceRoutesKernel:
         st_shared_u32(keys_base + (tid << Int32(2)), key)
         cute.arch.sync_threads()
 
+    @cute.jit
+    def _emit_tile(
+        self,
+        coalesce_meta,
+        num_pairs,
+        keys_base,
+        warp_sums_base,
+        tid,
+        tile: cutlass.Constexpr,
+    ):
+        # Read neighbors in the full sorted array so an expert group can
+        # straddle the tile boundary. Only the prefix scan is tile-local.
+        key = ld_shared_u32(keys_base + (tid << Int32(2)))
+        group_base = Int32(0)
+        if cutlass.const_expr(tile == 1):
+            cute.arch.sync_threads()
+            group_base = ld_shared_u32(warp_sums_base + Int32(128)).to(Int32)
+        warp = (tid - Int32(tile * self.threads)) >> Int32(5)
+        lane = tid & Int32(31)
         # Parallel group-head detection: each active thread finds its offset
         # within its contiguous expert run; every multiple-of-8 offset starts
         # a new <=8-column MMA group.
         is_head = Int32(0)
         exp = Int32(-1)
         if key != Uint32(0xFFFFFFFF):
-            exp = (key >> Uint32(10)).to(Int32)
+            exp = (key >> Uint32(self.pair_bits)).to(Int32)
             pos = Int32(0)
             probe = tid - Int32(1)
             keep_going = Int32(1)
             while probe >= Int32(0) and keep_going != Int32(0):
                 prev_k = ld_shared_u32(keys_base + (probe << Int32(2)))
-                if (prev_k >> Uint32(10)).to(Int32) == exp:
+                if (prev_k >> Uint32(self.pair_bits)).to(Int32) == exp:
                     pos += Int32(1)
                     probe -= Int32(1)
                 else:
@@ -1381,17 +1445,20 @@ class W4A8CompactCoalesceRoutesKernel:
                         (w_tot - w_val).to(Uint32),
                     )
                 if lane == Int32(self.num_warps - 1):
-                    coalesce_meta[Int64(0)] = w_tot
+                    if cutlass.const_expr(self.tiles == 2 and tile == 0):
+                        st_shared_u32(warp_sums_base + Int32(128), w_tot.to(Uint32))
+                    else:
+                        coalesce_meta[Int64(0)] = group_base + w_tot
             cute.arch.sync_threads()
             warp_offset = ld_shared_u32(warp_sums_base + (warp << Int32(2))).to(Int32)
-            group_id = warp_offset + w_scan - is_head
+            group_id = group_base + warp_offset + w_scan - is_head
         else:
             if lane == Int32(31):
                 coalesce_meta[Int64(0)] = w_scan
             group_id = w_scan - is_head
 
         if is_head != Int32(0):
-            first_pair = (key & Uint32(0x3FF)).to(Int32)
+            first_pair = (key & Uint32(self.pair_mask)).to(Int32)
             cnt = Int32(0)
             still_match = Int32(1)
             for c_off in cutlass.range_constexpr(8):
@@ -1399,8 +1466,11 @@ class W4A8CompactCoalesceRoutesKernel:
                 p_out = first_pair
                 if still_match != Int32(0) and idx < num_pairs:
                     ck = ld_shared_u32(keys_base + (idx << Int32(2)))
-                    if ck != Uint32(0xFFFFFFFF) and (ck >> Uint32(10)).to(Int32) == exp:
-                        p_out = (ck & Uint32(0x3FF)).to(Int32)
+                    if (
+                        ck != Uint32(0xFFFFFFFF)
+                        and (ck >> Uint32(self.pair_bits)).to(Int32) == exp
+                    ):
+                        p_out = (ck & Uint32(self.pair_mask)).to(Int32)
                         cnt += Int32(1)
                     else:
                         still_match = Int32(0)
@@ -1412,14 +1482,6 @@ class W4A8CompactCoalesceRoutesKernel:
                 ] = p_out
             coalesce_meta[Int64(1) + Int64(group_id)] = exp
             coalesce_meta[Int64(1 + self.max_pairs) + Int64(group_id)] = cnt
-        if cutlass.const_expr(self.max_split_base_tasks > 0):
-            z_idx = tid
-            while z_idx < Int32(self.max_split_base_tasks):
-                split_k_arrive[Int64(z_idx)] = Int32(0)
-                z_idx += Int32(self.threads)
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
 
 
 class W4A8CompactCoalescedFC1Kernel:

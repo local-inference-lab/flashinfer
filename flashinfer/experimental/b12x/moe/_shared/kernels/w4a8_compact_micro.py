@@ -53,6 +53,11 @@ def _align_up(x: int, alignment: int = _ALIGN) -> int:
     return _ceil_div(x, alignment) * alignment
 
 
+def _wide_top6_shape(cap: int, topk: int, k: int, n: int) -> bool:
+    """Additional explicit coalescing capacity, independent of the live batch."""
+    return 170 < cap <= 256 and topk == 6 and k == 5120 and n == 320
+
+
 def _coalesced_eligible(
     max_tokens: int,
     num_topk: int,
@@ -147,16 +152,11 @@ def _layout(
     rows = cap * topk
     n_tiles = _ceil_div(n, 128)
     n_padded = n_tiles * 128
-    coalesce_meta_bytes = (
-        (1 + 10 * rows) * 4
-        if cap <= _COALESCED_MAX_TOKENS and rows <= _COALESCED_MAX_PAIRS
-        else 4
-    )
-    route_outputs_bytes = (
-        rows * k * 2
-        if cap <= _COALESCED_MAX_TOKENS and rows <= _COALESCED_MAX_PAIRS
-        else 4
-    )
+    reserve_routes = (
+        cap <= _COALESCED_MAX_TOKENS and rows <= _COALESCED_MAX_PAIRS
+    ) or _wide_top6_shape(cap, topk, k, n)
+    coalesce_meta_bytes = (1 + 10 * rows) * 4 if reserve_routes else 4
+    route_outputs_bytes = rows * k * 2 if reserve_routes else 4
     _, split_k_partials_bytes, max_split_base_tasks = _split_k_buffer_sizes(
         cap, topk, n
     )
@@ -241,6 +241,7 @@ class _DirectW4A8CompactLaunch:
             swiglu_limit=swiglu_limit,
             fast_math=fast_math,
         )
+        wide = _wide_top6_shape(max_tokens, num_topk, k, n)
         if coalesced is None:
             self.coalesced = _coalesced_eligible(
                 max_tokens,
@@ -252,7 +253,12 @@ class _DirectW4A8CompactLaunch:
             )
         else:
             self.coalesced = bool(coalesced)
-            if self.coalesced and (
+            if self.coalesced and wide:
+                if experts > 384 or fc1_tile_n != 64 or fc1_pipeline_stages != 2:
+                    raise ValueError(
+                        "wide top-6 coalescing requires at most 384 experts, N64 and two stages"
+                    )
+            elif self.coalesced and (
                 fc1_tile_n not in (64, 128)
                 or max_tokens > _COALESCED_MAX_TOKENS
                 or max_tokens * num_topk > _COALESCED_MAX_PAIRS
@@ -273,8 +279,9 @@ class _DirectW4A8CompactLaunch:
         # Consumer PDL is wired for the coalesced four-kernel decode chain
         # (coalesce -> FC1 -> FC2 -> topk_sum). The non-coalesced path dispatches
         # materialized phase-2 kernels that keep standard launch ordering.
-        self.use_pdl = bool(use_pdl) and self.coalesced
-        self.fc1_split_k = bool(fc1_split_k) and self.coalesced
+        # The wide plan has no split-K scratch or PDL dependency edges.
+        self.use_pdl = bool(use_pdl) and self.coalesced and not wide
+        self.fc1_split_k = bool(fc1_split_k) and self.coalesced and not wide
         self.sm_count = resolved_sm_count
         max_group_rows, partials_bytes, max_base_tasks = _split_k_buffer_sizes(
             self.capacity, self.topk, self.n
@@ -687,7 +694,7 @@ def _compiled_direct_w4a8_compact_cached(
             bool(fuse_input_quantization),
             fc1_pipeline_stages,
             bool(launch.coalesced),
-            use_pdl,
+            bool(launch.use_pdl),
             bool(launch.fc1_split_k),
             sm_count,
             resolved_pack,
@@ -720,7 +727,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            53,
+            54,
             (
                 max_tokens,
                 num_topk,
@@ -797,6 +804,13 @@ def _compiled_direct_w4a8_compact(
         if coalesced is None
         else bool(coalesced)
     )
+    wide = _wide_top6_shape(max_tokens, num_topk, k, n)
+    if resolved_coalesced and wide and get_sm_version(device_index) != 120:
+        raise ValueError("wide top-6 coalescing requires SM120")
+    # Canonicalize after auto coalescing, which can depend on split-K at M=1.
+    if not resolved_coalesced or wide:
+        resolved_pdl = False
+        fc1_split_k = False
     return _compiled_direct_w4a8_compact_cached(
         device_index,
         max_tokens,

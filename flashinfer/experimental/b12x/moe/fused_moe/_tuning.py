@@ -1339,6 +1339,25 @@ def _compact_n64_external_route_plan_requires_m16(query: MoeDecodeQuery) -> bool
     )
 
 
+def _wide_top6_coalescing(query, device, *, allow_unknown_device=False):
+    from b12x.moe._shared.kernels.w4a8_compact_micro import _wide_top6_shape
+
+    # A pinned config can be validated before selecting a device. Candidate
+    # enumeration still requires a known SM120, as does compilation.
+    if device is None:
+        if not allow_unknown_device:
+            return False
+    elif device.compute_capability != (12, 0):
+        return False
+    return (
+        query.num_experts <= 384
+        and query.routed_rows == query.num_tokens * query.top_k
+        and _wide_top6_shape(
+            query.num_tokens, query.top_k, query.hidden_size, query.intermediate_size
+        )
+    )
+
+
 def _compact_input_quantization_eligible(query, config):
     base_ok = (
         config.backend == "micro"
@@ -1694,14 +1713,24 @@ def validate_moe_decode_config(
             raise ValueError(
                 "micro_fc1_coalesced requires native compact W4A8 micro execution"
             )
-        if config.micro_fc1_coalesced and (
-            query.num_tokens > _COMPACT_MICRO_COALESCED_MAX_TOKENS
-            or query.routed_rows > _COMPACT_MICRO_COALESCED_MAX_PAIRS
+        if (
+            config.micro_fc1_coalesced
+            and (
+                query.num_tokens > _COMPACT_MICRO_COALESCED_MAX_TOKENS
+                or query.routed_rows > _COMPACT_MICRO_COALESCED_MAX_PAIRS
+            )
+            and not (
+                _wide_top6_coalescing(query, _device, allow_unknown_device=True)
+                and config.micro_fc1_tile_n == 64
+                and config.micro_fc1_pipeline_stages == 2
+            )
         ):
             raise ValueError(
                 "coalesced compact W4A8 requires "
                 f"num_tokens <= {_COMPACT_MICRO_COALESCED_MAX_TOKENS} and "
-                f"routed_rows <= {_COMPACT_MICRO_COALESCED_MAX_PAIRS}"
+                f"routed_rows <= {_COMPACT_MICRO_COALESCED_MAX_PAIRS}, "
+                "or SM120 top-6 through 256 tokens with K=5120, N=320, "
+                "at most 384 experts, N64 and two stages"
             )
     if type(config.materialized_fc1_cta_budget) is not int:
         raise TypeError("materialized_fc1_cta_budget must be an integer")
@@ -3048,6 +3077,7 @@ def _launch_parameter_space(query, device):
                     query.num_tokens <= _COMPACT_MICRO_COALESCED_MAX_TOKENS
                     and query.routed_rows <= _COMPACT_MICRO_COALESCED_MAX_PAIRS
                 )
+                or _wide_top6_coalescing(query, device)
                 else (None, False),
             },
         )
@@ -3217,6 +3247,8 @@ def _tuning_parameters(query, device):
     # cap grid-strides the launch, so capped micro stays legal at any length.
     micro_z_factor = -(-launch_query.hidden_size // 128)
     compact_micro = _compact_w4a8_query(launch_query)
+
+    wide_top6 = compact_micro and _wide_top6_coalescing(launch_query, device)
 
     def micro_grid_fits(p):
         if p["backend"] != "micro" or not compact_micro:
@@ -3596,6 +3628,9 @@ def _tuning_parameters(query, device):
         mc = p["micro_fc1_coalesced"]
         if mc is None:
             return True
+        if wide_top6:
+            # Audit and explicit overrides only. Keep the default race unchanged.
+            return False
         auto_coalesced = _coalesced_eligible(
             launch_query.num_tokens,
             launch_query.top_k,
@@ -3688,6 +3723,12 @@ def _tuning_parameters(query, device):
                     or p["w4a16_block_size_m"] != 8
                     or p["w4a16_small_m_occupancy"] == 2
                 )
+            ),
+            lambda p: (
+                not wide_top6
+                or p["backend"] != "micro"
+                or p["micro_fc1_coalesced"] is not True
+                or (p["micro_fc1_tile_n"] == 64 and p["micro_fc1_pipeline_stages"] == 2)
             ),
             micro_grid_fits,
         ),

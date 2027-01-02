@@ -69,6 +69,12 @@ def test_coalesced_route_key_reserves_sentinel():
     with pytest.raises(ValueError, match="num_experts"):
         W4A8CompactCoalesceRoutesKernel(1024, 1 << 22)
 
+    assert W4A8CompactCoalesceRoutesKernel(1536, (1 << 21) - 1).threads == 1024
+    with pytest.raises(ValueError, match="num_experts"):
+        W4A8CompactCoalesceRoutesKernel(1025, 1 << 21)
+    with pytest.raises(ValueError, match="max_pairs"):
+        W4A8CompactCoalesceRoutesKernel(1537, 384)
+
 
 @pytest.mark.parametrize("num_pairs", [777, 1024])
 def test_coalesced_route_metadata_across_1024_pair_capacity(num_pairs):
@@ -101,6 +107,40 @@ def test_coalesced_route_metadata_across_1024_pair_capacity(num_pairs):
     )
     compile_kernel(kernel, *args)(*args)
 
+    _check_route_groups(meta, routes, num_pairs, capacity, experts)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_wide_top6_route_metadata(dtype):
+    from cutlass import Int32
+    from cutlass.cute.runtime import from_dlpack
+
+    from b12x._lib.compiler import compile as compile_kernel
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.kernels.w4a8_compact_projection import (
+        W4A8CompactCoalesceRoutesKernel,
+    )
+
+    device = require_b12x()
+    capacity, experts = 1536, 384
+    # A long run starting at position 3 crosses the scan boundary mid-group.
+    # Valid padding must be ignored. A large int64 ID must not alias expert 1.
+    routes = [0] * 3 + [1] * 1097 + [2 + i % 381 for i in range(capacity - 1100)]
+    routes[1100:1103] = [-1, experts, 2**32 + 1 if dtype == torch.int64 else -1]
+    routes[-1] = experts - 1
+    ids = torch.tensor(routes, dtype=dtype, device=device)
+    meta = torch.full((1 + 10 * capacity,), -1, dtype=torch.int32, device=device)
+    args = (from_dlpack(ids), from_dlpack(meta), Int32(capacity), current_cuda_stream())
+    run = compile_kernel(W4A8CompactCoalesceRoutesKernel(capacity, experts), *args)
+    for live in (1536, 1026, 0, 1023, 1024, 1025, 1380, 1536):
+        run(*args[:2], Int32(live), args[3])
+        _check_route_groups(meta, routes, live, capacity, experts)
+    ids.fill_(-1)
+    run(*args)
+    assert meta[0].item() == 0
+
+
+def _check_route_groups(meta, routes, num_pairs, capacity, experts):
     by_expert = {}
     for pair, expert in enumerate(routes[:num_pairs]):
         if 0 <= expert < experts:
@@ -293,6 +333,228 @@ def _make_experts(
         )
         return experts, w13_logical, s13_logical, w2_logical, s2_logical
     return experts, w13, s13, w2, s2
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_wide_top6_reuses_planned_workspace(dtype):
+    """Compare changing live batches to the original coalescer in <=128-row chunks."""
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("wide top-6 micro requires SM120")
+    e, k, n, top_k = 16, 5120, 320, 6
+    experts, *_ = _make_experts(
+        device, num_experts=e, hidden_size=k, intermediate_size=n
+    )
+    impl = experts._impl
+    rep = impl.representation.value
+    gen = torch.Generator().manual_seed(120)
+    a = (torch.randn(256, k, generator=gen) * 0.2).to(device, torch.bfloat16)
+    ids = torch.randint(-1, e, (256, top_k), generator=gen).to(device, dtype)
+    weights = torch.rand(256, top_k, generator=gen).to(device)
+    scratch = torch.empty(
+        micro_scratch_nbytes(256, k, n, top_k), dtype=torch.uint8, device=device
+    )
+    ref_scratch = torch.empty(
+        micro_scratch_nbytes(128, k, n, top_k), dtype=torch.uint8, device=device
+    )
+    ref = torch.empty_like(a)
+    out = torch.empty_like(a)
+
+    def launch(lo, hi, capacity, workspace, result):
+        launch_w4a8_compact_micro(
+            scratch=workspace,
+            a=a[lo:hi],
+            topk_ids=ids[lo:hi],
+            topk_weights=weights[lo:hi],
+            output=result[lo:hi],
+            w13=rep.w13_rp,
+            w13_scales=rep.w13_sfb,
+            w2=rep.w2_rp,
+            w2_scales=rep.w2_sfb,
+            alpha1=impl.w1_alphas,
+            alpha2=impl.w2_alphas,
+            input_scale=impl.a1_gscale,
+            down_scale=impl.a2_gscale,
+            max_tokens=capacity,
+            num_topk=top_k,
+            swiglu_limit=10.0,
+            fast_math=False,
+            fc1_tile_n=64,
+            coalesced=True,
+            fc1_split_k=False,
+            use_pdl=False,
+        )
+
+    for live in (256, 171, 230, 1, 170, 255, 256):
+        out.fill_(42)
+        for start in range(0, live, 128):
+            launch(start, min(start + 128, live), 128, ref_scratch, ref)
+        launch(0, live, 256, scratch, out)
+        assert torch.equal(out[:live].view(torch.uint16), ref[:live].view(torch.uint16))
+        assert torch.all(out[live:] == 42)
+
+
+def _pack_wide_top6_experts(device):
+    """Pack in 16-expert blocks to avoid retaining full-size logical copies."""
+    packed = {}
+    for offset in range(0, 384, 16):
+        experts = _make_experts(
+            device,
+            num_experts=16,
+            hidden_size=5120,
+            intermediate_size=320,
+            seed=837 + offset,
+        )[0]
+        impl = experts._impl
+        rep = impl.representation.value
+        for name, src in dict(
+            w13=rep.w13_rp,
+            w13_scales=rep.w13_sfb,
+            w2=rep.w2_rp,
+            w2_scales=rep.w2_sfb,
+            alpha1=impl.w1_alphas,
+            alpha2=impl.w2_alphas,
+            input_scale=impl.a1_gscale,
+            down_scale=impl.a2_gscale,
+        ).items():
+            if src.numel() == 1:
+                # The synthetic fixture uses the same scalar scales in every block.
+                if offset == 0:
+                    packed[name] = src.clone()
+                else:
+                    assert torch.equal(packed[name], src)
+                continue
+            assert src.shape[0] == 16 and src.is_contiguous()
+            if offset == 0:
+                packed[name] = src.new_empty((384, *src.shape[1:]))
+            packed[name][offset : offset + 16].copy_(src)
+        del impl, rep, src, experts
+    return packed
+
+
+def _wide_top6_workspace(device, capacity):
+    from b12x.moe._shared.kernels.w4a8_compact_micro import _layout
+
+    layout = _layout(capacity, 6, 5120, 320)
+    storage = torch.full(
+        (layout["total"][1] + 512,), 0xA5, dtype=torch.uint8, device=device
+    )
+    scratch = storage[256:-256]
+    slots = (
+        scratch.narrow(0, *layout["route_outputs"])
+        .view(torch.int16)
+        .view(capacity, 6, 5120)
+    )
+    meta = scratch.narrow(0, *layout["coalesce_meta"]).view(torch.int32)
+    return scratch, slots, meta, (storage[:256], storage[-256:])
+
+
+@torch.no_grad()
+def test_wide_top6_e384():
+    """Check all 384 experts, per-route BF16 bits and the ordered reduction."""
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("wide top-6 micro requires SM120")
+    with torch.cuda.stream(torch.cuda.Stream(device=device)):
+        packed = _pack_wide_top6_experts(device)
+        for dtype in (torch.int32, torch.int64):
+            _check_wide_top6_replay(device, packed, dtype)
+
+
+def _check_wide_top6_replay(device, packed, dtype):
+    gen = torch.Generator().manual_seed(837)
+    a = (torch.randn(256, 5120, generator=gen) * 0.15).to(device, torch.bfloat16)
+    random_ids = torch.rand(256, 384, generator=gen).topk(6).indices
+    weights = torch.rand(256, 6, generator=gen).softmax(-1).to(device)
+    # Four hits per expert. Other patterns exercise long runs and invalid slots.
+    uniform = torch.arange(1536).view(256, 6) % 384
+    hot = torch.tensor([383, 1, 192, 255, 256, 0]).repeat(256, 1)
+    mixed = uniform.clone()
+    mixed[::3, 0] = -1
+    mixed[::4, 1] = 384
+    mixed[128:131] = -1
+    mixed.flatten()[1023:1025] = torch.tensor([383, 0])
+    if dtype == torch.int64:
+        mixed[11, 1] = 2**32 + 1
+
+    ids = torch.empty((256, 6), device=device, dtype=dtype)
+    scratch, slots, meta, guards = _wide_top6_workspace(device, 256)
+    ref_scratch, ref_slots, _, ref_guards = _wide_top6_workspace(device, 128)
+    out = torch.empty_like(a)
+    ref = torch.empty_like(a)
+    expected_slots = torch.empty_like(slots)
+
+    def launch(start, end, cap, workspace, result):
+        launch_w4a8_compact_micro(
+            **packed,
+            scratch=workspace,
+            output=result[start:end],
+            a=a[start:end],
+            topk_ids=ids[start:end],
+            topk_weights=weights[start:end],
+            max_tokens=cap,
+            num_topk=6,
+            swiglu_limit=10.0,
+            fast_math=False,
+            fc1_tile_n=64,
+            coalesced=True,
+            fc1_split_k=False,
+            use_pdl=False,
+        )
+
+    # The host passes the live length by value. Reuse the same graph at a
+    # given length, mutating the route tensor at its captured address.
+    graphs = {}
+    for label, live, pattern in (
+        ("uniform", 256, uniform),
+        ("random", 171, random_ids),
+        ("hot", 230, hot),
+        ("random", 1, random_ids),
+        ("mixed", 256, mixed),
+        ("empty", 256, torch.full_like(random_ids, -1)),
+        ("random", 170, random_ids),
+        ("random", 174, random_ids),
+        ("random", 214, random_ids),
+        ("random", 255, random_ids),
+        ("random", 256, random_ids),
+        ("uniform", 256, uniform),
+    ):
+        case = (dtype, label, live)
+        ids.copy_(pattern)
+        valid = (ids[:live] >= 0) & (ids[:live] < 384)
+        if label == "uniform":
+            assert ids.unique().numel() == 384
+
+        # Each reference launch fits the original single-tile coalescer.
+        for start in range(0, live, 128):
+            end = min(live, start + 128)
+            ref_slots.fill_(0x7FFE)
+            launch(start, end, 128, ref_scratch, ref)
+            expected_slots[start:end].copy_(ref_slots[: end - start])
+
+        if live not in graphs:
+            launch(0, live, 256, scratch, out)
+            torch.cuda.synchronize(device)
+            graphs[live] = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graphs[live], stream=torch.cuda.current_stream()):
+                launch(0, live, 256, scratch, out)
+        out.view(torch.int16).fill_(0x7FFF)
+        slots.fill_(0x7FFF)
+        graphs[live].replay()
+
+        _check_route_groups(meta, pattern.flatten().tolist(), live * 6, 1536, 384)
+        assert torch.equal(slots[:live][valid], expected_slots[:live][valid]), case
+        assert torch.equal(
+            out[:live].view(torch.int16), ref[:live].view(torch.int16)
+        ), case
+        assert torch.isfinite(out[:live]).all(), case
+        assert torch.isfinite(slots[:live].view(torch.bfloat16)[valid]).all(), case
+        assert (out[:live][~valid.any(dim=1)] == 0).all(), case
+        if label != "empty":
+            assert out[:live].count_nonzero().item() > 0, case
+        assert (out[live:].view(torch.int16) == 0x7FFF).all(), case
+        assert (slots[live:] == 0x7FFF).all(), case
+        assert all((guard == 0xA5).all() for guard in guards + ref_guards), case
 
 
 @pytest.fixture(scope="module")

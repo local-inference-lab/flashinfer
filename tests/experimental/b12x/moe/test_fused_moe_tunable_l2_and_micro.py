@@ -511,7 +511,7 @@ def test_micro_fc1_coalesced_search_space_preconditions_and_compile_spec_keys(
         ]
         assert {c.micro_fc1_coalesced for c in c_a} == {None, False, True}
 
-    # Exceeding _COALESCED_MAX_TOKENS (170) or _COALESCED_MAX_PAIRS (1024) forbids coalesced=True.
+    # The extended top-6 path does not relax other shapes or device limits.
     for tokens, top_k in ((_COALESCED_MAX_TOKENS + 1, 4), (160, 8)):
         assert tokens > _COALESCED_MAX_TOKENS or tokens * top_k > _COALESCED_MAX_PAIRS
         q_big = _query(
@@ -610,6 +610,23 @@ def test_micro_fc1_coalesced_search_space_preconditions_and_compile_spec_keys(
     assert captured[0][0] is False
     assert captured[1][0] is True
     assert captured[0][1] != captured[1][1]
+
+    # The direct-call cache should distinguish only flags that affect the launch.
+    flags_off = dict(common, use_pdl=False, fc1_split_k=False)
+    assert _compiled_direct_w4a8_compact(**flags_off, coalesced=False) is k_false
+    assert _compiled_direct_w4a8_compact(**flags_off, coalesced=True) is not k_true
+    wide = dict(
+        common, max_tokens=256, num_topk=6, k=5120, n=320, sm_count=170, coalesced=True
+    )
+    monkeypatch.setattr(cm, "get_sm_version", lambda _: 120)
+    default_wide = _compiled_direct_w4a8_compact(**wide)
+    for pdl in (False, True):
+        for split in (False, True):
+            flags = dict(wide, use_pdl=pdl, fc1_split_k=split)
+            assert _compiled_direct_w4a8_compact(**flags) is default_wide
+    monkeypatch.setattr(cm, "get_sm_version", lambda _: 121)
+    with pytest.raises(ValueError, match="requires SM120"):
+        _compiled_direct_w4a8_compact(**wide)
     cm._compiled_direct_w4a8_compact.cache_clear()
 
 
@@ -1280,3 +1297,43 @@ def test_compact_micro_coalesced_under_limit_active_sm_count_40() -> None:
         if chosen_m1.max_active_clusters is not None:
             assert chosen_m1.max_active_clusters <= 80
         _assert_bf16_parity(auto_m1, ref_m1, min_cos=0.999, max_rel_l2=0.02)
+
+
+def test_wide_top6_coalescing_policy():
+    config = MoeDecodeConfig(
+        "micro", "internal", None, micro_fc1_coalesced=True, micro_fc1_tile_n=64
+    )
+    for tokens in (170, 171, 255, 256):
+        q = _query(
+            num_tokens=tokens,
+            top_k=6,
+            hidden_size=5120,
+            intermediate_size=320,
+            num_experts=384,
+        )
+        validate_moe_decode_config(q, config, RTX5090)
+        validate_moe_decode_config(q, config, None)
+    pinned = TUNING.configure(q, device=None, override=config, search=False)
+    assert pinned.pinned == config
+    for invalid, cfg, dev in (
+        (replace(q, num_tokens=257, routed_rows=1542), config, None),
+        (q, replace(config, micro_fc1_tile_n=128), None),
+        (replace(q, num_tokens=257, routed_rows=1542), config, RTX5090),
+        (replace(q, top_k=5, routed_rows=1280), config, RTX5090),
+        (replace(q, num_experts=385), config, RTX5090),
+        (q, replace(config, micro_fc1_tile_n=128), RTX5090),
+        (q, config, GB10),
+    ):
+        with pytest.raises(ValueError, match="coalesced compact W4A8 requires"):
+            validate_moe_decode_config(invalid, cfg, dev)
+    for effort in ("default", "audit"):
+        plan = TUNING.eligible_plan(replace(q, autotune_effort=effort), RTX5090)
+        wide = [
+            c
+            for _, c in plan.candidates
+            if c.backend == "micro" and c.micro_fc1_coalesced is True
+        ]
+        assert bool(wide) == (effort == "audit")
+        assert all(
+            c.micro_fc1_tile_n == 64 and c.micro_fc1_pipeline_stages == 2 for c in wide
+        )
