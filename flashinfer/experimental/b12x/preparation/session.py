@@ -3227,6 +3227,7 @@ class PreparationJob:
         launch_exchange=None,
         sample_observer=None,
         eliminate=True,
+        elimination_margin=None,
         adaptive_repeats=True,
         adaptive_collective_pair=False,
         repetitions=1,
@@ -3268,6 +3269,8 @@ class PreparationJob:
                 return None
             self._phase = "autotuning"
             extra_measure_kwargs = {} if score_fns is None else {"score_fns": score_fns}
+            if elimination_margin is not None:
+                extra_measure_kwargs["elimination_margin"] = elimination_margin
             planned_rounds = rounds_for_race(
                 self.session.rounds,
                 collective=adaptive_collective_pair or sample_exchange is not None,
