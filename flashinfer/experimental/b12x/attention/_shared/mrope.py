@@ -1102,7 +1102,18 @@ def apply_interleaved_mrope_op(
     mrope_section_2: int,
     mrope_interleaved: bool,
     plan_handle: int = 0,
+    q_out_col_offset: int = 0,
 ) -> None:
+    if q_out_col_offset != 0:
+        rope_dim = int(q_rot.shape[-1])
+        if q_out_col_offset < 0 or q_out_col_offset + rope_dim > int(q_out.shape[-1]):
+            raise ValueError(
+                f"q_out_col_offset={q_out_col_offset} + rope_dim={rope_dim} "
+                f"must fit in q_out.shape[-1]={int(q_out.shape[-1])}"
+            )
+        target_q = q_out[..., q_out_col_offset : q_out_col_offset + rope_dim]
+    else:
+        target_q = q_out
     if plan_handle != 0:
         prepared = require_prepared(
             plan_from_handle(plan_handle), _CONTRACT.component_id, q_rot.device
@@ -1130,7 +1141,7 @@ def apply_interleaved_mrope_op(
             k_rot,
             position_ids,
             inv_freq,
-            q_out=q_out,
+            q_out=target_q,
             k_out=k_out,
         )
         return
@@ -1139,7 +1150,7 @@ def apply_interleaved_mrope_op(
         k_rot,
         position_ids,
         inv_freq,
-        q_out,
+        target_q,
         k_out,
         (int(mrope_section_0), int(mrope_section_1), int(mrope_section_2)),
         bool(mrope_interleaved),
@@ -1159,6 +1170,7 @@ def _apply_interleaved_mrope_fake(
     mrope_section_2: int,
     mrope_interleaved: bool,
     plan_handle: int = 0,
+    q_out_col_offset: int = 0,
 ) -> None:
     pass
 
@@ -1174,15 +1186,20 @@ def apply_interleaved_mrope_qk(
     q_out: torch.Tensor | None = None,
     k_out: torch.Tensor | None = None,
     plan: Plan | None = None,
+    q_out_col_offset: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply 1D or 3D interleaved MRoPE to query and optional key rotary slices.
 
     When ``q_out`` (or ``k_out``) is omitted, rotation executes in place into
     ``q_rot`` (or ``k_rot``) with zero allocations. Strided non-contiguous row
     and head layouts (such as ``q[..., -64:]`` or ``q[..., :64]``) are supported
-    directly as long as the innermost dimension has unit stride. Passing a
-    prepared ``plan`` from :func:`plan_mrope` dispatches through the pre-loaded
-    cubin via ``torch.ops.b12x.apply_interleaved_mrope``.
+    directly as long as the innermost dimension has unit stride. When
+    ``q_out_col_offset`` is non-zero, rotated query columns are written into
+    ``q_out[..., q_out_col_offset : q_out_col_offset + q_rot.shape[-1]]`` for
+    both 2D and 3D layouts, avoiding a Python slice or concatenation under
+    ``torch.compile``. Passing a prepared ``plan`` from :func:`plan_mrope`
+    dispatches through the pre-loaded cubin via
+    ``torch.ops.b12x.apply_interleaved_mrope``.
     """
     dst_q = q_rot if q_out is None else q_out
     if k_rot is None:
@@ -1210,6 +1227,7 @@ def apply_interleaved_mrope_qk(
         s2,
         bool(mrope_interleaved),
         handle,
+        int(q_out_col_offset),
     )
     return dst_q, dst_k
 
@@ -1223,6 +1241,7 @@ def run_mrope(
     *,
     q_out: torch.Tensor | None = None,
     k_out: torch.Tensor | None = None,
+    q_out_col_offset: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Execute a prepared MRoPE ``Plan`` through its custom op boundary."""
     query: MRoPEQuery = plan.query
@@ -1238,6 +1257,7 @@ def run_mrope(
         q_out=q_out,
         k_out=k_out,
         plan=plan,
+        q_out_col_offset=q_out_col_offset,
     )
 
 

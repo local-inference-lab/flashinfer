@@ -460,6 +460,7 @@ class _DCPKVReconstructLaunch:
                     rank=self._rank,
                     world_size=self._world_size,
                     max_blocks=_MAX_BLOCKS,
+                    nanosleep_ns=1000,
                 )
 
             sub_slot = Int32(0)
@@ -481,6 +482,7 @@ class _DCPKVReconstructLaunch:
                         rank=self._rank,
                         world_size=self._world_size,
                         max_blocks=_MAX_BLOCKS,
+                        nanosleep_ns=1000,
                     )
 
                 # Stage 1: read rank-local physical pages via page_table[0, sp],
@@ -612,6 +614,7 @@ class _DCPKVReconstructLaunch:
                     rank=self._rank,
                     world_size=self._world_size,
                     max_blocks=_MAX_BLOCKS,
+                    nanosleep_ns=1000,
                 )
 
                 # Stage 2: read every remote peer's received chunk from local

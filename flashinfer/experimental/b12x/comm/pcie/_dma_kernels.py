@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import math
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -31,16 +32,20 @@ from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
     f16x2_to_f32x2,
 )
-from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
+from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32, sqrt_rn_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cs_v4_u32,
     ld_global_v4_f32,
     ld_global_v4_u32,
+    ld_shared_v4_u32,
+    shared_ptr_to_u32,
+    st_global_cs_v2_u32 as _st_global_cs_v2_u32,
     st_global_cs_v4_f32 as _st_global_cs_v4_f32,
     st_global_cs_v4_u32 as _st_global_cs_v4_u32,
     st_global_v4_f32,
     st_global_v4_u32,
+    st_shared_v4_u32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_half2
@@ -63,8 +68,12 @@ _SM_COPY_MAX_GRID = DMA_COPY_MAX_GRID
 DEFAULT_ADD3_LOAD_CS = True
 DEFAULT_ADD3_STORE_CS = True
 _ADD3_MAX_GRID = 188
+_CODEC_MAX_GRID = 188
 _QUANT_BLOCK = 128
 _WARPS_PER_CTA = _THREADS // 32
+_SUBWARPS_PER_CTA = _THREADS // 16
+_MAX_SMEM_RMS_HIDDEN = 8192
+_MAX_SMEM_RMS_U32 = _MAX_SMEM_RMS_HIDDEN // 2
 _MX_SCALES_PER_BLOCK = 4
 _FP8_MAX = 448.0
 _INT8_MAX = 127.0
@@ -128,60 +137,6 @@ def _ld_global_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def _st_global_u32(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint32(value).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.u32 [$0], $1;",
-        "l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_global_f32(addr: Int64, value: Float32, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Float32(value).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.f32 [$0], $1;",
-        "l,f",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_global_u8(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint32(value).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.u8 [$0], $1;",
-        "l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _ld_global_v2_u32(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32]:
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
@@ -218,6 +173,176 @@ def _st_global_v2_u32(
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_cs_u32(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.u32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_cs_f32(addr: Int64, value: Float32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.u8 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_cs_u8(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(value).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.u8 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_v2_u32(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32]:
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _shfl_sync_idx_f32(
+    val: Float32, src_lane: Int32, mask_and_clamp: Int32, *, loc=None, ip=None
+) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(val).ir_value(loc=loc, ip=ip),
+                Int32(src_lane).ir_value(loc=loc, ip=ip),
+                Int32(mask_and_clamp).ir_value(loc=loc, ip=ip),
+            ],
+            "shfl.sync.idx.b32 $0, $1, $2, $3, 0xffffffff;",
+            "=f,f,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_sync_idx_u32(
+    val: Uint32, src_lane: Int32, mask_and_clamp: Int32, *, loc=None, ip=None
+) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(val).ir_value(loc=loc, ip=ip),
+                Int32(src_lane).ir_value(loc=loc, ip=ip),
+                Int32(mask_and_clamp).ir_value(loc=loc, ip=ip),
+            ],
+            "shfl.sync.idx.b32 $0, $1, $2, $3, 0xffffffff;",
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -579,6 +704,286 @@ def _mx_inv_scale(scale_byte: Uint32, *, loc=None, ip=None) -> Float32:
 
 
 @cute.jit
+def _load_bf16x8_cs(
+    src: cute.Tensor, elem0: Int64, aligned16: cutlass.Boolean
+) -> tuple[Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
+    addr = get_ptr_as_int64(src, elem0)
+    w0 = Uint32(0)
+    w1 = Uint32(0)
+    w2 = Uint32(0)
+    w3 = Uint32(0)
+    if aligned16:
+        w0, w1, w2, w3 = ld_global_cs_v4_u32(addr)
+    else:
+        w0, w1 = _ld_global_cs_v2_u32(addr)
+        w2, w3 = _ld_global_cs_v2_u32(addr + Int64(8))
+    v0, v1 = _unpack_bf16x2(w0)
+    v2, v3 = _unpack_bf16x2(w1)
+    v4, v5 = _unpack_bf16x2(w2)
+    v6, v7 = _unpack_bf16x2(w3)
+    return v0, v1, v2, v3, v4, v5, v6, v7
+
+
+@cute.jit
+def _store_bf16x8_cs(
+    dst: cute.Tensor,
+    elem0: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    v4: Float32,
+    v5: Float32,
+    v6: Float32,
+    v7: Float32,
+    aligned16: cutlass.Boolean,
+) -> None:
+    addr = get_ptr_as_int64(dst, elem0)
+    w0 = _pack_bf16x2(v0, v1)
+    w1 = _pack_bf16x2(v2, v3)
+    w2 = _pack_bf16x2(v4, v5)
+    w3 = _pack_bf16x2(v6, v7)
+    if aligned16:
+        _st_global_cs_v4_u32(addr, w0, w1, w2, w3)
+    else:
+        _st_global_cs_v2_u32(addr, w0, w1)
+        _st_global_cs_v2_u32(addr + Int64(8), w2, w3)
+
+
+@cute.jit
+def _load_payload_u32x2_cs(
+    payload: cute.Tensor, word0: Int64, aligned8: cutlass.Boolean
+) -> tuple[Uint32, Uint32]:
+    addr = get_ptr_as_int64(payload, word0)
+    p0 = Uint32(0)
+    p1 = Uint32(0)
+    if aligned8:
+        p0, p1 = _ld_global_cs_v2_u32(addr)
+    else:
+        p0 = _ld_global_cs_u32(addr)
+        p1 = _ld_global_cs_u32(addr + Int64(4))
+    return p0, p1
+
+
+@cute.jit
+def _store_payload_u32x2_cs(
+    payload: cute.Tensor,
+    word0: Int64,
+    p0: Uint32,
+    p1: Uint32,
+    aligned8: cutlass.Boolean,
+) -> None:
+    addr = get_ptr_as_int64(payload, word0)
+    if aligned8:
+        _st_global_cs_v2_u32(addr, p0, p1)
+    else:
+        _st_global_cs_u32(addr, p0)
+        _st_global_cs_u32(addr + Int64(4), p1)
+
+
+@cute.jit
+def _warp_amax_16(
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    v4: Float32,
+    v5: Float32,
+    v6: Float32,
+    v7: Float32,
+) -> Float32:
+    m0 = fmax_f32(
+        fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+        fmax_f32(fabs_f32(v2), fabs_f32(v3)),
+    )
+    m1 = fmax_f32(
+        fmax_f32(fabs_f32(v4), fabs_f32(v5)),
+        fmax_f32(fabs_f32(v6), fabs_f32(v7)),
+    )
+    amax = fmax_f32(m0, m1)
+    for offset in cutlass.range_constexpr(4):
+        amax = fmax_f32(
+            amax,
+            cute.arch.shuffle_sync_bfly(
+                # width=16 segment mask+clamp: ((32-16)<<8)|15 = 0x100F.
+                amax,
+                offset=8 >> offset,
+                mask_and_clamp=0x100F,
+            ),
+        )
+    return amax
+
+
+@cute.jit
+def _warp_amax_4(
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    v4: Float32,
+    v5: Float32,
+    v6: Float32,
+    v7: Float32,
+) -> Float32:
+    m0 = fmax_f32(
+        fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+        fmax_f32(fabs_f32(v2), fabs_f32(v3)),
+    )
+    m1 = fmax_f32(
+        fmax_f32(fabs_f32(v4), fabs_f32(v5)),
+        fmax_f32(fabs_f32(v6), fabs_f32(v7)),
+    )
+    amax = fmax_f32(m0, m1)
+    for offset in cutlass.range_constexpr(2):
+        amax = fmax_f32(
+            amax,
+            cute.arch.shuffle_sync_bfly(
+                # width=4 segment mask+clamp: ((32-4)<<8)|3 = 0x1C03.
+                amax,
+                offset=2 >> offset,
+                mask_and_clamp=0x1C03,
+            ),
+        )
+    return amax
+
+
+@cute.jit
+def _decode_payload_8(
+    codec: cutlass.Constexpr,
+    payload: cute.Tensor,
+    scales: cute.Tensor,
+    block: Int64,
+    sublane: Int32,
+    aligned8: cutlass.Boolean,
+    valid: cutlass.Boolean,
+) -> tuple[Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
+    scale = Float32(1.0)
+    if cutlass.const_expr(codec == "mx"):
+        scale_group = sublane >> Int32(2)
+        scale_lane = sublane & Int32(3)
+        sb = Uint32(127)
+        if valid:
+            if scale_lane == Int32(0):
+                scale_idx = block * Int64(_MX_SCALES_PER_BLOCK) + Int64(scale_group)
+                sb = _ld_global_cs_u8(get_ptr_as_int64(scales, scale_idx))
+        sb = _shfl_sync_idx_u32(sb, Int32(0), Int32(0x1C03))
+        scale = _mx_scale(sb)
+    else:
+        if valid:
+            if sublane == Int32(0):
+                scale = _ld_global_cs_f32(get_ptr_as_int64(scales, block))
+        scale = _shfl_sync_idx_f32(scale, Int32(0), Int32(0x100F))
+    v0 = Float32(0.0)
+    v1 = Float32(0.0)
+    v2 = Float32(0.0)
+    v3 = Float32(0.0)
+    v4 = Float32(0.0)
+    v5 = Float32(0.0)
+    v6 = Float32(0.0)
+    v7 = Float32(0.0)
+    if valid:
+        word0 = block * Int64(32) + Int64(sublane) * Int64(2)
+        p0, p1 = _load_payload_u32x2_cs(payload, word0, aligned8)
+        if cutlass.const_expr(codec == "i8"):
+            u0, u1, u2, u3 = _unpack_i8x4(p0)
+            u4, u5, u6, u7 = _unpack_i8x4(p1)
+        else:
+            u0, u1, u2, u3 = cvt_e4m3x4_to_f32x4(p0)
+            u4, u5, u6, u7 = cvt_e4m3x4_to_f32x4(p1)
+        v0 = u0 * scale
+        v1 = u1 * scale
+        v2 = u2 * scale
+        v3 = u3 * scale
+        v4 = u4 * scale
+        v5 = u5 * scale
+        v6 = u6 * scale
+        v7 = u7 * scale
+    return v0, v1, v2, v3, v4, v5, v6, v7
+
+
+@cute.jit
+def _quant_store_8(
+    codec: cutlass.Constexpr,
+    payload: cute.Tensor,
+    scales: cute.Tensor,
+    block: Int64,
+    sublane: Int32,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    v4: Float32,
+    v5: Float32,
+    v6: Float32,
+    v7: Float32,
+    aligned8: cutlass.Boolean,
+    valid: cutlass.Boolean,
+) -> None:
+    if cutlass.const_expr(codec == "mx"):
+        amax = _warp_amax_4(v0, v1, v2, v3, v4, v5, v6, v7)
+        scale_byte = _mx_scale_byte(amax)
+        scale_group = sublane >> Int32(2)
+        scale_lane = sublane & Int32(3)
+        if valid:
+            if scale_lane == Int32(0):
+                scale_idx = block * Int64(_MX_SCALES_PER_BLOCK) + Int64(scale_group)
+                _st_global_cs_u8(get_ptr_as_int64(scales, scale_idx), scale_byte)
+            inv_scale = _mx_inv_scale(scale_byte)
+            p0 = cvt_f32x4_to_e4m3x4(
+                v0 * inv_scale,
+                v1 * inv_scale,
+                v2 * inv_scale,
+                v3 * inv_scale,
+            )
+            p1 = cvt_f32x4_to_e4m3x4(
+                v4 * inv_scale,
+                v5 * inv_scale,
+                v6 * inv_scale,
+                v7 * inv_scale,
+            )
+            word0 = block * Int64(32) + Int64(sublane) * Int64(2)
+            _store_payload_u32x2_cs(payload, word0, p0, p1, aligned8)
+    else:
+        amax = _warp_amax_16(v0, v1, v2, v3, v4, v5, v6, v7)
+        inv_maximum = (1.0 / _INT8_MAX) if codec == "i8" else (1.0 / _FP8_MAX)
+        scale = amax * Float32(inv_maximum)
+        if not (amax > Float32(0.0)) or not (scale > Float32(0.0)):
+            scale = Float32(1.0)
+        if valid:
+            if sublane == Int32(0):
+                _st_global_cs_f32(get_ptr_as_int64(scales, block), scale)
+            inv_scale = div_rn_f32(Float32(1.0), scale)
+            if cutlass.const_expr(codec == "i8"):
+                p0 = _pack_i8x4(
+                    v0 * inv_scale,
+                    v1 * inv_scale,
+                    v2 * inv_scale,
+                    v3 * inv_scale,
+                )
+                p1 = _pack_i8x4(
+                    v4 * inv_scale,
+                    v5 * inv_scale,
+                    v6 * inv_scale,
+                    v7 * inv_scale,
+                )
+            else:
+                p0 = cvt_f32x4_to_e4m3x4(
+                    v0 * inv_scale,
+                    v1 * inv_scale,
+                    v2 * inv_scale,
+                    v3 * inv_scale,
+                )
+                p1 = cvt_f32x4_to_e4m3x4(
+                    v4 * inv_scale,
+                    v5 * inv_scale,
+                    v6 * inv_scale,
+                    v7 * inv_scale,
+                )
+            word0 = block * Int64(32) + Int64(sublane) * Int64(2)
+            _store_payload_u32x2_cs(payload, word0, p0, p1, aligned8)
+
+
+@cute.jit
 def _load_bf16x4(
     src: cute.Tensor, elem0: Int64
 ) -> tuple[Float32, Float32, Float32, Float32]:
@@ -602,37 +1007,6 @@ def _store_bf16x4(
         _pack_bf16x2(v0, v1),
         _pack_bf16x2(v2, v3),
     )
-
-
-@cute.jit
-def _warp_amax_32(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Float32:
-    amax = fmax_f32(
-        fmax_f32(fabs_f32(v0), fabs_f32(v1)),
-        fmax_f32(fabs_f32(v2), fabs_f32(v3)),
-    )
-    for offset in cutlass.range_constexpr(5):
-        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=16 >> offset))
-    return amax
-
-
-@cute.jit
-def _warp_amax_8(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Float32:
-    amax = fmax_f32(
-        fmax_f32(fabs_f32(v0), fabs_f32(v1)),
-        fmax_f32(fabs_f32(v2), fabs_f32(v3)),
-    )
-    for offset in cutlass.range_constexpr(3):
-        amax = fmax_f32(
-            amax,
-            cute.arch.shuffle_sync_bfly(
-                # CUDA's ``width=8`` encodes both the 8-lane clamp and the
-                # segment mask in the PTX ``c`` operand: ((32-8)<<8)|7.
-                amax,
-                offset=4 >> offset,
-                mask_and_clamp=0x1807,
-            ),
-        )
-    return amax
 
 
 class _FlagLaunch:
@@ -998,55 +1372,46 @@ class _QuantLaunch:
         gdim, _, _ = cute.arch.grid_dim()
         lane = Int32(tidx) & Int32(31)
         warp = Int32(tidx) >> Int32(5)
-        block = Int64(bidx) * Int64(_WARPS_PER_CTA) + Int64(warp)
-        step = Int64(gdim) * Int64(_WARPS_PER_CTA)
-        while block < blocks:
-            elem0 = block * Int64(_QUANT_BLOCK) + Int64(lane) * Int64(4)
-            v0, v1, v2, v3 = _load_bf16x4(src, elem0)
-            if cutlass.const_expr(self._codec == "mx"):
-                amax = _warp_amax_8(v0, v1, v2, v3)
-                scale_byte = _mx_scale_byte(amax)
-                scale_group = lane >> Int32(3)
-                scale_lane = lane & Int32(7)
-                if scale_lane == Int32(0):
-                    scale_idx = block * Int64(_MX_SCALES_PER_BLOCK) + Int64(scale_group)
-                    _st_global_u8(get_ptr_as_int64(scales, scale_idx), scale_byte)
-                inv_scale = _mx_inv_scale(scale_byte)
-                packed = cvt_f32x4_to_e4m3x4(
-                    v0 * inv_scale,
-                    v1 * inv_scale,
-                    v2 * inv_scale,
-                    v3 * inv_scale,
+        subwarp = lane >> Int32(4)
+        sublane = lane & Int32(15)
+        src_aligned16 = (get_ptr_as_int64(src, Int64(0)) & Int64(15)) == Int64(0)
+        payload_aligned8 = (get_ptr_as_int64(payload, Int64(0)) & Int64(7)) == Int64(0)
+        base_block = Int64(bidx) * Int64(_SUBWARPS_PER_CTA) + Int64(warp) * Int64(2)
+        step = Int64(gdim) * Int64(_SUBWARPS_PER_CTA)
+        while base_block < blocks:
+            block = base_block + Int64(subwarp)
+            valid = block < blocks
+            v0 = Float32(0.0)
+            v1 = Float32(0.0)
+            v2 = Float32(0.0)
+            v3 = Float32(0.0)
+            v4 = Float32(0.0)
+            v5 = Float32(0.0)
+            v6 = Float32(0.0)
+            v7 = Float32(0.0)
+            if valid:
+                elem0 = block * Int64(_QUANT_BLOCK) + Int64(sublane) * Int64(8)
+                v0, v1, v2, v3, v4, v5, v6, v7 = _load_bf16x8_cs(
+                    src, elem0, src_aligned16
                 )
-            else:
-                amax = _warp_amax_32(v0, v1, v2, v3)
-                maximum = _INT8_MAX if self._codec == "i8" else _FP8_MAX
-                scale = div_rn_f32(amax, Float32(maximum))
-                # Match the native ``amax > 0 ? amax / maximum : 1``
-                # predicate exactly.  In particular, unordered (NaN) and
-                # non-positive blocks use the unit scale instead of
-                # propagating a NaN scale into the wire representation.
-                if not (amax > Float32(0.0)):
-                    scale = Float32(1.0)
-                if lane == Int32(0):
-                    _st_global_f32(get_ptr_as_int64(scales, block), scale)
-                inv_scale = div_rn_f32(Float32(1.0), scale)
-                if cutlass.const_expr(self._codec == "i8"):
-                    packed = _pack_i8x4(
-                        v0 * inv_scale,
-                        v1 * inv_scale,
-                        v2 * inv_scale,
-                        v3 * inv_scale,
-                    )
-                else:
-                    packed = cvt_f32x4_to_e4m3x4(
-                        v0 * inv_scale,
-                        v1 * inv_scale,
-                        v2 * inv_scale,
-                        v3 * inv_scale,
-                    )
-            _st_global_u32(get_ptr_as_int64(payload, elem0 // Int64(4)), packed)
-            block += step
+            _quant_store_8(
+                self._codec,
+                payload,
+                scales,
+                block,
+                sublane,
+                v0,
+                v1,
+                v2,
+                v3,
+                v4,
+                v5,
+                v6,
+                v7,
+                payload_aligned8,
+                valid,
+            )
+            base_block += step
 
 
 @cute.jit
@@ -1112,13 +1477,24 @@ class _DequantStoreLaunch:
         gdim, _, _ = cute.arch.grid_dim()
         lane = Int32(tidx) & Int32(31)
         warp = Int32(tidx) >> Int32(5)
-        block = Int64(bidx) * Int64(_WARPS_PER_CTA) + Int64(warp)
-        step = Int64(gdim) * Int64(_WARPS_PER_CTA)
-        while block < blocks:
-            v0, v1, v2, v3 = _decode_payload(self._codec, payload, scales, block, lane)
-            elem0 = block * Int64(_QUANT_BLOCK) + Int64(lane) * Int64(4)
-            _store_bf16x4(out, elem0, v0, v1, v2, v3)
-            block += step
+        subwarp = lane >> Int32(4)
+        sublane = lane & Int32(15)
+        out_aligned16 = (get_ptr_as_int64(out, Int64(0)) & Int64(15)) == Int64(0)
+        payload_aligned8 = (get_ptr_as_int64(payload, Int64(0)) & Int64(7)) == Int64(0)
+        base_block = Int64(bidx) * Int64(_SUBWARPS_PER_CTA) + Int64(warp) * Int64(2)
+        step = Int64(gdim) * Int64(_SUBWARPS_PER_CTA)
+        while base_block < blocks:
+            block = base_block + Int64(subwarp)
+            valid = block < blocks
+            v0, v1, v2, v3, v4, v5, v6, v7 = _decode_payload_8(
+                self._codec, payload, scales, block, sublane, payload_aligned8, valid
+            )
+            if valid:
+                elem0 = block * Int64(_QUANT_BLOCK) + Int64(sublane) * Int64(8)
+                _store_bf16x8_cs(
+                    out, elem0, v0, v1, v2, v3, v4, v5, v6, v7, out_aligned16
+                )
+            base_block += step
 
 
 class _DequantAccumLaunch:
@@ -1399,60 +1775,252 @@ class _DequantAddQuantLaunch:
         gdim, _, _ = cute.arch.grid_dim()
         lane = Int32(tidx) & Int32(31)
         warp = Int32(tidx) >> Int32(5)
-        block = Int64(bidx) * Int64(_WARPS_PER_CTA) + Int64(warp)
-        step = Int64(gdim) * Int64(_WARPS_PER_CTA)
-        while block < blocks:
-            elem0 = block * Int64(_QUANT_BLOCK) + Int64(lane) * Int64(4)
-            a0, a1, a2, a3 = _load_bf16x4(local, elem0)
-            b0, b1, b2, b3 = _decode_payload(
-                self._codec, payload_in, scales_in, block, lane
+        subwarp = lane >> Int32(4)
+        sublane = lane & Int32(15)
+        local_aligned16 = (get_ptr_as_int64(local, Int64(0)) & Int64(15)) == Int64(0)
+        out_aligned16 = (get_ptr_as_int64(out, Int64(0)) & Int64(15)) == Int64(0)
+        pin_aligned8 = (get_ptr_as_int64(payload_in, Int64(0)) & Int64(7)) == Int64(0)
+        pout_aligned8 = (get_ptr_as_int64(payload_out, Int64(0)) & Int64(7)) == Int64(0)
+        base_block = Int64(bidx) * Int64(_SUBWARPS_PER_CTA) + Int64(warp) * Int64(2)
+        step = Int64(gdim) * Int64(_SUBWARPS_PER_CTA)
+        while base_block < blocks:
+            block = base_block + Int64(subwarp)
+            valid = block < blocks
+            b0, b1, b2, b3, b4, b5, b6, b7 = _decode_payload_8(
+                self._codec, payload_in, scales_in, block, sublane, pin_aligned8, valid
             )
-            v0 = a0 + b0
-            v1 = a1 + b1
-            v2 = a2 + b2
-            v3 = a3 + b3
-            if cutlass.const_expr(self._codec == "mx"):
-                amax = _warp_amax_8(v0, v1, v2, v3)
-                scale = _mx_scale_byte(amax)
-                scale_group = lane >> Int32(3)
-                scale_lane = lane & Int32(7)
-                if scale_lane == Int32(0):
-                    scale_idx = block * Int64(_MX_SCALES_PER_BLOCK) + Int64(scale_group)
-                    _st_global_u8(get_ptr_as_int64(scales_out, scale_idx), scale)
-                inv_scale = _mx_inv_scale(scale)
-                packed = cvt_f32x4_to_e4m3x4(
-                    v0 * inv_scale,
-                    v1 * inv_scale,
-                    v2 * inv_scale,
-                    v3 * inv_scale,
+            v0 = Float32(0.0)
+            v1 = Float32(0.0)
+            v2 = Float32(0.0)
+            v3 = Float32(0.0)
+            v4 = Float32(0.0)
+            v5 = Float32(0.0)
+            v6 = Float32(0.0)
+            v7 = Float32(0.0)
+            if valid:
+                elem0 = block * Int64(_QUANT_BLOCK) + Int64(sublane) * Int64(8)
+                a0, a1, a2, a3, a4, a5, a6, a7 = _load_bf16x8_cs(
+                    local, elem0, local_aligned16
                 )
-            else:
-                amax = _warp_amax_32(v0, v1, v2, v3)
-                maximum = _INT8_MAX if self._codec == "i8" else _FP8_MAX
-                scale = div_rn_f32(amax, Float32(maximum))
-                if not (amax > Float32(0.0)):
-                    scale = Float32(1.0)
-                if lane == Int32(0):
-                    _st_global_f32(get_ptr_as_int64(scales_out, block), scale)
-                inv_scale = div_rn_f32(Float32(1.0), scale)
-                if cutlass.const_expr(self._codec == "i8"):
-                    packed = _pack_i8x4(
-                        v0 * inv_scale,
-                        v1 * inv_scale,
-                        v2 * inv_scale,
-                        v3 * inv_scale,
-                    )
-                else:
-                    packed = cvt_f32x4_to_e4m3x4(
-                        v0 * inv_scale,
-                        v1 * inv_scale,
-                        v2 * inv_scale,
-                        v3 * inv_scale,
-                    )
-            _st_global_u32(get_ptr_as_int64(payload_out, elem0 // Int64(4)), packed)
+                v0 = a0 + b0
+                v1 = a1 + b1
+                v2 = a2 + b2
+                v3 = a3 + b3
+                v4 = a4 + b4
+                v5 = a5 + b5
+                v6 = a6 + b6
+                v7 = a7 + b7
+            _quant_store_8(
+                self._codec,
+                payload_out,
+                scales_out,
+                block,
+                sublane,
+                v0,
+                v1,
+                v2,
+                v3,
+                v4,
+                v5,
+                v6,
+                v7,
+                pout_aligned8,
+                valid,
+            )
             if cutlass.const_expr(self._store_bf16):
-                _store_bf16x4(out, elem0, v0, v1, v2, v3)
-            block += step
+                if valid:
+                    elem0 = block * Int64(_QUANT_BLOCK) + Int64(sublane) * Int64(8)
+                    _store_bf16x8_cs(
+                        out, elem0, v0, v1, v2, v3, v4, v5, v6, v7, out_aligned16
+                    )
+            base_block += step
+
+
+class _DequantAddRmsNormLaunch:
+    """Fused compressed-AG dequantize + residual add + RMSNorm epilogue.
+
+    Decodes each 128-element compressed block directly in registers, rounds to
+    BF16 to match unfused ``dequant_store`` bit-for-bit, adds ``residual``,
+    streams updated ``res_out`` via ``.cs``, caches the updated BF16 row in
+    shared memory (zero second HBM read), and writes ``norm_out``.
+    """
+
+    def __init__(self, codec: str, round_before_weight: bool) -> None:
+        self._codec = codec
+        self._round_before_weight = bool(round_before_weight)
+
+    @cute.jit
+    def __call__(
+        self,
+        res_out_ptr: cute.Pointer,
+        norm_out_ptr: cute.Pointer,
+        residual_ptr: cute.Pointer,
+        weight_ptr: cute.Pointer,
+        payload_ptr: cute.Pointer,
+        scales_ptr: cute.Pointer,
+        rows: Int64,
+        hidden: Int32,
+        eps: Float32,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            _one_tensor(res_out_ptr),
+            _one_tensor(norm_out_ptr),
+            _one_tensor(residual_ptr),
+            _one_tensor(weight_ptr),
+            _one_tensor(payload_ptr),
+            _one_tensor(scales_ptr),
+            rows,
+            hidden,
+            eps,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(_THREADS, 1, 1),
+            cluster=(1, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        res_out: cute.Tensor,
+        norm_out: cute.Tensor,
+        residual: cute.Tensor,
+        weight: cute.Tensor,
+        payload: cute.Tensor,
+        scales: cute.Tensor,
+        rows: Int64,
+        hidden: Int32,
+        eps: Float32,
+    ) -> None:
+        smem = cutlass.utils.SmemAllocator()
+        smem_row_u32 = smem.allocate_tensor(
+            Uint32, cute.make_layout((_MAX_SMEM_RMS_U32,)), byte_alignment=16
+        )
+        smem_warp_sum = smem.allocate_tensor(
+            Float32, cute.make_layout((_WARPS_PER_CTA,)), byte_alignment=16
+        )
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        lane = Int32(tidx) & Int32(31)
+        warp = Int32(tidx) >> Int32(5)
+        subwarp = lane >> Int32(4)
+        sublane = lane & Int32(15)
+        payload_aligned8 = (get_ptr_as_int64(payload, Int64(0)) & Int64(7)) == Int64(0)
+        blocks_per_row = hidden >> Int32(7)
+        smem_base = shared_ptr_to_u32(smem_row_u32.iterator)
+        row = Int64(bidx)
+        while row < rows:
+            row_elem0 = row * Int64(hidden)
+            row_block0 = row * Int64(blocks_per_row)
+            sum_sq = Float32(0.0)
+            b_base = Int32(warp) * Int32(2)
+            while b_base < blocks_per_row:
+                b = b_base + subwarp
+                valid = b < blocks_per_row
+                d0, d1, d2, d3, d4, d5, d6, d7 = _decode_payload_8(
+                    self._codec,
+                    payload,
+                    scales,
+                    row_block0 + Int64(b),
+                    sublane,
+                    payload_aligned8,
+                    valid,
+                )
+                if valid:
+                    # Match unfused dequant_store BF16 rounding before residual add.
+                    d0, d1 = _unpack_bf16x2(_pack_bf16x2(d0, d1))
+                    d2, d3 = _unpack_bf16x2(_pack_bf16x2(d2, d3))
+                    d4, d5 = _unpack_bf16x2(_pack_bf16x2(d4, d5))
+                    d6, d7 = _unpack_bf16x2(_pack_bf16x2(d6, d7))
+                    col = b * Int32(128) + sublane * Int32(8)
+                    rw = ld_global_cs_v4_u32(
+                        get_ptr_as_int64(residual, row_elem0 + Int64(col))
+                    )
+                    r0, r1 = _unpack_bf16x2(rw[0])
+                    r2, r3 = _unpack_bf16x2(rw[1])
+                    r4, r5 = _unpack_bf16x2(rw[2])
+                    r6, r7 = _unpack_bf16x2(rw[3])
+                    u0 = _pack_bf16x2(r0 + d0, r1 + d1)
+                    u1 = _pack_bf16x2(r2 + d2, r3 + d3)
+                    u2 = _pack_bf16x2(r4 + d4, r5 + d5)
+                    u3 = _pack_bf16x2(r6 + d6, r7 + d7)
+                    _st_global_cs_v4_u32(
+                        get_ptr_as_int64(res_out, row_elem0 + Int64(col)),
+                        u0,
+                        u1,
+                        u2,
+                        u3,
+                    )
+                    st_shared_v4_u32(smem_base + Uint32(col * Int32(2)), u0, u1, u2, u3)
+                    f0, f1 = _unpack_bf16x2(u0)
+                    f2, f3 = _unpack_bf16x2(u1)
+                    f4, f5 = _unpack_bf16x2(u2)
+                    f6, f7 = _unpack_bf16x2(u3)
+                    sum_sq = (
+                        sum_sq
+                        + (f0 * f0 + f1 * f1)
+                        + (f2 * f2 + f3 * f3)
+                        + (f4 * f4 + f5 * f5)
+                        + (f6 * f6 + f7 * f7)
+                    )
+                b_base += Int32(_SUBWARPS_PER_CTA)
+
+            for offset in cutlass.range_constexpr(5):
+                sum_sq = sum_sq + cute.arch.shuffle_sync_bfly(
+                    sum_sq, offset=16 >> offset
+                )
+            if lane == Int32(0):
+                smem_warp_sum[warp] = sum_sq
+            cute.arch.sync_threads()
+
+            total_sq = Float32(0.0)
+            for w_idx in cutlass.range_constexpr(_WARPS_PER_CTA):
+                total_sq = total_sq + smem_warp_sum[w_idx]
+            inv_rms = div_rn_f32(
+                Float32(1.0),
+                sqrt_rn_f32(div_rn_f32(total_sq, Float32(hidden)) + eps),
+            )
+
+            b = Int32(warp) * Int32(2) + subwarp
+            while b < blocks_per_row:
+                col = b * Int32(128) + sublane * Int32(8)
+                u0, u1, u2, u3 = ld_shared_v4_u32(smem_base + Uint32(col * Int32(2)))
+                ww = ld_global_v4_u32(get_ptr_as_int64(weight, Int64(col)))
+                f0, f1 = _unpack_bf16x2(u0)
+                f2, f3 = _unpack_bf16x2(u1)
+                f4, f5 = _unpack_bf16x2(u2)
+                f6, f7 = _unpack_bf16x2(u3)
+                w0, w1 = _unpack_bf16x2(ww[0])
+                w2, w3 = _unpack_bf16x2(ww[1])
+                w4, w5 = _unpack_bf16x2(ww[2])
+                w6, w7 = _unpack_bf16x2(ww[3])
+                n0 = f0 * inv_rms
+                n1 = f1 * inv_rms
+                n2 = f2 * inv_rms
+                n3 = f3 * inv_rms
+                n4 = f4 * inv_rms
+                n5 = f5 * inv_rms
+                n6 = f6 * inv_rms
+                n7 = f7 * inv_rms
+                if cutlass.const_expr(self._round_before_weight):
+                    n0, n1 = _unpack_bf16x2(_pack_bf16x2(n0, n1))
+                    n2, n3 = _unpack_bf16x2(_pack_bf16x2(n2, n3))
+                    n4, n5 = _unpack_bf16x2(_pack_bf16x2(n4, n5))
+                    n6, n7 = _unpack_bf16x2(_pack_bf16x2(n6, n7))
+                _st_global_cs_v4_u32(
+                    get_ptr_as_int64(norm_out, row_elem0 + Int64(col)),
+                    _pack_bf16x2(n0 * w0, n1 * w1),
+                    _pack_bf16x2(n2 * w2, n3 * w3),
+                    _pack_bf16x2(n4 * w4, n5 * w5),
+                    _pack_bf16x2(n6 * w6, n7 * w7),
+                )
+                b += Int32(_SUBWARPS_PER_CTA)
+
+            cute.arch.sync_threads()
+            row += Int64(gdim)
 
 
 def _dtype_type(dtype_name: str) -> type[cutlass.Numeric]:
@@ -1816,6 +2384,26 @@ def _compiled_dequant_add_quant(codec: str, store_bf16: bool) -> Callable:
     )
 
 
+@program_cache
+def _compiled_dequant_add_rms_norm(codec: str, round_before_weight: bool) -> Callable:
+    launch = _DequantAddRmsNormLaunch(codec, round_before_weight)
+    return _compile(
+        "comm.pcie_dma.dequant_add_rms_norm",
+        (codec, bool(round_before_weight)),
+        launch,
+        _fake_ptr(cutlass.BFloat16, 16),
+        _fake_ptr(cutlass.BFloat16, 16),
+        _fake_ptr(cutlass.BFloat16, 16),
+        _fake_ptr(cutlass.BFloat16, 16),
+        _fake_ptr(_payload_type(codec), 4),
+        _fake_ptr(_scale_type(codec), 4),
+        Int64(1),
+        Int32(128),
+        Float32(1e-5),
+        Int32(1),
+    )
+
+
 def _grid_for_packs(packs: int, *, max_grid: int = _MAX_GRID) -> int:
     return max(1, min(int(max_grid), (int(packs) + _THREADS - 1) // _THREADS))
 
@@ -1828,11 +2416,36 @@ def _add3_max_grid() -> int:
     return max(1, min(_ADD3_MAX_GRID, sms))
 
 
+def _codec_max_grid() -> int:
+    try:
+        sms = int(get_active_sm_count())
+    except (AssertionError, RuntimeError):
+        return _CODEC_MAX_GRID
+    return max(1, min(_CODEC_MAX_GRID, sms))
+
+
 def _grid_for_quant_blocks(blocks: int) -> int:
     return max(
         1,
-        min(_MAX_GRID, (int(blocks) + _WARPS_PER_CTA - 1) // _WARPS_PER_CTA),
+        min(
+            _codec_max_grid(),
+            (int(blocks) + _SUBWARPS_PER_CTA - 1) // _SUBWARPS_PER_CTA,
+        ),
     )
+
+
+def _grid_for_accum_blocks(blocks: int) -> int:
+    return max(
+        1,
+        min(
+            _codec_max_grid(),
+            (int(blocks) + _WARPS_PER_CTA - 1) // _WARPS_PER_CTA,
+        ),
+    )
+
+
+def _grid_for_rms_rows(rows: int) -> int:
+    return max(1, min(_codec_max_grid(), int(rows)))
 
 
 def _ptr(dtype: type[cutlass.Numeric], address: int, align: int) -> cute.Pointer:
@@ -1857,6 +2470,8 @@ class DmaLaunchers:
     dequant_accum: Callable | None = None
     dequant_add_quant_false: Callable | None = None
     dequant_add_quant_true: Callable | None = None
+    dequant_add_rms_norm_rbw_false: Callable | None = None
+    dequant_add_rms_norm_rbw_true: Callable | None = None
 
     @property
     def __b12x_dependencies__(self):
@@ -1875,6 +2490,8 @@ class DmaLaunchers:
             self.dequant_accum,
             self.dequant_add_quant_false,
             self.dequant_add_quant_true,
+            self.dequant_add_rms_norm_rbw_false,
+            self.dequant_add_rms_norm_rbw_true,
         )
 
     @property
@@ -1934,6 +2551,12 @@ def compile_launchers(
         if compressed
         else None,
         dequant_add_quant_true=_compiled_dequant_add_quant(codec, True)
+        if compressed
+        else None,
+        dequant_add_rms_norm_rbw_false=_compiled_dequant_add_rms_norm(codec, False)
+        if compressed
+        else None,
+        dequant_add_rms_norm_rbw_true=_compiled_dequant_add_rms_norm(codec, True)
         if compressed
         else None,
     )
@@ -2284,7 +2907,7 @@ class DmaKernels:
             *(_ptr(_payload_type(codec), address, 4) for address in payloads),
             *(_ptr(_scale_type(codec), address, 4) for address in scales),
             blocks,
-            _grid_for_quant_blocks(blocks),
+            _grid_for_accum_blocks(blocks),
             current_cuda_stream(),
         )
 
@@ -2318,6 +2941,87 @@ class DmaKernels:
             _ptr(_scale_type(codec), scales_out_ptr, 4),
             blocks,
             _grid_for_quant_blocks(blocks),
+            current_cuda_stream(),
+        )
+
+    def _dequant_add_rms_norm(
+        self,
+        codec: str,
+        res_out_ptr: int,
+        norm_out_ptr: int,
+        residual_ptr: int,
+        weight_ptr: int,
+        payload_ptr: int,
+        scales_ptr: int,
+        rows: int,
+        hidden: int,
+        eps: float,
+        round_before_weight: bool,
+    ) -> None:
+        rows_i = int(rows)
+        hidden_i = int(hidden)
+        eps_f = float(eps)
+        if not (math.isfinite(eps_f) and eps_f >= 0.0):
+            raise ValueError(
+                f"DMA dequant_add_rms_norm requires finite non-negative eps, got {eps!r}"
+            )
+        if rows_i <= 0:
+            return
+        if (
+            hidden_i <= 0
+            or hidden_i % _QUANT_BLOCK != 0
+            or hidden_i > _MAX_SMEM_RMS_HIDDEN
+        ):
+            raise ValueError(
+                f"DMA dequant_add_rms_norm requires hidden divisible by {_QUANT_BLOCK} "
+                f"and <= {_MAX_SMEM_RMS_HIDDEN}, got {hidden_i}"
+            )
+        res_out_addr = int(res_out_ptr)
+        norm_out_addr = int(norm_out_ptr)
+        residual_addr = int(residual_ptr)
+        weight_addr = int(weight_ptr)
+        payload_addr = int(payload_ptr)
+        scales_addr = int(scales_ptr)
+        for label, addr in (
+            ("res_out", res_out_addr),
+            ("norm_out", norm_out_addr),
+            ("residual", residual_addr),
+            ("weight", weight_addr),
+        ):
+            if (addr & 15) != 0:
+                raise ValueError(
+                    f"DMA dequant_add_rms_norm requires 16-byte aligned {label} pointer, "
+                    f"got {hex(addr)}"
+                )
+        if (payload_addr & 3) != 0:
+            raise ValueError(
+                f"DMA dequant_add_rms_norm requires 4-byte aligned payload pointer, "
+                f"got {hex(payload_addr)}"
+            )
+        if (scales_addr & 3) != 0:
+            raise ValueError(
+                f"DMA dequant_add_rms_norm requires 4-byte aligned scales pointer, "
+                f"got {hex(scales_addr)}"
+            )
+        launchers = self._require_launchers()
+        raw = (
+            launchers.dequant_add_rms_norm_rbw_true
+            if round_before_weight
+            else launchers.dequant_add_rms_norm_rbw_false
+        )
+        if raw is None:
+            raise RuntimeError("DMA dequant_add_rms_norm launcher was not prepared")
+        raw(
+            _ptr(cutlass.BFloat16, res_out_addr, 16),
+            _ptr(cutlass.BFloat16, norm_out_addr, 16),
+            _ptr(cutlass.BFloat16, residual_addr, 16),
+            _ptr(cutlass.BFloat16, weight_addr, 16),
+            _ptr(_payload_type(codec), payload_addr, 4),
+            _ptr(_scale_type(codec), scales_addr, 4),
+            rows_i,
+            hidden_i,
+            eps_f,
+            _grid_for_rms_rows(rows_i),
             current_cuda_stream(),
         )
 
@@ -2368,6 +3072,36 @@ def _install_codec_methods() -> None:
                     scales_out,
                     elems,
                     store_bf16,
+                )
+            ),
+        )
+        setattr(
+            DmaKernels,
+            f"dma_dequant_add_rms_norm{suffix}",
+            lambda self,
+            res_out,
+            norm_out,
+            residual,
+            weight,
+            payload,
+            scales,
+            rows,
+            hidden,
+            eps,
+            round_before_weight=True,
+            _codec=codec: (
+                self._dequant_add_rms_norm(
+                    _codec,
+                    res_out,
+                    norm_out,
+                    residual,
+                    weight,
+                    payload,
+                    scales,
+                    rows,
+                    hidden,
+                    eps,
+                    round_before_weight,
                 )
             ),
         )

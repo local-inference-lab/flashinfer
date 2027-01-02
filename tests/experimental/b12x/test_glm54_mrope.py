@@ -948,3 +948,167 @@ def test_glm54_mrope_aliasing_guards_and_fused_qkv_cuda():
     torch.testing.assert_close(qkv[:, :, :192], q_pass, atol=0.0, rtol=0.0)
     torch.testing.assert_close(qkv[:, :q_heads, 192:256], q_ref, atol=0.0, rtol=0.0)
     torch.testing.assert_close(qkv[:, q_heads:, 192:256], k_ref, atol=0.0, rtol=0.0)
+
+
+def test_glm54_mrope_q_out_col_offset_2d_3d_compile_and_bounds_cuda():
+    """Verify q_out_col_offset works for 2D/3D, prepared plans, torch.compile, and rejects OOB offsets."""
+    device = _require_cuda()
+    tokens, q_heads, rope_dim = 16, 8, DEFAULT_ROPE_DIM
+    prefix_cols, suffix_cols = 128, 64
+    wide_dim = prefix_cols + rope_dim + suffix_cols
+    inv_freq = compute_inv_freq(rope_dim, DEFAULT_ROPE_THETA, device=device)
+    pos = _make_multimodal_positions(tokens, device=device)
+
+    # 3D layout: [tokens, q_heads, rope_dim] -> [tokens, q_heads, wide_dim] at prefix_cols.
+    q3 = torch.randn(tokens, q_heads, rope_dim, device=device, dtype=torch.bfloat16)
+    k3 = torch.randn(tokens, 2, rope_dim, device=device, dtype=torch.bfloat16)
+    q3_ref, k3_ref = _reference_glm54_mrope_qk(q3, k3, pos, inv_freq)
+    q3_out = torch.randn(tokens, q_heads, wide_dim, device=device, dtype=torch.bfloat16)
+    q3_orig = q3_out.clone()
+    k3_out = torch.empty_like(k3)
+    apply_interleaved_mrope_qk(
+        q3, k3, pos, inv_freq, q_out=q3_out, k_out=k3_out, q_out_col_offset=prefix_cols
+    )
+    torch.testing.assert_close(
+        q3_out[..., :prefix_cols], q3_orig[..., :prefix_cols], atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        q3_out[..., prefix_cols : prefix_cols + rope_dim], q3_ref, atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        q3_out[..., prefix_cols + rope_dim :],
+        q3_orig[..., prefix_cols + rope_dim :],
+        atol=0.0,
+        rtol=0.0,
+    )
+    torch.testing.assert_close(k3_out, k3_ref, atol=0.0, rtol=0.0)
+
+    # 2D layout: [tokens, rope_dim] -> [tokens, wide_dim] at prefix_cols (both direct and prepared).
+    q2 = torch.randn(tokens, rope_dim, device=device, dtype=torch.bfloat16)
+    q2_ref, _ = _reference_glm54_mrope_qk(q2, None, pos, inv_freq)
+    q2_out = torch.randn(tokens, wide_dim, device=device, dtype=torch.bfloat16)
+    q2_orig = q2_out.clone()
+    apply_interleaved_mrope_qk(
+        q2, None, pos, inv_freq, q_out=q2_out, q_out_col_offset=prefix_cols
+    )
+    torch.testing.assert_close(
+        q2_out[:, :prefix_cols], q2_orig[:, :prefix_cols], atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        q2_out[:, prefix_cols : prefix_cols + rope_dim], q2_ref, atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        q2_out[:, prefix_cols + rope_dim :],
+        q2_orig[:, prefix_cols + rope_dim :],
+        atol=0.0,
+        rtol=0.0,
+    )
+
+    plan = plan_mrope(
+        device=device,
+        rope_dim=rope_dim,
+        position_axes=3,
+        mrope_section=DEFAULT_MROPE_SECTION,
+        mrope_interleaved=True,
+        dtype=torch.bfloat16,
+        position_dtype=torch.int64,
+    )
+
+    q_prime = q2.clone()
+    with PreparationSession(device=device, autotune=False) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="mrope_offset_test",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(q_prime, None, pos, inv_freq)
+                    ),
+                ),
+            )
+        )
+
+        q2_out_plan = q2_orig.clone()
+        run_mrope(
+            plan,
+            q2,
+            None,
+            pos,
+            inv_freq,
+            q_out=q2_out_plan,
+            q_out_col_offset=prefix_cols,
+        )
+        torch.testing.assert_close(
+            q2_out_plan[:, :prefix_cols], q2_orig[:, :prefix_cols], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            q2_out_plan[:, prefix_cols : prefix_cols + rope_dim],
+            q2_ref,
+            atol=0.0,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            q2_out_plan[:, prefix_cols + rope_dim :],
+            q2_orig[:, prefix_cols + rope_dim :],
+            atol=0.0,
+            rtol=0.0,
+        )
+
+        # torch.compile(fullgraph=True) with q_out_col_offset on 3D and 2D layouts.
+        def _compiled_fn(q_in, pos_in, freq_in, dst):
+            run_mrope(
+                plan,
+                q_in,
+                None,
+                pos_in,
+                freq_in,
+                q_out=dst,
+                q_out_col_offset=prefix_cols,
+            )
+            return dst
+
+        compiled = torch.compile(_compiled_fn, fullgraph=True)
+        q3_compiled = q3_orig.clone()
+        compiled(q3, pos, inv_freq, q3_compiled)
+        torch.testing.assert_close(
+            q3_compiled[..., :prefix_cols],
+            q3_orig[..., :prefix_cols],
+            atol=0.0,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            q3_compiled[..., prefix_cols : prefix_cols + rope_dim],
+            q3_ref,
+            atol=0.0,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            q3_compiled[..., prefix_cols + rope_dim :],
+            q3_orig[..., prefix_cols + rope_dim :],
+            atol=0.0,
+            rtol=0.0,
+        )
+
+        q2_compiled = q2_orig.clone()
+        compiled(q2, pos, inv_freq, q2_compiled)
+        torch.testing.assert_close(
+            q2_compiled[:, prefix_cols : prefix_cols + rope_dim],
+            q2_ref,
+            atol=0.0,
+            rtol=0.0,
+        )
+
+    # Negative and out-of-bounds positive offsets raise ValueError without mutating q_out.
+    for bad_offset in (-1, -rope_dim, -2 * rope_dim, wide_dim - rope_dim + 1, wide_dim):
+        q3_guard = q3_orig.clone()
+        with pytest.raises(ValueError, match="q_out_col_offset"):
+            apply_interleaved_mrope_qk(
+                q3, None, pos, inv_freq, q_out=q3_guard, q_out_col_offset=bad_offset
+            )
+        assert torch.equal(q3_guard, q3_orig)
+
+        q2_guard = q2_orig.clone()
+        with pytest.raises(ValueError, match="q_out_col_offset"):
+            apply_interleaved_mrope_qk(
+                q2, None, pos, inv_freq, q_out=q2_guard, q_out_col_offset=bad_offset
+            )
+        assert torch.equal(q2_guard, q2_orig)

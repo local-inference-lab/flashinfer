@@ -21,7 +21,11 @@ options must match between planning and execution. ``residual_out=residual``
 updates the residual in place; normalized output requires separate storage.
 For FP32 residuals and BF16 normalized output, use an FP32 residual tensor and
 BF16 ``out`` at both calls. These options specialize the existing one-shot
-kernel; DMA and hierarchical collectives do not provide this operation.
+kernel. ``DmaAllReduce`` separately provides BF16
+``all_reduce_fused_add_rms_norm`` (gated by ``supports_fused_add_rms_norm``) on
+row-aligned compressed rings (``hidden <= 8192``), using the same
+``(out, residual_out)`` return convention; hierarchical collectives do not
+provide this operation.
 
 - ``AllReduce``: peer-safe world-size dispatch. TP2-TP8 use the all-peer
   oneshot path; single-channel TP9/TP10 auto preparation attempts direct
@@ -31,7 +35,8 @@ kernel; DMA and hierarchical collectives do not provide this operation.
 - ``OneshotAllReduce``: low-level one-shot all-reduce
   (+ ``all_reduce_fused_add_rms_norm``).
 - ``DmaAllReduce``: CE-copy ring reduce-scatter + all-gather for prefill
-  sizes, preserving explicitly configured transport crossovers.
+  sizes (+ ``all_reduce_fused_add_rms_norm`` on row-aligned compressed rings),
+  preserving explicitly configured transport crossovers.
 - ``PCIeTwoShotBF16``: single-rounding BF16 reduce-scatter, all-gather, and
   all-reduce with FP32 accumulation followed by one BF16 rounding.
 - ``TwoShotReduceScatter``: two-shot sequence-parallel collectives with

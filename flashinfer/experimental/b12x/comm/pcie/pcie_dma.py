@@ -12,6 +12,7 @@ replay without host patching.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
@@ -81,6 +82,7 @@ PCIE_DMA_SUPPORTS_HALF_SLOT_AR = True
 PCIE_DMA_RS_SUPPORTS_P2P_DONE_EVENT = True
 PCIE_DMA_SUPPORTS_SYM_AG_FAST = True
 _AG_SINGLE_PIECE_MAX_BYTES = 3 << 20
+_MEMOP_COMPRESSED_SINGLE_PIECE_MAX_BYTES = 16 << 20
 
 
 class _ScratchSlabView:
@@ -981,6 +983,11 @@ class PCIeDmaAllReduce:
         """Persistent CUDA event recorded after ReduceScatter P2P finishes (before dma_add3)."""
         return self._p2p_done_event
 
+    @property
+    def uses_memop_sync(self) -> bool:
+        """True when this channel uses zero-SM CUDA stream memory-op synchronization."""
+        return bool(getattr(self, "_use_memop_sync", False))
+
     @staticmethod
     def _done_slot_tp4(dst: int, src: int) -> int:
         return _MEMOP_DONE_TP4_FLAG_BASE + dst * 3 + (src - int(src > dst))
@@ -1295,6 +1302,64 @@ class PCIeDmaAllReduce:
         if out is None:
             out = torch.empty_like(inp)
         return state.run(inp, out=out)
+
+    def supports_fused_add_rms_norm(self, inp: torch.Tensor) -> bool:
+        """True when compressed-ring AG can fuse dequantize + residual add + RMSNorm."""
+        return (
+            not self._closed
+            and getattr(self, "all_reduce_capable", True)
+            and self.world_size != 16
+            and self._fp8 in ("ring", "i8_ring", "mx_ring")
+            and inp.ndim == 2
+            and inp.dtype == torch.bfloat16
+            and inp.is_contiguous()
+            and inp.shape[0] > 0
+            and inp.shape[0] % self.world_size == 0
+            and inp.shape[1] > 0
+            and inp.shape[1] % FP8_QUANT_BLOCK == 0
+            and inp.shape[1] <= 8192
+            and self.should_allreduce(inp)
+        )
+
+    def all_reduce_fused_add_rms_norm(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float = 1e-6,
+        *,
+        plan: Plan,
+        out: Optional[torch.Tensor] = None,
+        residual_out: Optional[torch.Tensor] = None,
+        round_before_weight: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run compressed-ring all-reduce with fused AG dequant + residual add + RMSNorm.
+
+        Matches the ``comm.pcie`` fused-epilogue convention: returns
+        ``(out, residual_out)`` where ``out`` is the normalized activation and
+        ``residual_out`` is the updated residual. ``residual_out`` may alias
+        ``residual`` exactly (in-place update); ``out`` must have disjoint
+        storage.
+        """
+        state = require_prepared(plan, "comm.pcie", self.device)
+        if not hasattr(state, "require_runtime") or not hasattr(
+            state, "run_fused_add_rms_norm"
+        ):
+            raise TypeError("plan does not contain a prepared DMA channel")
+        state.require_runtime(self)
+        if out is None:
+            out = torch.empty_like(residual)
+        if residual_out is None:
+            residual_out = torch.empty_like(residual)
+        return state.run_fused_add_rms_norm(
+            inp,
+            residual,
+            weight,
+            float(epsilon),
+            out=out,
+            residual_out=residual_out,
+            round_before_weight=bool(round_before_weight),
+        )
 
     def supports_segmented_all_gather(self) -> bool:
         """Return True: this channel supports multi-segment ``dma_copy`` AllGather."""
@@ -1778,6 +1843,97 @@ class PCIeDmaAllReduce:
             return self._run_prepared_fp32_ring_tp9(inp, out)
         return self._run_prepared_ring(inp, out)
 
+    def _run_prepared_fused_add_rms_norm(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+        *,
+        out: torch.Tensor,
+        residual_out: torch.Tensor,
+        round_before_weight: bool,
+        state,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        state.require_runtime(self)
+        torch.cuda.set_device(self.device)
+        eps_f = float(epsilon)
+        if not (math.isfinite(eps_f) and eps_f >= 0.0):
+            raise ValueError(
+                f"epsilon must be finite and non-negative, got {epsilon!r}"
+            )
+        if not self.supports_fused_add_rms_norm(inp):
+            raise ValueError(
+                "input does not satisfy compressed-ring fused add+RMSNorm requirements "
+                f"(fp8={self._fp8!r}, shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
+        for label, tensor in (
+            ("residual", residual),
+            ("out", out),
+            ("residual_out", residual_out),
+        ):
+            if (
+                tensor.shape != inp.shape
+                or tensor.dtype != torch.bfloat16
+                or tensor.device != self.device
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{label} must be contiguous BF16 matching input shape on {self.device}"
+                )
+            if tensor.data_ptr() % 16 != 0:
+                raise ValueError(
+                    f"{label} must be 16-byte aligned for fused add+RMSNorm"
+                )
+        if (
+            weight.shape != (inp.shape[1],)
+            or weight.dtype != torch.bfloat16
+            or weight.device != self.device
+            or not weight.is_contiguous()
+        ):
+            raise ValueError(
+                f"weight must be contiguous BF16 ({inp.shape[1]},) on {self.device}"
+            )
+        if weight.data_ptr() % 16 != 0:
+            raise ValueError("weight must be 16-byte aligned for fused add+RMSNorm")
+
+        out_begin = out.data_ptr()
+        out_end = out_begin + out.numel() * out.element_size()
+        res_out_begin = residual_out.data_ptr()
+        res_out_end = res_out_begin + residual_out.numel() * residual_out.element_size()
+        residual_begin = residual.data_ptr()
+        residual_end = residual_begin + residual.numel() * residual.element_size()
+        weight_begin = weight.data_ptr()
+        weight_end = weight_begin + weight.numel() * weight.element_size()
+        if out_begin < res_out_end and res_out_begin < out_end:
+            raise ValueError("out and residual_out must not overlap")
+        if (
+            res_out_begin != residual_begin
+            and res_out_begin < residual_end
+            and residual_begin < res_out_end
+        ):
+            raise ValueError("residual_out may only alias residual exactly")
+        if out_begin < residual_end and residual_begin < out_end:
+            raise ValueError("out must not overlap residual")
+        if (out_begin < weight_end and weight_begin < out_end) or (
+            res_out_begin < weight_end and weight_begin < res_out_end
+        ):
+            raise ValueError("fused add+RMSNorm outputs must not overlap weight")
+
+        self._run_prepared_ring(
+            inp,
+            residual_out,
+            fused_rms=(
+                residual,
+                weight,
+                residual_out,
+                out,
+                eps_f,
+                bool(round_before_weight),
+            ),
+        )
+        return out, residual_out
+
     def _run_prepared_fp32_ring_tp9(
         self, inp: torch.Tensor, out: torch.Tensor
     ) -> torch.Tensor:
@@ -1932,7 +2088,15 @@ class PCIeDmaAllReduce:
         self._finish_done_barrier(main, use_memop=True)
         return out
 
-    def _run_prepared_ring(self, inp: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    def _run_prepared_ring(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        fused_rms: Optional[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float, bool]
+        ] = None,
+    ) -> torch.Tensor:
         kernels = self._kernels
         world = self.world_size
         rank = self.rank
@@ -1970,14 +2134,21 @@ class PCIeDmaAllReduce:
             quantize = kernels.dma_quant_i8
             dequantize_store = kernels.dma_dequant_store_i8
             dequantize_add_quant = kernels.dma_dequant_add_quant_i8
+            dequantize_add_rms_norm = getattr(
+                kernels, "dma_dequant_add_rms_norm_i8", None
+            )
         elif wire_codec == "mx":
             quantize = kernels.dma_quant_mx
             dequantize_store = kernels.dma_dequant_store_mx
             dequantize_add_quant = kernels.dma_dequant_add_quant_mx
+            dequantize_add_rms_norm = getattr(
+                kernels, "dma_dequant_add_rms_norm_mx", None
+            )
         else:
             quantize = kernels.dma_quant
             dequantize_store = kernels.dma_dequant_store
             dequantize_add_quant = kernels.dma_dequant_add_quant
+            dequantize_add_rms_norm = getattr(kernels, "dma_dequant_add_rms_norm", None)
 
         base = out.data_ptr()
 
@@ -1989,6 +2160,47 @@ class PCIeDmaAllReduce:
         pieces = self._pick_pieces(shard_elems, shard_bytes)
         if compressed_ag and (shard_elems // pieces) % FP8_QUANT_BLOCK != 0:
             pieces = 1
+        use_memop = getattr(self, "_use_memop_sync", False)
+        if (
+            compressed_ring
+            and use_memop
+            and self._pieces_override <= 0
+            and shard_bytes <= _MEMOP_COMPRESSED_SINGLE_PIECE_MAX_BYTES
+        ):
+            # Single-piece compressed memop rings halve SM codec launches and
+            # CE sync ops for <= 16 MiB shards (e.g. 4K ping-pong microbatches),
+            # reducing SM preemption and 300 W TDP contention during overlap.
+            pieces = 1
+        if fused_rms is not None:
+            if not compressed_ring or dequantize_add_rms_norm is None:
+                raise ValueError(
+                    "fused add+RMSNorm requires a compressed ring with a prepared "
+                    "fused epilogue launcher"
+                )
+            (
+                fused_residual,
+                fused_weight,
+                fused_res_out,
+                fused_norm_out,
+                fused_eps,
+                fused_rbw,
+            ) = fused_rms
+            fused_hidden = int(inp.shape[1])
+            shard_rows = shard_elems // fused_hidden
+            if shard_rows % pieces != 0:
+                valid_pieces = [p for p in range(1, pieces + 1) if shard_rows % p == 0]
+                pieces = valid_pieces[-1] if valid_pieces else 1
+            piece_rows = shard_rows // pieces
+            resid_base = fused_residual.data_ptr()
+            res_out_base = fused_res_out.data_ptr()
+            norm_out_base = fused_norm_out.data_ptr()
+            weight_ptr = fused_weight.data_ptr()
+        else:
+            fused_hidden = 0
+            piece_rows = 0
+            resid_base = res_out_base = norm_out_base = weight_ptr = 0
+            fused_eps = 0.0
+            fused_rbw = True
         piece_elems = shard_elems // pieces
         piece_bytes = piece_elems * elem
         # Compressed slices are piece-contiguous: [payload][scales] per piece.
@@ -2027,7 +2239,6 @@ class PCIeDmaAllReduce:
         flag_stream = self._flag_stream
         copied = self._copied_events
         sent = self._sent_events
-        use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
         if not use_memop:
             flag_stream.wait_event(self._input_ready)
@@ -2050,6 +2261,18 @@ class PCIeDmaAllReduce:
                 recv_chunk = (rank - (k - (world - 1))) % world
             compressed_reduce = compressed_ring and reduce_phase
             compressed_step = compressed_reduce or (compressed_ag and not reduce_phase)
+            if compressed_reduce and k == 0 and use_memop:
+                # Quantize all pieces up front so copy_stream pipelines k=0 pieces
+                # back-to-back without stalling behind p=0's receive/reduce.
+                for p in range(pieces):
+                    send_src = fp8_stage_piece(send_chunk, p)
+                    quantize(
+                        in_piece_ptr(send_chunk, p),
+                        send_src,
+                        send_src + piece_elems,
+                        piece_elems,
+                    )
+                    self._a2a_qdone[p].record(main)
             if compressed_step and k == world - 1:
                 # The AG-only mode quantizes the fully reduced owner chunk
                 # here.  The FP8 ring's fused final reduce hop already
@@ -2075,16 +2298,31 @@ class PCIeDmaAllReduce:
                 # all ranks receive bit-identical BF16 values for every shard.
                 for p in range(pieces):
                     owner_stage = fp8_stage_piece(send_chunk, p)
-                    dequantize_store(
-                        piece_ptr(send_chunk, p),
-                        owner_stage,
-                        owner_stage + piece_elems,
-                        piece_elems,
-                    )
+                    if fused_rms is not None:
+                        byte_off = send_chunk * shard_bytes + p * piece_bytes
+                        dequantize_add_rms_norm(
+                            res_out_base + byte_off,
+                            norm_out_base + byte_off,
+                            resid_base + byte_off,
+                            weight_ptr,
+                            owner_stage,
+                            owner_stage + piece_elems,
+                            piece_rows,
+                            fused_hidden,
+                            fused_eps,
+                            fused_rbw,
+                        )
+                    else:
+                        dequantize_store(
+                            piece_ptr(send_chunk, p),
+                            owner_stage,
+                            owner_stage + piece_elems,
+                            piece_elems,
+                        )
             for p in range(pieces):
                 if compressed_reduce:
                     send_src = fp8_stage_piece(send_chunk, p)
-                    if k == 0:
+                    if k == 0 and not use_memop:
                         quantize(
                             in_piece_ptr(send_chunk, p),
                             send_src,
@@ -2120,13 +2358,18 @@ class PCIeDmaAllReduce:
                             self._a2a_qdone[p] if k == 0 else add_done[p]
                         )
                     elif compressed_step and k == world - 1:
-                        copy_stream.wait_event(self._ag_ready)
+                        copy_stream.wait_event(
+                            add_done[p]
+                            if (compressed_ring and use_memop)
+                            else self._ag_ready
+                        )
                     elif k > 0:
                         copy_stream.wait_event(add_done[p])
                     kernels.dma_copy(send_dst, send_src, send_bytes)
                     if use_memop:
                         kernels.dma_copy(self._flag_ptr(nxt, s_idx), const_one, 4)
-                        sent[s_idx].record(copy_stream)
+                        if reduce_phase and not compressed_ring:
+                            sent[s_idx].record(copy_stream)
                     else:
                         copied[s_idx].record(copy_stream)
                 if not use_memop:
@@ -2137,9 +2380,9 @@ class PCIeDmaAllReduce:
                             self._send_counter_ptr(s_idx),
                         )
                         sent[s_idx].record(flag_stream)
-                if not use_memop or compressed_step:
+                if not use_memop:
                     main.wait_event(sent[s_idx])
-                elif not reduce_phase:
+                elif not reduce_phase and not compressed_ring:
                     # Wait only for the RS send of `recv_chunk` from (world - 1) steps ago
                     # so `out[recv_chunk]` is safe to overwrite (even if inp is out) without
                     # self-serializing `main` on the current step's outgoing CE copy.
@@ -2157,7 +2400,7 @@ class PCIeDmaAllReduce:
                             reduced,
                             reduced + piece_elems,
                             piece_elems,
-                            k == world - 2,
+                            False,
                         )
                     else:
                         kernels.dma_add(
@@ -2175,12 +2418,27 @@ class PCIeDmaAllReduce:
                     # dequantization to overlap the next hop's CE copy with
                     # this rank's read-only dequant/store.
                     add_done[p].record(main)
-                    dequantize_store(
-                        piece_ptr(recv_chunk, p),
-                        payload,
-                        payload + piece_elems,
-                        piece_elems,
-                    )
+                    if fused_rms is not None:
+                        byte_off = recv_chunk * shard_bytes + p * piece_bytes
+                        dequantize_add_rms_norm(
+                            res_out_base + byte_off,
+                            norm_out_base + byte_off,
+                            resid_base + byte_off,
+                            weight_ptr,
+                            payload,
+                            payload + piece_elems,
+                            piece_rows,
+                            fused_hidden,
+                            fused_eps,
+                            fused_rbw,
+                        )
+                    else:
+                        dequantize_store(
+                            piece_ptr(recv_chunk, p),
+                            payload,
+                            payload + piece_elems,
+                            piece_elems,
+                        )
                 else:
                     # Forwarding reads scratch_piece(rank, k, p) verbatim, so
                     # publish readiness right after waiting to overlap the
@@ -4150,6 +4408,26 @@ class PCIeDmaAllReduce:
                     FP8_QUANT_BLOCK,
                     True,
                 )
+                if self._fp8 in ("ring", "i8_ring", "mx_ring"):
+                    # Single-row (hidden=128) prime fits within the 512-byte stage
+                    # floor: Phase 1 reads payload/scales at [256, 388) and updates
+                    # res_out/residual at [0, 256); after sync_threads(), Phase 2
+                    # reads weight at [0, 256) and writes norm_out at [256, 512).
+                    norm_out = stage + 256
+                    for rbw in (False, True):
+                        self._kernels._dequant_add_rms_norm(
+                            codec,
+                            source,
+                            norm_out,
+                            source,
+                            source,
+                            payload,
+                            scales,
+                            1,
+                            FP8_QUANT_BLOCK,
+                            1e-5,
+                            rbw,
+                        )
                 if self._fp8 == "a2a" or self._fp8.endswith("a2a"):
                     sources = [payload] * (self.world_size - 1)
                     self._kernels._dequant_accum(

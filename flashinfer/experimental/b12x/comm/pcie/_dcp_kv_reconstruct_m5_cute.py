@@ -384,6 +384,7 @@ class _DCPKVReconstructM5Launch:
                 rank=self._rank,
                 world_size=self._world_size,
                 max_blocks=_MAX_BLOCKS,
+                nanosleep_ns=1000,
             )
 
             # Phase 1: read all 5 local planes, push posted 128-bit PCIe stores to peers,
@@ -488,6 +489,7 @@ class _DCPKVReconstructM5Launch:
                 rank=self._rank,
                 world_size=self._world_size,
                 max_blocks=_MAX_BLOCKS,
+                nanosleep_ns=1000,
             )
 
             # Phase 2: read received peer chunks from L2-coherent staging and uninterleave into dst planes.
