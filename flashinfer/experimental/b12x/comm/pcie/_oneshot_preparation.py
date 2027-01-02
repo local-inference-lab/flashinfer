@@ -35,8 +35,10 @@ from .pcie_oneshot import (
     _validate_plain_io,
 )
 from ._oneshot_transports import (
+    _FP32_ADDEND_TRANSPORTS,
     _PAYLOAD_READY_TRANSPORTS,
     _is_tagged_plain_transport,
+    pcie_fp32_addend_enabled,
 )
 from ._tuning import PcieConfig, PcieQuery, TUNING
 
@@ -277,6 +279,49 @@ def _owned_resident_layout(runtime, native) -> tuple[int, int, int]:
     return rank_data_nbytes, slab_nbytes, len(runtime._owned_buffers)
 
 
+def supports_plain_fp32_addend_wire(
+    *,
+    transport: str,
+    size_packs: int,
+    eager_buffer_bytes: int | None,
+    has_addend: bool,
+    has_live_rows: bool,
+    world_size: int,
+    dtype: str = "bfloat16",
+) -> bool:
+    """Return True when ``transport`` can safely run exact FP32 addend wire for ``size_packs``."""
+    del world_size
+    if not has_addend or has_live_rows or dtype != "bfloat16":
+        return False
+    if not pcie_fp32_addend_enabled():
+        return False
+    if transport not in _FP32_ADDEND_TRANSPORTS:
+        return False
+    if size_packs <= 0 or eager_buffer_bytes is None or int(eager_buffer_bytes) <= 0:
+        return False
+    plain_capacity_packs = int(eager_buffer_bytes) // 16
+    return size_packs * 2 <= plain_capacity_packs
+
+
+def _should_use_fp32_addend_wire(
+    native,
+    launcher: dict[str, object],
+    *,
+    has_addend: bool,
+    has_live_rows: bool,
+    world_size: int,
+) -> bool:
+    return supports_plain_fp32_addend_wire(
+        transport=str(launcher.get("transport", "")),
+        size_packs=int(launcher.get("size_packs", 0)),
+        eager_buffer_bytes=native.eager_buffer_bytes,
+        has_addend=has_addend,
+        has_live_rows=has_live_rows,
+        world_size=world_size,
+        dtype=str(launcher.get("dtype", "bfloat16")),
+    )
+
+
 def _plain_launcher_metadata(backend, native, inp, *, has_live_rows=False):
     graph = backend._plain_graph_plan(native, inp, has_live_rows=has_live_rows)
     eager_transport, eager_threads, eager_blocks = backend._plain_launch_config(
@@ -373,6 +418,14 @@ def query_from_metadata(
         )
         if has_addend:
             launcher["has_addend"] = True
+            if _should_use_fp32_addend_wire(
+                native,
+                launcher,
+                has_addend=True,
+                has_live_rows=has_live_rows,
+                world_size=int(runtime.world_size),
+            ):
+                launcher["fp32_addend_wire"] = True
         if has_live_rows:
             launcher["has_live_rows"] = True
         registered = not launcher["stage_input"]
@@ -531,6 +584,14 @@ def query_from_runtime(runtime, *, surface, call) -> PcieQuery:
         )
         if has_addend:
             launcher["has_addend"] = True
+            if _should_use_fp32_addend_wire(
+                native,
+                launcher,
+                has_addend=True,
+                has_live_rows=has_live_rows,
+                world_size=int(runtime.world_size),
+            ):
+                launcher["fp32_addend_wire"] = True
         if has_live_rows:
             launcher["has_live_rows"] = True
     else:
@@ -640,6 +701,7 @@ def compile_oneshot_surface(query_payload, ordinal):
         if query.surface in _PLAIN_SURFACES:
             from ._oneshot_cute import get_oneshot_launcher
 
+            use_fp32_addend = bool(call.get("fp32_addend_wire", False))
             return {
                 variant: get_oneshot_launcher(
                     call["dtype"],
@@ -653,6 +715,13 @@ def compile_oneshot_surface(query_payload, ordinal):
                     call["device_index"],
                     has_addend=bool(call.get("has_addend", False)),
                     has_live_rows=bool(call.get("has_live_rows", False)),
+                    fp32_addend_wire=(
+                        use_fp32_addend
+                        and (
+                            call["transport"] if variant[0] else call["eager_transport"]
+                        )
+                        in _FP32_ADDEND_TRANSPORTS
+                    ),
                 )
                 for variant in variants
             }
@@ -962,6 +1031,20 @@ def _validate_plain_query_against_runtime(query: PcieQuery, runtime, native) -> 
             raise ValueError(
                 f"payload-ready transport {transport!r} payload_ready_region_packs "
                 f"({pr_packs}) does not match runtime allocation ({int(native_pr_packs)})"
+            )
+    if call.get("fp32_addend_wire", False):
+        if not supports_plain_fp32_addend_wire(
+            transport=transport,
+            size_packs=int(call.get("size_packs", 0)),
+            eager_buffer_bytes=getattr(native, "eager_buffer_bytes", None),
+            has_addend=bool(call.get("has_addend", False)),
+            has_live_rows=bool(call.get("has_live_rows", False)),
+            world_size=int(query.world_size),
+            dtype=str(call.get("dtype", "bfloat16")),
+        ):
+            raise ValueError(
+                f"transport {transport!r} cannot satisfy fp32_addend_wire for "
+                f"size_packs={call.get('size_packs')} with eager_buffer_bytes={getattr(native, 'eager_buffer_bytes', None)}"
             )
 
 

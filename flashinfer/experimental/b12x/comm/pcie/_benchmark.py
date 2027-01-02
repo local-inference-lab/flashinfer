@@ -65,7 +65,10 @@ def _reduction_reference(query, shape, dtype, device, fused):
             bool(call.get("round_before_weight", False)),
         )
         if fused
-        else (("has_addend", True),)
+        else (
+            ("has_addend", True),
+            ("fp32_addend_wire", bool(call.get("fp32_addend_wire", False))),
+        )
         if has_addend
         else ()
     )
@@ -92,7 +95,10 @@ def _reduction_reference(query, shape, dtype, device, fused):
             if call["input_addend"]:
                 values = (values + 0.125).to(dtype).float()
         elif has_addend:
-            values = (values + 0.125).to(dtype).float()
+            if call.get("fp32_addend_wire", False):
+                values = values + 0.125
+            else:
+                values = (values + 0.125).to(dtype).float()
         expected = values.sum(dim=0)
         if not fused:
             expected_outputs.append(expected.to(device=device, dtype=dtype))

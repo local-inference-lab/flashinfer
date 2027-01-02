@@ -66,6 +66,8 @@ from ._cute_intrinsics import (
 )
 
 
+from ._oneshot_transports import _FP32_ADDEND_TRANSPORTS
+
 _MAX_BLOCKS = 36
 _MAX_RANKS = 16
 _FLAG_STRIDE = 32
@@ -130,6 +132,87 @@ class _PackedMath:
         self._dtype_name = dtype_name
         self._pack_elems = _DTYPE_PACK_ELEMS[dtype_name]
         self._wait_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
+
+    @cute.jit
+    def _encode_f32_word(self, value: Uint32) -> Uint32:
+        """Encode +0.0 FP32 (0x00000000) as -0.0 (0x80000000) so 0x00000000 stays empty."""
+        return value | (Uint32(value == Uint32(0)) << Uint32(31))
+
+    @cute.jit
+    def _load_addend_f32_words(
+        self, input_base: Int64, addend_base: Int64, offset: Int64
+    ):
+        words = ld_global_v4_u32(input_base + offset)
+        extra = ld_global_v4_u32(addend_base + offset)
+        encoded = cute.make_rmem_tensor((8,), Uint32)
+        for word in cutlass.range_constexpr(4):
+            l_lo, l_hi = unpack_bf16x2(words[word])
+            e_lo, e_hi = unpack_bf16x2(extra[word])
+            encoded[word * 2] = self._encode_f32_word(f32_as_u32(l_lo + e_lo))
+            encoded[word * 2 + 1] = self._encode_f32_word(f32_as_u32(l_hi + e_hi))
+        return encoded
+
+    @cute.jit
+    def _store_encoded_f32_words(self, address: Int64, encoded) -> None:
+        st_relaxed_sys_global_v4_u32(
+            address, encoded[0], encoded[1], encoded[2], encoded[3]
+        )
+        st_relaxed_sys_global_v4_u32(
+            address + Int64(16), encoded[4], encoded[5], encoded[6], encoded[7]
+        )
+
+    @cute.jit
+    def _receive_f32_remote_sum(
+        self,
+        local_base: Int64,
+        shard_packs: Int64,
+        index: Int64,
+        self_f32,
+        accumulator: cute.Tensor,
+    ) -> None:
+        peer_w = cute.make_rmem_tensor((8,), Uint32)
+        for source_rank in cutlass.range_constexpr(self._world_size):
+            if cutlass.const_expr(source_rank == self._rank):
+                for elem in cutlass.range_constexpr(8):
+                    val = u32_as_f32(self_f32[elem])
+                    if cutlass.const_expr(source_rank == 0):
+                        accumulator[elem] = val
+                    else:
+                        accumulator[elem] = accumulator[elem] + val
+            else:
+                address = local_base + (
+                    Int64(source_rank) * shard_packs + index * Int64(2)
+                ) * Int64(16)
+                waiting = cutlass.Boolean(True)
+                while waiting:
+                    w_lo = ld_relaxed_sys_global_v4_u32(address)
+                    w_hi = ld_relaxed_sys_global_v4_u32(address + Int64(16))
+                    waiting = cutlass.Boolean(False)
+                    for j in cutlass.range_constexpr(4):
+                        peer_w[j] = w_lo[j]
+                        peer_w[j + 4] = w_hi[j]
+                        waiting = (
+                            waiting | (w_lo[j] == Uint32(0)) | (w_hi[j] == Uint32(0))
+                        )
+                    if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                        if waiting:
+                            nanosleep_u32(Uint32(self._wait_nanosleep_ns))
+                st_relaxed_sys_global_v4_u32(
+                    address, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                )
+                st_relaxed_sys_global_v4_u32(
+                    address + Int64(16),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+                for elem in cutlass.range_constexpr(8):
+                    val = u32_as_f32(peer_w[elem])
+                    if cutlass.const_expr(source_rank == 0):
+                        accumulator[elem] = val
+                    else:
+                        accumulator[elem] = accumulator[elem] + val
 
     @cute.jit
     def _encode_bf16_words(self, words):
@@ -371,6 +454,7 @@ class _OneshotLaunch(_PackedMath):
         transport: str,
         threads: int,
         has_addend: bool = False,
+        fp32_addend_wire: bool = False,
         wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
         use_pdl: bool = True,
     ) -> None:
@@ -392,6 +476,12 @@ class _OneshotLaunch(_PackedMath):
         if has_addend and (not stage_input or dtype_name != "bfloat16"):
             raise ValueError(
                 "fused input addend requires a staged BF16 plain oneshot transport"
+            )
+        if fp32_addend_wire and (
+            not has_addend or transport not in _FP32_ADDEND_TRANSPORTS
+        ):
+            raise ValueError(
+                "fp32_addend_wire requires has_addend=True and a Lamport remote_push transport"
             )
         if transport.startswith("tp2_remote_push") and (
             world_size != 2
@@ -444,6 +534,7 @@ class _OneshotLaunch(_PackedMath):
         self._transport = transport
         self._threads = int(threads)
         self._has_addend = bool(has_addend)
+        self._fp32_addend_wire = bool(fp32_addend_wire)
         self._pdl = bool(use_pdl) and transport in (
             "pull",
             "remote_push_full",
@@ -757,37 +848,66 @@ class _OneshotLaunch(_PackedMath):
                 # incast and eliminates 25% of sys-coherent staging traffic on TP4.
                 publish_index = index
                 while publish_index < size_packs:
-                    words = self._load_pack(
-                        input_base, addend_base, Int64(publish_index) * Int64(16)
-                    )
-                    encoded = self._encode_bf16_words(words)
-                    for peer_index in cutlass.range_constexpr(1, self._world_size):
-                        target = (self._rank + peer_index) % self._world_size
-                        address = (
-                            Int64(slot_table[target])
-                            + plain_region_packs * Int64(16)
-                            + (
-                                Int64(self._rank) * plain_capacity_packs
-                                + Int64(publish_index)
-                            )
-                            * Int64(16)
+                    if cutlass.const_expr(self._fp32_addend_wire):
+                        encoded_f32 = self._load_addend_f32_words(
+                            input_base, addend_base, Int64(publish_index) * Int64(16)
                         )
-                        self._store_encoded_bf16_words(address, encoded)
+                        for peer_index in cutlass.range_constexpr(1, self._world_size):
+                            target = (self._rank + peer_index) % self._world_size
+                            address = (
+                                Int64(slot_table[target])
+                                + plain_region_packs * Int64(16)
+                                + (
+                                    Int64(self._rank) * plain_capacity_packs
+                                    + Int64(publish_index) * Int64(2)
+                                )
+                                * Int64(16)
+                            )
+                            self._store_encoded_f32_words(address, encoded_f32)
+                    else:
+                        words = self._load_pack(
+                            input_base, addend_base, Int64(publish_index) * Int64(16)
+                        )
+                        encoded = self._encode_bf16_words(words)
+                        for peer_index in cutlass.range_constexpr(1, self._world_size):
+                            target = (self._rank + peer_index) % self._world_size
+                            address = (
+                                Int64(slot_table[target])
+                                + plain_region_packs * Int64(16)
+                                + (
+                                    Int64(self._rank) * plain_capacity_packs
+                                    + Int64(publish_index)
+                                )
+                                * Int64(16)
+                            )
+                            self._store_encoded_bf16_words(address, encoded)
                     publish_index += stride
 
                 reduce_index = index
                 while reduce_index < size_packs:
-                    self_words = self._load_pack(
-                        input_base, addend_base, Int64(reduce_index) * Int64(16)
-                    )
                     accumulator = cute.make_rmem_tensor((8,), Float32)
-                    self._receive_bf16_remote_sum(
-                        local_base,
-                        plain_capacity_packs,
-                        Int64(reduce_index),
-                        self_words,
-                        accumulator,
-                    )
+                    if cutlass.const_expr(self._fp32_addend_wire):
+                        self_f32 = self._load_addend_f32_words(
+                            input_base, addend_base, Int64(reduce_index) * Int64(16)
+                        )
+                        self._receive_f32_remote_sum(
+                            local_base,
+                            plain_capacity_packs,
+                            Int64(reduce_index),
+                            self_f32,
+                            accumulator,
+                        )
+                    else:
+                        self_words = self._load_pack(
+                            input_base, addend_base, Int64(reduce_index) * Int64(16)
+                        )
+                        self._receive_bf16_remote_sum(
+                            local_base,
+                            plain_capacity_packs,
+                            Int64(reduce_index),
+                            self_words,
+                            accumulator,
+                        )
                     result = cute.make_rmem_tensor((4,), Uint32)
                     for word in cutlass.range_constexpr(4):
                         result[word] = pack_f32x2_to_bf16x2(
@@ -828,32 +948,59 @@ class _OneshotLaunch(_PackedMath):
                     if slot_pack >= size64:
                         slot_pack -= size64
                     owner = self._pack_owner(Int32(slot_pack), size_packs)
-                    words = self._load_pack(
-                        input_base, addend_base, slot_pack * Int64(16)
-                    )
-                    address = (
-                        Int64(slot_table[owner])
-                        + plain_region_packs * Int64(16)
-                        + (Int64(self._rank) * plain_capacity_packs + slot_pack)
-                        * Int64(16)
-                    )
-                    self._publish_bf16_words(address, words)
+                    if cutlass.const_expr(self._fp32_addend_wire):
+                        encoded_f32 = self._load_addend_f32_words(
+                            input_base, addend_base, slot_pack * Int64(16)
+                        )
+                        address = (
+                            Int64(slot_table[owner])
+                            + plain_region_packs * Int64(16)
+                            + (
+                                Int64(self._rank) * plain_capacity_packs
+                                + slot_pack * Int64(2)
+                            )
+                            * Int64(16)
+                        )
+                        self._store_encoded_f32_words(address, encoded_f32)
+                    else:
+                        words = self._load_pack(
+                            input_base, addend_base, slot_pack * Int64(16)
+                        )
+                        address = (
+                            Int64(slot_table[owner])
+                            + plain_region_packs * Int64(16)
+                            + (Int64(self._rank) * plain_capacity_packs + slot_pack)
+                            * Int64(16)
+                        )
+                        self._publish_bf16_words(address, words)
                     publish_idx += stride64
 
                 reduce_idx = Int64(index)
                 while reduce_idx < own_len:
                     pack_idx = own_start + reduce_idx
-                    self_words = self._load_pack(
-                        input_base, addend_base, pack_idx * Int64(16)
-                    )
                     accumulator = cute.make_rmem_tensor((8,), Float32)
-                    self._receive_bf16_remote_sum(
-                        local_base,
-                        plain_capacity_packs,
-                        pack_idx,
-                        self_words,
-                        accumulator,
-                    )
+                    if cutlass.const_expr(self._fp32_addend_wire):
+                        self_f32 = self._load_addend_f32_words(
+                            input_base, addend_base, pack_idx * Int64(16)
+                        )
+                        self._receive_f32_remote_sum(
+                            local_base,
+                            plain_capacity_packs,
+                            pack_idx,
+                            self_f32,
+                            accumulator,
+                        )
+                    else:
+                        self_words = self._load_pack(
+                            input_base, addend_base, pack_idx * Int64(16)
+                        )
+                        self._receive_bf16_remote_sum(
+                            local_base,
+                            plain_capacity_packs,
+                            pack_idx,
+                            self_words,
+                            accumulator,
+                        )
                     result = cute.make_rmem_tensor((4,), Uint32)
                     for word in cutlass.range_constexpr(4):
                         result[word] = pack_f32x2_to_bf16x2(
@@ -867,12 +1014,17 @@ class _OneshotLaunch(_PackedMath):
                         result[3],
                     )
                     encoded = self._encode_bf16_words(result)
+                    hop2_pack = (
+                        pack_idx * Int64(2)
+                        if cutlass.const_expr(self._fp32_addend_wire)
+                        else pack_idx
+                    )
                     for peer_index in cutlass.range_constexpr(1, self._world_size):
                         target = (self._rank + peer_index) % self._world_size
                         destination = (
                             Int64(slot_table[target])
                             + plain_region_packs * Int64(16)
-                            + (Int64(self._rank) * plain_capacity_packs + pack_idx)
+                            + (Int64(self._rank) * plain_capacity_packs + hop2_pack)
                             * Int64(16)
                         )
                         self._store_encoded_bf16_words(destination, encoded)
@@ -885,8 +1037,13 @@ class _OneshotLaunch(_PackedMath):
                     if slot_pack >= size64:
                         slot_pack -= size64
                     owner = self._pack_owner(Int32(slot_pack), size_packs)
+                    gather_slot_pack = (
+                        slot_pack * Int64(2)
+                        if cutlass.const_expr(self._fp32_addend_wire)
+                        else slot_pack
+                    )
                     address = local_base + (
-                        Int64(owner) * plain_capacity_packs + slot_pack
+                        Int64(owner) * plain_capacity_packs + gather_slot_pack
                     ) * Int64(16)
                     gathered = cute.make_rmem_tensor((4,), Uint32)
                     waiting = cutlass.Boolean(True)
@@ -4090,6 +4247,7 @@ def _oneshot_process_key(
     has_addend: bool = False,
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     use_pdl: bool = True,
+    fp32_addend_wire: bool = False,
 ) -> tuple[object, ...]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
@@ -4104,6 +4262,7 @@ def _oneshot_process_key(
         int(threads),
         int(device_index),
         bool(has_addend),
+        bool(fp32_addend_wire),
         resolved_nanosleep_ns,
         bool(resolved_pdl),
     )
@@ -4123,6 +4282,7 @@ def is_oneshot_launcher_prepared(
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     use_pdl: bool = True,
     has_live_rows: bool = False,
+    fp32_addend_wire: bool = False,
 ) -> bool:
     """Return whether this exact process-local launcher is already loaded."""
 
@@ -4139,6 +4299,7 @@ def is_oneshot_launcher_prepared(
         has_addend=has_addend,
         wait_nanosleep_ns=wait_nanosleep_ns,
         use_pdl=use_pdl,
+        fp32_addend_wire=fp32_addend_wire,
     )
     if has_live_rows:
         return key in _PREPARED_TRIMMED_ONESHOT_LAUNCHERS
@@ -4154,6 +4315,8 @@ def _validate_plain_oneshot_launch(
     plain_peer_slot0: int,
     plain_local_slot1: int,
     plain_peer_slot1: int,
+    *,
+    fp32_addend_wire: bool = False,
 ) -> None:
     if _is_tagged_plain_transport(transport):
         if size_packs > 0x7FFFFFFF:
@@ -4181,6 +4344,15 @@ def _validate_plain_oneshot_launch(
             raise ValueError(
                 "payload-ready peer push requires allocated incoming capacity covering the payload"
             )
+        if fp32_addend_wire:
+            if transport not in _FP32_ADDEND_TRANSPORTS:
+                raise ValueError(
+                    f"fp32_addend_wire is not supported on transport {transport!r}"
+                )
+            if size_packs * 2 > plain_capacity_packs:
+                raise ValueError(
+                    "fp32_addend_wire requires plain_capacity_packs >= 2 * size_packs"
+                )
 
 
 @program_cache
@@ -4197,8 +4369,10 @@ def _get_oneshot_launcher_cached(
     has_addend: bool,
     wait_nanosleep_ns: int,
     use_pdl: bool,
+    fp32_addend_wire: bool = False,
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
+    fp32_addend_wire = bool(fp32_addend_wire)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     use_pdl = bool(use_pdl)
     process_key = _oneshot_process_key(
@@ -4214,6 +4388,7 @@ def _get_oneshot_launcher_cached(
         has_addend=has_addend,
         wait_nanosleep_ns=resolved_nanosleep_ns,
         use_pdl=use_pdl,
+        fp32_addend_wire=fp32_addend_wire,
     )
     del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -4227,6 +4402,7 @@ def _get_oneshot_launcher_cached(
         transport,
         threads,
         has_addend=has_addend,
+        fp32_addend_wire=fp32_addend_wire,
         wait_nanosleep_ns=resolved_nanosleep_ns,
         use_pdl=use_pdl,
     )
@@ -4243,6 +4419,8 @@ def _get_oneshot_launcher_cached(
         ("has_addend", has_addend),
         ("nanosleep_ns", resolved_nanosleep_ns),
     )
+    if fp32_addend_wire:
+        cache_key = (*cache_key, ("fp32_addend_wire", True))
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
@@ -4294,6 +4472,7 @@ def _get_oneshot_launcher_cached(
             plain_peer_slot0,
             plain_local_slot1,
             plain_peer_slot1,
+            fp32_addend_wire=fp32_addend_wire,
         )
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
@@ -4545,10 +4724,15 @@ def get_oneshot_launcher(
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     has_live_rows: bool = False,
     use_pdl: bool = True,
+    fp32_addend_wire: bool = False,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
     if has_live_rows:
+        if fp32_addend_wire:
+            raise ValueError(
+                "fp32_addend_wire is not supported with has_live_rows=True"
+            )
         return _get_trimmed_oneshot_launcher_cached(
             dtype_name,
             world_size,
@@ -4576,6 +4760,7 @@ def get_oneshot_launcher(
         bool(has_addend),
         resolved_nanosleep_ns,
         resolved_pdl,
+        bool(fp32_addend_wire),
     )
 
 
@@ -4593,10 +4778,15 @@ def _get_oneshot_launcher_uncached(
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     has_live_rows: bool = False,
     use_pdl: bool = True,
+    fp32_addend_wire: bool = False,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
     if has_live_rows:
+        if fp32_addend_wire:
+            raise ValueError(
+                "fp32_addend_wire is not supported with dynamic live-row trimming"
+            )
         return _get_trimmed_oneshot_launcher_cached.__wrapped__(
             dtype_name,
             world_size,
@@ -4624,6 +4814,7 @@ def _get_oneshot_launcher_uncached(
         bool(has_addend),
         resolved_nanosleep_ns,
         resolved_pdl,
+        bool(fp32_addend_wire),
     )
 
 

@@ -4037,3 +4037,381 @@ def test_cluster_allreduce_post_y_norm_interleaved_oneshot_live_multi_gpu(tokens
         nprocs=world_size,
         join=True,
     )
+
+
+def _encode_f32_sentinel_i32(f32_tensor: torch.Tensor) -> torch.Tensor:
+    """Encode +0.0 FP32 (0x00000000) -> -0.0 (0x80000000) as int32 words."""
+    bits = f32_tensor.contiguous().view(torch.int32)
+    neg_zero = torch.tensor(-0x80000000, dtype=torch.int32, device=bits.device)
+    return torch.where(bits == 0, neg_zero, bits)
+
+
+def _canonical_fp32_addend_bf16_sum(
+    peer_xs: list[torch.Tensor],
+    peer_addends: list[torch.Tensor],
+) -> torch.Tensor:
+    """Exact canonical rank-order FP32 sum of (x_r.float() + addend_r.float()) rounded once to BF16."""
+    acc = None
+    for x, add in zip(peer_xs, peer_addends):
+        f32_enc = _encode_f32_sentinel_i32(x.float() + add.float()).view(torch.float32)
+        acc = f32_enc if acc is None else (acc + f32_enc)
+    return acc.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("tokens", [1, 8])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_cluster_allreduce_post_y_norm_fp32_addend_wire_bit_exact_simulation(
+    tokens: int, rank: int
+):
+    """Single-GPU SM120 Lamport simulation for ClusterMhcAllReducePostYNorm(fp32_addend_wire=True).
+
+    Verifies 0-ULP bit-exact parity for both oneshot (M=1) and 2-hop RS+AG (M=8)
+    on random inputs, +0.0/-0.0 sentinel edges, and catastrophic cancellation
+    ([+1024, -1024, +1024, -1024] + [+1, +1, +1, +1] -> exact 4.0 vs BF16-wire 0.0).
+    """
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    hidden = 5120
+    world_size = 4
+    packs = hidden // 8
+    size_packs = tokens * packs
+    transport = cluster_allreduce_transport(tokens, world_size)
+    assert transport == ("oneshot" if tokens == 1 else "rsag")
+
+    # FP32 addend wire requires 2 * size_packs per rank shard.
+    shard_packs = size_packs * 2 + 64
+    region_packs = 128
+    assert supports_cluster_allreduce_post_y_norm(
+        device,
+        tokens,
+        hidden,
+        torch.bfloat16,
+        world_size,
+        shard_packs=shard_packs,
+        fp32_addend_wire=True,
+    )
+    assert not supports_cluster_allreduce_post_y_norm(
+        device,
+        tokens,
+        hidden,
+        torch.bfloat16,
+        world_size,
+        shard_packs=size_packs * 2 - 1,
+        fp32_addend_wire=True,
+    )
+
+    peer_xs, peer_addends, residual, prev_post, prev_comb, incoming, norm_weight = (
+        _make_mhc_tensors(
+            tokens,
+            hidden,
+            world_size,
+            torch.bfloat16,
+            device,
+            seed=9001 + tokens * 31 + rank,
+        )
+    )
+    # Inject catastrophic cancellation on cols 0..7 and exact +0.0 sentinel cancellation on cols 8..15.
+    cancel_vals = (1024.0, -1024.0, 1024.0, -1024.0)
+    for r in range(world_size):
+        peer_xs[r][:, 0:8] = cancel_vals[r]
+        peer_addends[r][:, 0:8] = 1.0
+        peer_xs[r][:, 8:16] = 1.0
+        peer_addends[r][:, 8:16] = -1.0
+
+    # Confirm the BF16 wire reference loses +1.0 (sum == 0.0) while FP32 wire preserves 4.0.
+    bf16_wire_sum = _canonical_bf16_sum(peer_xs, peer_addends)
+    fp32_wire_sum = _canonical_fp32_addend_bf16_sum(peer_xs, peer_addends)
+    assert torch.all(bf16_wire_sum[:, 0:8] == 0.0)
+    assert torch.all(fp32_wire_sum[:, 0:8] == 4.0)
+
+    ring = _SimulatedLamportRing(
+        world_size=world_size,
+        shard_packs=shard_packs,
+        region_packs=region_packs,
+        device=device,
+    )
+    slot_buf = ring.slots[0][rank]
+    if transport == "oneshot":
+        for src in range(world_size):
+            if src == rank:
+                continue
+            enc_i32 = _encode_f32_sentinel_i32(
+                peer_xs[src].float() + peer_addends[src].float()
+            ).reshape(size_packs, 8)
+            start_i32 = (region_packs + src * shard_packs) * 4
+            slot_buf[start_i32 : start_i32 + size_packs * 8].copy_(enc_i32.reshape(-1))
+        expected_ar = fp32_wire_sum
+    else:
+        cs = cluster_allreduce_cluster_size(tokens)
+        packs_per_cta = packs // cs
+        threads = ((packs_per_cta + 31) // 32) * 32
+        num_warps = threads // 32
+        rows_idx = torch.arange(tokens, device=device, dtype=torch.int64)[:, None]
+        pack_idx = torch.arange(packs, device=device, dtype=torch.int64)[None, :]
+        owner = (
+            rows_idx
+            + (pack_idx // packs_per_cta) * num_warps
+            + (pack_idx % packs_per_cta) // 32
+        ) % world_size  # [tokens, packs]
+        rbits = fp32_wire_sum.view(torch.uint16)
+        reduced_enc_u16 = torch.where(
+            rbits == 0,
+            torch.tensor(0x8000, dtype=torch.uint16, device=device),
+            rbits,
+        )
+        reduced_enc_i32 = reduced_enc_u16.view(torch.int32).reshape(tokens, packs, 4)
+        for src in range(world_size):
+            if src == rank:
+                continue
+            src_f32_i32 = _encode_f32_sentinel_i32(
+                peer_xs[src].float() + peer_addends[src].float()
+            ).reshape(tokens, packs, 8)
+            is_self_owned = (owner == rank).unsqueeze(-1)
+            is_src_owned = (owner == src).unsqueeze(-1)
+            shard_stride2 = torch.zeros(
+                (tokens, packs, 8), dtype=torch.int32, device=device
+            )
+            shard_stride2 = torch.where(is_self_owned, src_f32_i32, shard_stride2)
+            # Hop-2 AG writes 16B (4 int32) at pack_idx * 2 (low half of stride-2 slot).
+            low_half = torch.where(
+                is_src_owned, reduced_enc_i32, shard_stride2[:, :, :4]
+            )
+            shard_stride2[:, :, :4] = low_half
+            start_i32 = (region_packs + src * shard_packs) * 4
+            slot_buf[start_i32 : start_i32 + size_packs * 8].copy_(
+                shard_stride2.reshape(-1)
+            )
+        expected_ar = reduced_enc_u16.view(torch.bfloat16)
+
+    fused_runner = compile_cluster_allreduce_post_y_norm(
+        ordinal,
+        hidden,
+        world_size,
+        rank,
+        1e-20,
+        torch.bfloat16,
+        emit_mxfp8=True,
+        has_addend=True,
+        fp32_addend_wire=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        release_dependents=False,
+        transport="auto",
+    )
+    post_y_runner = compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        False,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=cluster_allreduce_cluster_size(tokens),
+        emit_mxfp8=True,
+    )
+    load_programs(fused_runner)
+    load_programs(post_y_runner)
+
+    out_ref = torch.empty_like(residual)
+    y_ref = torch.empty_like(peer_xs[rank])
+    av_ref = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+    as_ref = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+    post_y_runner(
+        expected_ar,
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out_ref,
+        y_ref,
+        a_values=av_ref,
+        a_scales=as_ref,
+    )
+
+    out_fused = torch.empty_like(residual)
+    y_fused = torch.empty_like(peer_xs[rank])
+    av_fused = torch.empty_like(av_ref)
+    as_fused = torch.empty_like(as_ref)
+    fused_runner(
+        ring.peer_table_address,
+        ring.signal_table_address,
+        peer_xs[rank],
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out_fused,
+        y_fused,
+        shard_packs=shard_packs,
+        payload_ready_region_packs=region_packs,
+        input_addend=peer_addends[rank],
+        a_values=av_fused,
+        a_scales=as_fused,
+    )
+    torch.cuda.synchronize()
+
+    # Exact 0-ULP bit-for-bit equality against exact FP32-addend reference!
+    assert torch.equal(out_fused.view(torch.uint16), out_ref.view(torch.uint16))
+    assert torch.equal(y_fused.view(torch.uint16), y_ref.view(torch.uint16))
+    assert torch.equal(av_fused, av_ref)
+    assert torch.equal(as_fused, as_ref)
+
+    # Confirm fused output diverges from precision-losing BF16-wire path on cols 0..7.
+    out_bf16_ref = torch.empty_like(residual)
+    y_bf16_ref = torch.empty_like(peer_xs[rank])
+    post_y_runner(
+        bf16_wire_sum,
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out_bf16_ref,
+        y_bf16_ref,
+        a_values=torch.empty_like(av_ref),
+        a_scales=torch.empty_like(as_ref),
+    )
+    torch.cuda.synchronize()
+    assert not torch.equal(out_fused[:, :, 0:8], out_bf16_ref[:, :, 0:8])
+
+    # Local Lamport slot must be completely zero-cleared and epoch advanced cleanly.
+    assert int(ring.slots[0][rank].any().item()) == 0
+    assert ring.epoch_and_arrived(rank) == (1, 0)
+    assert ring.plain_epoch_and_arrived(rank) == (0, 0)
+
+
+@pytest.mark.parametrize("transport", ["remote_push_full", "remote_push_rsag"])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_oneshot_launcher_fp32_addend_wire_bit_exact_simulation(
+    transport: str, rank: int
+):
+    """Single-GPU SM120 Lamport simulation for _OneshotLaunch(fp32_addend_wire=True)."""
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    world_size = 4
+    tokens = 1 if transport == "remote_push_full" else 8
+    hidden = 5120
+    size_packs = tokens * (hidden // 8)
+    shard_packs = size_packs * 2 + 64
+    region_packs = 128
+
+    torch.manual_seed(7777 + tokens * 13 + rank)
+    peer_xs = [
+        (
+            torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.5
+        ).contiguous()
+        for _ in range(world_size)
+    ]
+    peer_addends = [
+        (
+            torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.25
+        ).contiguous()
+        for _ in range(world_size)
+    ]
+    cancel_vals = (1024.0, -1024.0, 1024.0, -1024.0)
+    for r in range(world_size):
+        peer_xs[r][:, 0:8] = cancel_vals[r]
+        peer_addends[r][:, 0:8] = 1.0
+        peer_xs[r][:, 8:16] = 1.0
+        peer_addends[r][:, 8:16] = -1.0
+
+    fp32_wire_sum = _canonical_fp32_addend_bf16_sum(peer_xs, peer_addends)
+    bf16_wire_sum = _canonical_bf16_sum(peer_xs, peer_addends)
+    assert torch.all(bf16_wire_sum[:, 0:8] == 0.0)
+    assert torch.all(fp32_wire_sum[:, 0:8] == 4.0)
+
+    ring = _SimulatedLamportRing(
+        world_size=world_size,
+        shard_packs=shard_packs,
+        region_packs=region_packs,
+        device=device,
+    )
+    slot_buf = ring.slots[0][rank]
+    if transport == "remote_push_full":
+        for src in range(world_size):
+            if src == rank:
+                continue
+            enc_i32 = _encode_f32_sentinel_i32(
+                peer_xs[src].float() + peer_addends[src].float()
+            ).reshape(size_packs, 8)
+            start_i32 = (region_packs + src * shard_packs) * 4
+            slot_buf[start_i32 : start_i32 + size_packs * 8].copy_(enc_i32.reshape(-1))
+        expected = fp32_wire_sum
+    else:
+        part = size_packs // world_size
+        p_idx = torch.arange(size_packs, device=device, dtype=torch.int64)
+        owner = torch.clamp(p_idx // part, max=world_size - 1)
+        rbits = fp32_wire_sum.view(torch.uint16)
+        reduced_enc_u16 = torch.where(
+            rbits == 0,
+            torch.tensor(0x8000, dtype=torch.uint16, device=device),
+            rbits,
+        )
+        reduced_enc_i32 = reduced_enc_u16.view(torch.int32).reshape(size_packs, 4)
+        for src in range(world_size):
+            if src == rank:
+                continue
+            src_f32_i32 = _encode_f32_sentinel_i32(
+                peer_xs[src].float() + peer_addends[src].float()
+            ).reshape(size_packs, 8)
+            is_self_owned = (owner == rank).unsqueeze(-1)
+            is_src_owned = (owner == src).unsqueeze(-1)
+            shard_stride2 = torch.zeros(
+                (size_packs, 8), dtype=torch.int32, device=device
+            )
+            shard_stride2 = torch.where(is_self_owned, src_f32_i32, shard_stride2)
+            shard_stride2[:, :4] = torch.where(
+                is_src_owned, reduced_enc_i32, shard_stride2[:, :4]
+            )
+            start_i32 = (region_packs + src * shard_packs) * 4
+            slot_buf[start_i32 : start_i32 + size_packs * 8].copy_(
+                shard_stride2.reshape(-1)
+            )
+        # Owned packs write pack_f32x2_to_bf16x2 directly; gathered remote packs carry sentinel -0.0 on zero.
+        expected_i32 = torch.where(
+            (owner == rank).unsqueeze(-1),
+            fp32_wire_sum.view(torch.int32).reshape(size_packs, 4),
+            reduced_enc_i32,
+        )
+        expected = expected_i32.reshape(-1).view(torch.bfloat16).reshape(tokens, hidden)
+
+    launcher = get_oneshot_launcher(
+        "bfloat16",
+        world_size,
+        rank,
+        True,
+        True,
+        0,
+        transport,
+        256,
+        ordinal,
+        has_addend=True,
+        fp32_addend_wire=True,
+    )
+    load_programs(launcher)
+
+    out = torch.empty_like(peer_xs[rank])
+    launcher(
+        ring.peer_table_address,
+        ring.signal_table_address,
+        peer_xs[rank].data_ptr(),
+        out.data_ptr(),
+        size_packs,
+        region_packs,
+        shard_packs,
+        0,
+        0,
+        0,
+        0,
+        16,
+        addend_address=peer_addends[rank].data_ptr(),
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(out.view(torch.uint16), expected.view(torch.uint16))
+    assert torch.all(out[:, 0:8] == 4.0)
+    assert int(ring.slots[0][rank].any().item()) == 0
+    assert ring.epoch_and_arrived(rank) == (1, 0)
+    assert ring.plain_epoch_and_arrived(rank) == (0, 0)

@@ -79,6 +79,7 @@ from ._split_lagged import (
     mhc_posty_early_pdl_enabled,
     mhc_ro_k_steps,
     oneshot_channel_sentinel_params,
+    pcie_fp32_addend_enabled,
     readonly_fn_fused_m18_grid_ctas,
     split_lagged_cluster_size,
     split_lagged_partials_shape,

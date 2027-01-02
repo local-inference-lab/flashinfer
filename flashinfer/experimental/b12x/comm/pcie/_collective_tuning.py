@@ -683,6 +683,8 @@ def _bucket(query):
         )
         if call.get("has_addend", False):
             alternatives[name]["has_addend"] = True
+        if call.get("fp32_addend_wire", False):
+            alternatives[name]["fp32_addend_wire"] = True
         if call.get("has_live_rows", False):
             alternatives[name]["has_live_rows"] = True
         if int(setup.get("payload_ready_max_blocks", 36)) > 36:
@@ -901,6 +903,22 @@ def oneshot_alternatives(query, runtime):
             modes += ["stage_bf16_sentinel"]
     for mode in modes:
         call = {**query.call, field: mode}
+        if field == "transport":
+            from ._oneshot_preparation import supports_plain_fp32_addend_wire
+
+            mode_fp32 = supports_plain_fp32_addend_wire(
+                transport=mode,
+                size_packs=int(call["size_packs"]),
+                eager_buffer_bytes=query.setup.get("eager_buffer_bytes"),
+                has_addend=bool(call.get("has_addend", False)),
+                has_live_rows=bool(call.get("has_live_rows", False)),
+                world_size=int(query.world_size),
+                dtype=str(call.get("dtype", "bfloat16")),
+            )
+            if mode_fp32:
+                call["fp32_addend_wire"] = True
+            else:
+                call.pop("fp32_addend_wire", None)
         if field == "transport" and mode == "pull":
             call.update(threads=call["eager_threads"], blocks=call["eager_blocks"])
         if field == "transport" and mode in ("tp2_remote_push", "remote_push_ll"):
@@ -918,4 +936,19 @@ def oneshot_alternatives(query, runtime):
                 call.update(threads=256, blocks=min(16, pr_max))
         if mode not in alternatives:
             alternatives[mode] = (replace(query, call=FrozenMapping(call)), runtime)
+    if (
+        field == "transport"
+        and bool(query.call.get("has_addend", False))
+        and not bool(query.call.get("has_live_rows", False))
+    ):
+        fp32_alts = {
+            name: pair
+            for name, pair in alternatives.items()
+            if pair[0].call.get("fp32_addend_wire", False)
+        }
+        if fp32_alts:
+            # Never race precision-losing BF16 add.rn.bf16x2 transports (`pull`,
+            # `remote_push_ll/simple`, capacity-overflowing modes, etc.) against
+            # exact FP32-wire transports when exact FP32 wire is available.
+            alternatives = fp32_alts
     return alternatives

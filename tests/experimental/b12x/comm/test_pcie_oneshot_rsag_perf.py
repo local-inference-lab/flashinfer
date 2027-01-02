@@ -354,6 +354,16 @@ def test_oneshot_cute_ast_invariants_and_compile_spec_version() -> None:
     ]
     assert len(encode_calls) == 2
 
+    # Verify FP32 addend wire helper is wired into remote_push_full & remote_push_rsag.
+    fp32_load_calls = [
+        node
+        for node in ast.walk(kernel_ast)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_load_addend_f32_words"
+    ]
+    assert len(fp32_load_calls) >= 4
+
     # Verify rotated publish, arrival-matched flag waits, and ascending rank-order receive in AST.
     assigns = [
         ast.unparse(node)

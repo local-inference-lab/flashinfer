@@ -669,6 +669,20 @@ class PCIeAllReduce:
                 default = query.call[
                     "transport" if operation == "all_reduce" else "mode"
                 ]
+                fp32_wire_active = any(
+                    q.call.get("fp32_addend_wire", False)
+                    for q, _ in alternatives.values()
+                )
+                if default not in alternatives:
+                    for preferred in (
+                        "remote_push_rsag",
+                        "remote_push_full",
+                    ):
+                        if preferred in alternatives:
+                            default = preferred
+                            break
+                    else:
+                        default = next(iter(alternatives))
                 output = call.get("out")
                 inplace = output is not None and output.data_ptr() == inp.data_ptr()
                 twoshot = self._bf16_twoshot
@@ -680,6 +694,7 @@ class PCIeAllReduce:
                 if (
                     operation == "all_reduce"
                     and not has_live_rows
+                    and not fp32_wire_active
                     and twoshot is not None
                     and twoshot.accepts(inp)
                     and (inplace or disjoint)
