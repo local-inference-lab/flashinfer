@@ -6,11 +6,16 @@ import torch
 
 from b12x.loader._csf_blocks import (
     concatenate_csf_blocks,
+    pad_csf_blocks,
     slice_csf_blocks,
     transform_csf_blocks,
 )
 from b12x.loader._csf_source import upload_csf_planes, stage_csf_sources
-from b12x._lib.quant._csf_prepare import prepare_csf_payload, validate_source
+from b12x._lib.quant._csf_prepare import (
+    expand_source_scales,
+    prepare_csf_payload,
+    validate_source,
+)
 from b12x._lib.quant.csf_blocks import upload_csf_block_payload, Nvfp4CompactBlockPlane
 from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
 from .test_csf_blocks import planes_and_native
@@ -183,3 +188,138 @@ def test_gpu_validation_rejects_corrupt_blocks(corruption):
         }[corruption]
     with pytest.raises(ValueError, match="CSF"):
         validate_source(source)
+
+
+@pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
+@pytest.mark.parametrize("encoding", ["csf_32x2_v1", "csf"])
+@pytest.mark.parametrize("with_table", [False, True])
+def test_gpu_column_padded_slice_matches_pad_csf_blocks_and_expand(
+    quantization, encoding, with_table
+):
+    from b12x.loader._csf_blocks import logical_csf_components
+
+    device = require_b12x()
+    src_rows, src_cols = 128, 16
+    row_range = (0, 96)
+    column_range = (4, 12)
+    padded_rows = 128
+    padded_columns = 16
+    padding_base = 127 if quantization == "nvfp4" else 0
+    planes, _ = planes_and_native(
+        src_rows, src_cols, 2, dense=True, quantization=quantization
+    )
+    table = None
+    if with_table:
+        table = ((np.arange(256, dtype=np.uint16) * 5 + 17) % 256).astype(np.uint8)
+        table[padding_base] = 17
+        # Force at least one live row base to map above 256 - (1 << bits).
+        for plane in planes:
+            table[int(plane.bases[0])] = 255
+
+    if encoding == "csf":
+        bits = 4 if quantization == "nvfp4" else 1
+        fields = 8 // bits
+        slabs = []
+        for plane in planes:
+            bases, offsets, positions, values = logical_csf_components(plane)
+            codes = np.bitwise_or.reduce(
+                offsets.reshape(src_rows, -1, fields) << (np.arange(fields) * bits),
+                axis=-1,
+            ).astype(np.uint8)
+            fixed = np.concatenate(
+                (bases.reshape(-1, 16), codes.reshape(src_rows // 16, -1)), axis=1
+            )
+            words = positions.astype(np.uint32) | (values.astype(np.uint32) << 24)
+            slabs.append((torch.from_numpy(fixed), torch.from_numpy(words)))
+        source = stage_csf_sources(
+            slabs,
+            rows=src_rows,
+            columns=src_cols,
+            quantization=quantization,
+            device=device,
+            encoding="csf",
+            row_range=row_range,
+            column_range=column_range,
+            padded_rows=padded_rows,
+            padded_columns=padded_columns,
+            padding_base=padding_base,
+        )
+    else:
+        source = upload_csf_planes(
+            planes,
+            device,
+            row_range=row_range,
+            column_range=column_range,
+            padded_rows=padded_rows,
+            padded_columns=padded_columns,
+            padding_base=padding_base,
+        )
+
+    selected = tuple(
+        pad_csf_blocks(
+            slice_csf_blocks(p, row_range=row_range, column_range=column_range),
+            rows=padded_rows,
+            columns=padded_columns,
+            row_base=padding_base,
+        )
+        for p in planes
+    )
+    if table is not None:
+        selected = tuple(transform_csf_blocks(p, table) for p in selected)
+
+    expected = upload_csf_block_payload(
+        selected,
+        device,
+        native_codes=True,
+        group_record_bytes=3,
+        destination=0,
+    )
+    actual = prepare_csf_payload(
+        source,
+        destination=0,
+        value_table=None if table is None else torch.from_numpy(table).to(device),
+    )
+    # Column padding must not add exception records beyond the CPU pad_csf_blocks payload.
+    assert actual.storage.numel() == expected.storage.numel()
+
+    decoded = []
+    for payload in (actual, expected):
+        plane = Nvfp4CompactBlockPlane(payload, layout=0)
+        out = torch.empty(
+            (2, plane.rows, plane.columns), dtype=torch.uint8, device=device
+        )
+        Nvfp4CsfDecoder.prepare(plane, plane, out, torch.empty_like(out)).decode_all(
+            out, torch.empty_like(out)
+        )
+        decoded.append(out)
+    torch.testing.assert_close(*decoded, rtol=0, atol=0)
+
+    # expand_source_scales agrees bit-for-bit with both pad_csf_blocks (logical)
+    # and prepare_csf_payload + Nvfp4CsfDecoder (swizzled).
+    def _logical_bytes(plane):
+        bases, offsets, positions, values = logical_csf_components(plane)
+        out_arr = (bases[:, None].astype(np.uint16) + offsets.astype(np.uint16)).astype(
+            np.uint8
+        )
+        out_arr.reshape(-1)[positions] = values
+        return out_arr
+
+    expanded_logical = torch.empty(
+        (2, padded_rows, padded_columns), dtype=torch.uint8, device=device
+    )
+    expand_source_scales(source, expanded_logical, swizzled=False)
+    if table is not None:
+        table_t = torch.from_numpy(table).to(device)
+        expanded_logical = table_t[expanded_logical.to(torch.int64)]
+    expected_logical = torch.stack(
+        [torch.from_numpy(_logical_bytes(p)) for p in selected]
+    ).to(device)
+    torch.testing.assert_close(expanded_logical, expected_logical, rtol=0, atol=0)
+
+    expanded_swizzled = torch.empty(
+        (2, padded_rows, padded_columns), dtype=torch.uint8, device=device
+    )
+    expand_source_scales(source, expanded_swizzled, swizzled=True)
+    if table is not None:
+        expanded_swizzled = table_t[expanded_swizzled.to(torch.int64)]
+    torch.testing.assert_close(expanded_swizzled, decoded[0], rtol=0, atol=0)

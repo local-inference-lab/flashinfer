@@ -106,7 +106,10 @@ scale-column packed MMA matrices use the native single-group row permutation.
 The expansion kernel writes the destination directly, without an intermediate
 row-major expansion or a second swizzle pass. Native compute-tile padding is
 confined to reusable output scratch. A TP-padded zero-weight partition can
-extend its logical scales during loading without padding the checkpoint.
+extend its logical scales during loading without padding the checkpoint:
+appended columns on live rows reuse each row's palette base with zero offset
+and no added exceptions, while appended rows use `padding_base` (matching
+`loader/_csf_blocks.py:pad_csf_blocks`).
 
 Resident exception metadata uses group prefixes, two-byte destination
 positions, and one-byte values. Offset-code storage remains four bits per

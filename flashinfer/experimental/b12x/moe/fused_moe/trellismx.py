@@ -551,7 +551,7 @@ def decode_csf_scale_plane(
     base plane ``[E, rows]``; :func:`encode_csf_scale_plane` needs it to
     reproduce the container exactly.
 
-    The law is ``_lib/quant/_csf_prepare.py:246-287`` (the ``LEGACY`` branch of
+    The law is ``_lib/quant/_csf_prepare.py:248-289`` (the ``LEGACY`` branch of
     ``_read``): the first 16 bytes of each 16-row group are the row bases, the
     remaining bytes hold one LSB-first bit field per row, and an exception
     record ``(position | value << 24)`` overrides the position

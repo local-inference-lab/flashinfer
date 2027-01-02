@@ -182,8 +182,9 @@ def _location(
 ):
     row = (row + ROT) % (LR * JOIN)
     segment = expert * JOIN + row // LR
-    valid = (row % LR < R1 - R0) & (column < C1 - C0)
-    return segment, row % LR + R0, column + C0, valid
+    row_inside = row % LR < R1 - R0
+    col_inside = column < C1 - C0
+    return segment, row % LR + R0, column + C0, row_inside, col_inside
 
 
 @triton.jit
@@ -239,27 +240,28 @@ def _read(
     PAD: tl.constexpr,
     EXCEPTIONS: tl.constexpr,
 ):
-    segment, sr, sc, inside = _location(
+    segment, sr, sc, row_inside, col_inside = _location(
         expert, row, column, SR, SC, R0, R1, C0, C1, LR, JOIN, ROT
     )
-    valid &= inside
+    row_valid = valid & row_inside
+    valid &= row_inside & col_inside
     if LEGACY:
         stride: tl.constexpr = 16 * (1 + triton.cdiv(SC * BITS, 8))
         slab = segment * (SR // 16 * stride) + sr // 16 * stride
-        base = tl.load(P0 + slab + sr % 16, valid, PAD).to(tl.int32)
+        base = tl.load(P0 + slab + sr % 16, row_valid, PAD).to(tl.int32)
         field = sr % 16 * triton.cdiv(SC * BITS, 8) * 8 + sc * BITS
         packed = tl.load(P0 + slab + 16 + field // 8, valid, 0).to(tl.int32)
     else:
-        base = tl.load(P0 + segment * SR + sr, valid, PAD).to(tl.int32)
+        base = tl.load(P0 + segment * SR + sr, row_valid, PAD).to(tl.int32)
         nr = tl.minimum(128, SR - sr // 128 * 128)
-        width = tl.minimum(2, SC - sc // 2 * 2)
+        width = tl.maximum(0, tl.minimum(2, SC - sc // 2 * 2))
         field = sr // 128 * 128 * SC + sc // 4 * 4 * nr
         field += sc % 4 // 2 * 2 * nr + sr % 128 * width + sc % 2
         field *= BITS
         packed = tl.load(
             P1 + segment * (SR * SC * BITS // 8) + field // 8, valid, 0
         ).to(tl.int32)
-    code = (packed >> (field % 8)) & ((1 << BITS) - 1)
+    code = tl.where(valid, (packed >> (field % 8)) & ((1 << BITS) - 1), 0)
     value = base + code
     found = tl.full(value.shape, False, tl.int1)
     if EXCEPTIONS:
@@ -512,7 +514,7 @@ def _pack_records(
         i = tl.arange(0, 1024)
         rb, pair, slot = i // 64 % 4, i // 256, i % 64
         logical_row = expert % SECTIONS * R + rr + rb * 32
-        segment, sr, sc, inside = _location(
+        segment, sr, _, row_inside, _ = _location(
             expert // SECTIONS,
             logical_row,
             tl.full((1024,), 0, tl.int32),
@@ -529,7 +531,7 @@ def _pack_records(
         sc = (C0 + cc) // 2 * 2 + pair * 2
         valid = (
             (rb * 32 < nr)
-            & inside
+            & row_inside
             & (pair < triton.cdiv(C0 % 2 + 4, 2))
             & (sc < C1)
             & (sc < C0 + cc + nc)

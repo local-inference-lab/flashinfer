@@ -11,6 +11,10 @@ class CsfSource:
 
     Direct loaders populate CUDA tensors. Readers using CPU file mappings may
     retain compressed bytes on the host until the preparation device is known.
+    When ``padded_columns`` or ``padded_rows`` extends a slice for zero-filled
+    TP weight tails, appended columns on live rows keep the live row's palette
+    base with zero offset and no added exceptions, and appended rows use
+    ``padding_base`` (matching ``pad_csf_blocks``).
     """
 
     components: tuple[torch.Tensor, ...]
