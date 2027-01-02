@@ -22,8 +22,10 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from enum import Enum
 from functools import cached_property, lru_cache, partial
+import inspect
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -63,7 +65,7 @@ from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
 from .device import DetectedDevice, detect_device
-from .tuning import _scoring_physical_sm_count_scope
+from .tuning import ParameterBinding, _scoring_physical_sm_count_scope
 from .types import (
     CandidateResourceIneligibleError,
     CollectiveRequirement,
@@ -135,6 +137,8 @@ class _Obligation:
     discovery: _Discovery | None = None
     compiles_submitted: bool = False
     payloads: dict = field(default_factory=dict)
+    _candidate_catalog_cache: tuple[object, int, str] | None = None
+    _eligible_assignment_json: tuple[object, int, frozenset[str]] | None = None
 
     @cached_property
     def memory_requests(self):
@@ -784,6 +788,255 @@ def _device_cache_key(device: DetectedDevice):
     return (device.identity, device.l2_cache_size)
 
 
+_UNCACHEABLE = object()
+
+
+def _canonical_cache_value(value, seen: set[int]):
+    """Return a hashable, type-preserving snapshot token or ``_UNCACHEABLE``."""
+    if value is None:
+        return ("none",)
+    if type(value) is bool:
+        return ("bool", value)
+    if type(value) is int:
+        return ("int", value)
+    if type(value) is float:
+        return ("float", repr(value))
+    if type(value) is str:
+        return ("str", value)
+    if type(value) is bytes:
+        return ("bytes", value)
+    if type(value) is range:
+        return ("range", value.start, value.stop, value.step)
+    if inspect.ismodule(value):
+        return ("module", value.__name__)
+    if isinstance(value, type):
+        return ("type", value.__module__, value.__qualname__)
+    if inspect.isbuiltin(value):
+        return ("builtin", getattr(value, "__module__", None), value.__qualname__)
+    if inspect.isfunction(value) or isinstance(value, partial):
+        return _predicate_cache_token(value, seen)
+    if isinstance(value, Enum):
+        inner = _canonical_cache_value(value.value, seen)
+        if inner is _UNCACHEABLE:
+            return _UNCACHEABLE
+        return ("enum", type(value).__module__, type(value).__qualname__, inner)
+    obj_id = id(value)
+    if obj_id in seen:
+        return _UNCACHEABLE
+    seen.add(obj_id)
+    try:
+        if type(value) is tuple:
+            items = []
+            for item in value:
+                token = _canonical_cache_value(item, seen)
+                if token is _UNCACHEABLE:
+                    return _UNCACHEABLE
+                items.append(token)
+            return ("tuple", tuple(items))
+        if type(value) is list:
+            items = []
+            for item in value:
+                token = _canonical_cache_value(item, seen)
+                if token is _UNCACHEABLE:
+                    return _UNCACHEABLE
+                items.append(token)
+            return ("list", tuple(items))
+        if type(value) in (frozenset, set):
+            items = []
+            for item in value:
+                token = _canonical_cache_value(item, seen)
+                if token is _UNCACHEABLE:
+                    return _UNCACHEABLE
+                items.append(token)
+            items.sort(key=repr)
+            return (type(value).__name__, tuple(items))
+        if isinstance(value, FrozenMapping) or type(value) is dict:
+            pairs = []
+            for k, v in value.items():
+                kt = _canonical_cache_value(k, seen)
+                vt = _canonical_cache_value(v, seen)
+                if kt is _UNCACHEABLE or vt is _UNCACHEABLE:
+                    return _UNCACHEABLE
+                pairs.append((kt, vt))
+            pairs.sort(key=repr)
+            return (type(value).__name__, tuple(pairs))
+        if is_dataclass(value) and not isinstance(value, type):
+            field_tokens = []
+            for item in fields(value):
+                vt = _canonical_cache_value(getattr(value, item.name), seen)
+                if vt is _UNCACHEABLE:
+                    return _UNCACHEABLE
+                field_tokens.append((item.name, vt))
+            return (
+                "dataclass",
+                type(value).__module__,
+                type(value).__qualname__,
+                tuple(field_tokens),
+            )
+    finally:
+        seen.remove(obj_id)
+    return _UNCACHEABLE
+
+
+def _predicate_cache_token(predicate, seen: set[int]):
+    """Fingerprint a pure predicate closure, or ``_UNCACHEABLE`` if dynamic/opaque."""
+    obj_id = id(predicate)
+    if obj_id in seen:
+        return _UNCACHEABLE
+    seen.add(obj_id)
+    try:
+        if isinstance(predicate, partial):
+            fn_tok = _predicate_cache_token(predicate.func, seen)
+            args_tok = _canonical_cache_value(predicate.args, seen)
+            kw_tok = _canonical_cache_value(predicate.keywords, seen)
+            if _UNCACHEABLE in (fn_tok, args_tok, kw_tok):
+                return _UNCACHEABLE
+            return ("partial", fn_tok, args_tok, kw_tok)
+        if not inspect.isfunction(predicate):
+            return _UNCACHEABLE
+        code = predicate.__code__
+        defaults = _canonical_cache_value(predicate.__defaults__, seen)
+        kwdefaults = _canonical_cache_value(predicate.__kwdefaults__, seen)
+        if defaults is _UNCACHEABLE or kwdefaults is _UNCACHEABLE:
+            return _UNCACHEABLE
+        closure_tokens = []
+        for cell in predicate.__closure__ or ():
+            try:
+                cell_val = cell.cell_contents
+            except ValueError:
+                closure_tokens.append(("empty_cell",))
+                continue
+            tok = _canonical_cache_value(cell_val, seen)
+            if tok is _UNCACHEABLE:
+                return _UNCACHEABLE
+            closure_tokens.append(tok)
+        global_tokens = []
+        fn_globals = predicate.__globals__
+        for name in code.co_names:
+            if name not in fn_globals:
+                continue
+            gval = fn_globals[name]
+            if (
+                inspect.ismodule(gval)
+                or inspect.isfunction(gval)
+                or inspect.isbuiltin(gval)
+                or isinstance(gval, type)
+            ):
+                continue
+            tok = _canonical_cache_value(gval, seen)
+            if tok is _UNCACHEABLE:
+                return _UNCACHEABLE
+            global_tokens.append((name, tok))
+        return (
+            "fn",
+            code,
+            defaults,
+            kwdefaults,
+            tuple(closure_tokens),
+            tuple(global_tokens),
+        )
+    finally:
+        seen.remove(obj_id)
+
+
+def _enumeration_key(plan, configuration, device: DetectedDevice):
+    space = configuration.space
+    effort = space.autotune_effort if space is not None else None
+    if space is None:
+        knob_spec = None
+        predicate_spec = ()
+        efficiency_spec = ()
+    else:
+        seen: set[int] = set()
+        knob_items = []
+        for knob in space.knobs:
+            values_tok = _canonical_cache_value(knob.values, seen)
+            when_tok = _canonical_cache_value(knob.when, seen)
+            otherwise_tok = _canonical_cache_value(knob.otherwise, seen)
+            if _UNCACHEABLE in (values_tok, when_tok, otherwise_tok):
+                return None
+            knob_items.append(
+                (knob.name, knob.binding.value, values_tok, when_tok, otherwise_tok)
+            )
+        knob_spec = tuple(knob_items)
+        pred_items = []
+        for predicate in space.predicates:
+            tok = _predicate_cache_token(predicate, seen)
+            if tok is _UNCACHEABLE:
+                return None
+            pred_items.append(tok)
+        predicate_spec = tuple(pred_items)
+        eff_items = []
+        for predicate in space._active_efficiency:
+            tok = _predicate_cache_token(predicate, seen)
+            if tok is _UNCACHEABLE:
+                return None
+            eff_items.append(tok)
+        efficiency_spec = tuple(eff_items)
+    contract = plan.contract
+    mat_fn = getattr(contract.materialize, "__func__", contract.materialize)
+    eq_fn = getattr(contract.equivalence_key, "__func__", contract.equivalence_key)
+    try:
+        contract_fns = (mat_fn, eq_fn)
+        hash(contract_fns)
+    except TypeError:
+        return None
+    return (
+        _declaration_key(plan),
+        contract_fns,
+        _device_cache_key(device),
+        effort,
+        knob_spec,
+        predicate_spec,
+        efficiency_spec,
+    )
+
+
+def _shard_candidate_indices(
+    obligation, rank_index: int, rank_count: int
+) -> tuple[int, ...]:
+    """Partition local race candidates across tuning ranks without splitting compile keys.
+
+    When a tuning space has runtime-bound knobs (multiple launch-only configs
+    sharing one compiled binary), group candidates by ``compile_assignment`` so
+    each shard compiles a disjoint set of binaries whenever Longest-Processing-
+    Time (LPT) assignment keeps load skew within ``ideal + max(1, ideal // 4)``.
+    Otherwise fall back to balanced contiguous slices over compile-grouped
+    candidates (or classic stride sharding when every knob is compile-bound).
+    """
+    total = len(obligation.candidates)
+    if rank_count <= 1:
+        return tuple(range(total))
+    if total == 0:
+        return ()
+    space = obligation.configuration.space
+    if space is None or not any(
+        knob.binding is ParameterBinding.RUNTIME for knob in space.knobs
+    ):
+        return tuple(range(rank_index, total, rank_count))
+    groups: dict[object, list[int]] = {}
+    for index, (assignment, _) in enumerate(obligation.candidates):
+        groups.setdefault(space.compile_assignment(assignment), []).append(index)
+    if len(groups) == total:
+        return tuple(range(rank_index, total, rank_count))
+    if len(groups) >= rank_count:
+        ordered_groups = sorted(groups.values(), key=lambda grp: (-len(grp), grp[0]))
+        buckets: list[list[int]] = [[] for _ in range(rank_count)]
+        loads = [0] * rank_count
+        for grp in ordered_groups:
+            target = min(range(rank_count), key=lambda r: (loads[r], r))
+            buckets[target].extend(grp)
+            loads[target] += len(grp)
+        ideal = (total + rank_count - 1) // rank_count
+        if max(loads) <= ideal + max(1, ideal // 4):
+            return tuple(buckets[rank_index])
+    ordered = [idx for grp in groups.values() for idx in grp]
+    base, extra = divmod(total, rank_count)
+    start = rank_index * base + min(rank_index, extra)
+    size = base + (1 if rank_index < extra else 0)
+    return tuple(ordered[start : start + size])
+
+
 class PreparationSession:
     def __init__(
         self,
@@ -1193,20 +1446,41 @@ class PreparationSession:
                     override=plan.override,
                     search=self._autotune_effort is not AutotuneEffort.OFF,
                 )
-                configs = (
-                    (configuration.pinned,)
-                    if configuration.pinned is not None
-                    else (configuration.default,)
-                    if self._autotune_effort is AutotuneEffort.OFF
-                    else (
-                        configuration.default,
-                        *(config for _, config in plan.contract.iterate(configuration)),
+                payloads = {}
+                if configuration.pinned is not None:
+                    configs = (configuration.pinned,)
+                elif self._autotune_effort is AutotuneEffort.OFF:
+                    configs = (configuration.default,)
+                else:
+                    enum_key = _enumeration_key(plan, configuration, self.device)
+                    enumerated = (
+                        None
+                        if enum_key is None
+                        else self._enumeration_cache.get(enum_key)
                     )
-                )
+                    if enumerated is None:
+                        iterator = plan.contract.iterate(configuration)
+                        candidates = tuple(iterator)
+                        coverage = {
+                            "cartesian_count": iterator.cartesian_count,
+                            "legal_count": iterator.legal_count,
+                            "effective_count": iterator.effective_count,
+                            "measured_count": 0,
+                        }
+                        enumerated = (candidates, coverage, dict(iterator.payloads))
+                        if enum_key is not None:
+                            self._enumeration_cache[enum_key] = enumerated
+                    candidates, _, payloads = enumerated
+                    configs = (
+                        configuration.default,
+                        *(config for _, config in candidates),
+                    )
             seen = set()
             admitted = 0
             for config in configs:
-                payload = plan.contract.config_payload(config)
+                payload = payloads.get(id(config))
+                if payload is None:
+                    payload = plan.contract.config_payload(config)
                 if payload in seen:
                     continue
                 seen.add(payload)
@@ -1912,6 +2186,15 @@ class PreparationJob:
                 "samples": self.session.samples,
             },
         }
+        if configuration.space is not None:
+            static_bindings = tuple(
+                (knob.name, knob.binding.value) for knob in contract.knobs
+            )
+            resolved_bindings = tuple(
+                (knob.name, knob.binding.value) for knob in configuration.space.knobs
+            )
+            if resolved_bindings != static_bindings:
+                identity["resolved_bindings"] = resolved_bindings
         return digest(identity)
 
     def _score_candidate(self, obligation, config, latency_us: float) -> float:
@@ -1956,13 +2239,10 @@ class PreparationJob:
         ):
             return None
         target_payload = plan.contract.config_payload(target_config)
-        effort = configuration.space.autotune_effort
-        enum_key = (
-            _declaration_key(plan),
-            _device_cache_key(self.session.device),
-            effort,
+        enum_key = _enumeration_key(plan, configuration, self.session.device)
+        enumerated = (
+            None if enum_key is None else self.session._enumeration_cache.get(enum_key)
         )
-        enumerated = self.session._enumeration_cache.get(enum_key)
         if enumerated is not None:
             candidates, _, _ = enumerated
             for assignment, config in candidates:
@@ -2011,6 +2291,31 @@ class PreparationJob:
             obligation.request.plan.contract,
         )
         assignment = FrozenMapping(record["assignment"])
+        if obligation.candidates:
+            cached_eligible = getattr(obligation, "_eligible_assignment_json", None)
+            if (
+                cached_eligible is None
+                or cached_eligible[0] is not obligation.candidates
+                or cached_eligible[1] != len(obligation.candidates)
+            ):
+                eligible_json = frozenset(
+                    _json(candidate_assignment)
+                    for candidate_assignment, _ in obligation.candidates
+                )
+                if hasattr(obligation, "_eligible_assignment_json"):
+                    obligation._eligible_assignment_json = (
+                        obligation.candidates,
+                        len(obligation.candidates),
+                        eligible_json,
+                    )
+            else:
+                eligible_json = cached_eligible[2]
+            if _json(assignment) not in eligible_json:
+                raise ValueError(
+                    "cached assignment is outside the current eligible candidates"
+                )
+        elif configuration.space is not None:
+            configuration.space.validate(assignment)
         with device_l2_cache_bytes_scope(
             self.session.device.identity, self.session.device.l2_cache_size
         ):
@@ -2224,17 +2529,14 @@ class PreparationJob:
                         obligation, configuration.default, "default"
                     )
                 if obligation.selection is None:
-                    effort = (
-                        configuration.space.autotune_effort
-                        if configuration.space is not None
-                        else self.session._autotune_effort
+                    enum_key = _enumeration_key(
+                        plan, configuration, self.session.device
                     )
-                    enum_key = (
-                        _declaration_key(plan),
-                        _device_cache_key(self.session.device),
-                        effort,
+                    enumerated = (
+                        None
+                        if enum_key is None
+                        else self.session._enumeration_cache.get(enum_key)
                     )
-                    enumerated = self.session._enumeration_cache.get(enum_key)
                     if enumerated is not None:
                         candidates, coverage, payloads = enumerated
                         coverage = dict(coverage)
@@ -2272,7 +2574,14 @@ class PreparationJob:
                         # Equal declarations enumerate to the same candidates; an
                         # interrupted enumeration describes the stop, not the space.
                         obligation.payloads.update(iterator.payloads)
-                        if complete:
+                        if (
+                            complete
+                            and enum_key is not None
+                            and _enumeration_key(
+                                plan, configuration, self.session.device
+                            )
+                            == enum_key
+                        ):
                             self.session._enumeration_cache[enum_key] = (
                                 tuple(obligation.candidates),
                                 dict(coverage),
@@ -2353,7 +2662,7 @@ class PreparationJob:
                 obligation.planned_candidates = len(
                     obligation.candidates
                     if obligation.request.collective is not None
-                    else obligation.candidates[rank_index::rank_count]
+                    else _shard_candidate_indices(obligation, rank_index, rank_count)
                 )
         self._total_candidates = sum(item.planned_candidates for item in obligations)
         return obligations
@@ -2510,13 +2819,10 @@ class PreparationJob:
             or configuration.space.autotune_effort is AutotuneEffort.OFF
         ):
             return False
-        effort = configuration.space.autotune_effort
-        enum_key = (
-            _declaration_key(plan),
-            _device_cache_key(self.session.device),
-            effort,
+        enum_key = _enumeration_key(plan, configuration, self.session.device)
+        enumerated = (
+            None if enum_key is None else self.session._enumeration_cache.get(enum_key)
         )
-        enumerated = self.session._enumeration_cache.get(enum_key)
         if enumerated is not None:
             candidates, _, payloads = enumerated
             obligation.candidates.extend(candidates)
@@ -2541,7 +2847,12 @@ class PreparationJob:
                     yield "metadata"
             complete = iterator.done
             obligation.payloads.update(iterator.payloads)
-            if complete:
+            if (
+                complete
+                and enum_key is not None
+                and _enumeration_key(plan, configuration, self.session.device)
+                == enum_key
+            ):
                 coverage = {
                     "cartesian_count": iterator.cartesian_count,
                     "legal_count": iterator.legal_count,
@@ -2577,20 +2888,38 @@ class PreparationJob:
             else self.session._autotune_effort
         )
         dep_configs = self._dependency_configs(obligation.request, self._selections)
-        base = (
+        cached_digest = getattr(obligation, "_candidate_catalog_cache", None)
+        if (
+            cached_digest is not None
+            and cached_digest[0] is obligation.candidates
+            and cached_digest[1] == len(obligation.candidates)
+        ):
+            catalog_digest = cached_digest[2]
+        else:
+            hasher = hashlib.sha256()
+            for assignment, config in obligation.candidates:
+                hasher.update(
+                    _json(
+                        (
+                            assignment.to_dict(),
+                            self._payload(obligation, config).to_dict(),
+                        )
+                    ).encode()
+                )
+                hasher.update(b"\n")
+            catalog_digest = hasher.hexdigest()
+            if hasattr(obligation, "_candidate_catalog_cache"):
+                obligation._candidate_catalog_cache = (
+                    obligation.candidates,
+                    len(obligation.candidates),
+                    catalog_digest,
+                )
+        return (
             declaration,
             _device_cache_key(self.session.device),
             effort,
             dep_configs,
-        )
-        if self.session._scratch_limit is None:
-            return base
-        return (
-            *base,
-            tuple(
-                (FrozenMapping(assignment), self._payload(obligation, config))
-                for assignment, config in obligation.candidates
-            ),
+            catalog_digest,
         )
 
     def _discover_candidates(self, obligation, state, wait):
@@ -2711,6 +3040,18 @@ class PreparationJob:
             ),
             "samples": self.session.samples,
         }
+        if (
+            rank_count > 1
+            and obligation.request.collective is None
+            and hasattr(obligation, "candidates")
+            and hasattr(obligation, "configuration")
+        ):
+            shard_indices = _shard_candidate_indices(obligation, rank_index, rank_count)
+            stride_indices = tuple(
+                range(rank_index, len(obligation.candidates), rank_count)
+            )
+            if shard_indices != stride_indices:
+                payload["shard_indices"] = shard_indices
         if rank_count == 1:
             dist_rank, dist_world = _distributed_rank_info(self.session)
             if dist_world > 1:
@@ -2730,7 +3071,7 @@ class PreparationJob:
             else frozenset(checkpoint.measurements) - {checkpoint.champion}
         )
         plans = []
-        for index in range(rank_index, len(obligation.candidates), rank_count):
+        for index in _shard_candidate_indices(obligation, rank_index, rank_count):
             if index in measured:
                 continue
             payload = self._payload(obligation, obligation.candidates[index][1])
@@ -3316,8 +3657,10 @@ class PreparationJob:
         self._phase = "preparing candidates"
         rank_index = self.session._tuning_ranks.index(self.session._tuning_rank)
         rank_count = len(self.session._tuning_ranks)
-        indexed_candidates = tuple(enumerate(obligation.candidates))
-        local_candidates = indexed_candidates[rank_index::rank_count]
+        local_indices = _shard_candidate_indices(obligation, rank_index, rank_count)
+        local_candidates = tuple(
+            (index, obligation.candidates[index]) for index in local_indices
+        )
         self._candidate_count = len(local_candidates)
         self._candidate_sharded = rank_count > 1
         self._candidates_prepared = self._completed_rounds = self._active_count = 0
