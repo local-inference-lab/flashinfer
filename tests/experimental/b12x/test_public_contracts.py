@@ -514,7 +514,7 @@ def test_decode_public_contracts_and_preparation():
     import b12x
     import b12x.moe
     from b12x import decode
-    from b12x.decode._bvt33_layer import Bvt33DecodeLayerKernel
+    from b12x.decode._bvt_layer import BvtDecodeLayerKernel
     from b12x.decode._preparation import _build_layout
     from b12x.decode._trellismx_layer import (
         TrellisMXPostFfnKernel,
@@ -548,9 +548,9 @@ def test_decode_public_contracts_and_preparation():
         (3, 768, 3, "w4a8"),
         (4, 576, 2, "trellismx_p8"),
         (3, 768, 3, "trellismx_p8"),
-        (2, 1152, 4, "bvt33"),
-        (4, 576, 2, "bvt33"),
-        (2, 1152, 4, "bvt33_ffn"),
+        (2, 1152, 4, "bvt"),
+        (4, 576, 2, "bvt"),
+        (2, 1152, 4, "bvt_ffn"),
     ):
         plan = decode.plan_decode_layer(
             backend=backend,
@@ -643,7 +643,7 @@ def test_decode_public_contracts_and_preparation():
         (2, 1152, 4, 64),
     ):
         q = DecodeLayerQuery(
-            backend="bvt33",
+            backend="bvt",
             hidden_size=5120,
             inter_local=inter_local,
             experts=384,
@@ -654,7 +654,7 @@ def test_decode_public_contracts_and_preparation():
             world_size=world_size,
             max_tokens=max_tokens,
         )
-        k = Bvt33DecodeLayerKernel(
+        k = BvtDecodeLayerKernel(
             hidden_size=q.hidden_size,
             inter_local=q.inter_local,
             experts=q.experts,

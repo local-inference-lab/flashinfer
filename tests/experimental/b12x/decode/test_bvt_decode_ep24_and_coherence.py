@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for BVT33 persistent decode ep24 wraparound, 31-bit epoch rollover, and scratch coherence."""
+"""Regression tests for BVT persistent decode ep24 wraparound, 31-bit epoch rollover, and scratch coherence."""
 
 from __future__ import annotations
 
@@ -29,16 +29,16 @@ def _read_decode_source(filename: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_bvt33_scratch_loads_use_coherent_global_loads() -> None:
+def test_bvt_scratch_loads_use_coherent_global_loads() -> None:
     """Intra-kernel-written scratch buffers must use coherent ld_global_* (not ld.global.nc)."""
-    src = _read_decode_source("_bvt33_layer.py")
+    src = _read_decode_source("_bvt_layer.py")
     tree = ast.parse(src)
 
     assert "ld_global_nc_u32" not in src, (
-        "Unused ld_global_nc_u32 import should not remain in _bvt33_layer.py"
+        "Unused ld_global_nc_u32 import should not remain in _bvt_layer.py"
     )
     assert "_ld_global_v4_f32_nc" not in src, (
-        "Non-coherent _ld_global_v4_f32_nc helper should not remain in _bvt33_layer.py"
+        "Non-coherent _ld_global_v4_f32_nc helper should not remain in _bvt_layer.py"
     )
 
     nc_scratch_hits: list[tuple[int, str, str]] = []
@@ -97,7 +97,7 @@ def test_bvt33_scratch_loads_use_coherent_global_loads() -> None:
             coherent_splitk_v4_f32 += 1
 
     assert not nc_scratch_hits, (
-        f"Found non-coherent .nc loads on intra-kernel scratch in _bvt33_layer.py: {nc_scratch_hits}"
+        f"Found non-coherent .nc loads on intra-kernel scratch in _bvt_layer.py: {nc_scratch_hits}"
     )
     assert coherent_sf_u32 >= 4, (
         f"Expected >= 4 coherent ld_global_u32 scratch scale loads, found {coherent_sf_u32}"
@@ -116,14 +116,14 @@ def test_bvt33_scratch_loads_use_coherent_global_loads() -> None:
     )
 
 
-def test_bvt33_ep24_rollover_and_min_amax_invariants() -> None:
+def test_bvt_ep24_rollover_and_min_amax_invariants() -> None:
     """Verify ep24 tag encoding, 31-bit rollover, ready-slot scrubbing, and 1e-4 min_amax floor."""
-    src = _read_decode_source("_bvt33_layer.py")
+    src = _read_decode_source("_bvt_layer.py")
     assert "_LOCAL_EPOCH_ROLLOVER = 0x7FFFFFFE" in src
     assert "_READY_TILE_EPOCH_MASK = 0x003FFFFF" in src
     assert "_READY_TILE_EPOCH_TAG = 0x00400000" in src
     assert "0x00FFFFFF" not in src, (
-        "Raw 0x00FFFFFF mask allows ep24 == 0 wraparound and must not appear in _bvt33_layer.py"
+        "Raw 0x00FFFFFF mask allows ep24 == 0 wraparound and must not appear in _bvt_layer.py"
     )
     assert src.count("Int32(_READY_TILE_EPOCH_MASK)") >= 2
     assert src.count("Int32(_READY_TILE_EPOCH_TAG)") >= 2
@@ -132,10 +132,10 @@ def test_bvt33_ep24_rollover_and_min_amax_invariants() -> None:
         "Expected 4 ready-tile scrub sites + 1 producer + 1 consumer for ffn_dag_ctrl_off + 13 * 128"
     )
     assert src.count("Float32(1e-4)") >= 1, (
-        "FFN-only unrotated MXFP8 quantizer in _bvt33_layer.py must floor amax >= 1e-4"
+        "FFN-only unrotated MXFP8 quantizer in _bvt_layer.py must floor amax >= 1e-4"
     )
     assert "is_zero_blk = max_abs == Float32(0.0)" in src, (
-        "FFN-only quantizer in _bvt33_layer.py must capture zero-block check before 1e-4 floor"
+        "FFN-only quantizer in _bvt_layer.py must capture zero-block check before 1e-4 floor"
     )
     assert src.index("is_zero_blk = max_abs == Float32(0.0)") < src.index(
         "fmax_f32(max_abs, Float32(1e-4))"
@@ -143,10 +143,10 @@ def test_bvt33_ep24_rollover_and_min_amax_invariants() -> None:
 
     mhc_src = _read_decode_source("_mhc_norm.py")
     assert "Float32(1e-4)" in mhc_src, (
-        "rmsnorm_bvt33_mxfp8_tile_warp unrotated MXFP8 quantizer must floor amax >= 1e-4"
+        "rmsnorm_bvt_mxfp8_tile_warp unrotated MXFP8 quantizer must floor amax >= 1e-4"
     )
     assert "is_zero_blk = max_abs == Float32(0.0)" in mhc_src, (
-        "rmsnorm_bvt33_mxfp8_tile_warp must capture zero-block check before 1e-4 floor"
+        "rmsnorm_bvt_mxfp8_tile_warp must capture zero-block check before 1e-4 floor"
     )
     assert mhc_src.index("is_zero_blk = max_abs == Float32(0.0)") < mhc_src.index(
         "fmax_f32(max_abs, Float32(1e-4))"
@@ -186,15 +186,15 @@ def _write_u32_slice_to_scratch(
     )
 
 
-def _load_bvt33_test_helpers():
+def _load_bvt_test_helpers():
     try:
-        from . import test_bvt33_decode_layer_cuda as mod
+        from . import test_bvt_decode_layer_cuda as mod
 
         return mod
     except ImportError:
         spec = importlib.util.spec_from_file_location(
-            "test_bvt33_decode_layer_cuda",
-            pathlib.Path(__file__).with_name("test_bvt33_decode_layer_cuda.py"),
+            "test_bvt_decode_layer_cuda",
+            pathlib.Path(__file__).with_name("test_bvt_decode_layer_cuda.py"),
         )
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
@@ -210,17 +210,17 @@ def _load_bvt33_test_helpers():
         (32, 64, False),  # MidM full-layer overlapped drain
     ],
 )
-def test_bvt33_overlapped_drain_ep24_wraparound_and_epoch_rollover_cuda(
+def test_bvt_overlapped_drain_ep24_wraparound_and_epoch_rollover_cuda(
     m: int, max_tokens: int, ffn_only: bool
 ) -> None:
-    """Verify BVT33 use_p4_overlapped_drain survives 24-bit ep24 wraparound and 31-bit epoch rollover."""
+    """Verify BVT use_p4_overlapped_drain survives 24-bit ep24 wraparound and 31-bit epoch rollover."""
     from b12x.decode import (
         EPILOGUE_FUSED_NEXT_PRE_ATTN,
-        compile_bvt33_decode_layer,
-        init_bvt33_decode_scratch,
+        compile_bvt_decode_layer,
+        init_bvt_decode_scratch,
     )
 
-    helpers = _load_bvt33_test_helpers()
+    helpers = _load_bvt_test_helpers()
     helpers._require_sm120(1)
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -235,7 +235,7 @@ def test_bvt33_overlapped_drain_ep24_wraparound_and_epoch_rollover_cuda(
     shared_inter = 256
     num_tiles = hidden_size // 256
 
-    runner = compile_bvt33_decode_layer(
+    runner = compile_bvt_decode_layer(
         0,
         hidden_size=hidden_size,
         inter_local=inter_local,
@@ -267,7 +267,7 @@ def test_bvt33_overlapped_drain_ep24_wraparound_and_epoch_rollover_cuda(
     bt = d["bvt_tensors"]
     layout = runner.layout
     scratch = torch.empty((layout.total_bytes,), dtype=torch.uint8, device=device)
-    init_bvt33_decode_scratch(scratch, layout)
+    init_bvt_decode_scratch(scratch, layout)
 
     g_ffn = torch.Generator(device=device).manual_seed(7770 + m)
     attn_in = (
@@ -340,7 +340,7 @@ def test_bvt33_overlapped_drain_ep24_wraparound_and_epoch_rollover_cuda(
     assert sorted(w & 0xFF for w in ready_words) == list(range(num_tiles))
 
     # 2. Seed epoch_word_off = 0x00FFFFFF with zeroed ready-tile slots (exact 2^24 wraparound bug).
-    init_bvt33_decode_scratch(scratch, layout)
+    init_bvt_decode_scratch(scratch, layout)
     _write_i32_to_scratch(scratch, layout.epoch_word_off, 0x00FFFFFF)
     r_wrap0, n_wrap0, f_wrap0, p_wrap0 = _run_once()
     assert _read_i32_from_scratch(scratch, layout.epoch_word_off) == 0x01000000
@@ -368,7 +368,7 @@ def test_bvt33_overlapped_drain_ep24_wraparound_and_epoch_rollover_cuda(
 
     # 4. Pre-poison every ready-tile slot with colliding stale (expected_ep_wrap0 << 8) | 0
     #    at epoch_word_off = 0x00FFFFFF; Phase 1/FFN-only clear must scrub stale tags before Phase 4.
-    init_bvt33_decode_scratch(scratch, layout)
+    init_bvt_decode_scratch(scratch, layout)
     _write_i32_to_scratch(scratch, layout.epoch_word_off, 0x00FFFFFF)
     _write_u32_slice_to_scratch(
         scratch, ready_off, [(expected_ep_wrap0 << 8) | 0] * num_tiles
@@ -385,7 +385,7 @@ def test_bvt33_overlapped_drain_ep24_wraparound_and_epoch_rollover_cuda(
 
     # 5. Seed 31-bit rollover epoch_word_off = 0x7FFFFFFE with stale sense=1 words;
     #    must cooperatively zero sync_bytes, run cleanly at epoch 1, then advance 1 -> 2.
-    init_bvt33_decode_scratch(scratch, layout)
+    init_bvt_decode_scratch(scratch, layout)
     _write_i32_to_scratch(scratch, layout.epoch_word_off, 0x7FFFFFFE)
     _write_i32_to_scratch(scratch, layout.epoch_word_off + 256, 0x7FFFFFFE)
     for slot in range(12):

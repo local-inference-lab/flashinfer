@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Comprehensive numerical parity, tail-64, variant, CUDA-graph & 2-GPU P2P tests for BVT33 decode.
+"""Comprehensive numerical parity, tail-64, variant, CUDA-graph & 2-GPU P2P tests for BVT decode.
 
 Authors / Contributors:
     Derek Yates, Brandon M. Music, Jeremy Blankenship,
@@ -23,33 +23,33 @@ import torch.multiprocessing as mp
 import b12x.decode as b12x_decode
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReduce
 from b12x.decode import (
-    Bvt33DecodeFfnKernel,
-    Bvt33DecodeLayerKernel,
-    Bvt33DecodeScratchLayout,
+    BvtDecodeFfnKernel,
+    BvtDecodeLayerKernel,
+    BvtDecodeScratchLayout,
     DecodeLayerQuery,
     EPILOGUE_COLLAPSE_FINAL_NORM,
     EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED,
     EPILOGUE_FUSED_NEXT_PRE_ATTN,
     EPILOGUE_POST_ONLY,
-    SUPPORTS_PERSISTENT_BVT33_DECODE,
-    compile_bvt33_decode_layer,
+    SUPPORTS_PERSISTENT_BVT_DECODE,
+    compile_bvt_decode_layer,
     compile_trellismx_decode_post_ffn,
     compile_trellismx_decode_pre_ffn,
-    compute_bvt33_decode_scratch_layout,
+    compute_bvt_decode_scratch_layout,
     decode_channel_sentinel_params,
-    init_bvt33_decode_scratch,
+    init_bvt_decode_scratch,
     init_trellismx_decode_scratch,
     is_supported,
     mhc_fn_sinkhorn_reference,
     mhc_post_contract_norm_reference,
     plan_decode_layer,
     resolve_tile_ar_transport,
-    run_bvt33_decode_layer,
+    run_bvt_decode_layer,
     tile_ar_bank_geometry,
 )
-from b12x.moe._shared.p8.bvt33 import Bvt33Pair8kNativeTPMoE
-from b12x.moe._shared.p8.bvt33.lut import build_canonical_hyb8k_d2_u16
-from b12x.moe._shared.p8.bvt33.ops import (
+from b12x.moe._shared.p8.bvt import BvtNativeTPMoE
+from b12x.moe._shared.p8.bvt.lut import build_canonical_hyb8k_d2_u16
+from b12x.moe._shared.p8.bvt.ops import (
     N32K64_DEFAULT_SBITS_PACKED,
     N32K64_RATE_IDS,
     N32K64_RATE_KSTEP,
@@ -103,7 +103,7 @@ _H64 = _hadamard_matrix_f32(64)
 
 
 def _k32_perm_128(x_128: np.ndarray) -> np.ndarray:
-    """Exact K32_PERM matching b3_k32_perm_warp4 & _mhc_norm.py bvt33_h128_k32perm_mxfp8_warp8."""
+    """Exact K32_PERM matching b3_k32_perm_warp4 & _mhc_norm.py bvt_h128_k32perm_mxfp8_warp8."""
     v = x_128.reshape(*x_128.shape[:-1], 32, 4)
     out = np.empty_like(v)
     for lane in range(32):
@@ -124,40 +124,27 @@ def _k32_perm_128(x_128: np.ndarray) -> np.ndarray:
     return out.reshape(x_128.shape)
 
 
-def _decode_bvt33_hyb_n32k64_expert_py(
-    codes_u8: torch.Tensor,
-    offset: int,
-    rate: int,
-    row_scales_f16: torch.Tensor,
-    lut_u16: np.ndarray,
+def _decode_bvt_hyb_n32k64_plane_py(
+    raw_bytes: np.ndarray,
     *,
-    rows: int,
-    cols: int,
-    sign_xor_mode: str = "hash_msb_d2",
-    rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+    n_n32: int,
+    n_k64: int,
+    sb_bytes: int,
+    plane_off: int,
+    plane_rate: int,
+    lut_u16: np.ndarray,
+    sign_xor_mode: str,
+    rate_s_bits_packed: int,
 ) -> np.ndarray:
-    """Exact bit-accurate NumPy decoder for HYB-E4M3 warp-striped (N32, K64) superblocks."""
-    sb_bytes = N32K64_RATE_SB_BYTES[rate]
-    k_step = N32K64_RATE_KSTEP[rate]
-    win_bits = n32k64_win_bits(rate, rate_s_bits_packed)
+    k_step = N32K64_RATE_KSTEP[plane_rate]
+    win_bits = n32k64_win_bits(plane_rate, rate_s_bits_packed)
     win_mask = np.uint32((1 << win_bits) - 1)
-    n_n32 = rows // 32
-    n_k64 = cols // 64
-    n_words = sb_bytes // 128  # uint32 words per lane (3..8)
+    n_words = N32K64_RATE_SB_BYTES[plane_rate] // 128  # uint32 words per lane (3..8)
     bb_hi = 16 if (k_step & 1) != 0 else 0
 
-    raw_bytes = (
-        codes_u8.detach().cpu().numpy()[offset : offset + n_n32 * n_k64 * sb_bytes]
-    )
-    # Superblock layout: [n_n32, n_k64, sb_bytes], warp-striped across 32 lanes
-    # Matches bvt33_ldg_n32k64_raw exactly:
-    #   R150 (3w): v2 @ [0..255] + u32 @ [256..383]
-    #   R200 (4w): v4 @ [0..511]
-    #   R250 (5w): v4 @ [0..511] + u32 @ [512..639]
-    #   R300 (6w): v4 @ [0..511] + v2  @ [512..767]
-    #   R350 (7w): v4 @ [0..511] + v2  @ [512..767] + u32 @ [768..895]
-    #   R400 (8w): v4 @ [0..511] + v4  @ [512..1023]
-    sb_u32 = raw_bytes.view(np.uint32).reshape(n_n32, n_k64, sb_bytes // 4)
+    sb_all = raw_bytes.view(np.uint32).reshape(n_n32, n_k64, sb_bytes // 4)
+    w_off = plane_off // 4
+    sb_u32 = sb_all[:, :, w_off : w_off + n_words * 32]
     lane_w = np.empty((n_n32, n_k64, 32, n_words), dtype=np.uint32)
     if n_words == 3:
         lane_w[:, :, :, 0:2] = sb_u32[:, :, 0:64].reshape(n_n32, n_k64, 32, 2)
@@ -181,7 +168,7 @@ def _decode_bvt33_hyb_n32k64_expert_py(
     lanes = np.arange(32, dtype=np.int64)
     src_lanes = (lanes & 0x1C) | ((lanes + 1) & 3)
 
-    # Halo assembly matching bvt33_halo_n32k64_const verbatim!
+    # Halo assembly matching bvt_halo_n32k64_const verbatim!
     if n_words == 3:
         w0, w1, w2 = lane_w[..., 0], lane_w[..., 1], lane_w[..., 2]
         ab0 = (w0 & 0xFFFF) | ((w1 >> 16) << 16)
@@ -224,7 +211,6 @@ def _decode_bvt33_hyb_n32k64_expert_py(
         sl_b = [w4, w5, w6, w7, halo_ab >> 16]
 
     def _decode_slice(sl: list[np.ndarray], base_bit: int) -> np.ndarray:
-        # Returns [n_n32, n_k64, 32_rows, 32_cols_in_k32perm_order] float32
         out_blk = np.empty((n_n32, n_k64, 32, 32), dtype=np.float32)
         lut_entries = len(lut_u16)
         for ni in range(4):
@@ -264,13 +250,6 @@ def _decode_bvt33_hyb_n32k64_expert_py(
                 b1 = (((q >> np.uint32(8)) & np.uint32(0xFF)) ^ sgn1).astype(np.uint8)
                 f0 = _E4M3_BYTE_TO_F32[b0]
                 f1 = _E4M3_BYTE_TO_F32[b1]
-                # Lane l = r_in_8 * 4 + t4:
-                # row in n32 = ni * 8 + r_in_8;
-                # in K32_PERM order, t4 holds 4 pairs (pi=0..3) at col offsets:
-                # QMMA m16n8k32 B-fragment layout:
-                #   b0 = (pair0, pair1) -> cols [t4*4 + 0,1,2,3], b1 = (pair2, pair3) -> cols [16 + t4*4 + 0,1,2,3]!
-                # Verify: pi=0 -> k=[t4*4+0, t4*4+1], pi=1 -> k=[t4*4+2, t4*4+3],
-                #         pi=2 -> k=[16+t4*4+0, 16+t4*4+1], pi=3 -> k=[16+t4*4+2, 16+t4*4+3]!
                 f0_rt = f0.reshape(n_n32, n_k64, 8, 4)
                 f1_rt = f1.reshape(n_n32, n_k64, 8, 4)
                 row_slice = slice(ni * 8, (ni + 1) * 8)
@@ -284,9 +263,56 @@ def _decode_bvt33_hyb_n32k64_expert_py(
 
     a_blk = _decode_slice(sl_a, 0)
     b_blk = _decode_slice(sl_b, bb_hi)
-    # Combine k32_a and k32_b -> [n_n32, n_k64, 32, 64] -> [rows, cols]
     full = np.concatenate([a_blk, b_blk], axis=-1)
-    mat = full.transpose(0, 2, 1, 3).reshape(rows, cols)
+    return full.transpose(0, 2, 1, 3).reshape(n_n32 * 32, n_k64 * 64)
+
+
+def _decode_bvt_hyb_n32k64_expert_py(
+    codes_u8: torch.Tensor,
+    offset: int,
+    rate: int,
+    row_scales_f16: torch.Tensor,
+    lut_u16: np.ndarray,
+    *,
+    rows: int,
+    cols: int,
+    sign_xor_mode: str = "hash_msb_d2",
+    rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+) -> np.ndarray:
+    """Exact bit-accurate NumPy decoder for single-plane & Vernier dual-plane {8,9,10,12} HYB-N32K64."""
+    from b12x.moe._shared.p8.bvt.ops import dual2_plane_params, is_dual2_rate
+
+    sb_bytes = N32K64_RATE_SB_BYTES[rate]
+    n_n32 = rows // 32
+    n_k64 = cols // 64
+    raw_bytes = (
+        codes_u8.detach().cpu().numpy()[offset : offset + n_n32 * n_k64 * sb_bytes]
+    )
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(rate, "hyb_n32k64")
+    mat = _decode_bvt_hyb_n32k64_plane_py(
+        raw_bytes,
+        n_n32=n_n32,
+        n_k64=n_k64,
+        sb_bytes=sb_bytes,
+        plane_off=0,
+        plane_rate=r_hi,
+        lut_u16=lut_u16[:2048] if sign_xor_mode == "pair_msb_swap" else lut_u16,
+        sign_xor_mode=sign_xor_mode,
+        rate_s_bits_packed=rate_s_bits_packed,
+    )
+    if is_dual2_rate(rate):
+        mat_lo = _decode_bvt_hyb_n32k64_plane_py(
+            raw_bytes,
+            n_n32=n_n32,
+            n_k64=n_k64,
+            sb_bytes=sb_bytes,
+            plane_off=lo_off,
+            plane_rate=r_lo,
+            lut_u16=lut_u16[2048:4096],
+            sign_xor_mode=sign_xor_mode,
+            rate_s_bits_packed=rate_s_bits_packed,
+        )
+        mat = mat + np.float32(lo_scale) * mat_lo
     scales = row_scales_f16.detach().cpu().float().numpy().reshape(rows, 1)
     return mat * scales
 
@@ -426,6 +452,7 @@ def _get_decoded_expert_cached(
     key = (
         int(codes_u8.data_ptr()),
         int(row_scales_f16.data_ptr()),
+        int(lut_u16.ctypes.data),
         int(offset),
         int(rate),
         int(rows),
@@ -434,7 +461,7 @@ def _get_decoded_expert_cached(
     )
     mat = _DECODED_EXPERT_CACHE.get(key)
     if mat is None:
-        mat = _decode_bvt33_hyb_n32k64_expert_py(
+        mat = _decode_bvt_hyb_n32k64_expert_py(
             codes_u8,
             offset,
             rate,
@@ -450,7 +477,7 @@ def _get_decoded_expert_cached(
     return mat
 
 
-def _bvt33_moe_py_ref(
+def _bvt_moe_py_ref(
     y_ffn_norm: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_w: torch.Tensor,
@@ -462,8 +489,10 @@ def _bvt33_moe_py_ref(
     apply_h128_mid: bool = True,
     swiglu_limit: float | None = 10.0,
     sign_xor_mode: str = "hash_msb_d2",
+    w1_sign_xor_mode: str | None = None,
+    w2_sign_xor_mode: str | None = None,
 ) -> torch.Tensor:
-    """Exact pure-PyTorch/NumPy HYB-E4M3 BVT33 MoE reference (matches H128/H64 + K32_PERM + MXFP8)."""
+    """Exact pure-PyTorch/NumPy HYB-E4M3 BVT MoE reference (matches H128/H64 + K32_PERM + MXFP8)."""
     device = y_ffn_norm.device
     m = int(y_ffn_norm.shape[0])
     top_k = int(topk_ids.shape[1])
@@ -473,7 +502,14 @@ def _bvt33_moe_py_ref(
     x = _k32_perm_128(x.reshape(m, -1, 128)).reshape(m, hidden_size)
     x_q = _quantize_mxfp8_activations_ref(torch.from_numpy(x)).numpy()
 
+    w1_xor = sign_xor_mode if w1_sign_xor_mode is None else w1_sign_xor_mode
+    w2_xor = sign_xor_mode if w2_sign_xor_mode is None else w2_sign_xor_mode
     lut_u16 = bvt_tensors["lut_u16"].detach().cpu().numpy().view(np.uint16)
+    w2_lut_u16 = (
+        bvt_tensors["w2_lut_u16"].detach().cpu().numpy().view(np.uint16)
+        if "w2_lut_u16" in bvt_tensors and bvt_tensors["w2_lut_u16"] is not None
+        else lut_u16
+    )
     w1_offs = bvt_tensors["w1_offsets"].detach().cpu().numpy()
     w1_rates = bvt_tensors["w1_rates"].detach().cpu().numpy()
     w2_offs = bvt_tensors["w2_offsets"].detach().cpu().numpy()
@@ -491,7 +527,7 @@ def _bvt33_moe_py_ref(
             lut_u16,
             rows=2 * inter_local,
             cols=hidden_size,
-            sign_xor_mode=sign_xor_mode,
+            sign_xor_mode=w1_xor,
         )
         for e in active
     }
@@ -501,10 +537,10 @@ def _bvt33_moe_py_ref(
             int(w2_offs[e]),
             int(w2_rates[e]),
             bvt_tensors["w2_scales"][e],
-            lut_u16,
+            w2_lut_u16,
             rows=hidden_size,
             cols=inter_local,
-            sign_xor_mode=sign_xor_mode,
+            sign_xor_mode=w2_xor,
         )
         for e in active
     }
@@ -552,7 +588,7 @@ def _bvt33_moe_py_ref(
     )
 
 
-def _full_bvt33_layer_fp32_reference(
+def _full_bvt_layer_fp32_reference(
     *,
     attn_outs_all: list[torch.Tensor],
     positions: torch.Tensor,
@@ -584,10 +620,13 @@ def _full_bvt33_layer_fp32_reference(
     apply_h128_mid: bool = True,
     swiglu_limit: float | None = 10.0,
     sign_xor_mode: str = "hash_msb_d2",
+    w1_sign_xor_mode: str | None = None,
+    w2_sign_xor_mode: str | None = None,
     routed_scaling_factor: float = 1.0,
     epilogue_mode: int = EPILOGUE_FUSED_NEXT_PRE_ATTN,
     write_stream_mean: bool = False,
     ffn_only: bool = False,
+    use_mhc: bool = True,
     max_tokens: int = 16,
 ) -> dict[str, torch.Tensor | None]:
     m = resid_in.shape[0]
@@ -636,9 +675,12 @@ def _full_bvt33_layer_fp32_reference(
         resid_mid = attn_mhc["resid_out"]
         y_ffn_norm = attn_mhc["y_norm"]
 
-    next_pre, ffn_post, ffn_comb = mhc_fn_sinkhorn_reference(
-        resid_mid, ffn_fn, ffn_scale, ffn_bias
-    )
+    if use_mhc:
+        next_pre, ffn_post, ffn_comb = mhc_fn_sinkhorn_reference(
+            resid_mid, ffn_fn, ffn_scale, ffn_bias
+        )
+    else:
+        next_pre = ffn_post = ffn_comb = None
 
     topk_ids, topk_w = _router_topk_ref(
         y_ffn_norm,
@@ -654,7 +696,7 @@ def _full_bvt33_layer_fp32_reference(
     y_q_f32 = _quantize_mxfp8_activations_ref(y_ffn_norm)
     mlp_sum = torch.zeros((m, hidden_size), dtype=torch.float32, device=device)
     for r in range(world_size):
-        local_mlp = _bvt33_moe_py_ref(
+        local_mlp = _bvt_moe_py_ref(
             y_ffn_norm,
             topk_ids,
             topk_w,
@@ -665,6 +707,8 @@ def _full_bvt33_layer_fp32_reference(
             apply_h128_mid=apply_h128_mid,
             swiglu_limit=swiglu_limit,
             sign_xor_mode=sign_xor_mode,
+            w1_sign_xor_mode=w1_sign_xor_mode,
+            w2_sign_xor_mode=w2_sign_xor_mode,
         )
         if sh_gu_deq_all is not None and sh_down_deq_all is not None:
             i_sh = sh_down_deq_all[r].shape[1]
@@ -680,6 +724,28 @@ def _full_bvt33_layer_fp32_reference(
             local_mlp = (local_mlp + sh_out).to(torch.bfloat16).to(torch.float32)
         mlp_sum = mlp_sum + local_mlp
     mlp_ar = mlp_sum.to(torch.bfloat16)
+
+    if not use_mhc:
+        resid_out = (resid_mid.to(torch.float32) + mlp_ar.to(torch.float32)).to(
+            torch.bfloat16
+        )
+        next_y_norm = None
+        if epilogue_mode != EPILOGUE_POST_ONLY:
+            y_f32 = resid_out.to(torch.float32)
+            rstd = torch.rsqrt((y_f32 * y_f32).mean(dim=-1, keepdim=True) + 1e-6)
+            next_y_norm = (y_f32 * rstd * next_norm_w.to(torch.float32)).to(
+                torch.bfloat16
+            )
+        return {
+            "resid_out": resid_out,
+            "next_y_norm": next_y_norm,
+            "next_pre_mix": None,
+            "stream_mean": None,
+            "head_hidden": None,
+            "topk_ids": topk_ids,
+            "topk_w": topk_w,
+            "y_ffn_norm": y_ffn_norm,
+        }
 
     ffn_ref = mhc_post_contract_norm_reference(
         mlp_ar,
@@ -703,7 +769,7 @@ def _full_bvt33_layer_fp32_reference(
     }
 
 
-def _make_synthetic_bvt33_weights(
+def _make_synthetic_bvt_weights(
     *,
     experts: int,
     hidden_size: int,
@@ -761,7 +827,7 @@ def _make_synthetic_bvt33_weights(
         "lut_u16": lut_u16,
     }
     meta = {
-        "codebook": "bvt33-pair8k-e4m3",
+        "codebook": "bvt-pair8k-e4m3",
         "alphabet": "e4m3",
         "tile_layout": "hyb_n32k64",
         "sign_xor_mode": sign_xor_mode,
@@ -888,7 +954,7 @@ def _build_layer_inputs(
             * 0.04
         )
 
-    bvt_tensors, bvt_meta = _make_synthetic_bvt33_weights(
+    bvt_tensors, bvt_meta = _make_synthetic_bvt_weights(
         experts=experts,
         hidden_size=hidden_size,
         inter_local=inter_local,
@@ -1000,21 +1066,21 @@ def _verify_next_mxfp8(next_y_norm, next_y_fp8, next_y_sf_rows, *, label: str) -
 # ---------------------------------------------------------------------------
 
 
-def test_bvt33_decode_public_exports_and_pure_cutedsl_hygiene():
-    assert SUPPORTS_PERSISTENT_BVT33_DECODE is True
+def test_bvt_decode_public_exports_and_pure_cutedsl_hygiene():
+    assert SUPPORTS_PERSISTENT_BVT_DECODE is True
     for sym in (
-        "Bvt33DecodeLayerKernel",
-        "Bvt33DecodeFfnKernel",
-        "Bvt33DecodeScratchLayout",
-        "compile_bvt33_decode_layer",
-        "init_bvt33_decode_scratch",
-        "compute_bvt33_decode_scratch_layout",
-        "run_bvt33_decode_layer",
+        "BvtDecodeLayerKernel",
+        "BvtDecodeFfnKernel",
+        "BvtDecodeScratchLayout",
+        "compile_bvt_decode_layer",
+        "init_bvt_decode_scratch",
+        "compute_bvt_decode_scratch_layout",
+        "run_bvt_decode_layer",
     ):
         assert hasattr(b12x_decode, sym), f"Missing b12x.decode.{sym}"
 
     # Verify CompileJob factory string resolution (PR-HBR-1 contract!)
-    fn = b12x_decode.compile_bvt33_decode_layer
+    fn = b12x_decode.compile_bvt_decode_layer
     mod = importlib.import_module(fn.__module__)
     assert getattr(mod, fn.__qualname__) is fn
 
@@ -1038,7 +1104,7 @@ def test_bvt33_decode_public_exports_and_pure_cutedsl_hygiene():
             assert "load_inline" not in txt
 
 
-def test_bvt33_decode_is_supported_scratch_layout_and_planner():
+def test_bvt_decode_is_supported_scratch_layout_and_planner():
     _require_sm120(1)
     # Valid SM120 configs (TP=1,2,3,4; TP=2 I=1152; TP=4 I=576 tail-64)
     for ws, inter_l, lg, mt in [
@@ -1049,7 +1115,7 @@ def test_bvt33_decode_is_supported_scratch_layout_and_planner():
         (4, 576, 2, 16),
         (4, 576, 2, 128),
     ]:
-        for backend in ("bvt33", "bvt33_ffn"):
+        for backend in ("bvt", "bvt_ffn"):
             assert is_supported(
                 0,
                 hidden_size=5120,
@@ -1064,7 +1130,7 @@ def test_bvt33_decode_is_supported_scratch_layout_and_planner():
                 backend=backend,
             )
 
-            k = Bvt33DecodeLayerKernel(
+            k = BvtDecodeLayerKernel(
                 hidden_size=5120,
                 inter_local=inter_l,
                 experts=384,
@@ -1075,10 +1141,10 @@ def test_bvt33_decode_is_supported_scratch_layout_and_planner():
                 world_size=ws,
                 rank=0,
                 max_tokens=mt,
-                ffn_only=(backend == "bvt33_ffn"),
+                ffn_only=(backend == "bvt_ffn"),
             )
             layout = k.scratch_layout()
-            assert isinstance(layout, Bvt33DecodeScratchLayout)
+            assert isinstance(layout, BvtDecodeScratchLayout)
             assert layout.sync_bytes > 0 and layout.work_bytes > 0
             assert layout.total_bytes == layout.sync_bytes + layout.work_bytes
             assert layout.sync_bytes % 256 == 0 and layout.work_bytes % 256 == 0
@@ -1105,9 +1171,9 @@ def test_bvt33_decode_is_supported_scratch_layout_and_planner():
                     f"{sync_field}={off} >= sync_bytes={layout.sync_bytes}"
                 )
 
-            # Check init_bvt33_decode_scratch zeroes [0..sync_bytes) without touching work
+            # Check init_bvt_decode_scratch zeroes [0..sync_bytes) without touching work
             buf = torch.full((layout.total_bytes,), 0xAB, dtype=torch.uint8)
-            init_bvt33_decode_scratch(buf, layout)
+            init_bvt_decode_scratch(buf, layout)
             assert (buf[: layout.sync_bytes] == 0).all()
             assert (buf[layout.sync_bytes :] == 0xAB).all()
 
@@ -1135,7 +1201,7 @@ def test_bvt33_decode_is_supported_scratch_layout_and_planner():
         inter_local=96,
         world_size=2,
         max_tokens=16,
-        backend="bvt33",
+        backend="bvt",
     )
     assert not is_supported(
         0,
@@ -1143,7 +1209,7 @@ def test_bvt33_decode_is_supported_scratch_layout_and_planner():
         inter_local=1152,
         world_size=2,
         max_tokens=256,
-        backend="bvt33",
+        backend="bvt",
     )
     assert not is_supported(
         0,
@@ -1151,7 +1217,7 @@ def test_bvt33_decode_is_supported_scratch_layout_and_planner():
         inter_local=1152,
         world_size=8,
         max_tokens=16,
-        backend="bvt33",
+        backend="bvt",
     )
 
 
@@ -1170,7 +1236,7 @@ def test_bvt33_decode_is_supported_scratch_layout_and_planner():
         (576, 4, 128, [17, 32, 64, 128]),  # TP=4 tail-64 MidM
     ],
 )
-def test_bvt33_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
+def test_bvt_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
     inter_local: int,
     local_groups: int,
     max_tokens: int,
@@ -1182,7 +1248,7 @@ def test_bvt33_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
     experts = 384
     top_k = 6
 
-    runner = compile_bvt33_decode_layer(
+    runner = compile_bvt_decode_layer(
         0,
         hidden_size=hidden_size,
         inter_local=inter_local,
@@ -1231,8 +1297,8 @@ def test_bvt33_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
         (pre_runner.layout.total_bytes,), dtype=torch.uint8, device=dev
     )
 
-    # Build one shared BVT33 weight set (all 6 rates) per geometry
-    bvt_tensors, bvt_meta = _make_synthetic_bvt33_weights(
+    # Build one shared BVT weight set (all 6 rates) per geometry
+    bvt_tensors, bvt_meta = _make_synthetic_bvt_weights(
         experts=experts,
         hidden_size=hidden_size,
         inter_local=inter_local,
@@ -1250,7 +1316,7 @@ def test_bvt33_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
         "w2_row_scales": bvt_tensors["w2_scales"],
         "codebook_lut_u16": bvt_tensors["lut_u16"],
     }
-    bvt_moe = Bvt33Pair8kNativeTPMoE(
+    bvt_moe = BvtNativeTPMoE(
         p8_tensors,
         bvt_meta,
         layer=0,
@@ -1282,7 +1348,7 @@ def test_bvt33_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
                 duplicate_rows=dup,
             )
             d["bvt_tensors"] = bvt_tensors
-            init_bvt33_decode_scratch(scratch, runner.layout)
+            init_bvt_decode_scratch(scratch, runner.layout)
             out = _alloc_outputs(m, hidden_size, dev)
 
             runner(
@@ -1331,7 +1397,7 @@ def test_bvt33_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
 
             # 1) Compare against independent pure-PyTorch FP32 reference (on small/representative M to stay fast)
             if m in (1, 2, 4, 16, 17, 32):
-                ref = _full_bvt33_layer_fp32_reference(
+                ref = _full_bvt_layer_fp32_reference(
                     attn_outs_all=[d["attn_out"]],
                     positions=d["positions"],
                     cos_sin=d["cos_sin"],
@@ -1381,7 +1447,7 @@ def test_bvt33_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
                     min_cos=0.9995,
                 )
 
-            # 2) Compare against 3-stage PDL (trellismx_p8 + Bvt33Pair8kNativeTPMoE + v9_direct_fp16)
+            # 2) Compare against 3-stage PDL (trellismx_p8 + BvtNativeTPMoE + v9_direct_fp16)
             init_trellismx_decode_scratch(t_scratch, pre_runner.layout)
             p8_scratch = torch.empty(
                 (bvt_moe.scratch_specs(dev, m)[0].nbytes,),
@@ -1499,7 +1565,7 @@ def test_bvt33_decode_layer_parity_smallm_midm_tp2_tp4_cuda(
         ),
     ],
 )
-def test_bvt33_decode_variants_cuda(cfg: dict):
+def test_bvt_decode_variants_cuda(cfg: dict):
     _require_sm120(1)
     dev = torch.device("cuda:0")
     hidden_size = 5120
@@ -1509,7 +1575,7 @@ def test_bvt33_decode_variants_cuda(cfg: dict):
     m = 20
     max_tokens = 32  # MidM compiles in ~9s each!
 
-    runner = compile_bvt33_decode_layer(
+    runner = compile_bvt_decode_layer(
         0,
         hidden_size=hidden_size,
         inter_local=inter_local,
@@ -1545,7 +1611,7 @@ def test_bvt33_decode_variants_cuda(cfg: dict):
         apply_h128_mid=cfg["apply_h128_mid"],
     )
     scratch = torch.empty((runner.layout.total_bytes,), dtype=torch.uint8, device=dev)
-    init_bvt33_decode_scratch(scratch, runner.layout)
+    init_bvt_decode_scratch(scratch, runner.layout)
     need_hh = cfg["epilogue_mode"] == EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED
     out = _alloc_outputs(
         m,
@@ -1604,7 +1670,7 @@ def test_bvt33_decode_variants_cuda(cfg: dict):
     )
     torch.cuda.synchronize(dev)
 
-    ref = _full_bvt33_layer_fp32_reference(
+    ref = _full_bvt_layer_fp32_reference(
         attn_outs_all=[attn_in],
         positions=d["positions"],
         cos_sin=d["cos_sin"],
@@ -1674,7 +1740,7 @@ def test_bvt33_decode_variants_cuda(cfg: dict):
 @pytest.mark.parametrize(
     "max_tokens,m,valid_seq", [(16, 16, [16, 5, 1, 12, 16]), (128, 32, [32, 19, 4, 32])]
 )
-def test_bvt33_decode_cuda_graph_dynamic_valid_tokens(
+def test_bvt_decode_cuda_graph_dynamic_valid_tokens(
     max_tokens: int, m: int, valid_seq: list[int]
 ):
     _require_sm120(1)
@@ -1682,7 +1748,7 @@ def test_bvt33_decode_cuda_graph_dynamic_valid_tokens(
     hidden_size = 5120
     inter_local = 1152
 
-    runner = compile_bvt33_decode_layer(
+    runner = compile_bvt_decode_layer(
         0,
         hidden_size=hidden_size,
         inter_local=inter_local,
@@ -1713,7 +1779,7 @@ def test_bvt33_decode_cuda_graph_dynamic_valid_tokens(
     )
     bt = d["bvt_tensors"]
     scratch = torch.empty((runner.layout.total_bytes,), dtype=torch.uint8, device=dev)
-    init_bvt33_decode_scratch(scratch, runner.layout)
+    init_bvt_decode_scratch(scratch, runner.layout)
     out = _alloc_outputs(m, hidden_size, dev)
 
     def _launch(stream=None):
@@ -1782,7 +1848,7 @@ def test_bvt33_decode_cuda_graph_dynamic_valid_tokens(
         ref_scratch = torch.empty(
             (runner.layout.total_bytes,), dtype=torch.uint8, device=dev
         )
-        init_bvt33_decode_scratch(ref_scratch, runner.layout)
+        init_bvt_decode_scratch(ref_scratch, runner.layout)
         runner(
             attn_out=d["attn_out"],
             resid_in=d["resid_in"],
@@ -1841,9 +1907,7 @@ def test_bvt33_decode_cuda_graph_dynamic_valid_tokens(
 # ---------------------------------------------------------------------------
 
 
-def _bvt33_tp2_worker(
-    rank: int, port: int, cases: list[tuple[int, int, str]], err_queue
-):
+def _bvt_tp2_worker(rank: int, port: int, cases: list[tuple[int, int, str]], err_queue):
     try:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
         os.environ["MASTER_PORT"] = str(port)
@@ -1867,7 +1931,7 @@ def _bvt33_tp2_worker(
         experts = 384
         top_k = 6
         local_groups = 4
-        bvt_tensors, _ = _make_synthetic_bvt33_weights(
+        bvt_tensors, _ = _make_synthetic_bvt_weights(
             experts=experts,
             hidden_size=hidden_size,
             inter_local=inter_local,
@@ -1881,7 +1945,7 @@ def _bvt33_tp2_worker(
             num_banks, bank_stride, ag_off = tile_ar_bank_geometry(
                 max_tokens, hidden_size, shard_packs, two_shot=two_shot
             )
-            runner = compile_bvt33_decode_layer(
+            runner = compile_bvt_decode_layer(
                 rank,
                 hidden_size=hidden_size,
                 inter_local=inter_local,
@@ -1920,7 +1984,7 @@ def _bvt33_tp2_worker(
             scratch = torch.empty(
                 (runner.layout.total_bytes,), dtype=torch.uint8, device=device
             )
-            init_bvt33_decode_scratch(scratch, runner.layout)
+            init_bvt_decode_scratch(scratch, runner.layout)
             out = _alloc_outputs(m, hidden_size, device)
 
             def _launch(stream=None):
@@ -1999,14 +2063,14 @@ def _bvt33_tp2_worker(
                 dist.all_gather(wo_a_all, d["wo_a_deq"])
                 dist.all_gather(wo_b_all, d["wo_b_deq"])
                 if rank == 0:
-                    bt1, _ = _make_synthetic_bvt33_weights(
+                    bt1, _ = _make_synthetic_bvt_weights(
                         experts=experts,
                         hidden_size=hidden_size,
                         inter_local=inter_local,
                         device=device,
                         seed=88000 + 1 * 97,
                     )
-                    ref = _full_bvt33_layer_fp32_reference(
+                    ref = _full_bvt_layer_fp32_reference(
                         attn_outs_all=attn_all,
                         positions=d["positions"],
                         cos_sin=d["cos_sin"],
@@ -2083,7 +2147,7 @@ def _bvt33_tp2_worker(
         raise
 
 
-def test_bvt33_decode_multi_gpu_tp2_oneshot_and_rsag_cuda():
+def test_bvt_decode_multi_gpu_tp2_oneshot_and_rsag_cuda():
     """Real 2-GPU P2P test covering both oneshot (SmallM) and rsag (MidM) + CUDA-graph replay."""
     _require_sm120(2)
     cases = [
@@ -2098,7 +2162,746 @@ def test_bvt33_decode_multi_gpu_tp2_oneshot_and_rsag_cuda():
     q = ctx.Queue()
     port = _free_port()
     try:
-        mp.spawn(_bvt33_tp2_worker, args=(port, cases, q), nprocs=2, join=True)
+        mp.spawn(_bvt_tp2_worker, args=(port, cases, q), nprocs=2, join=True)
+    except Exception:
+        while not q.empty():
+            r, tb = q.get()
+            print(f"\n--- Worker rank {r} traceback ---\n{tb}")
+        raise
+
+
+def _make_dual2_decode_bvt_weights(
+    *,
+    experts: int,
+    hidden_size: int,
+    inter_local: int,
+    w1_rate_cycle: tuple[int, ...],
+    w2_rate_cycle: tuple[int, ...],
+    w1_lut_np: np.ndarray,
+    w2_lut_np: np.ndarray | None,
+    device: torch.device,
+    seed: int,
+) -> dict[str, torch.Tensor]:
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    n_n32_w1 = (2 * inter_local) // 32
+    n_k64_w1 = hidden_size // 64
+    n_n32_w2 = hidden_size // 32
+    n_k64_w2 = inter_local // 64
+    w1_rates = [w1_rate_cycle[e % len(w1_rate_cycle)] for e in range(experts)]
+    w2_rates = [w2_rate_cycle[e % len(w2_rate_cycle)] for e in range(experts)]
+    w1_chunks, w2_chunks, w1_offs, w2_offs = [], [], [], []
+    c1 = c2 = 0
+    for r1, r2 in zip(w1_rates, w2_rates):
+        nb1 = n_n32_w1 * n_k64_w1 * N32K64_RATE_SB_BYTES[r1]
+        nb2 = n_n32_w2 * n_k64_w2 * N32K64_RATE_SB_BYTES[r2]
+        w1_offs.append(c1)
+        w2_offs.append(c2)
+        w1_chunks.append(torch.randint(0, 256, (nb1,), generator=g, dtype=torch.uint8))
+        w2_chunks.append(torch.randint(0, 256, (nb2,), generator=g, dtype=torch.uint8))
+        c1 += nb1
+        c2 += nb2
+    w1_scales = (
+        (0.0015 + 0.001 * torch.rand((experts, 2 * inter_local), generator=g))
+        .to(torch.float16)
+        .to(device)
+    )
+    w2_scales = (
+        (0.0015 + 0.001 * torch.rand((experts, hidden_size), generator=g))
+        .to(torch.float16)
+        .to(device)
+    )
+    lut_u16 = torch.from_numpy(w1_lut_np.copy()).to(device=device)
+    w2_lut_u16 = (
+        torch.from_numpy(w2_lut_np.copy()).to(device=device)
+        if w2_lut_np is not None
+        else None
+    )
+    return {
+        "w1_codes": torch.cat(w1_chunks).to(device),
+        "w1_offsets": torch.tensor(w1_offs, dtype=torch.int64, device=device),
+        "w1_rates": torch.tensor(w1_rates, dtype=torch.uint8, device=device),
+        "w1_scales": w1_scales,
+        "w2_codes": torch.cat(w2_chunks).to(device),
+        "w2_offsets": torch.tensor(w2_offs, dtype=torch.int64, device=device),
+        "w2_rates": torch.tensor(w2_rates, dtype=torch.uint8, device=device),
+        "w2_scales": w2_scales,
+        "lut_u16": lut_u16,
+        "w2_lut_u16": w2_lut_u16,
+    }
+
+
+def test_bvt_decode_layer_bvt4_dual2_mixed_and_hi_cuda():
+    """Verify persistent decode megakernel on 4.10 bpw mixed (W1=hash_msb_d2 / W2=pair_msb_swap {R400,R450,R500} + distinct w2_lut_u16) and {R550,R600} (sfb=124)."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    hidden_size, inter_local, experts, top_k = 1024, 576, 16, 4
+    local_groups, rank_dim, group_width = 2, 256, 1024
+
+    # Fail-closed guard: allow_dual2_w2=True requires w2_sign_xor_mode='pair_msb_swap'
+    with pytest.raises(ValueError, match="allow_dual2_w2"):
+        compile_bvt_decode_layer(
+            0,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            group_width=group_width,
+            world_size=1,
+            rank=0,
+            max_tokens=16,
+            w1_sign_xor_mode="hash_msb_d2",
+            w2_sign_xor_mode="hash_msb_d2",
+            allow_dual2_w2=True,
+        )
+
+    lut_d2 = build_canonical_hyb8k_d2_u16().copy()
+    lut_dual = np.concatenate(
+        [lut_d2[:2048], np.roll(lut_d2[2048:4096], 173)], axis=0
+    ).astype(np.uint16)
+
+    configs = [
+        (
+            "mixed_410bpw_smallm",
+            16,
+            (1, 2, 4, 16),
+            "hash_msb_d2",
+            "pair_msb_swap",
+            False,
+            True,
+            False,
+            False,
+            (7, 7, 7, 7),
+            (7, 12, 8, 12),
+            lut_d2,
+            lut_dual,
+        ),
+        (
+            "mixed_410bpw_midm",
+            32,
+            (24,),
+            "hash_msb_d2",
+            "pair_msb_swap",
+            False,
+            True,
+            False,
+            False,
+            (7, 7, 7, 7),
+            (7, 12, 8, 12),
+            lut_d2,
+            lut_dual,
+        ),
+        (
+            "r550_r600_sfb124_smallm",
+            16,
+            (1, 2, 4, 16),
+            "pair_msb_swap",
+            "pair_msb_swap",
+            True,
+            True,
+            True,
+            True,
+            (5, 8, 9, 10),
+            (12, 8, 9, 10),
+            lut_dual,
+            None,
+        ),
+    ]
+
+    for (
+        label,
+        max_tokens,
+        m_list,
+        w1_xor,
+        w2_xor,
+        d2_w1,
+        d2_w2,
+        d2_hi_w1,
+        d2_hi_w2,
+        w1_rc,
+        w2_rc,
+        w1_lut,
+        w2_lut,
+    ) in configs:
+        runner = compile_bvt_decode_layer(
+            0,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            group_width=group_width,
+            shared_inter=0,
+            world_size=1,
+            rank=0,
+            max_tokens=max_tokens,
+            w1_sign_xor_mode=w1_xor,
+            w2_sign_xor_mode=w2_xor,
+            allow_dual2_w1=d2_w1,
+            allow_dual2_w2=d2_w2,
+            allow_dual2_hi_w1=d2_hi_w1,
+            allow_dual2_hi_w2=d2_hi_w2,
+            swiglu_limit=10.0,
+        )
+        scratch = torch.empty(
+            (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+        )
+        init_bvt_decode_scratch(scratch, runner.layout)
+        bt = _make_dual2_decode_bvt_weights(
+            experts=experts,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            w1_rate_cycle=w1_rc,
+            w2_rate_cycle=w2_rc,
+            w1_lut_np=w1_lut,
+            w2_lut_np=w2_lut,
+            device=device,
+            seed=77000 + max_tokens + (100 if d2_hi_w2 else 0),
+        )
+        for m in m_list:
+            d = _build_layer_inputs(
+                rank=0,
+                m=m,
+                hidden_size=hidden_size,
+                inter_local=inter_local,
+                experts=experts,
+                local_groups=local_groups,
+                rank_dim=rank_dim,
+                group_width=group_width,
+                shared_inter=0,
+                device=device,
+                duplicate_rows=(m in (2, 4)),
+            )
+            out = _alloc_outputs(m, hidden_size, device)
+            runner(
+                attn_out=d["attn_out"],
+                resid_in=d["resid_in"],
+                resid_out=out["resid_out"],
+                w1_codes=bt["w1_codes"],
+                w1_offsets=bt["w1_offsets"],
+                w1_rates=bt["w1_rates"],
+                w1_scales=bt["w1_scales"],
+                w2_codes=bt["w2_codes"],
+                w2_offsets=bt["w2_offsets"],
+                w2_rates=bt["w2_rates"],
+                w2_scales=bt["w2_scales"],
+                lut_u16=bt["lut_u16"],
+                w2_lut_u16=bt["w2_lut_u16"],
+                router_w=d["router_w"],
+                scratch=scratch,
+                positions=d["positions"],
+                cos_sin=d["cos_sin"],
+                wo_a_w=d["wo_a_w"],
+                wo_a_s=d["wo_a_s"],
+                wo_b_w=d["wo_b_w"],
+                wo_b_s=d["wo_b_s"],
+                attn_fn=d["attn_fn"],
+                attn_scale=d["attn_scale"],
+                attn_bias=d["attn_bias"],
+                ffn_norm_w=d["ffn_norm_w"],
+                ffn_fn=d["ffn_fn"],
+                ffn_scale=d["ffn_scale"],
+                ffn_bias=d["ffn_bias"],
+                next_norm_w=d["next_norm_w"],
+                correction_bias=d["correction_bias"],
+                next_y_norm=out["next_y_norm"],
+                next_y_fp8=out["next_y_fp8"],
+                next_y_sf_rows=out["next_y_sf_rows"],
+                next_y_sf_mma=out["next_y_sf_mma"],
+                next_pre_mix=out["next_pre_mix"],
+            )
+            torch.cuda.synchronize(device)
+            ref = _full_bvt_layer_fp32_reference(
+                attn_outs_all=[d["attn_out"]],
+                positions=d["positions"],
+                cos_sin=d["cos_sin"],
+                wo_a_deq_all=[d["wo_a_deq"]],
+                wo_b_deq_all=[d["wo_b_deq"]],
+                bvt_tensors_all=[bt],
+                resid_in=d["resid_in"],
+                attn_fn=d["attn_fn"],
+                attn_scale=d["attn_scale"],
+                attn_bias=d["attn_bias"],
+                ffn_norm_w=d["ffn_norm_w"],
+                ffn_fn=d["ffn_fn"],
+                ffn_scale=d["ffn_scale"],
+                ffn_bias=d["ffn_bias"],
+                next_norm_w=d["next_norm_w"],
+                router_w=d["router_w"],
+                correction_bias=d["correction_bias"],
+                num_valid_tokens=None,
+                sh_gu_deq_all=None,
+                sh_down_deq_all=None,
+                hidden_size=hidden_size,
+                inter_local=inter_local,
+                local_groups=local_groups,
+                rank_dim=rank_dim,
+                group_width=group_width,
+                top_k=top_k,
+                swiglu_limit=10.0,
+                w1_sign_xor_mode=w1_xor,
+                w2_sign_xor_mode=w2_xor,
+                epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+                max_tokens=max_tokens,
+            )
+            _assert_close_cos(
+                out["resid_out"],
+                ref["resid_out"],
+                label=f"{label} M={m} resid_out",
+                min_cos=0.99999,
+            )
+            _assert_close_cos(
+                out["next_y_norm"],
+                ref["next_y_norm"],
+                label=f"{label} M={m} next_y_norm",
+                min_cos=0.99999,
+            )
+
+
+def test_bvt_decode_ffn_no_mhc_glm54_parity_cuda():
+    """Verify BvtDecodeFfnKernel (use_mhc=False) on GLM-5.4 shape (H=6144, I=512, E=256, K=8, sh=512)."""
+    _require_sm120(1)
+    dev = torch.device("cuda:0")
+    hidden_size, inter_local, experts, top_k, shared_inter = 6144, 512, 256, 8, 512
+
+    # Fail-closed guards
+    with pytest.raises(ValueError, match="use_mhc=False requires ffn_only=True"):
+        compile_bvt_decode_layer(
+            0,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            shared_inter=shared_inter,
+            world_size=1,
+            rank=0,
+            max_tokens=16,
+            ffn_only=False,
+            use_mhc=False,
+        )
+    with pytest.raises(ValueError, match="write_stream_mean=True"):
+        compile_bvt_decode_layer(
+            0,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            shared_inter=shared_inter,
+            world_size=1,
+            rank=0,
+            max_tokens=16,
+            ffn_only=True,
+            use_mhc=False,
+            write_stream_mean=True,
+        )
+
+    bt, _ = _make_synthetic_bvt_weights(
+        experts=experts,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        device=dev,
+        seed=54001,
+    )
+    g = torch.Generator(device="cpu").manual_seed(54002)
+    router_w = (torch.randn((experts, hidden_size), generator=g) * 0.05).to(
+        device=dev, dtype=torch.bfloat16
+    )
+    correction_bias = (torch.randn((experts,), generator=g) * 0.02).to(
+        device=dev, dtype=torch.float32
+    )
+    next_norm_w = (1.0 + 0.1 * torch.randn((hidden_size,), generator=g)).to(
+        device=dev, dtype=torch.bfloat16
+    )
+    sh_gu_w, sh_gu_s, sh_gu_deq = _quantize_mxfp8_linear_weight(
+        (torch.randn((2 * shared_inter, hidden_size), generator=g) * 0.03).to(dev)
+    )
+    sh_down_w, sh_down_s, sh_down_deq = _quantize_mxfp8_linear_weight(
+        (torch.randn((hidden_size, shared_inter), generator=g) * 0.03).to(dev)
+    )
+
+    for label, max_tokens, ep_mode, m_list in [
+        ("glm54_smallm_fused_norm", 16, EPILOGUE_FUSED_NEXT_PRE_ATTN, (1, 4, 6, 16)),
+        ("glm54_midm_post_only", 32, EPILOGUE_POST_ONLY, (6, 20)),
+    ]:
+        runner = compile_bvt_decode_layer(
+            0,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            shared_inter=shared_inter,
+            world_size=1,
+            rank=0,
+            max_tokens=max_tokens,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="hash_msb_d2",
+            apply_h128_in=True,
+            apply_h128_mid=True,
+            epilogue_mode=ep_mode,
+            score_func="sigmoid",
+            renormalize=True,
+            has_correction_bias=True,
+            swiglu_limit=None,
+            ffn_only=True,
+            use_mhc=False,
+        )
+        scratch = torch.empty(
+            (runner.layout.total_bytes,), dtype=torch.uint8, device=dev
+        )
+        init_bvt_decode_scratch(scratch, runner.layout)
+        for m in m_list:
+            gm = torch.Generator(device="cpu").manual_seed(54100 + m)
+            attn_in = (torch.randn((m, hidden_size), generator=gm) * 0.25).to(
+                device=dev, dtype=torch.bfloat16
+            )
+            resid_in = (torch.randn((m, hidden_size), generator=gm) * 0.25).to(
+                device=dev, dtype=torch.bfloat16
+            )
+            resid_out = torch.empty_like(resid_in)
+            out = _alloc_outputs(m, hidden_size, dev)
+            runner(
+                attn_out=attn_in,
+                resid_in=resid_in,
+                resid_out=resid_out,
+                w1_codes=bt["w1_codes"],
+                w1_offsets=bt["w1_offsets"],
+                w1_rates=bt["w1_rates"],
+                w1_scales=bt["w1_scales"],
+                w2_codes=bt["w2_codes"],
+                w2_offsets=bt["w2_offsets"],
+                w2_rates=bt["w2_rates"],
+                w2_scales=bt["w2_scales"],
+                lut_u16=bt["lut_u16"],
+                router_w=router_w,
+                correction_bias=correction_bias,
+                sh_gu_w=sh_gu_w,
+                sh_gu_s=sh_gu_s,
+                sh_down_w=sh_down_w,
+                sh_down_s=sh_down_s,
+                next_norm_w=(next_norm_w if ep_mode != EPILOGUE_POST_ONLY else None),
+                next_y_norm=(
+                    out["next_y_norm"] if ep_mode != EPILOGUE_POST_ONLY else None
+                ),
+                next_y_fp8=(
+                    out["next_y_fp8"] if ep_mode != EPILOGUE_POST_ONLY else None
+                ),
+                next_y_sf_rows=(
+                    out["next_y_sf_rows"] if ep_mode != EPILOGUE_POST_ONLY else None
+                ),
+                next_y_sf_mma=(
+                    out["next_y_sf_mma"] if ep_mode != EPILOGUE_POST_ONLY else None
+                ),
+                scratch=scratch,
+                routed_scaling_factor=2.5,
+            )
+            torch.cuda.synchronize(dev)
+            ref = _full_bvt_layer_fp32_reference(
+                attn_outs_all=[attn_in],
+                positions=None,
+                cos_sin=None,
+                wo_a_deq_all=None,
+                wo_b_deq_all=None,
+                bvt_tensors_all=[bt],
+                resid_in=resid_in,
+                attn_fn=None,
+                attn_scale=None,
+                attn_bias=None,
+                ffn_norm_w=None,
+                ffn_fn=None,
+                ffn_scale=None,
+                ffn_bias=None,
+                next_norm_w=next_norm_w,
+                router_w=router_w,
+                correction_bias=correction_bias,
+                num_valid_tokens=None,
+                sh_gu_deq_all=[sh_gu_deq],
+                sh_down_deq_all=[sh_down_deq],
+                hidden_size=hidden_size,
+                inter_local=inter_local,
+                local_groups=1,
+                rank_dim=1024,
+                group_width=4096,
+                top_k=top_k,
+                swiglu_limit=None,
+                routed_scaling_factor=2.5,
+                epilogue_mode=ep_mode,
+                ffn_only=True,
+                use_mhc=False,
+                max_tokens=max_tokens,
+            )
+            _assert_close_cos(
+                resid_out,
+                ref["resid_out"],
+                label=f"{label} M={m} resid_out",
+                min_cos=0.99999,
+            )
+            if ep_mode != EPILOGUE_POST_ONLY:
+                _assert_close_cos(
+                    out["next_y_norm"],
+                    ref["next_y_norm"],
+                    label=f"{label} M={m} next_y_norm",
+                    min_cos=0.99999,
+                )
+
+
+def _bvt_glm54_tp4_worker(rank: int, port: int, err_queue) -> None:
+    try:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        os.environ["MASTER_PORT"] = str(port)
+        torch.cuda.set_device(rank)
+        device = torch.device(f"cuda:{rank}")
+        dist.init_process_group(
+            backend="nccl",
+            rank=rank,
+            world_size=4,
+            timeout=timedelta(seconds=300),
+        )
+        pg = dist.group.WORLD
+        channel = PCIeOneshotAllReduce.from_process_group(
+            process_group=pg, device=device, max_size=8 * 1024 * 1024
+        )
+        peer_tbl, sig_tbl, shard_packs, region_packs, dev_slot, slot_bias = (
+            decode_channel_sentinel_params(channel, capturing=True)
+        )
+        hidden_size, inter_local, experts, top_k, shared_inter = 6144, 512, 256, 8, 512
+        max_tokens = 16
+        num_banks, bank_stride, ag_off = tile_ar_bank_geometry(
+            max_tokens, hidden_size, shard_packs, two_shot=False
+        )
+        if rank != 0:
+            dist.barrier()
+        runner = compile_bvt_decode_layer(
+            rank,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            shared_inter=shared_inter,
+            world_size=4,
+            rank=rank,
+            max_tokens=max_tokens,
+            transport="oneshot",
+            mlp_transport="oneshot",
+            epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+            score_func="sigmoid",
+            renormalize=True,
+            has_correction_bias=True,
+            swiglu_limit=None,
+            device_slot_selection=dev_slot,
+            slot_bias=slot_bias,
+            num_banks=num_banks,
+            ffn_only=True,
+            use_mhc=False,
+        )
+        if rank == 0:
+            dist.barrier()
+
+        bt, _ = _make_synthetic_bvt_weights(
+            experts=experts,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            device=device,
+            seed=94000 + rank * 71,
+        )
+        g_shared = torch.Generator(device="cpu").manual_seed(94100)
+        router_w = (torch.randn((experts, hidden_size), generator=g_shared) * 0.05).to(
+            device=device, dtype=torch.bfloat16
+        )
+        correction_bias = (torch.randn((experts,), generator=g_shared) * 0.02).to(
+            device=device, dtype=torch.float32
+        )
+        next_norm_w = (1.0 + 0.1 * torch.randn((hidden_size,), generator=g_shared)).to(
+            device=device, dtype=torch.bfloat16
+        )
+        g_rank = torch.Generator(device="cpu").manual_seed(94200 + rank * 31)
+        sh_gu_w, sh_gu_s, sh_gu_deq = _quantize_mxfp8_linear_weight(
+            (torch.randn((2 * shared_inter, hidden_size), generator=g_rank) * 0.03).to(
+                device
+            )
+        )
+        sh_down_w, sh_down_s, sh_down_deq = _quantize_mxfp8_linear_weight(
+            (torch.randn((hidden_size, shared_inter), generator=g_rank) * 0.03).to(
+                device
+            )
+        )
+        scratch = torch.empty(
+            (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+        )
+        init_bvt_decode_scratch(scratch, runner.layout)
+
+        for m in (1, 4, 6, 16):
+            gm = torch.Generator(device="cpu").manual_seed(94300 + m)
+            attn_in = (torch.randn((m, hidden_size), generator=gm) * 0.25).to(
+                device=device, dtype=torch.bfloat16
+            )
+            resid_in = (torch.randn((m, hidden_size), generator=gm) * 0.25).to(
+                device=device, dtype=torch.bfloat16
+            )
+            resid_out = torch.empty_like(resid_in)
+            out = _alloc_outputs(m, hidden_size, device)
+
+            def _launch(stream=None):
+                runner(
+                    attn_out=attn_in,
+                    resid_in=resid_in,
+                    resid_out=resid_out,
+                    w1_codes=bt["w1_codes"],
+                    w1_offsets=bt["w1_offsets"],
+                    w1_rates=bt["w1_rates"],
+                    w1_scales=bt["w1_scales"],
+                    w2_codes=bt["w2_codes"],
+                    w2_offsets=bt["w2_offsets"],
+                    w2_rates=bt["w2_rates"],
+                    w2_scales=bt["w2_scales"],
+                    lut_u16=bt["lut_u16"],
+                    router_w=router_w,
+                    correction_bias=correction_bias,
+                    sh_gu_w=sh_gu_w,
+                    sh_gu_s=sh_gu_s,
+                    sh_down_w=sh_down_w,
+                    sh_down_s=sh_down_s,
+                    next_norm_w=next_norm_w,
+                    next_y_norm=out["next_y_norm"],
+                    next_y_fp8=out["next_y_fp8"],
+                    next_y_sf_rows=out["next_y_sf_rows"],
+                    next_y_sf_mma=out["next_y_sf_mma"],
+                    scratch=scratch,
+                    routed_scaling_factor=2.5,
+                    peer_table_address=int(peer_tbl),
+                    signal_table_address=int(sig_tbl),
+                    shard_packs=int(shard_packs),
+                    region_packs=int(region_packs),
+                    bank_stride_packs=int(bank_stride),
+                    ag_off_packs=int(ag_off),
+                    stream=stream,
+                )
+
+            _launch()
+            torch.cuda.synchronize(device)
+            dist.barrier()
+
+            all_res = [torch.empty_like(resid_out) for _ in range(4)]
+            all_yn = [torch.empty_like(out["next_y_norm"]) for _ in range(4)]
+            all_fp8 = [torch.empty_like(out["next_y_fp8"]) for _ in range(4)]
+            dist.all_gather(all_res, resid_out)
+            dist.all_gather(all_yn, out["next_y_norm"])
+            dist.all_gather(all_fp8, out["next_y_fp8"])
+            for r in range(1, 4):
+                assert torch.equal(
+                    all_res[0].view(torch.uint16), all_res[r].view(torch.uint16)
+                ), f"TP4 GLM54 M={m} resid_out rank 0 vs {r} mismatch"
+                assert torch.equal(
+                    all_yn[0].view(torch.uint16), all_yn[r].view(torch.uint16)
+                ), f"TP4 GLM54 M={m} next_y_norm rank 0 vs {r} mismatch"
+                assert torch.equal(all_fp8[0], all_fp8[r]), (
+                    f"TP4 GLM54 M={m} next_y_fp8 rank 0 vs {r} mismatch"
+                )
+
+            if m in (1, 6):
+                sh_gu_all = [torch.empty_like(sh_gu_deq) for _ in range(4)]
+                sh_dn_all = [torch.empty_like(sh_down_deq) for _ in range(4)]
+                dist.all_gather(sh_gu_all, sh_gu_deq)
+                dist.all_gather(sh_dn_all, sh_down_deq)
+                if rank == 0:
+                    bt_all = [bt] + [
+                        _make_synthetic_bvt_weights(
+                            experts=experts,
+                            hidden_size=hidden_size,
+                            inter_local=inter_local,
+                            device=device,
+                            seed=94000 + r * 71,
+                        )[0]
+                        for r in range(1, 4)
+                    ]
+                    ref = _full_bvt_layer_fp32_reference(
+                        attn_outs_all=[attn_in] * 4,
+                        positions=None,
+                        cos_sin=None,
+                        wo_a_deq_all=None,
+                        wo_b_deq_all=None,
+                        bvt_tensors_all=bt_all,
+                        resid_in=resid_in,
+                        attn_fn=None,
+                        attn_scale=None,
+                        attn_bias=None,
+                        ffn_norm_w=None,
+                        ffn_fn=None,
+                        ffn_scale=None,
+                        ffn_bias=None,
+                        next_norm_w=next_norm_w,
+                        router_w=router_w,
+                        correction_bias=correction_bias,
+                        num_valid_tokens=None,
+                        sh_gu_deq_all=sh_gu_all,
+                        sh_down_deq_all=sh_dn_all,
+                        hidden_size=hidden_size,
+                        inter_local=inter_local,
+                        local_groups=1,
+                        rank_dim=1024,
+                        group_width=4096,
+                        top_k=top_k,
+                        swiglu_limit=None,
+                        routed_scaling_factor=2.5,
+                        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+                        ffn_only=True,
+                        use_mhc=False,
+                        max_tokens=max_tokens,
+                    )
+                    _assert_close_cos(
+                        resid_out,
+                        ref["resid_out"],
+                        label=f"TP4 GLM54 M={m} resid_out",
+                        min_cos=0.9999,
+                    )
+                    _assert_close_cos(
+                        out["next_y_norm"],
+                        ref["next_y_norm"],
+                        label=f"TP4 GLM54 M={m} next_y_norm",
+                        min_cos=0.9999,
+                    )
+                dist.barrier()
+
+            if m == 6:
+                stream = torch.cuda.Stream(device=device)
+                exp_res = resid_out.view(torch.uint16).clone()
+                exp_yn = out["next_y_norm"].view(torch.uint16).clone()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.stream(stream):
+                    with torch.cuda.graph(graph, stream=stream):
+                        _launch(stream=stream)
+                stream.synchronize()
+                dist.barrier()
+                for _ in range(50):
+                    with torch.cuda.stream(stream):
+                        graph.replay()
+                stream.synchronize()
+                dist.barrier()
+                assert torch.equal(resid_out.view(torch.uint16), exp_res), (
+                    "TP4 GLM54 M=6 CUDA-graph 50-iter replay drift in resid_out"
+                )
+                assert torch.equal(out["next_y_norm"].view(torch.uint16), exp_yn), (
+                    "TP4 GLM54 M=6 CUDA-graph 50-iter replay drift in next_y_norm"
+                )
+
+        channel.close()
+        dist.destroy_process_group()
+    except BaseException:  # pragma: no cover
+        import traceback
+
+        err_queue.put((rank, traceback.format_exc()))
+        raise
+
+
+def test_bvt_decode_ffn_no_mhc_glm54_tp4_p2p_cuda():
+    """Real 4-GPU TP=4 P2P parity & CUDA-graph test for GLM-5.4 BvtDecodeFfnKernel (use_mhc=False)."""
+    _require_sm120(4)
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    port = _free_port()
+    try:
+        mp.spawn(_bvt_glm54_tp4_worker, args=(port, q), nprocs=4, join=True)
     except Exception:
         while not q.empty():
             r, tb = q.get()

@@ -470,7 +470,7 @@ def test_smem_layouts_preserve_baseline_offsets_and_match_glm_dual() -> None:
             },
         ),
         "GLM_NSA_FP8": (
-            97920,
+            99456,
             {
                 "q_fp8": 0,
                 "q_sc": 16896,
@@ -478,7 +478,7 @@ def test_smem_layouts_preserve_baseline_offsets_and_match_glm_dual() -> None:
                 "mbar": 84992,
                 "reduce": 85024,
                 "w_head_sc": 87072,
-                "w_fp8": 87584,
+                "w_fp8": 89120,
             },
         ),
         "GLM_NSA_NVFP4_432": (

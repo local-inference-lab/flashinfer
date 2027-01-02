@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Pure-CuTeDSL SM120 single-launch fused dual-atom BVT33 HYB-E4M3 decode kernel.
+"""Pure-CuTeDSL SM120 single-launch fused dual-atom BVT HYB-E4M3 decode kernel.
 
 Provides:
-  - ``Bvt33MaskInactiveRoutesKernel``: lightweight PDL-ordered route filter for
+  - ``BvtMaskInactiveRoutesKernel``: lightweight PDL-ordered route filter for
     single-atom external-stream-pool hit/miss overlap (maps experts with negative
     byte offsets to ``-1`` across Regimes 0, 1, and 2).
-  - ``Bvt33DualAtomDecodeKernel``: single-launch cooperative-free persistent
+  - ``BvtDualAtomDecodeKernel``: single-launch cooperative-free persistent
     dual-atom decode kernel for ``LCM=2`` ``hyb_n32k64`` (``1 <= M <= 128``):
       * Full 64-bit ``Int64`` byte addressing into multi-tens-of-GiB external pools.
       * Negative-offset sentinel skipping with instant early exit on 100%-hit
@@ -78,8 +78,8 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_unpack_h2_to_f32x2,
 )
 from b12x.moe._shared.p8.bvt32.runtime import BVT32_ARENA_ALIGNMENT, _fake_ptrs
-from b12x.moe._shared.p8.bvt33.kernels_decode import _align4_u32, _n32k64_dec_dispatch
-from b12x.moe._shared.p8.bvt33.ops import (
+from b12x.moe._shared.p8.bvt.kernels_decode import _align4_u32, _n32k64_dec_dispatch
+from b12x.moe._shared.p8.bvt.ops import (
     N32K64_DEFAULT_SBITS_PACKED,
     _p8k_sb_bytes_dyn,
     b3_act_gated,
@@ -87,11 +87,11 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b33_shfl_idx_u32,
     b33_st_shared_v4_u32,
     b33_ue8m0_to_f32,
-    bvt33_load_codebook_smem_v4_n,
+    bvt_load_codebook_smem_v4_n,
 )
 
-BVT33_DUAL_ATOM_COMPILE_VERSION = 2
-BVT33_DUAL_ATOM_MAX_TOKENS = 128
+BVT_DUAL_ATOM_COMPILE_VERSION = 2
+BVT_DUAL_ATOM_MAX_TOKENS = 128
 # Self-resetting 2 KiB persistent sync buffer (128B cache-line padded slots):
 #   [0]     epoch (128 B)
 #   [128]   entry arrival counter (128 B)
@@ -99,7 +99,7 @@ BVT33_DUAL_ATOM_MAX_TOKENS = 128
 #   [384]   barrier counters [0..3] (512 B)
 #   [896]   barrier senses   [0..3] (512 B)
 #   [1408]  reserved (640 B)
-BVT33_DUAL_SYNC_WORDS = 512
+BVT_DUAL_SYNC_WORDS = 512
 _SYNC_ENT_CNT_OFF = 128
 _SYNC_ENT_SENSE_OFF = 256
 _SYNC_CNT_OFF = 384
@@ -186,13 +186,13 @@ def _dual_grid_barrier(
     cute.arch.sync_threads()
 
 
-def init_bvt33_dual_atom_sync(device: torch.device) -> torch.Tensor:
+def init_bvt_dual_atom_sync(device: torch.device) -> torch.Tensor:
     """Allocate a zero-initialized 2 KiB self-resetting persistent sync buffer."""
-    return torch.zeros((BVT33_DUAL_SYNC_WORDS,), dtype=torch.int32, device=device)
+    return torch.zeros((BVT_DUAL_SYNC_WORDS,), dtype=torch.int32, device=device)
 
 
 def dual_atom_decode_smem_u32(hidden: int, inter: int, lut_entries: int = 4096) -> int:
-    """Return exact uint32 SMEM allocation size for ``Bvt33DualAtomDecodeKernel``."""
+    """Return exact uint32 SMEM allocation size for ``BvtDualAtomDecodeKernel``."""
     lut_u32 = _align4_u32(int(lut_entries) // 2)
     part_u32 = 128
     flag_u32 = 16
@@ -204,17 +204,17 @@ def dual_atom_decode_smem_u32(hidden: int, inter: int, lut_entries: int = 4096) 
     return lut_u32 + part_u32 + flag_u32 + work_u32
 
 
-def _bvt33_dual_atom_scratch_layout(
+def _bvt_dual_atom_scratch_layout(
     E: int,
     H: int,
     I: int,
     topk: int,
     tokens: int,
 ) -> tuple[dict[str, tuple[int, int]], int]:
-    """Scratch arena layout for ``Bvt33DualAtomDecodeKernel`` (aligned to 256 B).
+    """Scratch arena layout for ``BvtDualAtomDecodeKernel`` (aligned to 256 B).
 
     Places ``packed_a`` and ``scale_flat`` at the exact same offsets as
-    ``_bvt33_scratch_layout`` so ``scratch_views`` stays 100% compatible with
+    ``_bvt_scratch_layout`` so ``scratch_views`` stays 100% compatible with
     3-stage ``TrellisMXPreFfnKernel`` / ``TrellisMXPostFfnKernel``.
     """
     del E
@@ -240,7 +240,7 @@ def _bvt33_dual_atom_scratch_layout(
     return offsets, max(cur, BVT32_ARENA_ALIGNMENT)
 
 
-class Bvt33MaskInactiveRoutesKernel:
+class BvtMaskInactiveRoutesKernel:
     """Filter ``topk_ids`` in-place into scratch, setting routes with negative byte offsets to ``-1``."""
 
     max_rregcount = 32
@@ -306,8 +306,8 @@ class Bvt33MaskInactiveRoutesKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-class Bvt33DualAtomDecodeKernel:
-    """Single-launch cooperative-free persistent dual-atom BVT33 HYB-E4M3 decode kernel."""
+class BvtDualAtomDecodeKernel:
+    """Single-launch cooperative-free persistent dual-atom BVT HYB-E4M3 decode kernel."""
 
     max_rregcount = 128
 
@@ -337,21 +337,21 @@ class Bvt33DualAtomDecodeKernel:
         self.inter = int(inter)
         if not (1 <= self.experts <= 512):
             raise ValueError(
-                f"Bvt33DualAtomDecodeKernel requires 1 <= experts <= 512, "
+                f"BvtDualAtomDecodeKernel requires 1 <= experts <= 512, "
                 f"got {self.experts}"
             )
         if self.topk < 1:
             raise ValueError(
-                f"Bvt33DualAtomDecodeKernel requires topk >= 1, got {self.topk}"
+                f"BvtDualAtomDecodeKernel requires topk >= 1, got {self.topk}"
             )
         if self.hidden < 128 or self.hidden > 16384 or self.hidden % 128 != 0:
             raise ValueError(
-                f"Bvt33DualAtomDecodeKernel requires 128 <= hidden <= 16384 and "
+                f"BvtDualAtomDecodeKernel requires 128 <= hidden <= 16384 and "
                 f"hidden % 128 == 0, got {self.hidden}"
             )
         if self.inter < 64 or self.inter % 64 != 0:
             raise ValueError(
-                f"Bvt33DualAtomDecodeKernel requires inter >= 64 and "
+                f"BvtDualAtomDecodeKernel requires inter >= 64 and "
                 f"inter % 64 == 0, got {self.inter}"
             )
         self.apply_h128_in = bool(apply_h128_in)
@@ -372,7 +372,7 @@ class Bvt33DualAtomDecodeKernel:
         )
         if smem_bytes > _SM120_MAX_SMEM_BYTES:
             raise ValueError(
-                f"Bvt33DualAtomDecodeKernel SMEM {smem_bytes} B exceeds SM120 ceiling "
+                f"BvtDualAtomDecodeKernel SMEM {smem_bytes} B exceeds SM120 ceiling "
                 f"{_SM120_MAX_SMEM_BYTES} B"
             )
         self.smem_bytes = smem_bytes
@@ -608,7 +608,7 @@ class Bvt33DualAtomDecodeKernel:
             l2_policy = Uint64(0)
             cached_lut_rate = Int32(-1)
             if cutlass.const_expr(not self.per_rate_lut):
-                bvt33_load_codebook_smem_v4_n(
+                bvt_load_codebook_smem_v4_n(
                     s_lut, lut_ptr, Int32(0), tid, 128, self.lut_entries
                 )
                 cached_lut_rate = Int32(0)
@@ -765,7 +765,7 @@ class Bvt33DualAtomDecodeKernel:
 
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate != cached_lut_rate:
-                        bvt33_load_codebook_smem_v4_n(
+                        bvt_load_codebook_smem_v4_n(
                             s_lut, lut_ptr, rate, tid, 128, self.lut_entries
                         )
                         cached_lut_rate = rate
@@ -945,7 +945,7 @@ class Bvt33DualAtomDecodeKernel:
                         rate2 = Int32(b3_ld_nc_u8(w2r_i64 + Int64(eid)))
                         if cutlass.const_expr(self.per_rate_lut):
                             if rate2 != cached_lut_rate:
-                                bvt33_load_codebook_smem_v4_n(
+                                bvt_load_codebook_smem_v4_n(
                                     s_lut, lut_ptr, rate2, tid, 128, self.lut_entries
                                 )
                                 cached_lut_rate = rate2
@@ -959,7 +959,7 @@ class Bvt33DualAtomDecodeKernel:
                                 Int64(route) * Int64(2) + Int64(atom_i)
                             ) * Int64(self.inter * 2)
 
-                            # Power-of-two per-route normalization matching Bvt33DecW2FusedH128Kernel.
+                            # Power-of-two per-route normalization matching BvtDecW2FusedH128Kernel.
                             local_max = Float32(0.0)
                             blk_m = warp
                             while blk_m < n_i128:
@@ -1254,32 +1254,30 @@ def query_dual_atom_blocks_per_sm(
 
 
 @program_cache
-def compile_bvt33_mask_inactive_program(
+def compile_bvt_mask_inactive_program(
     experts: int,
     use_pdl: bool,
     ordinal: int = 0,
 ):
-    """Compile and cache ``Bvt33MaskInactiveRoutesKernel``."""
+    """Compile and cache ``BvtMaskInactiveRoutesKernel``."""
     with torch.cuda.device(int(ordinal)):
         stream = current_cuda_stream()
-        kern = Bvt33MaskInactiveRoutesKernel(
-            experts=int(experts), use_pdl=bool(use_pdl)
-        )
+        kern = BvtMaskInactiveRoutesKernel(experts=int(experts), use_pdl=bool(use_pdl))
         args = _fake_ptrs(4) + (Int32(0), stream)
         return b12x_compile(
             kern,
             *args,
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kern.max_rregcount}",
             compile_spec=KernelCompileSpec.from_key(
-                "bvt33_p8k.mask_inactive",
-                BVT33_DUAL_ATOM_COMPILE_VERSION,
+                "bvt_p8k.mask_inactive",
+                BVT_DUAL_ATOM_COMPILE_VERSION,
                 (int(experts), bool(use_pdl)),
             ),
         )
 
 
 @program_cache
-def compile_bvt33_dual_atom_program(
+def compile_bvt_dual_atom_program(
     experts: int,
     topk: int,
     hidden: int,
@@ -1297,10 +1295,10 @@ def compile_bvt33_dual_atom_program(
     rate_s_bits_packed: int,
     ordinal: int = 0,
 ):
-    """Compile and cache ``Bvt33DualAtomDecodeKernel``."""
+    """Compile and cache ``BvtDualAtomDecodeKernel``."""
     with torch.cuda.device(int(ordinal)):
         stream = current_cuda_stream()
-        kern = Bvt33DualAtomDecodeKernel(
+        kern = BvtDualAtomDecodeKernel(
             experts=int(experts),
             topk=int(topk),
             hidden=int(hidden),
@@ -1341,15 +1339,15 @@ def compile_bvt33_dual_atom_program(
             *args,
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kern.max_rregcount}",
             compile_spec=KernelCompileSpec.from_key(
-                "bvt33_p8k.dual_atom_decode",
-                BVT33_DUAL_ATOM_COMPILE_VERSION,
+                "bvt_p8k.dual_atom_decode",
+                BVT_DUAL_ATOM_COMPILE_VERSION,
                 key,
             ),
         )
         return compiled, kern.target_ctas_per_sm
 
 
-def launch_bvt33_dual_atom_decode(
+def launch_bvt_dual_atom_decode(
     compiled_prog,
     *,
     target_ctas_per_sm: int,
@@ -1361,7 +1359,7 @@ def launch_bvt33_dual_atom_decode(
     flags: int,
     stream: cuda.CUstream,
 ) -> int | None:
-    """Enforce active-SM co-residency guard and launch ``Bvt33DualAtomDecodeKernel``."""
+    """Enforce active-SM co-residency guard and launch ``BvtDualAtomDecodeKernel``."""
     eff_stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
     bpsm = measured_bpsm
     if bpsm is None and device.type == "cuda" and torch.cuda.is_initialized():
@@ -1375,13 +1373,13 @@ def launch_bvt33_dual_atom_decode(
         )
     if bpsm == 0:
         raise RuntimeError(
-            "Bvt33DualAtomDecodeKernel reported 0 active blocks/SM; refusing persistent launch"
+            "BvtDualAtomDecodeKernel reported 0 active blocks/SM; refusing persistent launch"
         )
     if bpsm is None and device.type == "cuda" and torch.cuda.is_initialized():
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
-                    "Bvt33DualAtomDecodeKernel occupancy is unmeasured during CUDA graph capture; "
+                    "BvtDualAtomDecodeKernel occupancy is unmeasured during CUDA graph capture; "
                     "call load_programs() or run one eager warmup launch before capturing"
                 )
     active_sms = max(1, int(get_active_sm_count(device, stream=eff_stream)))
@@ -1389,7 +1387,7 @@ def launch_bvt33_dual_atom_decode(
         active_sms,
         device=device,
         stream=eff_stream,
-        owner="Bvt33DualAtomDecodeKernel",
+        owner="BvtDualAtomDecodeKernel",
     )
     usable_sms = max(1, active_sms - int(reserve_sms))
     eff_bpsm = (
@@ -1409,21 +1407,21 @@ def launch_bvt33_dual_atom_decode(
 
 
 __all__ = [
-    "BVT33_DUAL_ATOM_COMPILE_VERSION",
-    "BVT33_DUAL_ATOM_MAX_TOKENS",
-    "BVT33_DUAL_SYNC_WORDS",
+    "BVT_DUAL_ATOM_COMPILE_VERSION",
+    "BVT_DUAL_ATOM_MAX_TOKENS",
+    "BVT_DUAL_SYNC_WORDS",
     "DUAL_FLAG_ACCUMULATE",
     "DUAL_FLAG_PER_ROUTE_OUT",
     "DUAL_FLAG_PREPACKED_INPUT",
     "DUAL_FLAG_SKIP_NEGATIVE",
-    "Bvt33DualAtomDecodeKernel",
-    "Bvt33MaskInactiveRoutesKernel",
-    "_bvt33_dual_atom_scratch_layout",
+    "BvtDualAtomDecodeKernel",
+    "BvtMaskInactiveRoutesKernel",
+    "_bvt_dual_atom_scratch_layout",
     "b33_ld_global_i64",
-    "compile_bvt33_dual_atom_program",
-    "compile_bvt33_mask_inactive_program",
+    "compile_bvt_dual_atom_program",
+    "compile_bvt_mask_inactive_program",
     "dual_atom_decode_smem_u32",
-    "init_bvt33_dual_atom_sync",
-    "launch_bvt33_dual_atom_decode",
+    "init_bvt_dual_atom_sync",
+    "launch_bvt_dual_atom_decode",
     "query_dual_atom_blocks_per_sm",
 ]

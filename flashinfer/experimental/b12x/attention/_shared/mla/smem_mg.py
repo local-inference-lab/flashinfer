@@ -270,7 +270,7 @@ def make_smem_layout_mg(
 
     is_glm_next_fp8 = (
         not bf16_qk
-        and traits.model_type == ModelType.GLM_NEXT
+        and traits.model_type in (ModelType.GLM_NEXT, ModelType.GLM_NSA)
         and traits.scale_format == ScaleFormat.ARBITRARY_FP32
         and traits.nt_per_warp_xv == 2
     )

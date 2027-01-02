@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Single-launch SM120 persistent post-attention BVT33 HYB-E4M3 decode megakernel.
+"""Single-launch SM120 persistent post-attention BVT HYB-E4M3 decode megakernel.
 
 Fuses the entire DeepSeek-V4.1 post-attention decode layer into ONE persistent
 cooperative-free SM120 megakernel launch for ``bvt_pair_e4m3_v1`` (``hyb_n32k64``):
@@ -32,7 +32,7 @@ Attribution:
   ``hyb_n32k64``, ``hash_msb_d2``, ``inter % 64 == 0`` tail-64).
 - Brandon M. Music: ``b12x`` SM120 architecture, ``TrellisMXP8`` contracts, and
   ``b12x.preparation`` planning/tuning infrastructure.
-- Jeremy Blankenship: ``BVT33_TUNING``, ``k128+1`` weight prefetch, bank-conflict-free
+- Jeremy Blankenship: ``BVT_TUNING``, ``k128+1`` weight prefetch, bank-conflict-free
   epilogue swizzles, and ``accessPolicyWindow`` L2 persistence.
 - Peter Charles Seelman: multi-CTA route zeroing and decode verification contributions.
 - Martin Vit: Pure-CuTeDSL SM120 BVT v3.2/v3.3/v4 kernels, Wave 3.2 ``HYB-E4M3``
@@ -140,7 +140,7 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_st_shared_u32,
     b3_st_shared_v2_f32,
 )
-from b12x.moe._shared.p8.bvt33.ops import (
+from b12x.moe._shared.p8.bvt.ops import (
     N32K64_DEFAULT_SBITS_PACKED,
     N32K64_RATE_KSTEP,
     N32K64_RATE_SB_BYTES,
@@ -154,77 +154,79 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b33_hyb_d2_decode_u16,
     b33_hyb_octant_decode_u16,
     b33_mma_4x_e4m3_sfb127,
+    b33_mma_4x_e4m3_sfb_u32,
     b33_st_shared_v4_u32,
     b33_ue8m0_to_f32,
-    bvt33_dot_n32k64_h2x4_ni,
-    bvt33_halo_n32k64_const,
-    bvt33_ldg_n32k64_raw,
-    bvt33_load_codebook_smem_v4_n,
-    bvt33_load_n32k64_const,
-    bvt33_unpack_n32k64_qmma_ni,
+    bvt_dot_n32k64_h2x4_ni,
+    bvt_halo_n32k64_const,
+    bvt_ldg_n32k64_raw,
+    bvt_load_codebook_smem_v4_n,
+    bvt_load_n32k64_const,
+    bvt_unpack_n32k64_qmma_ni,
     n32k64_win_bits,
     pack_n32k64_rate_sbits,
     unpack_n32k64_rate_sbits,
 )
 
 from ._args import (
-    BVT33_ARG_AG_OFF_PACKS,
-    BVT33_ARG_ATTN_BIAS,
-    BVT33_ARG_ATTN_COMB_IN,
-    BVT33_ARG_ATTN_FN,
-    BVT33_ARG_ATTN_OUT,
-    BVT33_ARG_ATTN_POST_IN,
-    BVT33_ARG_ATTN_PRE_IN,
-    BVT33_ARG_ATTN_SCALE,
-    BVT33_ARG_BANK_STRIDE_PACKS,
-    BVT33_ARG_CORR_BIAS,
-    BVT33_ARG_COS_SIN,
-    BVT33_ARG_COS_SIN_STRIDE,
-    BVT33_ARG_FFN_BIAS,
-    BVT33_ARG_FFN_COMB_IN,
-    BVT33_ARG_FFN_FN,
-    BVT33_ARG_FFN_NORM_W,
-    BVT33_ARG_FFN_POST_IN,
-    BVT33_ARG_FFN_SCALE,
-    BVT33_ARG_HEAD_HIDDEN,
-    BVT33_ARG_IMG_BIAS,
-    BVT33_ARG_IMG_MASK,
-    BVT33_ARG_LUT_U16,
-    BVT33_ARG_NEXT_NORM_W,
-    BVT33_ARG_NEXT_PRE_MIX,
-    BVT33_ARG_NEXT_Y_FP8,
-    BVT33_ARG_NEXT_Y_NORM,
-    BVT33_ARG_NEXT_Y_SF_MMA,
-    BVT33_ARG_NEXT_Y_SF_ROWS,
-    BVT33_ARG_NUM_PTRS,
-    BVT33_ARG_NUM_SCALARS,
-    BVT33_ARG_NUM_VALID,
-    BVT33_ARG_PEER_PTRS,
-    BVT33_ARG_POSITIONS,
-    BVT33_ARG_REGION_PACKS,
-    BVT33_ARG_RESID_IN,
-    BVT33_ARG_RESID_OUT,
-    BVT33_ARG_ROUTER_W,
-    BVT33_ARG_SHARD_PACKS,
-    BVT33_ARG_SH_DOWN_S,
-    BVT33_ARG_SH_DOWN_W,
-    BVT33_ARG_SH_GU_S,
-    BVT33_ARG_SH_GU_W,
-    BVT33_ARG_SIGNAL_PTRS,
-    BVT33_ARG_STREAM_MEAN,
-    BVT33_ARG_TOKEN_SCALE,
-    BVT33_ARG_W1_CODES,
-    BVT33_ARG_W1_OFFSETS,
-    BVT33_ARG_W1_RATES,
-    BVT33_ARG_W1_SCALES,
-    BVT33_ARG_W2_CODES,
-    BVT33_ARG_W2_OFFSETS,
-    BVT33_ARG_W2_RATES,
-    BVT33_ARG_W2_SCALES,
-    BVT33_ARG_WO_A_S,
-    BVT33_ARG_WO_A_W,
-    BVT33_ARG_WO_B_S,
-    BVT33_ARG_WO_B_W,
+    BVT_ARG_AG_OFF_PACKS,
+    BVT_ARG_ATTN_BIAS,
+    BVT_ARG_ATTN_COMB_IN,
+    BVT_ARG_ATTN_FN,
+    BVT_ARG_ATTN_OUT,
+    BVT_ARG_ATTN_POST_IN,
+    BVT_ARG_ATTN_PRE_IN,
+    BVT_ARG_ATTN_SCALE,
+    BVT_ARG_BANK_STRIDE_PACKS,
+    BVT_ARG_CORR_BIAS,
+    BVT_ARG_COS_SIN,
+    BVT_ARG_COS_SIN_STRIDE,
+    BVT_ARG_FFN_BIAS,
+    BVT_ARG_FFN_COMB_IN,
+    BVT_ARG_FFN_FN,
+    BVT_ARG_FFN_NORM_W,
+    BVT_ARG_FFN_POST_IN,
+    BVT_ARG_FFN_SCALE,
+    BVT_ARG_HEAD_HIDDEN,
+    BVT_ARG_IMG_BIAS,
+    BVT_ARG_IMG_MASK,
+    BVT_ARG_LUT_U16,
+    BVT_ARG_NEXT_NORM_W,
+    BVT_ARG_NEXT_PRE_MIX,
+    BVT_ARG_NEXT_Y_FP8,
+    BVT_ARG_NEXT_Y_NORM,
+    BVT_ARG_NEXT_Y_SF_MMA,
+    BVT_ARG_NEXT_Y_SF_ROWS,
+    BVT_ARG_NUM_PTRS,
+    BVT_ARG_NUM_SCALARS,
+    BVT_ARG_NUM_VALID,
+    BVT_ARG_PEER_PTRS,
+    BVT_ARG_POSITIONS,
+    BVT_ARG_REGION_PACKS,
+    BVT_ARG_RESID_IN,
+    BVT_ARG_RESID_OUT,
+    BVT_ARG_ROUTER_W,
+    BVT_ARG_SHARD_PACKS,
+    BVT_ARG_SH_DOWN_S,
+    BVT_ARG_SH_DOWN_W,
+    BVT_ARG_SH_GU_S,
+    BVT_ARG_SH_GU_W,
+    BVT_ARG_SIGNAL_PTRS,
+    BVT_ARG_STREAM_MEAN,
+    BVT_ARG_TOKEN_SCALE,
+    BVT_ARG_W1_CODES,
+    BVT_ARG_W1_OFFSETS,
+    BVT_ARG_W1_RATES,
+    BVT_ARG_W1_SCALES,
+    BVT_ARG_W2_CODES,
+    BVT_ARG_W2_LUT_U16,
+    BVT_ARG_W2_OFFSETS,
+    BVT_ARG_W2_RATES,
+    BVT_ARG_W2_SCALES,
+    BVT_ARG_WO_A_S,
+    BVT_ARG_WO_A_W,
+    BVT_ARG_WO_B_S,
+    BVT_ARG_WO_B_W,
     load_arg_i64,
     load_arg_ptr,
 )
@@ -237,10 +239,10 @@ from ._mhc_norm import (
     VALID_EPILOGUE_MODES,
     _atomic_add_release_gpu_i32,
     _fence_release_gpu,
-    bvt33_h128_k32perm_mxfp8_warp8,
+    bvt_h128_k32perm_mxfp8_warp8,
     mhc_background_fn_sinkhorn_cta,
     mhc_post_update_contract_tile_warp,
-    rmsnorm_bvt33_mxfp8_tile_warp,
+    rmsnorm_bvt_mxfp8_tile_warp,
     rmsnorm_mxfp8_tile_warp,
 )
 from ._midm_ops import (
@@ -318,10 +320,10 @@ from ._wo_router import (
     wo_b_tile_cta,
 )
 
-_BVT33_N32K64_RATE_K_STEP = (3, 4, 5, 6, 7, 8)
-_BVT33_HYB_SIGN_XOR_MODES = frozenset({"hash_msb_d2", "pair_msb_swap"})
-_BVT33_FC1_SPLITK_BUF_SLOTS = 640
-_BVT33_LUT_BYTES = 8192
+_BVT_N32K64_RATE_K_STEP = (3, 4, 5, 6, 7, 8)
+_BVT_HYB_SIGN_XOR_MODES = frozenset({"hash_msb_d2", "pair_msb_swap"})
+_BVT_FC1_SPLITK_BUF_SLOTS = 640
+_BVT_LUT_BYTES = 8192
 # Rollover threshold for the signed 32-bit local epoch counter (keeps cur_epoch in
 # [1, 0x7FFFFFFE], never negative and never 0, and cooperatively zeroes sync_bytes on wrap).
 _LOCAL_EPOCH_ROLLOVER = 0x7FFFFFFE
@@ -434,12 +436,12 @@ def _st_global_v4_f32(
 
 
 # ---------------------------------------------------------------------------
-# BVT33 hyb_n32k64 Compute Primitives (1-Row, Dual-Row, 4W-QMMA, 8W-QMMA)
+# BVT hyb_n32k64 Compute Primitives (1-Row, Dual-Row, 4W-QMMA, 8W-QMMA)
 # ---------------------------------------------------------------------------
 
 
 @cute.jit
-def _bvt33_unpack_n32k64_4pairs_ni(
+def _bvt_unpack_n32k64_4pairs_ni(
     sl,
     s_lut: Uint32,
     ni: cutlass.Constexpr[int],
@@ -477,7 +479,152 @@ def _bvt33_unpack_n32k64_4pairs_ni(
 
 
 @cute.jit
-def _bvt33_n32k64_dec_1row_loop(
+def _bvt_dual2_decode_meta(
+    rate: Int32,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
+):
+    """Map runtime rate id -> (r_hi, is_d2, r_lo, lo_off, lo_sfb, lo_scale, sb_bytes)."""
+    r_hi = rate
+    is_d2 = Int32(0)
+    r_lo = Int32(3)
+    lo_off = Int64(640)
+    lo_sfb = Uint32(125)
+    lo_scale = Float32(0.25)
+    sb_bytes = _p8k_sb_bytes_dyn(rate)
+    if rate == Int32(8):
+        r_hi = Int32(3)
+        is_d2 = Int32(1)
+        r_lo = Int32(3)
+        lo_off = Int64(640)
+        lo_sfb = Uint32(125)
+        lo_scale = Float32(0.25)
+    elif rate == Int32(12):
+        r_hi = Int32(3)
+        is_d2 = Int32(1)
+        r_lo = Int32(1)
+        lo_off = Int64(640)
+        lo_sfb = Uint32(125)
+        lo_scale = Float32(0.25)
+    if const_expr(allow_dual2_hi):
+        if rate == Int32(9):
+            r_hi = Int32(5)
+            is_d2 = Int32(1)
+            r_lo = Int32(3)
+            lo_off = Int64(768)
+            lo_sfb = Uint32(124)
+            lo_scale = Float32(0.125)
+        elif rate == Int32(10):
+            r_hi = Int32(5)
+            is_d2 = Int32(1)
+            r_lo = Int32(5)
+            lo_off = Int64(768)
+            lo_sfb = Uint32(124)
+            lo_scale = Float32(0.125)
+    return r_hi, is_d2, r_lo, lo_off, lo_sfb, lo_scale, sb_bytes
+
+
+@cute.jit
+def _bvt_mma_4x_e4m3_opt(
+    d00: Float32,
+    d01: Float32,
+    d02: Float32,
+    d03: Float32,
+    d10: Float32,
+    d11: Float32,
+    d12: Float32,
+    d13: Float32,
+    d20: Float32,
+    d21: Float32,
+    d22: Float32,
+    d23: Float32,
+    d30: Float32,
+    d31: Float32,
+    d32: Float32,
+    d33: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    b20: Uint32,
+    b21: Uint32,
+    b30: Uint32,
+    b31: Uint32,
+    sfa: Uint32,
+    use_dyn_sfb: cutlass.Constexpr[bool],
+    sfb_dyn: Uint32,
+):
+    if const_expr(use_dyn_sfb):
+        return b33_mma_4x_e4m3_sfb_u32(
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+            a0,
+            a1,
+            a2,
+            a3,
+            b00,
+            b01,
+            b10,
+            b11,
+            b20,
+            b21,
+            b30,
+            b31,
+            sfa,
+            sfb_dyn,
+        )
+    return b33_mma_4x_e4m3_sfb127(
+        d00,
+        d01,
+        d02,
+        d03,
+        d10,
+        d11,
+        d12,
+        d13,
+        d20,
+        d21,
+        d22,
+        d23,
+        d30,
+        d31,
+        d32,
+        d33,
+        a0,
+        a1,
+        a2,
+        a3,
+        b00,
+        b01,
+        b10,
+        b11,
+        b20,
+        b21,
+        b30,
+        b31,
+        sfa,
+    )
+
+
+@cute.jit
+def _bvt_n32k64_dec_1row_plane(
     base_n32: Int64,
     s_x_e4m3: Uint32,
     s_sf_u8: Uint32,
@@ -487,16 +634,15 @@ def _bvt33_n32k64_dec_1row_loop(
     k64_end: Int32,
     k64_step: Int32,
     lane: Int32,
-    rate: cutlass.Constexpr[int],
+    sb_bytes: Int64,
+    r_hi: cutlass.Constexpr[int],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
     rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
-    """1-row streamed Direct-Dot over ``[k64_start, k64_end)`` with 2-stage LDG pipelining & 2^-5 HFMA2."""
+    """Single-plane 1-row streamed Direct-Dot over ``[k64_start, k64_end)`` (returns 2^-5 unscaled acc)."""
     t4 = lane & Int32(3)
-    sb_bytes = Int64(N32K64_RATE_SB_BYTES[int(rate)])
-    r_hi = int(rate)
-    k_step_hi = N32K64_RATE_KSTEP[r_hi]
+    k_step_hi = N32K64_RATE_KSTEP[int(r_hi)]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
     l2_pol = Uint64(0)
     k32_base = k64_base << Int32(1)
@@ -508,13 +654,13 @@ def _bvt33_n32k64_dec_1row_loop(
     k64_step2 = k64_step + k64_step
     while k64 + k64_step < k64_end:
         k64_n = k64 + k64_step
-        raw0 = bvt33_ldg_n32k64_raw(
+        raw0 = bvt_ldg_n32k64_raw(
             base_n32 + Int64(k64) * sb_bytes, lane, r_hi, l2_pol, True, False
         )
-        raw1 = bvt33_ldg_n32k64_raw(
+        raw1 = bvt_ldg_n32k64_raw(
             base_n32 + Int64(k64_n) * sb_bytes, lane, r_hi, l2_pol, True, False
         )
-        sl0_a, sl0_b = bvt33_halo_n32k64_const(raw0, lane, r_hi)
+        sl0_a, sl0_b = bvt_halo_n32k64_const(raw0, lane, r_hi)
         # Stage 0: k64
         k32_a0 = (k64 << Int32(1)) - k32_base
         xba0 = (k32_a0 << Int32(5)) + (t4 << Int32(2))
@@ -524,7 +670,7 @@ def _bvt33_n32k64_dec_1row_loop(
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xba0 + Int32(16))),
         )
         acc0 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl0_a,
                 s_lut,
                 x0,
@@ -542,7 +688,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc0,
         )
         acc1 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl0_a,
                 s_lut,
                 x0,
@@ -560,7 +706,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc1,
         )
         acc2 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl0_a,
                 s_lut,
                 x0,
@@ -578,7 +724,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc2,
         )
         acc3 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl0_a,
                 s_lut,
                 x0,
@@ -603,7 +749,7 @@ def _bvt33_n32k64_dec_1row_loop(
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb0 + Int32(16))),
         )
         acc0 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl0_b,
                 s_lut,
                 x0,
@@ -621,7 +767,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc0,
         )
         acc1 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl0_b,
                 s_lut,
                 x0,
@@ -639,7 +785,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc1,
         )
         acc2 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl0_b,
                 s_lut,
                 x0,
@@ -657,7 +803,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc2,
         )
         acc3 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl0_b,
                 s_lut,
                 x0,
@@ -675,7 +821,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc3,
         )
         # Stage 1: k64_n
-        sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+        sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
         k32_a1 = (k64_n << Int32(1)) - k32_base
         xba1 = (k32_a1 << Int32(5)) + (t4 << Int32(2))
         saa1 = b33_ue8m0_to_f32(b3_ld_shared_u8(s_sf_u8 + Uint32(k32_a1)))
@@ -684,7 +830,7 @@ def _bvt33_n32k64_dec_1row_loop(
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xba1 + Int32(16))),
         )
         acc0 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl1_a,
                 s_lut,
                 x0,
@@ -702,7 +848,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc0,
         )
         acc1 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl1_a,
                 s_lut,
                 x0,
@@ -720,7 +866,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc1,
         )
         acc2 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl1_a,
                 s_lut,
                 x0,
@@ -738,7 +884,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc2,
         )
         acc3 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl1_a,
                 s_lut,
                 x0,
@@ -763,7 +909,7 @@ def _bvt33_n32k64_dec_1row_loop(
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb1 + Int32(16))),
         )
         acc0 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl1_b,
                 s_lut,
                 x0,
@@ -781,7 +927,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc0,
         )
         acc1 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl1_b,
                 s_lut,
                 x0,
@@ -799,7 +945,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc1,
         )
         acc2 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl1_b,
                 s_lut,
                 x0,
@@ -817,7 +963,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc2,
         )
         acc3 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl1_b,
                 s_lut,
                 x0,
@@ -836,7 +982,7 @@ def _bvt33_n32k64_dec_1row_loop(
         )
         k64 = k64 + k64_step2
     if k64 < k64_end:
-        sl_a, sl_b = bvt33_load_n32k64_const(
+        sl_a, sl_b = bvt_load_n32k64_const(
             base_n32 + Int64(k64) * sb_bytes, lane, r_hi, l2_pol, True, False
         )
         k32_a = (k64 << Int32(1)) - k32_base
@@ -847,7 +993,7 @@ def _bvt33_n32k64_dec_1row_loop(
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xba + Int32(16))),
         )
         acc0 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_a,
                 s_lut,
                 x0,
@@ -865,7 +1011,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc0,
         )
         acc1 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_a,
                 s_lut,
                 x0,
@@ -883,7 +1029,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc1,
         )
         acc2 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_a,
                 s_lut,
                 x0,
@@ -901,7 +1047,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc2,
         )
         acc3 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_a,
                 s_lut,
                 x0,
@@ -926,7 +1072,7 @@ def _bvt33_n32k64_dec_1row_loop(
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb + Int32(16))),
         )
         acc0 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_b,
                 s_lut,
                 x0,
@@ -944,7 +1090,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc0,
         )
         acc1 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_b,
                 s_lut,
                 x0,
@@ -962,7 +1108,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc1,
         )
         acc2 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_b,
                 s_lut,
                 x0,
@@ -980,7 +1126,7 @@ def _bvt33_n32k64_dec_1row_loop(
             acc2,
         )
         acc3 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_b,
                 s_lut,
                 x0,
@@ -997,16 +1143,138 @@ def _bvt33_n32k64_dec_1row_loop(
             sab,
             acc3,
         )
-    return (
-        acc0 * Float32(32.0),
-        acc1 * Float32(32.0),
-        acc2 * Float32(32.0),
-        acc3 * Float32(32.0),
-    )
+    return acc0, acc1, acc2, acc3
 
 
 @cute.jit
-def _bvt33_n32k64_dec_1row_dispatch(
+def _bvt_n32k64_dec_1row_6way(
+    base_n32: Int64,
+    s_x_e4m3: Uint32,
+    s_sf_u8: Uint32,
+    s_lut: Uint32,
+    k64_base: Int32,
+    k64_start: Int32,
+    k64_end: Int32,
+    k64_step: Int32,
+    lane: Int32,
+    sb_bytes_dyn: Int64,
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+):
+    a0 = Float32(0.0)
+    a1 = Float32(0.0)
+    a2 = Float32(0.0)
+    a3 = Float32(0.0)
+    if rate == Int32(0):
+        a0, a1, a2, a3 = _bvt_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[0]),
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(1):
+        a0, a1, a2, a3 = _bvt_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[1]),
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(3):
+        a0, a1, a2, a3 = _bvt_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[3]),
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(5):
+        a0, a1, a2, a3 = _bvt_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[5]),
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(6):
+        a0, a1, a2, a3 = _bvt_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[6]),
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    else:
+        a0, a1, a2, a3 = _bvt_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[7]),
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    return a0, a1, a2, a3
+
+
+@cute.jit
+def _bvt_n32k64_dec_1row_dispatch(
     base_n32: Int64,
     s_x_e4m3: Uint32,
     s_sf_u8: Uint32,
@@ -1020,13 +1288,11 @@ def _bvt33_n32k64_dec_1row_dispatch(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ):
-    a0 = Float32(0.0)
-    a1 = Float32(0.0)
-    a2 = Float32(0.0)
-    a3 = Float32(0.0)
-    if rate == Int32(0):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
+    if const_expr(not allow_dual2):
+        s0, s1, s2, s3 = _bvt_n32k64_dec_1row_6way(
             base_n32,
             s_x_e4m3,
             s_sf_u8,
@@ -1036,96 +1302,57 @@ def _bvt33_n32k64_dec_1row_dispatch(
             k64_end,
             k64_step,
             lane,
-            0,
+            Int64(0),
+            rate,
             lut_entries,
             sign_xor_mode,
             rate_s_bits_packed,
+            False,
         )
-    elif rate == Int32(1):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            1,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(3):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            3,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(5):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            5,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(6):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            6,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
+        s32 = Float32(32.0)
+        return s0 * s32, s1 * s32, s2 * s32, s3 * s32
     else:
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            7,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
+        r_hi, is_d2, r_lo, lo_off, _, lo_scale, sb_bytes = _bvt_dual2_decode_meta(
+            rate, allow_dual2_hi
         )
-    return a0, a1, a2, a3
+        a0 = Float32(0.0)
+        a1 = Float32(0.0)
+        a2 = Float32(0.0)
+        a3 = Float32(0.0)
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            p_base = base_n32 if plane == Int32(0) else (base_n32 + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sc = Float32(32.0) if plane == Int32(0) else (lo_scale * Float32(32.0))
+            t0, t1, t2, t3 = _bvt_n32k64_dec_1row_6way(
+                p_base,
+                s_x_e4m3,
+                s_sf_u8,
+                p_lut,
+                k64_base,
+                k64_start,
+                k64_end,
+                k64_step,
+                lane,
+                sb_bytes,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                True,
+            )
+            a0 = b33_fma_f32(t0, p_sc, a0)
+            a1 = b33_fma_f32(t1, p_sc, a1)
+            a2 = b33_fma_f32(t2, p_sc, a2)
+            a3 = b33_fma_f32(t3, p_sc, a3)
+            plane = plane + Int32(1)
+        return a0, a1, a2, a3
 
 
 @cute.jit
-def _bvt33_n32k64_dec_2row_step(
+def _bvt_n32k64_dec_2row_step(
     sl,
     s_lut: Uint32,
     s_x0: Uint32,
@@ -1160,22 +1387,22 @@ def _bvt33_n32k64_dec_2row_step(
         b3_ld_shared_u32(s_x1 + Uint32(xb)),
         b3_ld_shared_u32(s_x1 + Uint32(xb + Int32(16))),
     )
-    p0, p1, p2, p3 = _bvt33_unpack_n32k64_4pairs_ni(
+    p0, p1, p2, p3 = _bvt_unpack_n32k64_4pairs_ni(
         sl, s_lut, 0, rate, bb, lut_entries, sign_xor_mode, rate_s_bits_packed
     )
     a0 = b33_fma_f32(b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, x0, x1, x2, x3), sa0, a0)
     b0 = b33_fma_f32(b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, y0, y1, y2, y3), sa1, b0)
-    p0, p1, p2, p3 = _bvt33_unpack_n32k64_4pairs_ni(
+    p0, p1, p2, p3 = _bvt_unpack_n32k64_4pairs_ni(
         sl, s_lut, 1, rate, bb, lut_entries, sign_xor_mode, rate_s_bits_packed
     )
     a1 = b33_fma_f32(b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, x0, x1, x2, x3), sa0, a1)
     b1 = b33_fma_f32(b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, y0, y1, y2, y3), sa1, b1)
-    p0, p1, p2, p3 = _bvt33_unpack_n32k64_4pairs_ni(
+    p0, p1, p2, p3 = _bvt_unpack_n32k64_4pairs_ni(
         sl, s_lut, 2, rate, bb, lut_entries, sign_xor_mode, rate_s_bits_packed
     )
     a2 = b33_fma_f32(b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, x0, x1, x2, x3), sa0, a2)
     b2 = b33_fma_f32(b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, y0, y1, y2, y3), sa1, b2)
-    p0, p1, p2, p3 = _bvt33_unpack_n32k64_4pairs_ni(
+    p0, p1, p2, p3 = _bvt_unpack_n32k64_4pairs_ni(
         sl, s_lut, 3, rate, bb, lut_entries, sign_xor_mode, rate_s_bits_packed
     )
     a3 = b33_fma_f32(b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, x0, x1, x2, x3), sa0, a3)
@@ -1184,7 +1411,7 @@ def _bvt33_n32k64_dec_2row_step(
 
 
 @cute.jit
-def _bvt33_n32k64_dec_2row_loop(
+def _bvt_n32k64_dec_2row_plane(
     base_n32: Int64,
     s_x0: Uint32,
     s_x1: Uint32,
@@ -1196,16 +1423,15 @@ def _bvt33_n32k64_dec_2row_loop(
     k64_end: Int32,
     k64_step: Int32,
     lane: Int32,
-    rate: cutlass.Constexpr[int],
+    sb_bytes: Int64,
+    r_hi: cutlass.Constexpr[int],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
     rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
-    """Dual-Row Direct-Dot (g_cnt == 2): 2.0x weight BW & LUT unpack reuse with 2-stage LDG pipelining."""
+    """Single-plane Dual-Row Direct-Dot (g_cnt == 2): returns 2^-5 unscaled accumulators."""
     t4 = lane & Int32(3)
-    sb_bytes = Int64(N32K64_RATE_SB_BYTES[int(rate)])
-    r_hi = int(rate)
-    k_step_hi = N32K64_RATE_KSTEP[r_hi]
+    k_step_hi = N32K64_RATE_KSTEP[int(r_hi)]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
     l2_pol = Uint64(0)
     k32_base = k64_base << Int32(1)
@@ -1221,15 +1447,15 @@ def _bvt33_n32k64_dec_2row_loop(
     k64_step2 = k64_step + k64_step
     while k64 + k64_step < k64_end:
         k64_n = k64 + k64_step
-        raw0 = bvt33_ldg_n32k64_raw(
+        raw0 = bvt_ldg_n32k64_raw(
             base_n32 + Int64(k64) * sb_bytes, lane, r_hi, l2_pol, True, False
         )
-        raw1 = bvt33_ldg_n32k64_raw(
+        raw1 = bvt_ldg_n32k64_raw(
             base_n32 + Int64(k64_n) * sb_bytes, lane, r_hi, l2_pol, True, False
         )
-        sl0_a, sl0_b = bvt33_halo_n32k64_const(raw0, lane, r_hi)
+        sl0_a, sl0_b = bvt_halo_n32k64_const(raw0, lane, r_hi)
         k32_a0 = (k64 << Int32(1)) - k32_base
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_step(
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_step(
             sl0_a,
             s_lut,
             s_x0,
@@ -1252,7 +1478,7 @@ def _bvt33_n32k64_dec_2row_loop(
             sign_xor_mode,
             rate_s_bits_packed,
         )
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_step(
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_step(
             sl0_b,
             s_lut,
             s_x0,
@@ -1275,9 +1501,9 @@ def _bvt33_n32k64_dec_2row_loop(
             sign_xor_mode,
             rate_s_bits_packed,
         )
-        sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+        sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
         k32_a1 = (k64_n << Int32(1)) - k32_base
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_step(
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_step(
             sl1_a,
             s_lut,
             s_x0,
@@ -1300,7 +1526,7 @@ def _bvt33_n32k64_dec_2row_loop(
             sign_xor_mode,
             rate_s_bits_packed,
         )
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_step(
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_step(
             sl1_b,
             s_lut,
             s_x0,
@@ -1325,11 +1551,11 @@ def _bvt33_n32k64_dec_2row_loop(
         )
         k64 = k64 + k64_step2
     if k64 < k64_end:
-        sl_a, sl_b = bvt33_load_n32k64_const(
+        sl_a, sl_b = bvt_load_n32k64_const(
             base_n32 + Int64(k64) * sb_bytes, lane, r_hi, l2_pol, True, False
         )
         k32_a = (k64 << Int32(1)) - k32_base
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_step(
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_step(
             sl_a,
             s_lut,
             s_x0,
@@ -1352,7 +1578,7 @@ def _bvt33_n32k64_dec_2row_loop(
             sign_xor_mode,
             rate_s_bits_packed,
         )
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_step(
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_step(
             sl_b,
             s_lut,
             s_x0,
@@ -1375,21 +1601,156 @@ def _bvt33_n32k64_dec_2row_loop(
             sign_xor_mode,
             rate_s_bits_packed,
         )
-    s32 = Float32(32.0)
-    return (
-        a0 * s32,
-        a1 * s32,
-        a2 * s32,
-        a3 * s32,
-        b0 * s32,
-        b1 * s32,
-        b2 * s32,
-        b3 * s32,
-    )
+    return a0, a1, a2, a3, b0, b1, b2, b3
 
 
 @cute.jit
-def _bvt33_n32k64_dec_2row_dispatch(
+def _bvt_n32k64_dec_2row_6way(
+    base_n32: Int64,
+    s_x0: Uint32,
+    s_x1: Uint32,
+    s_sf0: Uint32,
+    s_sf1: Uint32,
+    s_lut: Uint32,
+    k64_base: Int32,
+    k64_start: Int32,
+    k64_end: Int32,
+    k64_step: Int32,
+    lane: Int32,
+    sb_bytes_dyn: Int64,
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+):
+    a0 = Float32(0.0)
+    a1 = Float32(0.0)
+    a2 = Float32(0.0)
+    a3 = Float32(0.0)
+    b0 = Float32(0.0)
+    b1 = Float32(0.0)
+    b2 = Float32(0.0)
+    b3 = Float32(0.0)
+    if rate == Int32(0):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[0]),
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(1):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[1]),
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(3):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[3]),
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(5):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[5]),
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(6):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[6]),
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    else:
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[7]),
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    return a0, a1, a2, a3, b0, b1, b2, b3
+
+
+@cute.jit
+def _bvt_n32k64_dec_2row_dispatch(
     base_n32: Int64,
     s_x0: Uint32,
     s_x1: Uint32,
@@ -1405,17 +1766,11 @@ def _bvt33_n32k64_dec_2row_dispatch(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ):
-    a0 = Float32(0.0)
-    a1 = Float32(0.0)
-    a2 = Float32(0.0)
-    a3 = Float32(0.0)
-    b0 = Float32(0.0)
-    b1 = Float32(0.0)
-    b2 = Float32(0.0)
-    b3 = Float32(0.0)
-    if rate == Int32(0):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
+    if const_expr(not allow_dual2):
+        sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3 = _bvt_n32k64_dec_2row_6way(
             base_n32,
             s_x0,
             s_x1,
@@ -1427,106 +1782,76 @@ def _bvt33_n32k64_dec_2row_dispatch(
             k64_end,
             k64_step,
             lane,
-            0,
+            Int64(0),
+            rate,
             lut_entries,
             sign_xor_mode,
             rate_s_bits_packed,
+            False,
         )
-    elif rate == Int32(1):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            1,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(3):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            3,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(5):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            5,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(6):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            6,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
+        s32 = Float32(32.0)
+        return (
+            sa0 * s32,
+            sa1 * s32,
+            sa2 * s32,
+            sa3 * s32,
+            sb0 * s32,
+            sb1 * s32,
+            sb2 * s32,
+            sb3 * s32,
         )
     else:
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            7,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
+        r_hi, is_d2, r_lo, lo_off, _, lo_scale, sb_bytes = _bvt_dual2_decode_meta(
+            rate, allow_dual2_hi
         )
-    return a0, a1, a2, a3, b0, b1, b2, b3
+        a0 = Float32(0.0)
+        a1 = Float32(0.0)
+        a2 = Float32(0.0)
+        a3 = Float32(0.0)
+        b0 = Float32(0.0)
+        b1 = Float32(0.0)
+        b2 = Float32(0.0)
+        b3 = Float32(0.0)
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            p_base = base_n32 if plane == Int32(0) else (base_n32 + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sc = Float32(32.0) if plane == Int32(0) else (lo_scale * Float32(32.0))
+            ta0, ta1, ta2, ta3, tb0, tb1, tb2, tb3 = _bvt_n32k64_dec_2row_6way(
+                p_base,
+                s_x0,
+                s_x1,
+                s_sf0,
+                s_sf1,
+                p_lut,
+                k64_base,
+                k64_start,
+                k64_end,
+                k64_step,
+                lane,
+                sb_bytes,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                True,
+            )
+            a0 = b33_fma_f32(ta0, p_sc, a0)
+            a1 = b33_fma_f32(ta1, p_sc, a1)
+            a2 = b33_fma_f32(ta2, p_sc, a2)
+            a3 = b33_fma_f32(ta3, p_sc, a3)
+            b0 = b33_fma_f32(tb0, p_sc, b0)
+            b1 = b33_fma_f32(tb1, p_sc, b1)
+            b2 = b33_fma_f32(tb2, p_sc, b2)
+            b3 = b33_fma_f32(tb3, p_sc, b3)
+            plane = plane + Int32(1)
+        return a0, a1, a2, a3, b0, b1, b2, b3
 
 
 @cute.jit
-def _bvt33_m16_stage_a_tok(
+def _bvt_m16_stage_a_tok(
     s_a: Uint32,
     s_sfa: Uint32,
     s_tok: Uint32,
@@ -1598,7 +1923,7 @@ def _bvt33_m16_stage_a_tok(
 
 
 @cute.jit
-def _bvt33_m16_stage_a_inter(
+def _bvt_m16_stage_a_inter(
     s_a: Uint32,
     s_sfa: Uint32,
     s_pair: Uint32,
@@ -1669,7 +1994,7 @@ def _bvt33_m16_stage_a_inter(
 
 
 @cute.jit
-def _bvt33_fc1_4w_qmma_kloop(
+def _bvt_fc1_4w_qmma_kloop(
     g_acc,
     u_acc,
     w1_base_e: Int64,
@@ -1694,11 +2019,16 @@ def _bvt33_fc1_4w_qmma_kloop(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool] = False,
+    sb64_dyn: Int64 = Int64(0),
+    sfb_dyn: Uint32 = Uint32(127),
 ):
     """4-warp Gate||Up QMMA K-loop with k128+1 cross-iteration prefetch and tail-64 guard."""
     n_k64 = hidden // 64
     n_n32_inter = inter // 32
-    sb64 = Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    sb64 = (
+        sb64_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    )
     r_hi = int(rate)
     k_step_hi = N32K64_RATE_KSTEP[r_hi]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
@@ -1716,7 +2046,7 @@ def _bvt33_fc1_4w_qmma_kloop(
     if const_expr(pipe_g):
         cur_g = cute.make_rmem_tensor((n_words,), Uint32)
         if (const_expr(exact_n) or valid_n) and k128_begin < k128_end:
-            rg_init = bvt33_ldg_n32k64_raw(
+            rg_init = bvt_ldg_n32k64_raw(
                 row_g_safe + Int64(k128_begin << Int32(1)) * sb64,
                 lane,
                 r_hi,
@@ -1731,7 +2061,7 @@ def _bvt33_fc1_4w_qmma_kloop(
     while k128 < k128_end:
         nxt = Int32(0) if stg == Int32(2) else (stg + Int32(1))
         if k128 + Int32(1) < k128_end:
-            _bvt33_m16_stage_a_tok(
+            _bvt_m16_stage_a_tok(
                 s_a,
                 s_sfa,
                 s_tok,
@@ -1755,18 +2085,18 @@ def _bvt33_fc1_4w_qmma_kloop(
             k64_0 = k128 << Int32(1)
             sbg0 = row_g_safe + Int64(k64_0) * sb64
             if const_expr(pipe_g):
-                raw_u0 = bvt33_ldg_n32k64_raw(
+                raw_u0 = bvt_ldg_n32k64_raw(
                     sbg0 + u_stride, lane, r_hi, l2_pol, True, False
                 )
-                slg_a, slg_b = bvt33_halo_n32k64_const(
+                slg_a, slg_b = bvt_halo_n32k64_const(
                     tuple(cur_g[wi] for wi in range(n_words)), lane, r_hi
                 )
             else:
-                raw_g0 = bvt33_ldg_n32k64_raw(sbg0, lane, r_hi, l2_pol, True, False)
-                raw_u0 = bvt33_ldg_n32k64_raw(
+                raw_g0 = bvt_ldg_n32k64_raw(sbg0, lane, r_hi, l2_pol, True, False)
+                raw_u0 = bvt_ldg_n32k64_raw(
                     sbg0 + u_stride, lane, r_hi, l2_pol, True, False
                 )
-                slg_a, slg_b = bvt33_halo_n32k64_const(raw_g0, lane, r_hi)
+                slg_a, slg_b = bvt_halo_n32k64_const(raw_g0, lane, r_hi)
             # ks=0: Gate0 & Up0
             a0, a1, a2, a3 = b3_ldmatrix_x4(
                 s_a
@@ -1776,19 +2106,19 @@ def _bvt33_fc1_4w_qmma_kloop(
                     + (((Int32(0) + ld_c_hi) ^ ld_swz) << Int32(4))
                 )
             )
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 slg_a, s_lut, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 slg_a, s_lut, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 slg_a, s_lut, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 slg_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_g = b33_mma_4x_e4m3_sfb127(
+            out_g = _bvt_mma_4x_e4m3_opt(
                 g_acc[0],
                 g_acc[1],
                 g_acc[2],
@@ -1818,23 +2148,25 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa4,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
-            slu_a, slu_b = bvt33_halo_n32k64_const(raw_u0, lane, r_hi)
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            slu_a, slu_b = bvt_halo_n32k64_const(raw_u0, lane, r_hi)
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 slu_a, s_lut, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 slu_a, s_lut, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 slu_a, s_lut, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 slu_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_u = b33_mma_4x_e4m3_sfb127(
+            out_u = _bvt_mma_4x_e4m3_opt(
                 u_acc[0],
                 u_acc[1],
                 u_acc[2],
@@ -1864,6 +2196,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa4,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 u_acc[ii] = out_u[ii]
@@ -1877,7 +2211,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 )
             )
             sfa1 = sfa4 >> Uint32(8)
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 slg_b,
                 s_lut,
                 0,
@@ -1887,7 +2221,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 slg_b,
                 s_lut,
                 1,
@@ -1897,7 +2231,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 slg_b,
                 s_lut,
                 2,
@@ -1907,7 +2241,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 slg_b,
                 s_lut,
                 3,
@@ -1917,7 +2251,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_g = b33_mma_4x_e4m3_sfb127(
+            out_g = _bvt_mma_4x_e4m3_opt(
                 g_acc[0],
                 g_acc[1],
                 g_acc[2],
@@ -1947,11 +2281,13 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa1,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
             if const_expr(pipe_g):
-                raw_g1 = bvt33_ldg_n32k64_raw(
+                raw_g1 = bvt_ldg_n32k64_raw(
                     row_g_safe + Int64(k64_0 + Int32(1)) * sb64,
                     lane,
                     r_hi,
@@ -1959,7 +2295,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                     True,
                     False,
                 )
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 slu_b,
                 s_lut,
                 0,
@@ -1969,7 +2305,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 slu_b,
                 s_lut,
                 1,
@@ -1979,7 +2315,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 slu_b,
                 s_lut,
                 2,
@@ -1989,7 +2325,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 slu_b,
                 s_lut,
                 3,
@@ -1999,7 +2335,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_u = b33_mma_4x_e4m3_sfb127(
+            out_u = _bvt_mma_4x_e4m3_opt(
                 u_acc[0],
                 u_acc[1],
                 u_acc[2],
@@ -2029,12 +2365,14 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa1,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 u_acc[ii] = out_u[ii]
             # ks=2: Gate1 & Up1 (prefetch Up1 before Gate1_a!)
             if const_expr(not pipe_g):
-                raw_g1 = bvt33_ldg_n32k64_raw(
+                raw_g1 = bvt_ldg_n32k64_raw(
                     row_g_safe + Int64(k64_0 + Int32(1)) * sb64,
                     lane,
                     r_hi,
@@ -2042,7 +2380,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                     True,
                     False,
                 )
-            raw_u1 = bvt33_ldg_n32k64_raw(
+            raw_u1 = bvt_ldg_n32k64_raw(
                 row_g_safe + Int64(k64_0 + Int32(1)) * sb64 + u_stride,
                 lane,
                 r_hi,
@@ -2050,7 +2388,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 True,
                 False,
             )
-            slg1_a, slg1_b = bvt33_halo_n32k64_const(raw_g1, lane, r_hi)
+            slg1_a, slg1_b = bvt_halo_n32k64_const(raw_g1, lane, r_hi)
             a0, a1, a2, a3 = b3_ldmatrix_x4(
                 s_a
                 + Uint32(
@@ -2060,7 +2398,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 )
             )
             sfa2 = sfa4 >> Uint32(16)
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 slg1_a,
                 s_lut,
                 0,
@@ -2070,7 +2408,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 slg1_a,
                 s_lut,
                 1,
@@ -2080,7 +2418,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 slg1_a,
                 s_lut,
                 2,
@@ -2090,7 +2428,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 slg1_a,
                 s_lut,
                 3,
@@ -2100,7 +2438,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_g = b33_mma_4x_e4m3_sfb127(
+            out_g = _bvt_mma_4x_e4m3_opt(
                 g_acc[0],
                 g_acc[1],
                 g_acc[2],
@@ -2130,11 +2468,13 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa2,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
-            slu1_a, slu1_b = bvt33_halo_n32k64_const(raw_u1, lane, r_hi)
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            slu1_a, slu1_b = bvt_halo_n32k64_const(raw_u1, lane, r_hi)
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 slu1_a,
                 s_lut,
                 0,
@@ -2144,7 +2484,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 slu1_a,
                 s_lut,
                 1,
@@ -2154,7 +2494,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 slu1_a,
                 s_lut,
                 2,
@@ -2164,7 +2504,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 slu1_a,
                 s_lut,
                 3,
@@ -2174,7 +2514,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_u = b33_mma_4x_e4m3_sfb127(
+            out_u = _bvt_mma_4x_e4m3_opt(
                 u_acc[0],
                 u_acc[1],
                 u_acc[2],
@@ -2204,6 +2544,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa2,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 u_acc[ii] = out_u[ii]
@@ -2217,7 +2559,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 )
             )
             sfa3 = sfa4 >> Uint32(24)
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 slg1_b,
                 s_lut,
                 0,
@@ -2227,7 +2569,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 slg1_b,
                 s_lut,
                 1,
@@ -2237,7 +2579,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 slg1_b,
                 s_lut,
                 2,
@@ -2247,7 +2589,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 slg1_b,
                 s_lut,
                 3,
@@ -2257,7 +2599,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_g = b33_mma_4x_e4m3_sfb127(
+            out_g = _bvt_mma_4x_e4m3_opt(
                 g_acc[0],
                 g_acc[1],
                 g_acc[2],
@@ -2287,12 +2629,14 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa3,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
             if const_expr(pipe_g):
                 if k128 + Int32(1) < k128_end:
-                    rg_nxt = bvt33_ldg_n32k64_raw(
+                    rg_nxt = bvt_ldg_n32k64_raw(
                         row_g_safe + Int64(k64_0 + Int32(2)) * sb64,
                         lane,
                         r_hi,
@@ -2302,7 +2646,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                     )
                     for wi in cutlass.range_constexpr(n_words):
                         cur_g[wi] = rg_nxt[wi]
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 slu1_b,
                 s_lut,
                 0,
@@ -2312,7 +2656,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 slu1_b,
                 s_lut,
                 1,
@@ -2322,7 +2666,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 slu1_b,
                 s_lut,
                 2,
@@ -2332,7 +2676,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 slu1_b,
                 s_lut,
                 3,
@@ -2342,7 +2686,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_u = b33_mma_4x_e4m3_sfb127(
+            out_u = _bvt_mma_4x_e4m3_opt(
                 u_acc[0],
                 u_acc[1],
                 u_acc[2],
@@ -2372,6 +2716,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa3,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 u_acc[ii] = out_u[ii]
@@ -2380,7 +2726,7 @@ def _bvt33_fc1_4w_qmma_kloop(
 
 
 @cute.jit
-def _bvt33_fc1_8w_qmma_kloop(
+def _bvt_fc1_8w_qmma_kloop(
     acc,
     w1_base_e: Int64,
     n32_0: Int32,
@@ -2402,11 +2748,16 @@ def _bvt33_fc1_8w_qmma_kloop(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool] = False,
+    sb64_dyn: Int64 = Int64(0),
+    sfb_dyn: Uint32 = Uint32(127),
 ):
     """8-warp QMMA K-loop (Warps 0..3 = Gate, Warps 4..7 = Up) with k128+1 weight prefetch."""
     n_k128 = hidden // 128
     n_k64 = hidden // 64
-    sb64 = Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    sb64 = (
+        sb64_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    )
     r_hi = int(rate)
     k_step_hi = N32K64_RATE_KSTEP[r_hi]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
@@ -2418,7 +2769,7 @@ def _bvt33_fc1_8w_qmma_kloop(
     if const_expr(use_prefetch):
         cur_raw = cute.make_rmem_tensor((n_words,), Uint32)
         if valid_n:
-            r0 = bvt33_ldg_n32k64_raw(row_base, lane, r_hi, l2_pol, True, False)
+            r0 = bvt_ldg_n32k64_raw(row_base, lane, r_hi, l2_pol, True, False)
             for wi in cutlass.range_constexpr(n_words):
                 cur_raw[wi] = r0[wi]
     stg = Int32(0)
@@ -2426,7 +2777,7 @@ def _bvt33_fc1_8w_qmma_kloop(
     while k128 < Int32(n_k128):
         nxt = Int32(0) if stg == Int32(2) else (stg + Int32(1))
         if k128 + Int32(1) < Int32(n_k128):
-            _bvt33_m16_stage_a_tok(
+            _bvt_m16_stage_a_tok(
                 s_a,
                 s_sfa,
                 s_tok,
@@ -2449,14 +2800,14 @@ def _bvt33_fc1_8w_qmma_kloop(
         if valid_n:
             k64_0 = k128 << Int32(1)
             if const_expr(use_prefetch):
-                sl0_a, sl0_b = bvt33_halo_n32k64_const(
+                sl0_a, sl0_b = bvt_halo_n32k64_const(
                     tuple(cur_raw[wi] for wi in range(n_words)), lane, r_hi
                 )
             else:
-                raw0 = bvt33_ldg_n32k64_raw(
+                raw0 = bvt_ldg_n32k64_raw(
                     row_base + Int64(k64_0) * sb64, lane, r_hi, l2_pol, True, False
                 )
-                sl0_a, sl0_b = bvt33_halo_n32k64_const(raw0, lane, r_hi)
+                sl0_a, sl0_b = bvt_halo_n32k64_const(raw0, lane, r_hi)
             a0, a1, a2, a3 = b3_ldmatrix_x4(
                 s_a
                 + Uint32(
@@ -2465,19 +2816,19 @@ def _bvt33_fc1_8w_qmma_kloop(
                     + (((Int32(0) + ld_c_hi) ^ ld_swz) << Int32(4))
                 )
             )
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt_mma_4x_e4m3_opt(
                 acc[0],
                 acc[1],
                 acc[2],
@@ -2507,6 +2858,8 @@ def _bvt33_fc1_8w_qmma_kloop(
                 b30,
                 b31,
                 sfa4,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
@@ -2518,7 +2871,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                     + (((Int32(2) + ld_c_hi) ^ ld_swz) << Int32(4))
                 )
             )
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 sl0_b,
                 s_lut,
                 0,
@@ -2528,7 +2881,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 sl0_b,
                 s_lut,
                 1,
@@ -2538,7 +2891,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 sl0_b,
                 s_lut,
                 2,
@@ -2548,7 +2901,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 sl0_b,
                 s_lut,
                 3,
@@ -2558,7 +2911,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt_mma_4x_e4m3_opt(
                 acc[0],
                 acc[1],
                 acc[2],
@@ -2588,10 +2941,12 @@ def _bvt33_fc1_8w_qmma_kloop(
                 b30,
                 b31,
                 sfa4 >> Uint32(8),
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
-            raw1 = bvt33_ldg_n32k64_raw(
+            raw1 = bvt_ldg_n32k64_raw(
                 row_base + Int64(k64_0 + Int32(1)) * sb64,
                 lane,
                 r_hi,
@@ -2599,7 +2954,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 True,
                 False,
             )
-            sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+            sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
             a0, a1, a2, a3 = b3_ldmatrix_x4(
                 s_a
                 + Uint32(
@@ -2608,19 +2963,19 @@ def _bvt33_fc1_8w_qmma_kloop(
                     + (((Int32(4) + ld_c_hi) ^ ld_swz) << Int32(4))
                 )
             )
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 sl1_a, s_lut, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 sl1_a, s_lut, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 sl1_a, s_lut, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 sl1_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt_mma_4x_e4m3_opt(
                 acc[0],
                 acc[1],
                 acc[2],
@@ -2650,12 +3005,14 @@ def _bvt33_fc1_8w_qmma_kloop(
                 b30,
                 b31,
                 sfa4 >> Uint32(16),
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
             if const_expr(use_prefetch):
                 if k128 + Int32(1) < Int32(n_k128):
-                    r_nxt = bvt33_ldg_n32k64_raw(
+                    r_nxt = bvt_ldg_n32k64_raw(
                         row_base + Int64(k64_0 + Int32(2)) * sb64,
                         lane,
                         r_hi,
@@ -2673,7 +3030,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                     + (((Int32(6) + ld_c_hi) ^ ld_swz) << Int32(4))
                 )
             )
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 sl1_b,
                 s_lut,
                 0,
@@ -2683,7 +3040,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 sl1_b,
                 s_lut,
                 1,
@@ -2693,7 +3050,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 sl1_b,
                 s_lut,
                 2,
@@ -2703,7 +3060,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 sl1_b,
                 s_lut,
                 3,
@@ -2713,7 +3070,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt_mma_4x_e4m3_opt(
                 acc[0],
                 acc[1],
                 acc[2],
@@ -2743,6 +3100,8 @@ def _bvt33_fc1_8w_qmma_kloop(
                 b30,
                 b31,
                 sfa4 >> Uint32(24),
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
@@ -2751,7 +3110,7 @@ def _bvt33_fc1_8w_qmma_kloop(
 
 
 @cute.jit
-def _bvt33_fc2_qmma_kloop(
+def _bvt_fc2_qmma_kloop(
     d_acc,
     w2_base_e: Int64,
     n32_w2: Int32,
@@ -2776,12 +3135,17 @@ def _bvt33_fc2_qmma_kloop(
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
     n_threads: cutlass.Constexpr[int] = 128,
+    use_dyn_sb: cutlass.Constexpr[bool] = False,
+    sb64_dyn: Int64 = Int64(0),
+    sfb_dyn: Uint32 = Uint32(127),
 ):
     """4W (N64/N128) & 8W (N256) FC2 QMMA K-loop with k128+1 prefetch & TP=4 tail-64 guard."""
     n_k128 = (int(inter) + 127) // 128
     n_k64 = int(inter) // 64
     exact_k128 = (int(inter) % 128) == 0
-    sb64 = Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    sb64 = (
+        sb64_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    )
     r_hi = int(rate)
     k_step_hi = N32K64_RATE_KSTEP[r_hi]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
@@ -2794,7 +3158,7 @@ def _bvt33_fc2_qmma_kloop(
     if const_expr(use_prefetch):
         cur_raw = cute.make_rmem_tensor((n_words,), Uint32)
         if active_warp:
-            r0 = bvt33_ldg_n32k64_raw(row_base, lane, r_hi, l2_pol, True, False)
+            r0 = bvt_ldg_n32k64_raw(row_base, lane, r_hi, l2_pol, True, False)
             for wi in cutlass.range_constexpr(n_words):
                 cur_raw[wi] = r0[wi]
     stg = Int32(0)
@@ -2802,7 +3166,7 @@ def _bvt33_fc2_qmma_kloop(
     while k128 < Int32(n_k128):
         nxt = Int32(0) if stg == Int32(2) else (stg + Int32(1))
         if k128 + Int32(1) < Int32(n_k128):
-            _bvt33_m16_stage_a_inter(
+            _bvt_m16_stage_a_inter(
                 s_a,
                 s_sfa,
                 s_pair,
@@ -2826,14 +3190,14 @@ def _bvt33_fc2_qmma_kloop(
         if active_warp:
             k64_0 = k128 << Int32(1)
             if const_expr(use_prefetch):
-                sl0_a, sl0_b = bvt33_halo_n32k64_const(
+                sl0_a, sl0_b = bvt_halo_n32k64_const(
                     tuple(cur_raw[wi] for wi in range(n_words)), lane, r_hi
                 )
             else:
-                raw0 = bvt33_ldg_n32k64_raw(
+                raw0 = bvt_ldg_n32k64_raw(
                     row_base + Int64(k64_0) * sb64, lane, r_hi, l2_pol, True, False
                 )
-                sl0_a, sl0_b = bvt33_halo_n32k64_const(raw0, lane, r_hi)
+                sl0_a, sl0_b = bvt_halo_n32k64_const(raw0, lane, r_hi)
             has_k64_1 = (
                 True if const_expr(exact_k128) else ((k64_0 + Int32(1)) < Int32(n_k64))
             )
@@ -2845,19 +3209,19 @@ def _bvt33_fc2_qmma_kloop(
                     + (((Int32(0) + ld_c_hi) ^ ld_swz) << Int32(4))
                 )
             )
-            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt_mma_4x_e4m3_opt(
                 d_acc[0],
                 d_acc[1],
                 d_acc[2],
@@ -2887,13 +3251,15 @@ def _bvt33_fc2_qmma_kloop(
                 b30,
                 b31,
                 sfa4,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 d_acc[ii] = out_d[ii]
             if const_expr(exact_k128):
                 overlap_r1 = (r_hi <= 3) and (int(n_threads) == 128)
                 if const_expr(overlap_r1):
-                    raw1 = bvt33_ldg_n32k64_raw(
+                    raw1 = bvt_ldg_n32k64_raw(
                         row_base + Int64(k64_0 + Int32(1)) * sb64,
                         lane,
                         r_hi,
@@ -2909,7 +3275,7 @@ def _bvt33_fc2_qmma_kloop(
                         + (((Int32(2) + ld_c_hi) ^ ld_swz) << Int32(4))
                     )
                 )
-                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                     sl0_b,
                     s_lut,
                     0,
@@ -2919,7 +3285,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                     sl0_b,
                     s_lut,
                     1,
@@ -2929,7 +3295,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                     sl0_b,
                     s_lut,
                     2,
@@ -2939,7 +3305,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                     sl0_b,
                     s_lut,
                     3,
@@ -2949,7 +3315,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                out_d = b33_mma_4x_e4m3_sfb127(
+                out_d = _bvt_mma_4x_e4m3_opt(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -2979,11 +3345,13 @@ def _bvt33_fc2_qmma_kloop(
                     b30,
                     b31,
                     sfa4 >> Uint32(8),
+                    use_dyn_sb,
+                    sfb_dyn,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
                 if const_expr(not overlap_r1):
-                    raw1 = bvt33_ldg_n32k64_raw(
+                    raw1 = bvt_ldg_n32k64_raw(
                         row_base + Int64(k64_0 + Int32(1)) * sb64,
                         lane,
                         r_hi,
@@ -2991,7 +3359,7 @@ def _bvt33_fc2_qmma_kloop(
                         True,
                         False,
                     )
-                sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+                sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
                 a0, a1, a2, a3 = b3_ldmatrix_x4(
                     s_a
                     + Uint32(
@@ -3000,7 +3368,7 @@ def _bvt33_fc2_qmma_kloop(
                         + (((Int32(4) + ld_c_hi) ^ ld_swz) << Int32(4))
                     )
                 )
-                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                     sl1_a,
                     s_lut,
                     0,
@@ -3010,7 +3378,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                     sl1_a,
                     s_lut,
                     1,
@@ -3020,7 +3388,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                     sl1_a,
                     s_lut,
                     2,
@@ -3030,7 +3398,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                     sl1_a,
                     s_lut,
                     3,
@@ -3040,7 +3408,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                out_d = b33_mma_4x_e4m3_sfb127(
+                out_d = _bvt_mma_4x_e4m3_opt(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -3070,12 +3438,14 @@ def _bvt33_fc2_qmma_kloop(
                     b30,
                     b31,
                     sfa4 >> Uint32(16),
+                    use_dyn_sb,
+                    sfb_dyn,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
                 if const_expr(use_prefetch):
                     if k128 + Int32(1) < Int32(n_k128):
-                        r_nxt = bvt33_ldg_n32k64_raw(
+                        r_nxt = bvt_ldg_n32k64_raw(
                             row_base + Int64(k64_0 + Int32(2)) * sb64,
                             lane,
                             r_hi,
@@ -3093,7 +3463,7 @@ def _bvt33_fc2_qmma_kloop(
                         + (((Int32(6) + ld_c_hi) ^ ld_swz) << Int32(4))
                     )
                 )
-                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                     sl1_b,
                     s_lut,
                     0,
@@ -3103,7 +3473,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                     sl1_b,
                     s_lut,
                     1,
@@ -3113,7 +3483,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                     sl1_b,
                     s_lut,
                     2,
@@ -3123,7 +3493,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                     sl1_b,
                     s_lut,
                     3,
@@ -3133,7 +3503,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                out_d = b33_mma_4x_e4m3_sfb127(
+                out_d = _bvt_mma_4x_e4m3_opt(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -3163,6 +3533,8 @@ def _bvt33_fc2_qmma_kloop(
                     b30,
                     b31,
                     sfa4 >> Uint32(24),
+                    use_dyn_sb,
+                    sfb_dyn,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
@@ -3175,7 +3547,7 @@ def _bvt33_fc2_qmma_kloop(
                         + (((Int32(2) + ld_c_hi) ^ ld_swz) << Int32(4))
                     )
                 )
-                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                     sl0_b,
                     s_lut,
                     0,
@@ -3185,7 +3557,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                     sl0_b,
                     s_lut,
                     1,
@@ -3195,7 +3567,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                     sl0_b,
                     s_lut,
                     2,
@@ -3205,7 +3577,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                     sl0_b,
                     s_lut,
                     3,
@@ -3215,7 +3587,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                out_d = b33_mma_4x_e4m3_sfb127(
+                out_d = _bvt_mma_4x_e4m3_opt(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -3245,11 +3617,13 @@ def _bvt33_fc2_qmma_kloop(
                     b30,
                     b31,
                     sfa4 >> Uint32(8),
+                    use_dyn_sb,
+                    sfb_dyn,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
                 if has_k64_1:
-                    raw1 = bvt33_ldg_n32k64_raw(
+                    raw1 = bvt_ldg_n32k64_raw(
                         row_base + Int64(k64_0 + Int32(1)) * sb64,
                         lane,
                         r_hi,
@@ -3257,10 +3631,10 @@ def _bvt33_fc2_qmma_kloop(
                         True,
                         False,
                     )
-                    sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+                    sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
                     if const_expr(use_prefetch):
                         if k128 + Int32(1) < Int32(n_k128):
-                            r_nxt = bvt33_ldg_n32k64_raw(
+                            r_nxt = bvt_ldg_n32k64_raw(
                                 row_base + Int64(k64_0 + Int32(2)) * sb64,
                                 lane,
                                 r_hi,
@@ -3278,7 +3652,7 @@ def _bvt33_fc2_qmma_kloop(
                             + (((Int32(4) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_lut,
                         0,
@@ -3288,7 +3662,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_lut,
                         1,
@@ -3298,7 +3672,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_lut,
                         2,
@@ -3308,7 +3682,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_lut,
                         3,
@@ -3318,7 +3692,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    out_d = b33_mma_4x_e4m3_sfb127(
+                    out_d = _bvt_mma_4x_e4m3_opt(
                         d_acc[0],
                         d_acc[1],
                         d_acc[2],
@@ -3348,6 +3722,8 @@ def _bvt33_fc2_qmma_kloop(
                         b30,
                         b31,
                         sfa4 >> Uint32(16),
+                        use_dyn_sb,
+                        sfb_dyn,
                     )
                     for ii in cutlass.range_constexpr(16):
                         d_acc[ii] = out_d[ii]
@@ -3359,7 +3735,7 @@ def _bvt33_fc2_qmma_kloop(
                             + (((Int32(6) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_lut,
                         0,
@@ -3369,7 +3745,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_lut,
                         1,
@@ -3379,7 +3755,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_lut,
                         2,
@@ -3389,7 +3765,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_lut,
                         3,
@@ -3399,7 +3775,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    out_d = b33_mma_4x_e4m3_sfb127(
+                    out_d = _bvt_mma_4x_e4m3_opt(
                         d_acc[0],
                         d_acc[1],
                         d_acc[2],
@@ -3429,6 +3805,8 @@ def _bvt33_fc2_qmma_kloop(
                         b30,
                         b31,
                         sfa4 >> Uint32(24),
+                        use_dyn_sb,
+                        sfb_dyn,
                     )
                     for ii in cutlass.range_constexpr(16):
                         d_acc[ii] = out_d[ii]
@@ -3437,7 +3815,999 @@ def _bvt33_fc2_qmma_kloop(
 
 
 @cute.jit
-def _bvt33_fc1_finish_row_warp(
+def _bvt_fc1_4w_qmma_6way(
+    g_acc,
+    u_acc,
+    w1_base_e: Int64,
+    n32_g: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_tok: Uint32,
+    s_lut: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    k128_b: Int32,
+    k128_e: Int32,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    inter: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+    sb64_dyn: Int64,
+    sfb_dyn: Uint32,
+):
+    if rate == Int32(0):
+        _bvt_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(1):
+        _bvt_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(3):
+        _bvt_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(5):
+        _bvt_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(6):
+        _bvt_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    else:
+        _bvt_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+
+
+@cute.jit
+def _bvt_fc1_4w_qmma_dispatch(
+    g_acc,
+    u_acc,
+    w1_base_e: Int64,
+    n32_g: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_tok: Uint32,
+    s_lut: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    k128_b: Int32,
+    k128_e: Int32,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    inter: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool],
+    allow_dual2_hi: cutlass.Constexpr[bool],
+):
+    if const_expr(not allow_dual2):
+        _bvt_m16_stage_a_tok(
+            s_a,
+            s_sfa,
+            s_tok,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            Int32(0),
+            k128_b,
+            hidden,
+            128,
+        )
+        _bvt_fc1_4w_qmma_6way(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            rate,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            False,
+            Int64(0),
+            Uint32(127),
+        )
+    else:
+        r_hi, is_d2, r_lo, lo_off, lo_sfb, _, sb_bytes = _bvt_dual2_decode_meta(
+            rate, allow_dual2_hi
+        )
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            if plane > Int32(0):
+                cute.arch.sync_threads()
+            _bvt_m16_stage_a_tok(
+                s_a,
+                s_sfa,
+                s_tok,
+                packed_a_i64,
+                scale_flat_i64,
+                tid,
+                Int32(0),
+                k128_b,
+                hidden,
+                128,
+            )
+            p_base = w1_base_e if plane == Int32(0) else (w1_base_e + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sfb = Uint32(127) if plane == Int32(0) else lo_sfb
+            _bvt_fc1_4w_qmma_6way(
+                g_acc,
+                u_acc,
+                p_base,
+                n32_g,
+                s_a,
+                s_sfa,
+                s_tok,
+                p_lut,
+                packed_a_i64,
+                scale_flat_i64,
+                k128_b,
+                k128_e,
+                tid,
+                lane,
+                ld_r,
+                ld_c_hi,
+                ld_swz,
+                sfa_row_lane,
+                hidden,
+                inter,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                True,
+                sb_bytes,
+                p_sfb,
+            )
+            plane = plane + Int32(1)
+
+
+@cute.jit
+def _bvt_fc1_8w_qmma_6way(
+    acc,
+    w1_base_e: Int64,
+    n32_0: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_tok: Uint32,
+    s_lut: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    n_n32_max: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+    sb64_dyn: Int64,
+    sfb_dyn: Uint32,
+):
+    if rate == Int32(0):
+        _bvt_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(1):
+        _bvt_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(3):
+        _bvt_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(5):
+        _bvt_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(6):
+        _bvt_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    else:
+        _bvt_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+
+
+@cute.jit
+def _bvt_fc1_8w_qmma_dispatch(
+    acc,
+    w1_base_e: Int64,
+    n32_0: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_tok: Uint32,
+    s_lut: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    n_n32_max: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool],
+    allow_dual2_hi: cutlass.Constexpr[bool],
+):
+    if const_expr(not allow_dual2):
+        _bvt_m16_stage_a_tok(
+            s_a,
+            s_sfa,
+            s_tok,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            Int32(0),
+            Int32(0),
+            hidden,
+            256,
+        )
+        _bvt_fc1_8w_qmma_6way(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            rate,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            False,
+            Int64(0),
+            Uint32(127),
+        )
+    else:
+        r_hi, is_d2, r_lo, lo_off, lo_sfb, _, sb_bytes = _bvt_dual2_decode_meta(
+            rate, allow_dual2_hi
+        )
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            if plane > Int32(0):
+                cute.arch.sync_threads()
+            _bvt_m16_stage_a_tok(
+                s_a,
+                s_sfa,
+                s_tok,
+                packed_a_i64,
+                scale_flat_i64,
+                tid,
+                Int32(0),
+                Int32(0),
+                hidden,
+                256,
+            )
+            p_base = w1_base_e if plane == Int32(0) else (w1_base_e + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sfb = Uint32(127) if plane == Int32(0) else lo_sfb
+            _bvt_fc1_8w_qmma_6way(
+                acc,
+                p_base,
+                n32_0,
+                s_a,
+                s_sfa,
+                s_tok,
+                p_lut,
+                packed_a_i64,
+                scale_flat_i64,
+                tid,
+                lane,
+                ld_r,
+                ld_c_hi,
+                ld_swz,
+                sfa_row_lane,
+                hidden,
+                n_n32_max,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                True,
+                sb_bytes,
+                p_sfb,
+            )
+            plane = plane + Int32(1)
+
+
+@cute.jit
+def _bvt_fc2_qmma_6way(
+    d_acc,
+    w2_base_e: Int64,
+    n32_w2: Int32,
+    active_warp: cutlass.Boolean,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_pair: Uint32,
+    s_lut: Uint32,
+    inter_a_i64: Int64,
+    inter_sf_i64: Int64,
+    g_cnt: Int32,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    inter: cutlass.Constexpr[int],
+    inter_pad: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    n_threads: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+    sb64_dyn: Int64,
+    sfb_dyn: Uint32,
+):
+    if rate == Int32(0):
+        _bvt_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(1):
+        _bvt_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(3):
+        _bvt_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(5):
+        _bvt_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(6):
+        _bvt_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    else:
+        _bvt_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+
+
+@cute.jit
+def _bvt_fc2_qmma_dispatch(
+    d_acc,
+    w2_base_e: Int64,
+    n32_w2: Int32,
+    active_warp: cutlass.Boolean,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_pair: Uint32,
+    s_lut: Uint32,
+    inter_a_i64: Int64,
+    inter_sf_i64: Int64,
+    g_cnt: Int32,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    inter: cutlass.Constexpr[int],
+    inter_pad: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    n_threads: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool],
+    allow_dual2_hi: cutlass.Constexpr[bool],
+):
+    if const_expr(not allow_dual2):
+        _bvt_m16_stage_a_inter(
+            s_a,
+            s_sfa,
+            s_pair,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            Int32(0),
+            Int32(0),
+            inter_pad,
+            n_threads,
+        )
+        _bvt_fc2_qmma_6way(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            rate,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            False,
+            Int64(0),
+            Uint32(127),
+        )
+    else:
+        r_hi, is_d2, r_lo, lo_off, lo_sfb, _, sb_bytes = _bvt_dual2_decode_meta(
+            rate, allow_dual2_hi
+        )
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            if plane > Int32(0):
+                cute.arch.sync_threads()
+            _bvt_m16_stage_a_inter(
+                s_a,
+                s_sfa,
+                s_pair,
+                inter_a_i64,
+                inter_sf_i64,
+                g_cnt,
+                tid,
+                Int32(0),
+                Int32(0),
+                inter_pad,
+                n_threads,
+            )
+            p_base = w2_base_e if plane == Int32(0) else (w2_base_e + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sfb = Uint32(127) if plane == Int32(0) else lo_sfb
+            _bvt_fc2_qmma_6way(
+                d_acc,
+                p_base,
+                n32_w2,
+                active_warp,
+                s_a,
+                s_sfa,
+                s_pair,
+                p_lut,
+                inter_a_i64,
+                inter_sf_i64,
+                g_cnt,
+                tid,
+                lane,
+                ld_r,
+                ld_c_hi,
+                ld_swz,
+                sfa_row_lane,
+                inter,
+                inter_pad,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                n_threads,
+                True,
+                sb_bytes,
+                p_sfb,
+            )
+            plane = plane + Int32(1)
+
+
+@cute.jit
+def _bvt_fc1_finish_row_warp(
     v0: Float32,
     v1: Float32,
     v2: Float32,
@@ -3493,14 +4863,14 @@ def _bvt33_fc1_finish_row_warp(
 # ---------------------------------------------------------------------------
 
 
-def _bvt33_fc1_max_split_k(is_small_m: bool, hidden_size: int) -> int:
+def _bvt_fc1_max_split_k(is_small_m: bool, hidden_size: int) -> int:
     if not is_small_m:
         return 1
     n_k64 = int(hidden_size) // 64
     return max(1, min(16, n_k64))
 
 
-def bvt33_decode_split_k_params(
+def bvt_decode_split_k_params(
     *,
     max_tokens: int,
     hidden_size: int,
@@ -3585,7 +4955,7 @@ def bvt33_decode_split_k_params(
         grid_cap if is_small_m else 192,
         n_step=sh_n_step,
     )
-    fc1_max_split_k = _bvt33_fc1_max_split_k(is_small_m, hidden_size)
+    fc1_max_split_k = _bvt_fc1_max_split_k(is_small_m, hidden_size)
     return (
         fn_ctas,
         wo_a_split_k,
@@ -3598,8 +4968,8 @@ def bvt33_decode_split_k_params(
 
 
 @dataclass(frozen=True)
-class Bvt33DecodeScratchLayout:
-    """Deterministic caller-owned scratch layout for persistent BVT33 decode layers."""
+class BvtDecodeScratchLayout:
+    """Deterministic caller-owned scratch layout for persistent BVT decode layers."""
 
     total_bytes: int
     sync_bytes: int
@@ -3655,7 +5025,7 @@ class Bvt33DecodeScratchLayout:
 
     def spec(self, device: torch.device) -> ScratchBufferSpec:
         return scratch_buffer_spec(
-            "decode_bvt33_layer",
+            "decode_bvt_layer",
             nbytes=self.total_bytes,
             device=torch.device(device),
             alignment=SCRATCH_ALIGN_BYTES,
@@ -3663,14 +5033,14 @@ class Bvt33DecodeScratchLayout:
 
     def work_spec(self, device: torch.device) -> ScratchBufferSpec:
         return scratch_buffer_spec(
-            "decode_bvt33_work",
+            "decode_bvt_work",
             nbytes=self.work_bytes,
             device=torch.device(device),
             alignment=SCRATCH_ALIGN_BYTES,
         )
 
 
-def compute_bvt33_decode_scratch_layout(
+def compute_bvt_decode_scratch_layout(
     *,
     max_tokens: int,
     hidden_size: int,
@@ -3695,8 +5065,8 @@ def compute_bvt33_decode_scratch_layout(
     fc1_split_k: int | None = None,
     fn_ctas_override: int | None = None,
     sh_n_step: int | None = None,
-) -> Bvt33DecodeScratchLayout:
-    """Compute exact 256B-aligned sync and transient workspace offsets for BVT33 decode."""
+) -> BvtDecodeScratchLayout:
+    """Compute exact 256B-aligned sync and transient workspace offsets for BVT decode."""
     del world_size, transport, mlp_transport, wire_mode, run_ffn_fn, num_banks
     (
         def_fn_ctas,
@@ -3706,7 +5076,7 @@ def compute_bvt33_decode_scratch_layout(
         def_fc1_sk,
         def_sh_n_step,
         def_max_gr,
-    ) = bvt33_decode_split_k_params(
+    ) = bvt_decode_split_k_params(
         max_tokens=max_tokens,
         hidden_size=hidden_size,
         local_groups=local_groups,
@@ -3762,7 +5132,7 @@ def compute_bvt33_decode_scratch_layout(
     )
     sh_fc1_splitk_flags_off = alloc(sh_n_blocks * 128)
     fc1_splitk_slots = (
-        max(_BVT33_FC1_SPLITK_BUF_SLOTS, max_pairs * n_n128) if fc1_sk > 1 else 1
+        max(_BVT_FC1_SPLITK_BUF_SLOTS, max_pairs * n_n128) if fc1_sk > 1 else 1
     )
     fc1_splitk_flags_off = alloc(fc1_splitk_slots * 128)
     fc2_tile_arrive_off = alloc(num_tiles * 128)
@@ -3845,15 +5215,15 @@ def compute_bvt33_decode_scratch_layout(
         if (int(shared_inter) > 0 and sh_sk > 1)
         else 16
     )
-    # BVT33 SmallM N128 split-K buffer: 256 FP32 (128 Gate + 128 Up) per (slot, row).
+    # BVT SmallM N128 split-K buffer: 256 FP32 (128 Gate + 128 Up) per (slot, row).
     fc1_splitk_off = walloc(
-        (_BVT33_FC1_SPLITK_BUF_SLOTS * mgr * 256 * 4) if fc1_sk > 1 else 16
+        (_BVT_FC1_SPLITK_BUF_SLOTS * mgr * 256 * 4) if fc1_sk > 1 else 16
     )
     mlp_local_off = walloc(m * h * 2)
     wcursor = max(branch_a_end, wcursor)
     work_bytes = wcursor
 
-    return Bvt33DecodeScratchLayout(
+    return BvtDecodeScratchLayout(
         total_bytes=sync_bytes + work_bytes,
         sync_bytes=sync_bytes,
         work_bytes=work_bytes,
@@ -3908,25 +5278,25 @@ def compute_bvt33_decode_scratch_layout(
     )
 
 
-def init_bvt33_decode_scratch(
-    scratch: torch.Tensor, layout: Bvt33DecodeScratchLayout
+def init_bvt_decode_scratch(
+    scratch: torch.Tensor, layout: BvtDecodeScratchLayout
 ) -> None:
     """Zero-initialize only the self-resetting control counters once before first launch."""
     if scratch.numel() * scratch.element_size() < layout.sync_bytes:
         raise ValueError(
-            f"BVT33 decode sync scratch too small: need {layout.sync_bytes} B, got "
+            f"BVT decode sync scratch too small: need {layout.sync_bytes} B, got "
             f"{scratch.numel() * scratch.element_size()} B"
         )
     scratch.view(torch.uint8).narrow(0, 0, layout.sync_bytes).zero_()
 
 
 # ---------------------------------------------------------------------------
-# Single-Launch Monolithic Persistent BVT33 Decode Megakernel
+# Single-Launch Monolithic Persistent BVT Decode Megakernel
 # ---------------------------------------------------------------------------
 
 
-class Bvt33DecodeLayerKernel:
-    """Single-launch SM120 persistent post-attention decode megakernel for BVT33 HYB-E4M3."""
+class BvtDecodeLayerKernel:
+    """Single-launch SM120 persistent post-attention decode megakernel for BVT HYB-E4M3."""
 
     def __init__(
         self,
@@ -3944,10 +5314,16 @@ class Bvt33DecodeLayerKernel:
         max_tokens: int = 16,
         tile_layout: str = "hyb_n32k64",
         sign_xor_mode: str = "hash_msb_d2",
+        w1_sign_xor_mode: str | None = None,
+        w2_sign_xor_mode: str | None = None,
+        allow_dual2_w1: bool = False,
+        allow_dual2_w2: bool = False,
+        allow_dual2_hi_w1: bool = False,
+        allow_dual2_hi_w2: bool = False,
         lut_entries: int = 4096,
         apply_h128_in: bool = True,
         apply_h128_mid: bool = True,
-        rate_k_step: tuple[int, ...] = _BVT33_N32K64_RATE_K_STEP,
+        rate_k_step: tuple[int, ...] = _BVT_N32K64_RATE_K_STEP,
         rate_s_bits: tuple[int, ...] = N32K64_RATE_SBITS_FLAGSHIP,
         rate_s_bits_packed: int | None = None,
         transport: str | None = None,
@@ -3978,27 +5354,58 @@ class Bvt33DecodeLayerKernel:
         emit_next_mxfp8: bool = True,
         num_banks: int = LAMPORT_NUM_BANKS,
         ffn_only: bool = False,
+        use_mhc: bool = True,
         use_pdl: bool = True,
     ) -> None:
         if epilogue_mode not in VALID_EPILOGUE_MODES:
             raise ValueError(f"invalid epilogue_mode {epilogue_mode!r}")
         if str(tile_layout) != "hyb_n32k64":
             raise ValueError(
-                f"Bvt33DecodeLayerKernel requires tile_layout='hyb_n32k64', got {tile_layout!r}"
+                f"BvtDecodeLayerKernel requires tile_layout='hyb_n32k64', got {tile_layout!r}"
             )
-        if str(sign_xor_mode) not in _BVT33_HYB_SIGN_XOR_MODES:
+        if str(sign_xor_mode) not in _BVT_HYB_SIGN_XOR_MODES:
             raise ValueError(
-                f"Bvt33DecodeLayerKernel requires sign_xor_mode in {sorted(_BVT33_HYB_SIGN_XOR_MODES)}, "
+                f"BvtDecodeLayerKernel requires sign_xor_mode in {sorted(_BVT_HYB_SIGN_XOR_MODES)}, "
                 f"got {sign_xor_mode!r}"
+            )
+        eff_w1_xor = str(
+            sign_xor_mode if w1_sign_xor_mode is None else w1_sign_xor_mode
+        )
+        eff_w2_xor = str(
+            sign_xor_mode if w2_sign_xor_mode is None else w2_sign_xor_mode
+        )
+        if eff_w1_xor not in _BVT_HYB_SIGN_XOR_MODES:
+            raise ValueError(
+                f"BvtDecodeLayerKernel requires w1_sign_xor_mode in {sorted(_BVT_HYB_SIGN_XOR_MODES)}, "
+                f"got {eff_w1_xor!r}"
+            )
+        if eff_w2_xor not in _BVT_HYB_SIGN_XOR_MODES:
+            raise ValueError(
+                f"BvtDecodeLayerKernel requires w2_sign_xor_mode in {sorted(_BVT_HYB_SIGN_XOR_MODES)}, "
+                f"got {eff_w2_xor!r}"
+            )
+        eff_d2_hi_w1 = bool(allow_dual2_hi_w1)
+        eff_d2_w1 = bool(allow_dual2_w1 or eff_d2_hi_w1)
+        eff_d2_hi_w2 = bool(allow_dual2_hi_w2)
+        eff_d2_w2 = bool(allow_dual2_w2 or eff_d2_hi_w2)
+        if eff_d2_w1 and eff_w1_xor != "pair_msb_swap":
+            raise ValueError(
+                f"BvtDecodeLayerKernel allow_dual2_w1=True requires w1_sign_xor_mode='pair_msb_swap', "
+                f"got {eff_w1_xor!r}"
+            )
+        if eff_d2_w2 and eff_w2_xor != "pair_msb_swap":
+            raise ValueError(
+                f"BvtDecodeLayerKernel allow_dual2_w2=True requires w2_sign_xor_mode='pair_msb_swap', "
+                f"got {eff_w2_xor!r}"
             )
         if int(lut_entries) != 4096:
             raise ValueError(
-                f"Bvt33DecodeLayerKernel requires lut_entries=4096 (8 KiB P1_8K_D2), got {lut_entries}"
+                f"BvtDecodeLayerKernel requires lut_entries=4096 (8 KiB P1_8K_D2), got {lut_entries}"
             )
         ks_tuple = tuple(int(x) for x in rate_k_step)
-        if ks_tuple != _BVT33_N32K64_RATE_K_STEP:
+        if ks_tuple != _BVT_N32K64_RATE_K_STEP:
             raise ValueError(
-                f"Bvt33DecodeLayerKernel requires rate_k_step={_BVT33_N32K64_RATE_K_STEP}, got {ks_tuple!r}"
+                f"BvtDecodeLayerKernel requires rate_k_step={_BVT_N32K64_RATE_K_STEP}, got {ks_tuple!r}"
             )
         if rate_s_bits_packed is not None:
             s_packed = int(rate_s_bits_packed)
@@ -4010,7 +5417,7 @@ class Bvt33DecodeLayerKernel:
             s_packed = pack_n32k64_rate_sbits(sb_tuple)
 
         validate_decode_geometry(
-            backend=("bvt33_ffn" if ffn_only else "bvt33"),
+            backend=("bvt_ffn" if ffn_only else "bvt"),
             hidden_size=hidden_size,
             inter_local=inter_local,
             experts=experts,
@@ -4062,6 +5469,12 @@ class Bvt33DecodeLayerKernel:
         self.max_tokens = int(max_tokens)
         self.tile_layout = str(tile_layout)
         self.sign_xor_mode = str(sign_xor_mode)
+        self.w1_sign_xor_mode = eff_w1_xor
+        self.w2_sign_xor_mode = eff_w2_xor
+        self.allow_dual2_w1 = eff_d2_w1
+        self.allow_dual2_w2 = eff_d2_w2
+        self.allow_dual2_hi_w1 = eff_d2_hi_w1
+        self.allow_dual2_hi_w2 = eff_d2_hi_w2
         self.lut_entries = int(lut_entries)
         self.apply_h128_in = bool(apply_h128_in)
         self.apply_h128_mid = bool(apply_h128_mid)
@@ -4098,10 +5511,22 @@ class Bvt33DecodeLayerKernel:
         self.emit_next_mxfp8 = bool(emit_next_mxfp8)
         if int(num_banks) < 1:
             raise ValueError(
-                f"Bvt33DecodeLayerKernel requires num_banks >= 1, got {num_banks}"
+                f"BvtDecodeLayerKernel requires num_banks >= 1, got {num_banks}"
             )
         self.num_banks = int(num_banks)
         self.ffn_only = bool(ffn_only)
+        self.use_mhc = bool(use_mhc)
+        if not self.use_mhc:
+            if not self.ffn_only:
+                raise ValueError(
+                    "BvtDecodeLayerKernel use_mhc=False requires ffn_only=True"
+                )
+            if self.write_stream_mean:
+                raise ValueError(
+                    "BvtDecodeLayerKernel use_mhc=False does not support write_stream_mean=True"
+                )
+            self.has_attn_fn = False
+            self.run_ffn_fn = False
         self.use_pdl = bool(use_pdl)
 
         # Dual-occupancy GB202 regime selection.
@@ -4154,7 +5579,7 @@ class Bvt33DecodeLayerKernel:
             self.fc1_max_split_k,
             self.sh_n_step,
             self.max_group_rows,
-        ) = bvt33_decode_split_k_params(
+        ) = bvt_decode_split_k_params(
             max_tokens=self.max_tokens,
             hidden_size=self.hidden_size,
             local_groups=self.local_groups,
@@ -4176,7 +5601,7 @@ class Bvt33DecodeLayerKernel:
                 15360, fc1_2row_need, fc2_2row_need, lpt_bytes, wo_partials_bytes
             )
             cand_2row = ((cand_2row + 255) // 256) * 256
-            if cand_2row + _BVT33_LUT_BYTES + 1280 <= self.smem_limit:
+            if cand_2row + _BVT_LUT_BYTES + 1280 <= self.smem_limit:
                 self.can_dual_row_fc1 = True
                 self.can_dual_row_fc2 = True
                 self.work_smem_limit = cand_2row
@@ -4187,14 +5612,14 @@ class Bvt33DecodeLayerKernel:
                 cand_1row = max(15360, fc1_1row_need, lpt_bytes, wo_partials_bytes)
                 self.work_smem_limit = ((cand_1row + 255) // 256) * 256
             self.lut_offset = self.work_smem_limit
-            self.ctrl_offset = self.lut_offset + _BVT33_LUT_BYTES
+            self.ctrl_offset = self.lut_offset + _BVT_LUT_BYTES
         else:
             self.can_dual_row_fc1 = False
             self.can_dual_row_fc2 = False
             self.work_smem_limit = 34048
             self.lut_offset = 34048
             min_midm_p02 = max(
-                self.lut_offset + _BVT33_LUT_BYTES,
+                self.lut_offset + _BVT_LUT_BYTES,
                 38144 if self.max_tokens <= 64 else 42240,
                 lpt_bytes,
                 wo_partials_bytes,
@@ -4210,12 +5635,12 @@ class Bvt33DecodeLayerKernel:
         self.smem_words = self.smem_bytes // 4
         if self.smem_bytes > self.smem_limit:
             raise ValueError(
-                f"Bvt33DecodeLayerKernel SMEM ({self.smem_bytes} B) exceeds GB202 "
+                f"BvtDecodeLayerKernel SMEM ({self.smem_bytes} B) exceeds GB202 "
                 f"{self.target_ctas_per_sm}-CTA/SM limit ({self.smem_limit} B)!"
             )
 
-    def scratch_layout(self) -> Bvt33DecodeScratchLayout:
-        return compute_bvt33_decode_scratch_layout(
+    def scratch_layout(self) -> BvtDecodeScratchLayout:
+        return compute_bvt_decode_scratch_layout(
             max_tokens=self.max_tokens,
             hidden_size=self.hidden_size,
             inter_local=self.inter_local,
@@ -4242,7 +5667,7 @@ class Bvt33DecodeLayerKernel:
         )
 
     @cute.jit
-    def _run_bvt33_fc1_smallm_task(
+    def _run_bvt_fc1_smallm_task(
         self,
         bvt_a_fp8_ptr: cute.Pointer,
         bvt_a_sf_ptr: cute.Pointer,
@@ -4268,7 +5693,7 @@ class Bvt33DecodeLayerKernel:
         tok_ids_smem: Int32,
         tid: Int32,
     ) -> None:
-        """SmallM (4-warp = 128T) Hybrid BVT33 FC1: 1-row, 2-row Dual-Dot, or 4W-QMMA + unified H128/H64 MXFP8."""
+        """SmallM (4-warp = 128T) Hybrid BVT FC1: 1-row, 2-row Dual-Dot, or 4W-QMMA + unified H128/H64 MXFP8."""
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
         t4 = lane & Int32(3)
@@ -4355,7 +5780,7 @@ class Bvt33DecodeLayerKernel:
                     + Int64(n32_abs) * sb64_stride
                     + (u_stride if is_up_w != Int32(0) else Int64(0))
                 )
-                a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_dispatch(
+                a0, a1, a2, a3 = _bvt_n32k64_dec_1row_dispatch(
                     base_n32,
                     s_x0,
                     s_sf0,
@@ -4367,8 +5792,10 @@ class Bvt33DecodeLayerKernel:
                     lane,
                     rate,
                     self.lut_entries,
-                    self.sign_xor_mode,
+                    self.w1_sign_xor_mode,
                     self.rate_s_bits_packed,
+                    self.allow_dual2_w1,
+                    self.allow_dual2_hi_w1,
                 )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -4448,7 +5875,7 @@ class Bvt33DecodeLayerKernel:
                         v2 = b3_act_gated(g2 * sg2, u2 * su2, "silu", self.swiglu_limit)
                         v3 = b3_act_gated(g3 * sg3, u3 * su3, "silu", self.swiglu_limit)
                     pair0 = b3_ld_shared_i32(Uint32(pair_ids_smem))
-                    _bvt33_fc1_finish_row_warp(
+                    _bvt_fc1_finish_row_warp(
                         v0,
                         v1,
                         v2,
@@ -4539,7 +5966,7 @@ class Bvt33DecodeLayerKernel:
                     + Int64(n32_abs) * sb64_stride
                     + (u_stride if is_up_w != Int32(0) else Int64(0))
                 )
-                a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_dispatch(
+                a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_dispatch(
                     base_n32,
                     s_x0,
                     s_x1,
@@ -4553,8 +5980,10 @@ class Bvt33DecodeLayerKernel:
                     lane,
                     rate,
                     self.lut_entries,
-                    self.sign_xor_mode,
+                    self.w1_sign_xor_mode,
                     self.rate_s_bits_packed,
+                    self.allow_dual2_w1,
+                    self.allow_dual2_hi_w1,
                 )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -4650,7 +6079,7 @@ class Bvt33DecodeLayerKernel:
                     pair_r = b3_ld_shared_i32(
                         Uint32(pair_ids_smem + (warp << Int32(2)))
                     )
-                    _bvt33_fc1_finish_row_warp(
+                    _bvt_fc1_finish_row_warp(
                         v0,
                         v1,
                         v2,
@@ -4695,181 +6124,35 @@ class Bvt33DecodeLayerKernel:
                 g_acc[ii] = Float32(0.0)
                 u_acc[ii] = Float32(0.0)
             if k128_b < k128_e:
-                _bvt33_m16_stage_a_tok(
+                n32_g = nt128 * Int32(4) + warp
+                _bvt_fc1_4w_qmma_dispatch(
+                    g_acc,
+                    u_acc,
+                    w1_base_e,
+                    n32_g,
                     s_a,
                     s_sfa,
                     Uint32(tok_ids_smem),
+                    s_lut,
                     a_i64,
                     sf_i64,
-                    tid,
-                    Int32(0),
                     k128_b,
+                    k128_e,
+                    tid,
+                    lane,
+                    ld_r,
+                    ld_c_hi,
+                    ld_swz,
+                    sfa_row_lane,
                     self.hidden_size,
-                    128,
+                    self.inter_local,
+                    rate,
+                    self.lut_entries,
+                    self.w1_sign_xor_mode,
+                    self.rate_s_bits_packed,
+                    self.allow_dual2_w1,
+                    self.allow_dual2_hi_w1,
                 )
-                n32_g = nt128 * Int32(4) + warp
-                if rate == Int32(0):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        0,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                elif rate == Int32(1):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        1,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                elif rate == Int32(3):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        3,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                elif rate == Int32(5):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        5,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                elif rate == Int32(6):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        6,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                else:
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        7,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
             cute.arch.sync_threads()
 
             g_id = lane >> Int32(2)
@@ -4941,7 +6224,7 @@ class Bvt33DecodeLayerKernel:
                     v0, v1, v2, v3 = b3_ld_shared_v4_f32(
                         s_a + Uint32((rr * Int32(128) + col_sw) << Int32(2))
                     )
-                    _bvt33_fc1_finish_row_warp(
+                    _bvt_fc1_finish_row_warp(
                         v0,
                         v1,
                         v2,
@@ -5085,7 +6368,7 @@ class Bvt33DecodeLayerKernel:
                         v2 = b3_act_gated(g2 * sg2, u2 * su2, "silu", self.swiglu_limit)
                         v3 = b3_act_gated(g3 * sg3, u3 * su3, "silu", self.swiglu_limit)
                     pair_r = b3_ld_shared_i32(Uint32(pair_ids_smem + (rr << Int32(2))))
-                    _bvt33_fc1_finish_row_warp(
+                    _bvt_fc1_finish_row_warp(
                         v0,
                         v1,
                         v2,
@@ -5103,7 +6386,7 @@ class Bvt33DecodeLayerKernel:
                 cute.arch.sync_threads()
 
     @cute.jit
-    def _run_bvt33_fc1_midm_task(
+    def _run_bvt_fc1_midm_task(
         self,
         bvt_a_fp8_ptr: cute.Pointer,
         bvt_a_sf_ptr: cute.Pointer,
@@ -5144,18 +6427,6 @@ class Bvt33DecodeLayerKernel:
         acc = cute.make_rmem_tensor((16,), Float32)
         for ii in cutlass.range_constexpr(16):
             acc[ii] = Float32(0.0)
-        _bvt33_m16_stage_a_tok(
-            s_a,
-            s_sfa,
-            Uint32(tok_ids_smem),
-            a_i64,
-            sf_i64,
-            tid,
-            Int32(0),
-            Int32(0),
-            self.hidden_size,
-            256,
-        )
         n_n32_inter = self.inter_local // 32
         n32_g = nt128 * Int32(4) + w_loc
         n32_0 = (Int32(n_n32_inter) + n32_g) if is_up != Int32(0) else n32_g
@@ -5164,150 +6435,31 @@ class Bvt33DecodeLayerKernel:
             if n32_g >= Int32(n_n32_inter):
                 n32_0 = Int32(2 * n_n32_inter)
 
-        if rate == Int32(0):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                0,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        elif rate == Int32(1):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                1,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        elif rate == Int32(3):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                3,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        elif rate == Int32(5):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                5,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        elif rate == Int32(6):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                6,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        else:
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                7,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
+        _bvt_fc1_8w_qmma_dispatch(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            Uint32(tok_ids_smem),
+            s_lut,
+            a_i64,
+            sf_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            self.hidden_size,
+            n32_max,
+            rate,
+            self.lut_entries,
+            self.w1_sign_xor_mode,
+            self.rate_s_bits_packed,
+            self.allow_dual2_w1,
+            self.allow_dual2_hi_w1,
+        )
         cute.arch.sync_threads()
 
         # Bank-conflict-free FP32 Gate[16,128] ([0..8192)) + Up[16,128] ([8192..16384)) -> FP32 SwiGLU!
@@ -5371,7 +6523,7 @@ class Bvt33DecodeLayerKernel:
             v1 = b3_act_gated(g1, u1, "silu", self.swiglu_limit)
             v2 = b3_act_gated(g2, u2, "silu", self.swiglu_limit)
             v3 = b3_act_gated(g3, u3, "silu", self.swiglu_limit)
-            _bvt33_fc1_finish_row_warp(
+            _bvt_fc1_finish_row_warp(
                 v0,
                 v1,
                 v2,
@@ -5391,7 +6543,7 @@ class Bvt33DecodeLayerKernel:
         cute.arch.sync_threads()
 
     @cute.jit
-    def _run_bvt33_fc2_smallm_task(
+    def _run_bvt_fc2_smallm_task(
         self,
         moe_inter_fp8_ptr: cute.Pointer,
         moe_inter_sf_ptr: cute.Pointer,
@@ -5411,7 +6563,7 @@ class Bvt33DecodeLayerKernel:
         pair_ids_smem: Int32,
         tid: Int32,
     ) -> None:
-        """SmallM (4-warp = 128T) Tile-Major BVT33 FC2: 1-Row, 2-Row Dual-Dot, or 4W-QMMA (N64, N128, or N256)."""
+        """SmallM (4-warp = 128T) Tile-Major BVT FC2: 1-Row, 2-Row Dual-Dot, or 4W-QMMA (N64, N128, or N256)."""
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
         t4 = lane & Int32(3)
@@ -5483,7 +6635,7 @@ class Bvt33DecodeLayerKernel:
                     if is_n64
                     else (sub_eff * Int32(4) + warp)
                 )
-                a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_dispatch(
+                a0, a1, a2, a3 = _bvt_n32k64_dec_1row_dispatch(
                     w2_base_e + Int64(n32_idx) * sb64_stride,
                     s_x0,
                     s_sf0,
@@ -5495,8 +6647,10 @@ class Bvt33DecodeLayerKernel:
                     lane,
                     rate,
                     self.lut_entries,
-                    self.sign_xor_mode,
+                    self.w2_sign_xor_mode,
                     self.rate_s_bits_packed,
+                    self.allow_dual2_w2,
+                    self.allow_dual2_hi_w2,
                 )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -5654,7 +6808,7 @@ class Bvt33DecodeLayerKernel:
                     if is_n64
                     else (sub_eff * Int32(4) + warp)
                 )
-                a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_dispatch(
+                a0, a1, a2, a3, b0, b1, b2, b3 = _bvt_n32k64_dec_2row_dispatch(
                     w2_base_e + Int64(n32_idx) * sb64_stride,
                     s_x0,
                     s_x1,
@@ -5668,8 +6822,10 @@ class Bvt33DecodeLayerKernel:
                     lane,
                     rate,
                     self.lut_entries,
-                    self.sign_xor_mode,
+                    self.w2_sign_xor_mode,
                     self.rate_s_bits_packed,
+                    self.allow_dual2_w2,
+                    self.allow_dual2_hi_w2,
                 )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -5822,187 +6978,40 @@ class Bvt33DecodeLayerKernel:
                 d_acc = cute.make_rmem_tensor((16,), Float32)
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = Float32(0.0)
-                _bvt33_m16_stage_a_inter(
-                    s_a,
-                    s_sfa,
-                    Uint32(pair_ids_smem),
-                    ia_i64,
-                    isf_i64,
-                    g_cnt,
-                    tid,
-                    Int32(0),
-                    Int32(0),
-                    self.inter_pad,
-                    128,
-                )
                 n32_w2 = (
                     tile_t * Int32(8)
                     + (sub_eff * Int32(2) if is_n64 else sub_eff * Int32(4))
                     + warp
                 )
                 act_w = (warp < Int32(2)) if is_n64 else cutlass.Boolean(True)
-                if rate == Int32(0):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        0,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                elif rate == Int32(1):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        1,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                elif rate == Int32(3):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        3,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                elif rate == Int32(5):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        5,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                elif rate == Int32(6):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        6,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                else:
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        7,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
+                _bvt_fc2_qmma_dispatch(
+                    d_acc,
+                    w2_base_e,
+                    n32_w2,
+                    act_w,
+                    s_a,
+                    s_sfa,
+                    Uint32(pair_ids_smem),
+                    s_lut,
+                    ia_i64,
+                    isf_i64,
+                    g_cnt,
+                    tid,
+                    lane,
+                    ld_r,
+                    ld_c_hi,
+                    ld_swz,
+                    sfa_row_lane,
+                    self.inter_local,
+                    self.inter_pad,
+                    rate,
+                    self.lut_entries,
+                    self.w2_sign_xor_mode,
+                    self.rate_s_bits_packed,
+                    128,
+                    self.allow_dual2_w2,
+                    self.allow_dual2_hi_w2,
+                )
                 cute.arch.sync_threads()
 
                 g_id = lane >> Int32(2)
@@ -6057,7 +7066,7 @@ class Bvt33DecodeLayerKernel:
                     cute.arch.sync_threads()
 
     @cute.jit
-    def _run_bvt33_fc2_midm_task(
+    def _run_bvt_fc2_midm_task(
         self,
         moe_inter_fp8_ptr: cute.Pointer,
         moe_inter_sf_ptr: cute.Pointer,
@@ -6094,183 +7103,36 @@ class Bvt33DecodeLayerKernel:
         d_acc = cute.make_rmem_tensor((16,), Float32)
         for ii in cutlass.range_constexpr(16):
             d_acc[ii] = Float32(0.0)
-        _bvt33_m16_stage_a_inter(
+        n32_w2 = tile_t * Int32(8) + warp
+        act_w = cutlass.Boolean(True)
+        _bvt_fc2_qmma_dispatch(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            act_w,
             s_a,
             s_sfa,
             Uint32(pair_ids_smem),
+            s_lut,
             ia_i64,
             isf_i64,
             g_cnt,
             tid,
-            Int32(0),
-            Int32(0),
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            self.inter_local,
             self.inter_pad,
+            rate,
+            self.lut_entries,
+            self.w2_sign_xor_mode,
+            self.rate_s_bits_packed,
             256,
+            self.allow_dual2_w2,
+            self.allow_dual2_hi_w2,
         )
-        n32_w2 = tile_t * Int32(8) + warp
-        act_w = cutlass.Boolean(True)
-        if rate == Int32(0):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                0,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        elif rate == Int32(1):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                1,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        elif rate == Int32(3):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                3,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        elif rate == Int32(5):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                5,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        elif rate == Int32(6):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                6,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        else:
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                7,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
         cute.arch.sync_threads()
 
         # Store 16 x 256 BF16 (8,192 B <= 34,048 B) -> 32-lane coalesced 16B v4 stores!
@@ -6748,6 +7610,7 @@ class Bvt33DecodeLayerKernel:
                     write_stream_mean=self.write_stream_mean,
                     has_token_scale=False,
                     store_y_pre=False,
+                    use_mhc=self.use_mhc,
                 )
                 st_shared_v4_u32(smem_base + (tid << Int32(4)), ry0, ry1, ry2, ry3)
 
@@ -6795,6 +7658,7 @@ class Bvt33DecodeLayerKernel:
                     write_stream_mean=self.write_stream_mean,
                     has_token_scale=False,
                     store_y_pre=False,
+                    use_mhc=self.use_mhc,
                 )
                 st_shared_v4_u32(
                     smem_base + Int32(2048) + (tid << Int32(4)),
@@ -6918,6 +7782,7 @@ class Bvt33DecodeLayerKernel:
                     write_stream_mean=self.write_stream_mean,
                     has_token_scale=False,
                     store_y_pre=False,
+                    use_mhc=self.use_mhc,
                 )
                 st_shared_v4_u32(smem_base + (tid << Int32(4)), ry0, ry1, ry2, ry3)
             cute.arch.sync_threads()
@@ -7037,6 +7902,7 @@ class Bvt33DecodeLayerKernel:
                     write_stream_mean=self.write_stream_mean,
                     has_token_scale=False,
                     store_y_pre=store_y_pre,
+                    use_mhc=self.use_mhc,
                 )
                 r += Int32(self.num_warps)
             cute.arch.sync_threads()
@@ -7095,6 +7961,7 @@ class Bvt33DecodeLayerKernel:
         _ap47: cute.Pointer,
         _ap48: cute.Pointer,
         _ap49: cute.Pointer,
+        _ap50: cute.Pointer,
         _as0: Int64,
         _as1: Int64,
         _as2: Int64,
@@ -7161,6 +8028,7 @@ class Bvt33DecodeLayerKernel:
             _ap47,
             _ap48,
             _ap49,
+            _ap50,
             _as0,
             _as1,
             _as2,
@@ -7234,6 +8102,7 @@ class Bvt33DecodeLayerKernel:
         _ap47: cute.Pointer,
         _ap48: cute.Pointer,
         _ap49: cute.Pointer,
+        _ap50: cute.Pointer,
         _as0: Int64,
         _as1: Int64,
         _as2: Int64,
@@ -7298,6 +8167,7 @@ class Bvt33DecodeLayerKernel:
             _ap47,
             _ap48,
             _ap49,
+            _ap50,
             _as0,
             _as1,
             _as2,
@@ -7346,9 +8216,9 @@ class Bvt33DecodeLayerKernel:
 
         # SmallM: preload IMMORTAL 8,192 B P1_8K_D2 LUT ONCE right at kernel entry!
         if const_expr(self.is_small_m):
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 Uint32(smem_base + Int32(self.lut_offset)),
-                load_arg_ptr(args_ptr, BVT33_ARG_LUT_U16, Uint16, 16),
+                load_arg_ptr(args_ptr, BVT_ARG_LUT_U16, Uint16, 16),
                 Int32(0),
                 tid,
                 128,
@@ -7360,7 +8230,7 @@ class Bvt33DecodeLayerKernel:
             eff_rows_init = rows
             if const_expr(self.has_valid_tokens):
                 nv_init = Int32(
-                    _flat(load_arg_ptr(args_ptr, BVT33_ARG_NUM_VALID, Int32, 4), 8)[
+                    _flat(load_arg_ptr(args_ptr, BVT_ARG_NUM_VALID, Int32, 4), 8)[
                         Int64(0)
                     ]
                 )
@@ -7377,7 +8247,7 @@ class Bvt33DecodeLayerKernel:
             gen_init = Uint32(0)
             if const_expr(self.world_size > 1):
                 gen_init = tile_ar_read_epoch_only(
-                    load_arg_ptr(args_ptr, BVT33_ARG_SIGNAL_PTRS, Int64, 8),
+                    load_arg_ptr(args_ptr, BVT_ARG_SIGNAL_PTRS, Int64, 8),
                     rank,
                     slot_mode,
                 )
@@ -7610,11 +8480,9 @@ class Bvt33DecodeLayerKernel:
                     )
                     if cta < quant_ctas_p0:
                         wo_a_inv_rope_quant_mxfp8_cta(
-                            load_arg_ptr(args_ptr, BVT33_ARG_ATTN_OUT, BFloat16),
-                            _flat(
-                                load_arg_ptr(args_ptr, BVT33_ARG_POSITIONS, Int64, 8)
-                            ),
-                            load_arg_ptr(args_ptr, BVT33_ARG_COS_SIN, Float32),
+                            load_arg_ptr(args_ptr, BVT_ARG_ATTN_OUT, BFloat16),
+                            _flat(load_arg_ptr(args_ptr, BVT_ARG_POSITIONS, Int64, 8)),
+                            load_arg_ptr(args_ptr, BVT_ARG_COS_SIN, Float32),
                             _sptr(work_ptr, Uint8, woa_xfp8_off),
                             _sptr(work_ptr, Uint8, woa_xsf_off),
                             cta,
@@ -7622,7 +8490,7 @@ class Bvt33DecodeLayerKernel:
                             tid,
                             rows,
                             active_wo_groups,
-                            load_arg_i64(args_ptr, BVT33_ARG_COS_SIN_STRIDE),
+                            load_arg_i64(args_ptr, BVT_ARG_COS_SIN_STRIDE),
                             local_groups=self.local_groups,
                             group_width=self.group_width,
                             fuse_inv_rope=self.fuse_inv_rope,
@@ -7651,13 +8519,11 @@ class Bvt33DecodeLayerKernel:
                 while t_wo < eff_woa_tasks:
                     if const_expr(self.is_small_m and self.use_smallm_n32_wo_a):
                         wo_a_smallm_n32_cta(
-                            load_arg_ptr(args_ptr, BVT33_ARG_ATTN_OUT, BFloat16),
-                            _flat(
-                                load_arg_ptr(args_ptr, BVT33_ARG_POSITIONS, Int64, 8)
-                            ),
-                            load_arg_ptr(args_ptr, BVT33_ARG_COS_SIN, Float32),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_A_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_A_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_ATTN_OUT, BFloat16),
+                            _flat(load_arg_ptr(args_ptr, BVT_ARG_POSITIONS, Int64, 8)),
+                            load_arg_ptr(args_ptr, BVT_ARG_COS_SIN, Float32),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_A_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_A_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
                             _sptr(work_ptr, Float32, layout.wo_splitk_off),
                             _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
@@ -7668,7 +8534,7 @@ class Bvt33DecodeLayerKernel:
                             tid,
                             rows,
                             active_wo_groups,
-                            load_arg_i64(args_ptr, BVT33_ARG_COS_SIN_STRIDE),
+                            load_arg_i64(args_ptr, BVT_ARG_COS_SIN_STRIDE),
                             local_groups=self.local_groups,
                             rank_dim=self.rank_dim,
                             group_width=self.group_width,
@@ -7685,13 +8551,11 @@ class Bvt33DecodeLayerKernel:
                         )
                     elif const_expr(self.is_small_m):
                         wo_a_tile_cta(
-                            load_arg_ptr(args_ptr, BVT33_ARG_ATTN_OUT, BFloat16),
-                            _flat(
-                                load_arg_ptr(args_ptr, BVT33_ARG_POSITIONS, Int64, 8)
-                            ),
-                            load_arg_ptr(args_ptr, BVT33_ARG_COS_SIN, Float32),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_A_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_A_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_ATTN_OUT, BFloat16),
+                            _flat(load_arg_ptr(args_ptr, BVT_ARG_POSITIONS, Int64, 8)),
+                            load_arg_ptr(args_ptr, BVT_ARG_COS_SIN, Float32),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_A_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_A_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
                             _sptr(work_ptr, Float32, layout.wo_splitk_off),
                             _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
@@ -7702,7 +8566,7 @@ class Bvt33DecodeLayerKernel:
                             tid,
                             rows,
                             active_wo_groups,
-                            load_arg_i64(args_ptr, BVT33_ARG_COS_SIN_STRIDE),
+                            load_arg_i64(args_ptr, BVT_ARG_COS_SIN_STRIDE),
                             local_groups=self.local_groups,
                             rank_dim=self.rank_dim,
                             group_width=self.group_width,
@@ -7724,8 +8588,8 @@ class Bvt33DecodeLayerKernel:
                         wo_a_midm_mxfp8_cta(
                             _sptr(work_ptr, Uint8, woa_xfp8_off_w),
                             _sptr(work_ptr, Uint8, woa_xsf_off_w),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_A_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_A_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_A_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_A_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
                             _sptr(work_ptr, Float32, layout.wo_splitk_off),
                             _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
@@ -7747,13 +8611,11 @@ class Bvt33DecodeLayerKernel:
                         )
                     else:
                         wo_a_midm_smem_cta(
-                            load_arg_ptr(args_ptr, BVT33_ARG_ATTN_OUT, BFloat16),
-                            _flat(
-                                load_arg_ptr(args_ptr, BVT33_ARG_POSITIONS, Int64, 8)
-                            ),
-                            load_arg_ptr(args_ptr, BVT33_ARG_COS_SIN, Float32),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_A_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_A_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_ATTN_OUT, BFloat16),
+                            _flat(load_arg_ptr(args_ptr, BVT_ARG_POSITIONS, Int64, 8)),
+                            load_arg_ptr(args_ptr, BVT_ARG_COS_SIN, Float32),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_A_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_A_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
                             _sptr(work_ptr, Float32, layout.wo_splitk_off),
                             _sptr(scratch_ptr, Int32, layout.wo_splitk_flags_off),
@@ -7764,7 +8626,7 @@ class Bvt33DecodeLayerKernel:
                             tid,
                             rows,
                             active_wo_groups,
-                            load_arg_i64(args_ptr, BVT33_ARG_COS_SIN_STRIDE),
+                            load_arg_i64(args_ptr, BVT_ARG_COS_SIN_STRIDE),
                             local_groups=self.local_groups,
                             rank_dim=self.rank_dim,
                             group_width=self.group_width,
@@ -7818,16 +8680,14 @@ class Bvt33DecodeLayerKernel:
                     fi0 = (cta - fn0_base_f) if split_p0_f else cta
                     while fi0 < Int32(self.fn_ctas):
                         mhc_background_fn_sinkhorn_cta(
-                            load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16),
-                            load_arg_ptr(args_ptr, BVT33_ARG_ATTN_FN, fn_dt),
+                            load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_ATTN_FN, fn_dt),
                             _flat(
-                                load_arg_ptr(
-                                    args_ptr, BVT33_ARG_ATTN_SCALE, Float32, 4
-                                ),
+                                load_arg_ptr(args_ptr, BVT_ARG_ATTN_SCALE, Float32, 4),
                                 16,
                             ),
                             _flat(
-                                load_arg_ptr(args_ptr, BVT33_ARG_ATTN_BIAS, Float32, 4),
+                                load_arg_ptr(args_ptr, BVT_ARG_ATTN_BIAS, Float32, 4),
                                 16,
                             ),
                             _flat(
@@ -7917,12 +8777,12 @@ class Bvt33DecodeLayerKernel:
 
             # Phase 1: 320-CTA N16 WO-B || Tile Attn-AR + Post-Attn mHC + Pre-FFN Norm!
             grid_ctas = smem_flag[15]
-            shard_p1 = load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS)
-            region_b_p1 = load_arg_i64(args_ptr, BVT33_ARG_REGION_PACKS) * Int64(16)
+            shard_p1 = load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS)
+            region_b_p1 = load_arg_i64(args_ptr, BVT_ARG_REGION_PACKS) * Int64(16)
             slot_table_attn, bank_off_attn = tile_ar_slot_and_bank_offset(
-                load_arg_ptr(args_ptr, BVT33_ARG_PEER_PTRS, Int64, 8),
+                load_arg_ptr(args_ptr, BVT_ARG_PEER_PTRS, Int64, 8),
                 smem_flag[9].to(Uint32),
-                load_arg_i64(args_ptr, BVT33_ARG_BANK_STRIDE_PACKS),
+                load_arg_i64(args_ptr, BVT_ARG_BANK_STRIDE_PACKS),
                 slot_mode,
                 self.num_banks,
             )
@@ -7955,8 +8815,8 @@ class Bvt33DecodeLayerKernel:
                             if const_expr(self.use_smallm_smem_wo_b):
                                 wo_b_smallm_mxfp8_cta(
                                     _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                                     _sptr(work_ptr, BFloat16, layout.wo_local_off),
                                     slot_table_attn,
                                     region_b_p1,
@@ -7982,8 +8842,8 @@ class Bvt33DecodeLayerKernel:
                             elif const_expr(self.use_mxfp8_wo_b):
                                 wo_b_smallm_reg_mxfp8_cta(
                                     _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                                     _sptr(work_ptr, BFloat16, layout.wo_local_off),
                                     slot_table_attn,
                                     region_b_p1,
@@ -8008,8 +8868,8 @@ class Bvt33DecodeLayerKernel:
                             else:
                                 wo_b_tile_cta(
                                     _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                                     _sptr(work_ptr, BFloat16, layout.wo_local_off),
                                     slot_table_attn,
                                     region_b_p1,
@@ -8121,8 +8981,8 @@ class Bvt33DecodeLayerKernel:
                             if const_expr(self.use_midm_smem_x_wo_b):
                                 wo_b_midm_smem_x_cta(
                                     _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                                     _sptr(work_ptr, BFloat16, layout.wo_local_off),
                                     slot_table_attn,
                                     region_b_p1,
@@ -8147,8 +9007,8 @@ class Bvt33DecodeLayerKernel:
                             else:
                                 wo_b_midm_smem_cta(
                                     _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                                     _sptr(work_ptr, BFloat16, layout.wo_local_off),
                                     slot_table_attn,
                                     region_b_p1,
@@ -8287,23 +9147,23 @@ class Bvt33DecodeLayerKernel:
                             do_recv_p1 = cutlass.Boolean(True)
 
                 if do_recv_p1:
-                    ag_off_p1 = load_arg_i64(args_ptr, BVT33_ARG_AG_OFF_PACKS)
+                    ag_off_p1 = load_arg_i64(args_ptr, BVT_ARG_AG_OFF_PACKS)
                     attn_pre_t = _flat(
                         _sptr(work_ptr, Float32, layout.attn_pre_off)
                         if const_expr(self.has_attn_fn)
-                        else load_arg_ptr(args_ptr, BVT33_ARG_ATTN_PRE_IN, Float32, 4),
+                        else load_arg_ptr(args_ptr, BVT_ARG_ATTN_PRE_IN, Float32, 4),
                         24,
                     )
                     attn_post_t = _flat(
                         _sptr(work_ptr, Float32, layout.attn_post_off)
                         if const_expr(self.has_attn_fn)
-                        else load_arg_ptr(args_ptr, BVT33_ARG_ATTN_POST_IN, Float32, 4),
+                        else load_arg_ptr(args_ptr, BVT_ARG_ATTN_POST_IN, Float32, 4),
                         24,
                     )
                     attn_comb_t = _flat(
                         _sptr(work_ptr, Float32, layout.attn_comb_off)
                         if const_expr(self.has_attn_fn)
-                        else load_arg_ptr(args_ptr, BVT33_ARG_ATTN_COMB_IN, Float32, 4),
+                        else load_arg_ptr(args_ptr, BVT_ARG_ATTN_COMB_IN, Float32, 4),
                         24,
                     )
                     k_recv_p1_r = smem_flag[14]
@@ -8464,7 +9324,7 @@ class Bvt33DecodeLayerKernel:
                                 p1_y0, p1_y1, p1_y2, p1_y3 = (
                                     mhc_post_update_contract_tile_warp(
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_RESID_IN, BFloat16
+                                            args_ptr, BVT_ARG_RESID_IN, BFloat16
                                         ),
                                         _sptr(work_ptr, BFloat16, layout.resid_mid_off),
                                         _sptr(
@@ -8472,10 +9332,10 @@ class Bvt33DecodeLayerKernel:
                                         ),
                                         _sptr(work_ptr, Float32, layout.tile_sq_off),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16
+                                            args_ptr, BVT_ARG_STREAM_MEAN, BFloat16
                                         ),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16
+                                            args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16
                                         ),
                                         attn_post_t,
                                         attn_comb_t,
@@ -8483,7 +9343,7 @@ class Bvt33DecodeLayerKernel:
                                         _flat(
                                             load_arg_ptr(
                                                 args_ptr,
-                                                BVT33_ARG_TOKEN_SCALE,
+                                                BVT_ARG_TOKEN_SCALE,
                                                 Float32,
                                                 4,
                                             ),
@@ -8515,24 +9375,22 @@ class Bvt33DecodeLayerKernel:
                                 )
                             else:
                                 mhc_post_update_contract_tile_warp(
-                                    load_arg_ptr(
-                                        args_ptr, BVT33_ARG_RESID_IN, BFloat16
-                                    ),
+                                    load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16),
                                     _sptr(work_ptr, BFloat16, layout.resid_mid_off),
                                     _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                                     _sptr(work_ptr, Float32, layout.tile_sq_off),
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16
+                                        args_ptr, BVT_ARG_STREAM_MEAN, BFloat16
                                     ),
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16
+                                        args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16
                                     ),
                                     attn_post_t,
                                     attn_comb_t,
                                     attn_pre_t,
                                     _flat(
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
+                                            args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4
                                         ),
                                         20,
                                     ),
@@ -8583,13 +9441,13 @@ class Bvt33DecodeLayerKernel:
                                         + r_it_n * Int32(2048)
                                         + (tid << Int32(4))
                                     )
-                                    rmsnorm_bvt33_mxfp8_tile_warp(
+                                    rmsnorm_bvt_mxfp8_tile_warp(
                                         _sptr(
                                             work_ptr, BFloat16, layout.y_pre_norm_off
                                         ),
                                         _sptr(work_ptr, Float32, layout.tile_sq_off),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_FFN_NORM_W, norm_dt
+                                            args_ptr, BVT_ARG_FFN_NORM_W, norm_dt
                                         ),
                                         _sptr(
                                             work_ptr, BFloat16, layout.y_ffn_norm_off
@@ -8633,12 +9491,10 @@ class Bvt33DecodeLayerKernel:
                         else:
                             r_n = sub_r_p1 * Int32(self.num_warps) + warp
                             while r_n < rows:
-                                rmsnorm_bvt33_mxfp8_tile_warp(
+                                rmsnorm_bvt_mxfp8_tile_warp(
                                     _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                                     _sptr(work_ptr, Float32, layout.tile_sq_off),
-                                    load_arg_ptr(
-                                        args_ptr, BVT33_ARG_FFN_NORM_W, norm_dt
-                                    ),
+                                    load_arg_ptr(args_ptr, BVT_ARG_FFN_NORM_W, norm_dt),
                                     _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
                                     _flat(
                                         _sptr(work_ptr, Uint32, layout.y_ffn_fp8_off),
@@ -8735,13 +9591,13 @@ class Bvt33DecodeLayerKernel:
                                         + r_it_m * Int32(4096)
                                         + (tid << Int32(4))
                                     )
-                                    rmsnorm_bvt33_mxfp8_tile_warp(
+                                    rmsnorm_bvt_mxfp8_tile_warp(
                                         _sptr(
                                             work_ptr, BFloat16, layout.y_pre_norm_off
                                         ),
                                         _sptr(work_ptr, Float32, layout.tile_sq_off),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_FFN_NORM_W, norm_dt
+                                            args_ptr, BVT_ARG_FFN_NORM_W, norm_dt
                                         ),
                                         _sptr(
                                             work_ptr, BFloat16, layout.y_ffn_norm_off
@@ -8785,12 +9641,10 @@ class Bvt33DecodeLayerKernel:
                         else:
                             r_n = sub_r_p1 * Int32(self.num_warps) + warp
                             while r_n < rows:
-                                rmsnorm_bvt33_mxfp8_tile_warp(
+                                rmsnorm_bvt_mxfp8_tile_warp(
                                     _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                                     _sptr(work_ptr, Float32, layout.tile_sq_off),
-                                    load_arg_ptr(
-                                        args_ptr, BVT33_ARG_FFN_NORM_W, norm_dt
-                                    ),
+                                    load_arg_ptr(args_ptr, BVT_ARG_FFN_NORM_W, norm_dt),
                                     _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
                                     _flat(
                                         _sptr(work_ptr, Uint32, layout.y_ffn_fp8_off),
@@ -8855,8 +9709,8 @@ class Bvt33DecodeLayerKernel:
                     if const_expr(self.is_small_m and self.use_smallm_smem_wo_b):
                         wo_b_smallm_mxfp8_cta(
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_local_off),
                             slot_table_attn,
                             region_b_p1,
@@ -8880,8 +9734,8 @@ class Bvt33DecodeLayerKernel:
                     elif const_expr(self.is_small_m and self.use_mxfp8_wo_b):
                         wo_b_smallm_reg_mxfp8_cta(
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_local_off),
                             slot_table_attn,
                             region_b_p1,
@@ -8904,8 +9758,8 @@ class Bvt33DecodeLayerKernel:
                     elif const_expr(self.is_small_m):
                         wo_b_tile_cta(
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_local_off),
                             slot_table_attn,
                             region_b_p1,
@@ -8929,8 +9783,8 @@ class Bvt33DecodeLayerKernel:
                     elif const_expr(self.use_midm_smem_x_wo_b):
                         wo_b_midm_smem_x_cta(
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_local_off),
                             slot_table_attn,
                             region_b_p1,
@@ -8953,8 +9807,8 @@ class Bvt33DecodeLayerKernel:
                     else:
                         wo_b_midm_smem_cta(
                             _sptr(work_ptr, BFloat16, layout.wo_tmp_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_WO_B_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_WO_B_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.wo_local_off),
                             slot_table_attn,
                             region_b_p1,
@@ -8985,23 +9839,23 @@ class Bvt33DecodeLayerKernel:
                     grid_ctas,
                     slot_stride_bytes=128,
                 )
-                ag_off_p1 = load_arg_i64(args_ptr, BVT33_ARG_AG_OFF_PACKS)
+                ag_off_p1 = load_arg_i64(args_ptr, BVT_ARG_AG_OFF_PACKS)
                 attn_pre_t = _flat(
                     _sptr(work_ptr, Float32, layout.attn_pre_off)
                     if const_expr(self.has_attn_fn)
-                    else load_arg_ptr(args_ptr, BVT33_ARG_ATTN_PRE_IN, Float32, 4),
+                    else load_arg_ptr(args_ptr, BVT_ARG_ATTN_PRE_IN, Float32, 4),
                     24,
                 )
                 attn_post_t = _flat(
                     _sptr(work_ptr, Float32, layout.attn_post_off)
                     if const_expr(self.has_attn_fn)
-                    else load_arg_ptr(args_ptr, BVT33_ARG_ATTN_POST_IN, Float32, 4),
+                    else load_arg_ptr(args_ptr, BVT_ARG_ATTN_POST_IN, Float32, 4),
                     24,
                 )
                 attn_comb_t = _flat(
                     _sptr(work_ptr, Float32, layout.attn_comb_off)
                     if const_expr(self.has_attn_fn)
-                    else load_arg_ptr(args_ptr, BVT33_ARG_ATTN_COMB_IN, Float32, 4),
+                    else load_arg_ptr(args_ptr, BVT_ARG_ATTN_COMB_IN, Float32, 4),
                     24,
                 )
                 row_packs = Int64(self.hidden_size // 8)
@@ -9045,19 +9899,17 @@ class Bvt33DecodeLayerKernel:
                             wire_mode=self.wire_mode,
                         )
                         mhc_post_update_contract_tile_warp(
-                            load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16),
                             _sptr(work_ptr, BFloat16, layout.resid_mid_off),
                             _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                             _sptr(work_ptr, Float32, layout.tile_sq_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16),
-                            load_arg_ptr(args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_STREAM_MEAN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16),
                             attn_post_t,
                             attn_comb_t,
                             attn_pre_t,
                             _flat(
-                                load_arg_ptr(
-                                    args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
-                                ),
+                                load_arg_ptr(args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4),
                                 20,
                             ),
                             r,
@@ -9088,10 +9940,10 @@ class Bvt33DecodeLayerKernel:
                 nt_idx = cta * Int32(self.num_warps) + warp
                 nt_step = grid_ctas * Int32(self.num_warps)
                 while nt_idx < total_norm_tasks:
-                    rmsnorm_bvt33_mxfp8_tile_warp(
+                    rmsnorm_bvt_mxfp8_tile_warp(
                         _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                         _sptr(work_ptr, Float32, layout.tile_sq_off),
-                        load_arg_ptr(args_ptr, BVT33_ARG_FFN_NORM_W, norm_dt),
+                        load_arg_ptr(args_ptr, BVT_ARG_FFN_NORM_W, norm_dt),
                         _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
                         _flat(_sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32),
                         _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32),
@@ -9158,9 +10010,7 @@ class Bvt33DecodeLayerKernel:
             total_q_tiles = rows * Int32(self.num_tiles)
             qt = cta * Int32(self.num_warps) + warp
             qt_step = grid_ctas * Int32(self.num_warps)
-            src_base = Int64(
-                load_arg_ptr(args_ptr, BVT33_ARG_ATTN_OUT, BFloat16).toint()
-            )
+            src_base = Int64(load_arg_ptr(args_ptr, BVT_ARG_ATTN_OUT, BFloat16).toint())
             y_norm_base = Int64(work_ptr.toint()) + Int64(layout.y_ffn_norm_off)
             y_fp8_u32_f = _flat(_sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32)
             y_sf_u8_f = _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32)
@@ -9214,7 +10064,7 @@ class Bvt33DecodeLayerKernel:
                         Int64(r_q) * Int64(self.hidden_size // 32)
                         + Int64(pack >> Int32(2))
                     ] = sc_byte.to(Uint8)
-                bvt33_h128_k32perm_mxfp8_warp8(
+                bvt_h128_k32perm_mxfp8_warp8(
                     vals_f,
                     _flat(_sptr(work_ptr, Uint32, layout.bvt_a_fp8_off), 32),
                     _flat(_sptr(work_ptr, Uint8, layout.bvt_a_sf_off), 32),
@@ -9513,19 +10363,19 @@ class Bvt33DecodeLayerKernel:
                 layout.router_counter_off + r_done_slot * r_done_stride
             )
             if cta < r_tk_lim:
-                corr_bias_p = load_arg_ptr(args_ptr, BVT33_ARG_CORR_BIAS, bias_dt)
-                img_bias_p = load_arg_ptr(args_ptr, BVT33_ARG_IMG_BIAS, bias_dt)
+                corr_bias_p = load_arg_ptr(args_ptr, BVT_ARG_CORR_BIAS, bias_dt)
+                img_bias_p = load_arg_ptr(args_ptr, BVT_ARG_IMG_BIAS, bias_dt)
                 img_mask_t = _flat(
-                    load_arg_ptr(args_ptr, BVT33_ARG_IMG_MASK, Uint8, 1), 20
+                    load_arg_ptr(args_ptr, BVT_ARG_IMG_MASK, Uint8, 1), 20
                 )
                 num_valid_t = _flat(
-                    load_arg_ptr(args_ptr, BVT33_ARG_NUM_VALID, Int32, 4), 8
+                    load_arg_ptr(args_ptr, BVT_ARG_NUM_VALID, Int32, 4), 8
                 )
                 if const_expr(can_fast_router_epc2):
                     if use_fast_router_epc2 and cta < eff_r_ctas:
                         router_fast_gemv_topk_cta(
                             _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                             _sptr(work_ptr, Float32, layout.router_partials_off),
                             _sptr(scratch_ptr, Int32, layout.router_counter_off),
                             _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -9624,7 +10474,7 @@ class Bvt33DecodeLayerKernel:
                     if use_fast_router_sk2 and cta < eff_r_ctas:
                         router_fast_gemv_topk_cta(
                             _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                             _sptr(work_ptr, Float32, layout.router_partials_off),
                             _sptr(scratch_ptr, Int32, layout.router_counter_off),
                             _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -9723,7 +10573,7 @@ class Bvt33DecodeLayerKernel:
                     if use_fast_router_sk1 and cta < eff_r_ctas:
                         router_fast_gemv_topk_cta(
                             _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                             _sptr(work_ptr, Float32, layout.router_partials_off),
                             _sptr(scratch_ptr, Int32, layout.router_counter_off),
                             _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -9835,7 +10685,7 @@ class Bvt33DecodeLayerKernel:
                         if const_expr(self.is_small_m):
                             router_gemv_topk_cta(
                                 _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                                 _sptr(work_ptr, Float32, layout.router_partials_off),
                                 _sptr(scratch_ptr, Int32, layout.router_counter_off),
                                 _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -9895,7 +10745,7 @@ class Bvt33DecodeLayerKernel:
                         elif const_expr(self.use_midm_smem_x_router):
                             router_midm_smem_x_n16_cta(
                                 _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                                 _sptr(work_ptr, Float32, layout.router_partials_off),
                                 _sptr(scratch_ptr, Int32, layout.router_counter_off),
                                 _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -9917,7 +10767,7 @@ class Bvt33DecodeLayerKernel:
                         else:
                             router_midm_smem_cta(
                                 _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                                 _sptr(work_ptr, Float32, layout.router_partials_off),
                                 _sptr(scratch_ptr, Int32, layout.router_counter_off),
                                 _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -10215,8 +11065,8 @@ class Bvt33DecodeLayerKernel:
                     _shared_expert_fc1_mxfp8_n32_smallm_cta(
                         _sptr(work_ptr, Uint8, layout.y_ffn_fp8_off),
                         _sptr(work_ptr, Uint8, layout.y_ffn_sf_off),
-                        load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                        load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                        load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                        load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                         _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                         smem_base,
                         sh_t // eff_sh_sk_p2,
@@ -10243,8 +11093,8 @@ class Bvt33DecodeLayerKernel:
                     _shared_expert_fc1_mxfp8_smallm_cta(
                         _flat(_sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32),
                         _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32),
-                        load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                        load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                        load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                        load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                         _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                         smem_base,
                         sh_t // eff_sh_sk_p2,
@@ -10292,7 +11142,7 @@ class Bvt33DecodeLayerKernel:
                 and (cta >= fn1_cta_lo and cta < fn1_cta_lo + Int32(fn1_ctas_eff))
             ):
                 eff_resid_mid_p2 = (
-                    load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                    load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                     if const_expr(self.ffn_only)
                     else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                 )
@@ -10303,15 +11153,13 @@ class Bvt33DecodeLayerKernel:
                 )
                 mhc_background_fn_sinkhorn_cta(
                     eff_resid_mid_p2,
-                    load_arg_ptr(args_ptr, BVT33_ARG_FFN_FN, fn_dt),
-                    _flat(load_arg_ptr(args_ptr, BVT33_ARG_FFN_SCALE, Float32, 4), 16),
-                    _flat(load_arg_ptr(args_ptr, BVT33_ARG_FFN_BIAS, Float32, 4), 16),
+                    load_arg_ptr(args_ptr, BVT_ARG_FFN_FN, fn_dt),
+                    _flat(load_arg_ptr(args_ptr, BVT_ARG_FFN_SCALE, Float32, 4), 16),
+                    _flat(load_arg_ptr(args_ptr, BVT_ARG_FFN_BIAS, Float32, 4), 16),
                     _flat(_sptr(work_ptr, Float32, layout.fn1_partials_off), 28),
                     _sptr(work_ptr, Float32, layout.fn1_partials_off),
                     _sptr(scratch_ptr, Int32, layout.fn1_arrive_off),
-                    _flat(
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4), 24
-                    ),
+                    _flat(load_arg_ptr(args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4), 24),
                     _flat(_sptr(work_ptr, Float32, layout.ffn_post_off), 24),
                     _flat(_sptr(work_ptr, Float32, layout.ffn_comb_off), 24),
                     smem_partials,
@@ -10364,7 +11212,7 @@ class Bvt33DecodeLayerKernel:
                         _spin_wait_eq_i32(r_done_addr_p2, (smem_flag[8] + Int32(1)))
                     cute.arch.sync_threads()
                     eff_resid_mid_fo = (
-                        load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                        load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                         if const_expr(self.ffn_only)
                         else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                     )
@@ -10375,18 +11223,16 @@ class Bvt33DecodeLayerKernel:
                     )
                     mhc_background_fn_sinkhorn_cta(
                         eff_resid_mid_fo,
-                        load_arg_ptr(args_ptr, BVT33_ARG_FFN_FN, fn_dt),
+                        load_arg_ptr(args_ptr, BVT_ARG_FFN_FN, fn_dt),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_FFN_SCALE, Float32, 4), 16
+                            load_arg_ptr(args_ptr, BVT_ARG_FFN_SCALE, Float32, 4), 16
                         ),
-                        _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_FFN_BIAS, Float32, 4), 16
-                        ),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_FFN_BIAS, Float32, 4), 16),
                         _flat(_sptr(work_ptr, Float32, layout.fn1_partials_off), 28),
                         _sptr(work_ptr, Float32, layout.fn1_partials_off),
                         _sptr(scratch_ptr, Int32, layout.fn1_arrive_off),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4),
+                            load_arg_ptr(args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4),
                             24,
                         ),
                         _flat(_sptr(work_ptr, Float32, layout.ffn_post_off), 24),
@@ -10452,8 +11298,8 @@ class Bvt33DecodeLayerKernel:
                             _shared_expert_fc1_mxfp8_n32_smallm_cta(
                                 _sptr(work_ptr, Uint8, layout.y_ffn_fp8_off),
                                 _sptr(work_ptr, Uint8, layout.y_ffn_sf_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                                 smem_base,
                                 sh_t_ar // eff_sh_sk_p2,
@@ -10482,8 +11328,8 @@ class Bvt33DecodeLayerKernel:
                                     _sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32
                                 ),
                                 _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                                 smem_base,
                                 sh_t_ar // eff_sh_sk_p2,
@@ -10512,8 +11358,8 @@ class Bvt33DecodeLayerKernel:
                                     _sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32
                                 ),
                                 _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                                 smem_base,
                                 sh_t_ar // eff_sh_sk_p2,
@@ -10541,8 +11387,8 @@ class Bvt33DecodeLayerKernel:
                                     _sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32
                                 ),
                                 _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                                 smem_base,
                                 sh_t_ar // eff_sh_sk_p2,
@@ -10589,7 +11435,7 @@ class Bvt33DecodeLayerKernel:
                             _spin_wait_eq_i32(r_done_addr_p2, (smem_flag[8] + Int32(1)))
                         cute.arch.sync_threads()
                     eff_resid_mid_ar = (
-                        load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                        load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                         if const_expr(self.ffn_only)
                         else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                     )
@@ -10600,18 +11446,16 @@ class Bvt33DecodeLayerKernel:
                     )
                     mhc_background_fn_sinkhorn_cta(
                         eff_resid_mid_ar,
-                        load_arg_ptr(args_ptr, BVT33_ARG_FFN_FN, fn_dt),
+                        load_arg_ptr(args_ptr, BVT_ARG_FFN_FN, fn_dt),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_FFN_SCALE, Float32, 4), 16
+                            load_arg_ptr(args_ptr, BVT_ARG_FFN_SCALE, Float32, 4), 16
                         ),
-                        _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_FFN_BIAS, Float32, 4), 16
-                        ),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_FFN_BIAS, Float32, 4), 16),
                         _flat(_sptr(work_ptr, Float32, layout.fn1_partials_off), 28),
                         _sptr(work_ptr, Float32, layout.fn1_partials_off),
                         _sptr(scratch_ptr, Int32, layout.fn1_arrive_off),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4),
+                            load_arg_ptr(args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4),
                             24,
                         ),
                         _flat(_sptr(work_ptr, Float32, layout.ffn_post_off), 24),
@@ -10679,18 +11523,16 @@ class Bvt33DecodeLayerKernel:
                 smem_flag[12] = grid_ctas
                 smem_flag[13] = Int32(0)
             cute.arch.sync_threads()
-            corr_bias_p = load_arg_ptr(args_ptr, BVT33_ARG_CORR_BIAS, bias_dt)
-            img_bias_p = load_arg_ptr(args_ptr, BVT33_ARG_IMG_BIAS, bias_dt)
-            img_mask_t = _flat(load_arg_ptr(args_ptr, BVT33_ARG_IMG_MASK, Uint8, 1), 20)
-            num_valid_t = _flat(
-                load_arg_ptr(args_ptr, BVT33_ARG_NUM_VALID, Int32, 4), 8
-            )
+            corr_bias_p = load_arg_ptr(args_ptr, BVT_ARG_CORR_BIAS, bias_dt)
+            img_bias_p = load_arg_ptr(args_ptr, BVT_ARG_IMG_BIAS, bias_dt)
+            img_mask_t = _flat(load_arg_ptr(args_ptr, BVT_ARG_IMG_MASK, Uint8, 1), 20)
+            num_valid_t = _flat(load_arg_ptr(args_ptr, BVT_ARG_NUM_VALID, Int32, 4), 8)
             rt_i = cta
             while rt_i < Int32(router_ctas):
                 if const_expr(self.is_small_m):
                     router_gemv_topk_cta(
                         _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                        load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                        load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                         _sptr(work_ptr, Float32, layout.router_partials_off),
                         _sptr(scratch_ptr, Int32, layout.router_counter_off),
                         _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -10735,7 +11577,7 @@ class Bvt33DecodeLayerKernel:
                 elif const_expr(self.use_midm_smem_x_router):
                     router_midm_smem_x_n16_cta(
                         _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                        load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                        load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                         _sptr(work_ptr, Float32, layout.router_partials_off),
                         _sptr(scratch_ptr, Int32, layout.router_counter_off),
                         _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -10756,7 +11598,7 @@ class Bvt33DecodeLayerKernel:
                 else:
                     router_midm_smem_cta(
                         _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                        load_arg_ptr(args_ptr, BVT33_ARG_ROUTER_W, BFloat16),
+                        load_arg_ptr(args_ptr, BVT_ARG_ROUTER_W, BFloat16),
                         _sptr(work_ptr, Float32, layout.router_partials_off),
                         _sptr(scratch_ptr, Int32, layout.router_counter_off),
                         _sptr(work_ptr, Float32, layout.router_logits_off),
@@ -10910,13 +11752,13 @@ class Bvt33DecodeLayerKernel:
 
         # =====================================================================
         # =====================================================================
-        # PHASE 3 (BVT33 HYB-E4M3 Hybrid Optimal Pool — ZERO Barrier 4!):
+        # PHASE 3 (BVT HYB-E4M3 Hybrid Optimal Pool — ZERO Barrier 4!):
         # =====================================================================
         if const_expr(not self.is_small_m):
             cute.arch.sync_threads()
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 Uint32(smem_base + Int32(self.lut_offset)),
-                load_arg_ptr(args_ptr, BVT33_ARG_LUT_U16, Uint16, 16),
+                load_arg_ptr(args_ptr, BVT_ARG_LUT_U16, Uint16, 16),
                 Int32(0),
                 tid,
                 256,
@@ -10947,7 +11789,7 @@ class Bvt33DecodeLayerKernel:
             )
         )
 
-        # Strict 1-wave FC1 split-K saturation on SmallM (<= _BVT33_FC1_SPLITK_BUF_SLOTS slots).
+        # Strict 1-wave FC1 split-K saturation on SmallM (<= _BVT_FC1_SPLITK_BUF_SLOTS slots).
         eff_fc1_sk = Int32(1)
         if const_expr(self.fc1_max_split_k > 1):
             if const_expr(self.is_small_m) and total_fc1_base > Int32(0):
@@ -10961,11 +11803,9 @@ class Bvt33DecodeLayerKernel:
                 )
                 if avail_with_sh < Int32(64):
                     avail_with_sh = Int32(64)
-                slot_cap = cutlass.min(
-                    avail_with_sh, Int32(_BVT33_FC1_SPLITK_BUF_SLOTS)
-                )
+                slot_cap = cutlass.min(avail_with_sh, Int32(_BVT_FC1_SPLITK_BUF_SLOTS))
                 slot_cap_hi = cutlass.min(
-                    grid_eff_fc1, Int32(_BVT33_FC1_SPLITK_BUF_SLOTS)
+                    grid_eff_fc1, Int32(_BVT_FC1_SPLITK_BUF_SLOTS)
                 )
                 if const_expr(self.n_k64_fc1 == 80) and (grid_ctas >= Int32(256)):
                     if total_fc1_base * Int32(16) <= slot_cap:
@@ -10994,10 +11834,8 @@ class Bvt33DecodeLayerKernel:
                         raw_sk = Int32(1)
                     ceil_sl = (Int32(self.n_k64_fc1) + raw_sk - Int32(1)) // raw_sk
                     eff_fc1_sk = (Int32(self.n_k64_fc1) + ceil_sl - Int32(1)) // ceil_sl
-                    if total_fc1_base * eff_fc1_sk > Int32(_BVT33_FC1_SPLITK_BUF_SLOTS):
-                        eff_fc1_sk = (
-                            Int32(_BVT33_FC1_SPLITK_BUF_SLOTS) // total_fc1_base
-                        )
+                    if total_fc1_base * eff_fc1_sk > Int32(_BVT_FC1_SPLITK_BUF_SLOTS):
+                        eff_fc1_sk = Int32(_BVT_FC1_SPLITK_BUF_SLOTS) // total_fc1_base
                         if eff_fc1_sk < Int32(1):
                             eff_fc1_sk = Int32(1)
 
@@ -11086,8 +11924,8 @@ class Bvt33DecodeLayerKernel:
                         if const_expr(self.use_mxfp8_sh_down):
                             _shared_expert_down_n64_mxfp8_cta(
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_out_off),
                                 smem_base,
                                 sh_tile,
@@ -11104,8 +11942,8 @@ class Bvt33DecodeLayerKernel:
                         else:
                             _shared_expert_down_n64_cta(
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_out_off),
                                 smem_partials,
                                 sh_tile,
@@ -11123,8 +11961,8 @@ class Bvt33DecodeLayerKernel:
                     else:
                         _shared_expert_down_midm_smem_cta(
                             _sptr(work_ptr, BFloat16, layout.shared_inter_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_W, Uint8),
-                            load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_S, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_W, Uint8),
+                            load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_S, Uint8),
                             _sptr(work_ptr, BFloat16, layout.shared_out_off),
                             smem_base,
                             sh_tile,
@@ -11153,24 +11991,22 @@ class Bvt33DecodeLayerKernel:
                     cute.arch.sync_threads()
                 elif const_expr(self.run_ffn_fn) and is_fn1_t:
                     eff_resid_mid_p3 = (
-                        load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                        load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                         if const_expr(self.ffn_only)
                         else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                     )
                     mhc_background_fn_sinkhorn_cta(
                         eff_resid_mid_p3,
-                        load_arg_ptr(args_ptr, BVT33_ARG_FFN_FN, fn_dt),
+                        load_arg_ptr(args_ptr, BVT_ARG_FFN_FN, fn_dt),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_FFN_SCALE, Float32, 4), 16
+                            load_arg_ptr(args_ptr, BVT_ARG_FFN_SCALE, Float32, 4), 16
                         ),
-                        _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_FFN_BIAS, Float32, 4), 16
-                        ),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_FFN_BIAS, Float32, 4), 16),
                         _flat(_sptr(work_ptr, Float32, layout.fn1_partials_off), 28),
                         _sptr(work_ptr, Float32, layout.fn1_partials_off),
                         _sptr(scratch_ptr, Int32, layout.fn1_arrive_off),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4),
+                            load_arg_ptr(args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4),
                             24,
                         ),
                         _flat(_sptr(work_ptr, Float32, layout.ffn_post_off), 24),
@@ -11226,8 +12062,8 @@ class Bvt33DecodeLayerKernel:
                             _shared_expert_fc1_mxfp8_n32_smallm_cta(
                                 _sptr(work_ptr, Uint8, layout.y_ffn_fp8_off),
                                 _sptr(work_ptr, Uint8, layout.y_ffn_sf_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                                 smem_base,
                                 sh_t,
@@ -11256,8 +12092,8 @@ class Bvt33DecodeLayerKernel:
                                     _sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32
                                 ),
                                 _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                                 smem_base,
                                 sh_t,
@@ -11286,8 +12122,8 @@ class Bvt33DecodeLayerKernel:
                                     _sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32
                                 ),
                                 _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                                 smem_base,
                                 sh_t,
@@ -11315,8 +12151,8 @@ class Bvt33DecodeLayerKernel:
                                     _sptr(work_ptr, Uint32, layout.y_ffn_fp8_off), 32
                                 ),
                                 _flat(_sptr(work_ptr, Uint8, layout.y_ffn_sf_off), 32),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_GU_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_GU_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
                                 smem_base,
                                 sh_t,
@@ -11439,13 +12275,13 @@ class Bvt33DecodeLayerKernel:
 
                     if expert_g >= Int32(0) and g_cnt > Int32(0):
                         if const_expr(self.is_small_m):
-                            self._run_bvt33_fc1_smallm_task(
+                            self._run_bvt_fc1_smallm_task(
                                 _sptr(work_ptr, Uint8, layout.bvt_a_fp8_off),
                                 _sptr(work_ptr, Uint8, layout.bvt_a_sf_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W1_CODES, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W1_OFFSETS, Int64, 8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W1_RATES, Uint8, 1),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W1_SCALES, Uint16, 2),
+                                load_arg_ptr(args_ptr, BVT_ARG_W1_CODES, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_W1_OFFSETS, Int64, 8),
+                                load_arg_ptr(args_ptr, BVT_ARG_W1_RATES, Uint8, 1),
+                                load_arg_ptr(args_ptr, BVT_ARG_W1_SCALES, Uint16, 2),
                                 _sptr(work_ptr, Uint8, layout.moe_inter_fp8_off),
                                 _sptr(work_ptr, Uint8, layout.moe_inter_sf_off),
                                 _sptr(work_ptr, Float32, layout.fc1_splitk_off),
@@ -11465,13 +12301,13 @@ class Bvt33DecodeLayerKernel:
                                 tid,
                             )
                         else:
-                            self._run_bvt33_fc1_midm_task(
+                            self._run_bvt_fc1_midm_task(
                                 _sptr(work_ptr, Uint8, layout.bvt_a_fp8_off),
                                 _sptr(work_ptr, Uint8, layout.bvt_a_sf_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W1_CODES, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W1_OFFSETS, Int64, 8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W1_RATES, Uint8, 1),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W1_SCALES, Uint16, 2),
+                                load_arg_ptr(args_ptr, BVT_ARG_W1_CODES, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_W1_OFFSETS, Int64, 8),
+                                load_arg_ptr(args_ptr, BVT_ARG_W1_RATES, Uint8, 1),
+                                load_arg_ptr(args_ptr, BVT_ARG_W1_SCALES, Uint16, 2),
                                 _sptr(work_ptr, Uint8, layout.moe_inter_fp8_off),
                                 _sptr(work_ptr, Uint8, layout.moe_inter_sf_off),
                                 smem_base,
@@ -11533,8 +12369,21 @@ class Bvt33DecodeLayerKernel:
                     p3_i = smem_flag[3]
 
         # =====================================================================
-        # PHASE 4 (Zero-Barrier Per-Expert Tile-Major BVT33 FC2 || Overlapped Tile MLP-AR!):
+        # PHASE 4 (Zero-Barrier Per-Expert Tile-Major BVT FC2 || Overlapped Tile MLP-AR!):
         # =====================================================================
+        w1_lut_p = load_arg_ptr(args_ptr, BVT_ARG_LUT_U16, Uint16, 16)
+        w2_lut_p = load_arg_ptr(args_ptr, BVT_ARG_W2_LUT_U16, Uint16, 16)
+        if Int64(w2_lut_p.toint()) != Int64(w1_lut_p.toint()):
+            cute.arch.sync_threads()
+            bvt_load_codebook_smem_v4_n(
+                s_lut,
+                w2_lut_p,
+                Int32(0),
+                tid,
+                128 if const_expr(self.is_small_m) else 256,
+                self.lut_entries,
+            )
+            cute.arch.sync_threads()
         grid_ctas = smem_flag[15]
         num_groups_p4 = smem_flag[10]
         use_p3_sh_down_p4 = smem_flag[11] != Int32(0)
@@ -11632,8 +12481,8 @@ class Bvt33DecodeLayerKernel:
                         if const_expr(self.use_mxfp8_sh_down):
                             _shared_expert_down_n64_mxfp8_cta(
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_out_off),
                                 smem_base,
                                 tile_t,
@@ -11650,8 +12499,8 @@ class Bvt33DecodeLayerKernel:
                         else:
                             _shared_expert_down_n64_cta(
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_out_off),
                                 smem_partials,
                                 tile_t,
@@ -11738,13 +12587,13 @@ class Bvt33DecodeLayerKernel:
                             cute.arch.sync_threads()
 
                         if expert_g >= Int32(0) and g_cnt > Int32(0):
-                            self._run_bvt33_fc2_smallm_task(
+                            self._run_bvt_fc2_smallm_task(
                                 _sptr(work_ptr, Uint8, layout.moe_inter_fp8_off),
                                 _sptr(work_ptr, Uint8, layout.moe_inter_sf_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W2_CODES, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W2_OFFSETS, Int64, 8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W2_RATES, Uint8, 1),
-                                load_arg_ptr(args_ptr, BVT33_ARG_W2_SCALES, Uint16, 2),
+                                load_arg_ptr(args_ptr, BVT_ARG_W2_CODES, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_W2_OFFSETS, Int64, 8),
+                                load_arg_ptr(args_ptr, BVT_ARG_W2_RATES, Uint8, 1),
+                                load_arg_ptr(args_ptr, BVT_ARG_W2_SCALES, Uint16, 2),
                                 _sptr(work_ptr, BFloat16, layout.fc2_routes_off),
                                 smem_base,
                                 s_lut,
@@ -11795,9 +12644,9 @@ class Bvt33DecodeLayerKernel:
                             else (gen_p4_i + Uint32(1))
                         )
                         slot_table_mlp_i, bank_off_mlp_i = tile_ar_slot_and_bank_offset(
-                            load_arg_ptr(args_ptr, BVT33_ARG_PEER_PTRS, Int64, 8),
+                            load_arg_ptr(args_ptr, BVT_ARG_PEER_PTRS, Int64, 8),
                             ep_mlp_i,
-                            load_arg_i64(args_ptr, BVT33_ARG_BANK_STRIDE_PACKS),
+                            load_arg_i64(args_ptr, BVT_ARG_BANK_STRIDE_PACKS),
                             slot_mode,
                             self.num_banks,
                         )
@@ -11809,20 +12658,20 @@ class Bvt33DecodeLayerKernel:
                                 _sptr(work_ptr, Float32, layout.topk_weights_off), 24
                             ),
                             (
-                                load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                                load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                                 if const_expr(self.ffn_only)
                                 else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                             ),
-                            load_arg_ptr(args_ptr, BVT33_ARG_RESID_OUT, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_RESID_OUT, BFloat16),
                             _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                             _sptr(work_ptr, Float32, layout.tile_sq_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16),
-                            load_arg_ptr(args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_STREAM_MEAN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16),
                             _flat(
                                 _sptr(work_ptr, Float32, layout.ffn_post_off)
                                 if const_expr(self.run_ffn_fn)
                                 else load_arg_ptr(
-                                    args_ptr, BVT33_ARG_FFN_POST_IN, Float32, 4
+                                    args_ptr, BVT_ARG_FFN_POST_IN, Float32, 4
                                 ),
                                 24,
                             ),
@@ -11830,27 +12679,25 @@ class Bvt33DecodeLayerKernel:
                                 _sptr(work_ptr, Float32, layout.ffn_comb_off)
                                 if const_expr(self.run_ffn_fn)
                                 else load_arg_ptr(
-                                    args_ptr, BVT33_ARG_FFN_COMB_IN, Float32, 4
+                                    args_ptr, BVT_ARG_FFN_COMB_IN, Float32, 4
                                 ),
                                 24,
                             ),
                             _flat(
                                 load_arg_ptr(
-                                    args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4
+                                    args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4
                                 ),
                                 24,
                             ),
                             _flat(
-                                load_arg_ptr(
-                                    args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
-                                ),
+                                load_arg_ptr(args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4),
                                 20,
                             ),
                             slot_table_mlp_i,
-                            load_arg_i64(args_ptr, BVT33_ARG_REGION_PACKS) * Int64(16),
-                            load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS),
+                            load_arg_i64(args_ptr, BVT_ARG_REGION_PACKS) * Int64(16),
+                            load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS),
                             bank_off_mlp_i,
-                            load_arg_i64(args_ptr, BVT33_ARG_AG_OFF_PACKS),
+                            load_arg_i64(args_ptr, BVT_ARG_AG_OFF_PACKS),
                             tile_t,
                             tid,
                             rows,
@@ -11917,9 +12764,9 @@ class Bvt33DecodeLayerKernel:
                     gen_p4_z if const_expr(self.ffn_only) else (gen_p4_z + Uint32(1))
                 )
                 slot_table_mlp_z, bank_off_mlp_z = tile_ar_slot_and_bank_offset(
-                    load_arg_ptr(args_ptr, BVT33_ARG_PEER_PTRS, Int64, 8),
+                    load_arg_ptr(args_ptr, BVT_ARG_PEER_PTRS, Int64, 8),
                     ep_mlp_z,
-                    load_arg_i64(args_ptr, BVT33_ARG_BANK_STRIDE_PACKS),
+                    load_arg_i64(args_ptr, BVT_ARG_BANK_STRIDE_PACKS),
                     slot_mode,
                     self.num_banks,
                 )
@@ -11933,20 +12780,20 @@ class Bvt33DecodeLayerKernel:
                                 _sptr(work_ptr, Float32, layout.topk_weights_off), 24
                             ),
                             (
-                                load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                                load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                                 if const_expr(self.ffn_only)
                                 else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                             ),
-                            load_arg_ptr(args_ptr, BVT33_ARG_RESID_OUT, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_RESID_OUT, BFloat16),
                             _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                             _sptr(work_ptr, Float32, layout.tile_sq_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16),
-                            load_arg_ptr(args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_STREAM_MEAN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16),
                             _flat(
                                 _sptr(work_ptr, Float32, layout.ffn_post_off)
                                 if const_expr(self.run_ffn_fn)
                                 else load_arg_ptr(
-                                    args_ptr, BVT33_ARG_FFN_POST_IN, Float32, 4
+                                    args_ptr, BVT_ARG_FFN_POST_IN, Float32, 4
                                 ),
                                 24,
                             ),
@@ -11954,27 +12801,25 @@ class Bvt33DecodeLayerKernel:
                                 _sptr(work_ptr, Float32, layout.ffn_comb_off)
                                 if const_expr(self.run_ffn_fn)
                                 else load_arg_ptr(
-                                    args_ptr, BVT33_ARG_FFN_COMB_IN, Float32, 4
+                                    args_ptr, BVT_ARG_FFN_COMB_IN, Float32, 4
                                 ),
                                 24,
                             ),
                             _flat(
                                 load_arg_ptr(
-                                    args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4
+                                    args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4
                                 ),
                                 24,
                             ),
                             _flat(
-                                load_arg_ptr(
-                                    args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
-                                ),
+                                load_arg_ptr(args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4),
                                 20,
                             ),
                             slot_table_mlp_z,
-                            load_arg_i64(args_ptr, BVT33_ARG_REGION_PACKS) * Int64(16),
-                            load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS),
+                            load_arg_i64(args_ptr, BVT_ARG_REGION_PACKS) * Int64(16),
+                            load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS),
                             bank_off_mlp_z,
-                            load_arg_i64(args_ptr, BVT33_ARG_AG_OFF_PACKS),
+                            load_arg_i64(args_ptr, BVT_ARG_AG_OFF_PACKS),
                             cta,
                             tid,
                             rows,
@@ -11999,8 +12844,8 @@ class Bvt33DecodeLayerKernel:
                             ),
                             _sptr(work_ptr, BFloat16, layout.mlp_local_off),
                             slot_table_mlp_z,
-                            load_arg_i64(args_ptr, BVT33_ARG_REGION_PACKS) * Int64(16),
-                            load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS),
+                            load_arg_i64(args_ptr, BVT_ARG_REGION_PACKS) * Int64(16),
+                            load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS),
                             bank_off_mlp_z,
                             t_z,
                             tid,
@@ -12041,8 +12886,8 @@ class Bvt33DecodeLayerKernel:
                             if const_expr(self.use_mxfp8_sh_down):
                                 _shared_expert_down_n64_mxfp8_cta(
                                     _sptr(work_ptr, BFloat16, layout.shared_inter_off),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_W, Uint8),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_S, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_W, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_S, Uint8),
                                     _sptr(work_ptr, BFloat16, layout.shared_out_off),
                                     smem_base,
                                     tile_t,
@@ -12059,8 +12904,8 @@ class Bvt33DecodeLayerKernel:
                             else:
                                 _shared_expert_down_n64_cta(
                                     _sptr(work_ptr, BFloat16, layout.shared_inter_off),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_W, Uint8),
-                                    load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_S, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_W, Uint8),
+                                    load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_S, Uint8),
                                     _sptr(work_ptr, BFloat16, layout.shared_out_off),
                                     smem_partials,
                                     tile_t,
@@ -12077,8 +12922,8 @@ class Bvt33DecodeLayerKernel:
                         else:
                             _shared_expert_down_midm_smem_cta(
                                 _sptr(work_ptr, BFloat16, layout.shared_inter_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_W, Uint8),
-                                load_arg_ptr(args_ptr, BVT33_ARG_SH_DOWN_S, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_W, Uint8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SH_DOWN_S, Uint8),
                                 _sptr(work_ptr, BFloat16, layout.shared_out_off),
                                 smem_base,
                                 tile_t,
@@ -12175,22 +13020,20 @@ class Bvt33DecodeLayerKernel:
 
                             if expert_g >= Int32(0) and g_cnt > Int32(0):
                                 if const_expr(self.is_small_m):
-                                    self._run_bvt33_fc2_smallm_task(
+                                    self._run_bvt_fc2_smallm_task(
                                         _sptr(
                                             work_ptr, Uint8, layout.moe_inter_fp8_off
                                         ),
                                         _sptr(work_ptr, Uint8, layout.moe_inter_sf_off),
+                                        load_arg_ptr(args_ptr, BVT_ARG_W2_CODES, Uint8),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_W2_CODES, Uint8
+                                            args_ptr, BVT_ARG_W2_OFFSETS, Int64, 8
                                         ),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_W2_OFFSETS, Int64, 8
+                                            args_ptr, BVT_ARG_W2_RATES, Uint8, 1
                                         ),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_W2_RATES, Uint8, 1
-                                        ),
-                                        load_arg_ptr(
-                                            args_ptr, BVT33_ARG_W2_SCALES, Uint16, 2
+                                            args_ptr, BVT_ARG_W2_SCALES, Uint16, 2
                                         ),
                                         _sptr(
                                             work_ptr, BFloat16, layout.fc2_routes_off
@@ -12207,22 +13050,20 @@ class Bvt33DecodeLayerKernel:
                                         tid,
                                     )
                                 else:
-                                    self._run_bvt33_fc2_midm_task(
+                                    self._run_bvt_fc2_midm_task(
                                         _sptr(
                                             work_ptr, Uint8, layout.moe_inter_fp8_off
                                         ),
                                         _sptr(work_ptr, Uint8, layout.moe_inter_sf_off),
+                                        load_arg_ptr(args_ptr, BVT_ARG_W2_CODES, Uint8),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_W2_CODES, Uint8
+                                            args_ptr, BVT_ARG_W2_OFFSETS, Int64, 8
                                         ),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_W2_OFFSETS, Int64, 8
+                                            args_ptr, BVT_ARG_W2_RATES, Uint8, 1
                                         ),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_W2_RATES, Uint8, 1
-                                        ),
-                                        load_arg_ptr(
-                                            args_ptr, BVT33_ARG_W2_SCALES, Uint16, 2
+                                            args_ptr, BVT_ARG_W2_SCALES, Uint16, 2
                                         ),
                                         _sptr(
                                             work_ptr, BFloat16, layout.fc2_routes_off
@@ -12344,9 +13185,9 @@ class Bvt33DecodeLayerKernel:
                             else (gen_p4_c + Uint32(1))
                         )
                         slot_table_mlp_c, bank_off_mlp_c = tile_ar_slot_and_bank_offset(
-                            load_arg_ptr(args_ptr, BVT33_ARG_PEER_PTRS, Int64, 8),
+                            load_arg_ptr(args_ptr, BVT_ARG_PEER_PTRS, Int64, 8),
                             ep_mlp_c,
-                            load_arg_i64(args_ptr, BVT33_ARG_BANK_STRIDE_PACKS),
+                            load_arg_i64(args_ptr, BVT_ARG_BANK_STRIDE_PACKS),
                             slot_mode,
                             self.num_banks,
                         )
@@ -12360,20 +13201,20 @@ class Bvt33DecodeLayerKernel:
                                     24,
                                 ),
                                 (
-                                    load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                                    load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                                     if const_expr(self.ffn_only)
                                     else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                                 ),
-                                load_arg_ptr(args_ptr, BVT33_ARG_RESID_OUT, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_RESID_OUT, BFloat16),
                                 _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                                 _sptr(work_ptr, Float32, layout.tile_sq_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16),
-                                load_arg_ptr(args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_STREAM_MEAN, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16),
                                 _flat(
                                     _sptr(work_ptr, Float32, layout.ffn_post_off)
                                     if const_expr(self.run_ffn_fn)
                                     else load_arg_ptr(
-                                        args_ptr, BVT33_ARG_FFN_POST_IN, Float32, 4
+                                        args_ptr, BVT_ARG_FFN_POST_IN, Float32, 4
                                     ),
                                     24,
                                 ),
@@ -12381,28 +13222,28 @@ class Bvt33DecodeLayerKernel:
                                     _sptr(work_ptr, Float32, layout.ffn_comb_off)
                                     if const_expr(self.run_ffn_fn)
                                     else load_arg_ptr(
-                                        args_ptr, BVT33_ARG_FFN_COMB_IN, Float32, 4
+                                        args_ptr, BVT_ARG_FFN_COMB_IN, Float32, 4
                                     ),
                                     24,
                                 ),
                                 _flat(
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4
+                                        args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4
                                     ),
                                     24,
                                 ),
                                 _flat(
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
+                                        args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4
                                     ),
                                     20,
                                 ),
                                 slot_table_mlp_c,
-                                load_arg_i64(args_ptr, BVT33_ARG_REGION_PACKS)
+                                load_arg_i64(args_ptr, BVT_ARG_REGION_PACKS)
                                 * Int64(16),
-                                load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS),
+                                load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS),
                                 bank_off_mlp_c,
-                                load_arg_i64(args_ptr, BVT33_ARG_AG_OFF_PACKS),
+                                load_arg_i64(args_ptr, BVT_ARG_AG_OFF_PACKS),
                                 tile_t,
                                 tid,
                                 rows,
@@ -12427,9 +13268,9 @@ class Bvt33DecodeLayerKernel:
                                 ),
                                 _sptr(work_ptr, BFloat16, layout.mlp_local_off),
                                 slot_table_mlp_c,
-                                load_arg_i64(args_ptr, BVT33_ARG_REGION_PACKS)
+                                load_arg_i64(args_ptr, BVT_ARG_REGION_PACKS)
                                 * Int64(16),
-                                load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS),
+                                load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS),
                                 bank_off_mlp_c,
                                 tile_t,
                                 tid,
@@ -12546,37 +13387,37 @@ class Bvt33DecodeLayerKernel:
                         if const_expr(self.ffn_only)
                         else (gen_p4_s + Uint32(1))
                     )
-                    shard_p4_s = load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS)
+                    shard_p4_s = load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS)
                     region_b_p4_s = load_arg_i64(
-                        args_ptr, BVT33_ARG_REGION_PACKS
+                        args_ptr, BVT_ARG_REGION_PACKS
                     ) * Int64(16)
-                    ag_off_p4_s = load_arg_i64(args_ptr, BVT33_ARG_AG_OFF_PACKS)
+                    ag_off_p4_s = load_arg_i64(args_ptr, BVT_ARG_AG_OFF_PACKS)
                     slot_table_mlp_s, bank_off_mlp_s = tile_ar_slot_and_bank_offset(
-                        load_arg_ptr(args_ptr, BVT33_ARG_PEER_PTRS, Int64, 8),
+                        load_arg_ptr(args_ptr, BVT_ARG_PEER_PTRS, Int64, 8),
                         ep_mlp_s,
-                        load_arg_i64(args_ptr, BVT33_ARG_BANK_STRIDE_PACKS),
+                        load_arg_i64(args_ptr, BVT_ARG_BANK_STRIDE_PACKS),
                         slot_mode,
                         self.num_banks,
                     )
                     eff_resid_mid_s = (
-                        load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                        load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                         if const_expr(self.ffn_only)
                         else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                     )
                     ffn_post_s = _flat(
                         _sptr(work_ptr, Float32, layout.ffn_post_off)
                         if const_expr(self.run_ffn_fn)
-                        else load_arg_ptr(args_ptr, BVT33_ARG_FFN_POST_IN, Float32, 4),
+                        else load_arg_ptr(args_ptr, BVT_ARG_FFN_POST_IN, Float32, 4),
                         24,
                     )
                     ffn_comb_s = _flat(
                         _sptr(work_ptr, Float32, layout.ffn_comb_off)
                         if const_expr(self.run_ffn_fn)
-                        else load_arg_ptr(args_ptr, BVT33_ARG_FFN_COMB_IN, Float32, 4),
+                        else load_arg_ptr(args_ptr, BVT_ARG_FFN_COMB_IN, Float32, 4),
                         24,
                     )
                     ffn_pre_s = _flat(
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4), 24
+                        load_arg_ptr(args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4), 24
                     )
                     topk_ids_s = _flat(_sptr(work_ptr, Int32, layout.topk_ids_off), 24)
                     topk_w_s = _flat(
@@ -12674,23 +13515,21 @@ class Bvt33DecodeLayerKernel:
                             if r0 < rows:
                                 ry0, ry1, ry2, ry3 = mhc_post_update_contract_tile_warp(
                                     eff_resid_mid_s,
-                                    load_arg_ptr(
-                                        args_ptr, BVT33_ARG_RESID_OUT, BFloat16
-                                    ),
+                                    load_arg_ptr(args_ptr, BVT_ARG_RESID_OUT, BFloat16),
                                     _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                                     _sptr(work_ptr, Float32, layout.tile_sq_off),
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16
+                                        args_ptr, BVT_ARG_STREAM_MEAN, BFloat16
                                     ),
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16
+                                        args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16
                                     ),
                                     ffn_post_s,
                                     ffn_comb_s,
                                     ffn_pre_s,
                                     _flat(
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
+                                            args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4
                                         ),
                                         20,
                                     ),
@@ -12707,6 +13546,7 @@ class Bvt33DecodeLayerKernel:
                                     write_stream_mean=self.write_stream_mean,
                                     has_token_scale=False,
                                     store_y_pre=False,
+                                    use_mhc=self.use_mhc,
                                 )
                                 st_shared_v4_u32(
                                     smem_base + (tid << Int32(4)), ry0, ry1, ry2, ry3
@@ -12831,7 +13671,7 @@ class Bvt33DecodeLayerKernel:
                                         mhc_post_update_contract_tile_warp(
                                             eff_resid_mid_s,
                                             load_arg_ptr(
-                                                args_ptr, BVT33_ARG_RESID_OUT, BFloat16
+                                                args_ptr, BVT_ARG_RESID_OUT, BFloat16
                                             ),
                                             _sptr(
                                                 work_ptr,
@@ -12843,12 +13683,12 @@ class Bvt33DecodeLayerKernel:
                                             ),
                                             load_arg_ptr(
                                                 args_ptr,
-                                                BVT33_ARG_STREAM_MEAN,
+                                                BVT_ARG_STREAM_MEAN,
                                                 BFloat16,
                                             ),
                                             load_arg_ptr(
                                                 args_ptr,
-                                                BVT33_ARG_HEAD_HIDDEN,
+                                                BVT_ARG_HEAD_HIDDEN,
                                                 BFloat16,
                                             ),
                                             ffn_post_s,
@@ -12857,7 +13697,7 @@ class Bvt33DecodeLayerKernel:
                                             _flat(
                                                 load_arg_ptr(
                                                     args_ptr,
-                                                    BVT33_ARG_TOKEN_SCALE,
+                                                    BVT_ARG_TOKEN_SCALE,
                                                     Float32,
                                                     4,
                                                 ),
@@ -12876,6 +13716,7 @@ class Bvt33DecodeLayerKernel:
                                             write_stream_mean=self.write_stream_mean,
                                             has_token_scale=False,
                                             store_y_pre=False,
+                                            use_mhc=self.use_mhc,
                                         )
                                     )
                                     st_shared_v4_u32(
@@ -12959,17 +13800,17 @@ class Bvt33DecodeLayerKernel:
                             )
                             mhc_post_update_contract_tile_warp(
                                 eff_resid_mid_s,
-                                load_arg_ptr(args_ptr, BVT33_ARG_RESID_OUT, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_RESID_OUT, BFloat16),
                                 _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                                 _sptr(work_ptr, Float32, layout.tile_sq_off),
-                                load_arg_ptr(args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16),
-                                load_arg_ptr(args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_STREAM_MEAN, BFloat16),
+                                load_arg_ptr(args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16),
                                 ffn_post_s,
                                 ffn_comb_s,
                                 ffn_pre_s,
                                 _flat(
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
+                                        args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4
                                     ),
                                     20,
                                 ),
@@ -12986,6 +13827,7 @@ class Bvt33DecodeLayerKernel:
                                 write_stream_mean=self.write_stream_mean,
                                 has_token_scale=False,
                                 store_y_pre=True,
+                                use_mhc=self.use_mhc,
                             )
                             r += r_stride_p4
 
@@ -13008,7 +13850,7 @@ class Bvt33DecodeLayerKernel:
                                 )
                                 tile_ar_advance_epoch_direct(
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_SIGNAL_PTRS, Int64, 8
+                                        args_ptr, BVT_ARG_SIGNAL_PTRS, Int64, 8
                                     ),
                                     rank,
                                     smem_flag[9].to(Uint32),
@@ -13049,28 +13891,28 @@ class Bvt33DecodeLayerKernel:
                                         ),
                                         _sptr(work_ptr, Float32, layout.tile_sq_off),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_NEXT_NORM_W, norm_dt
+                                            args_ptr, BVT_ARG_NEXT_NORM_W, norm_dt
                                         ),
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_NEXT_Y_NORM, BFloat16
+                                            args_ptr, BVT_ARG_NEXT_Y_NORM, BFloat16
                                         ),
                                         _flat(
                                             load_arg_ptr(
-                                                args_ptr, BVT33_ARG_NEXT_Y_FP8, Uint32
+                                                args_ptr, BVT_ARG_NEXT_Y_FP8, Uint32
                                             ),
                                             32,
                                         ),
                                         _flat(
                                             load_arg_ptr(
                                                 args_ptr,
-                                                BVT33_ARG_NEXT_Y_SF_ROWS,
+                                                BVT_ARG_NEXT_Y_SF_ROWS,
                                                 Uint8,
                                             ),
                                             32,
                                         ),
                                         _flat(
                                             load_arg_ptr(
-                                                args_ptr, BVT33_ARG_NEXT_Y_SF_MMA, Uint8
+                                                args_ptr, BVT_ARG_NEXT_Y_SF_MMA, Uint8
                                             ),
                                             32,
                                         ),
@@ -13099,26 +13941,26 @@ class Bvt33DecodeLayerKernel:
                                     _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                                     _sptr(work_ptr, Float32, layout.tile_sq_off),
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_NEXT_NORM_W, norm_dt
+                                        args_ptr, BVT_ARG_NEXT_NORM_W, norm_dt
                                     ),
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_NEXT_Y_NORM, BFloat16
+                                        args_ptr, BVT_ARG_NEXT_Y_NORM, BFloat16
                                     ),
                                     _flat(
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_NEXT_Y_FP8, Uint32
+                                            args_ptr, BVT_ARG_NEXT_Y_FP8, Uint32
                                         ),
                                         32,
                                     ),
                                     _flat(
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_NEXT_Y_SF_ROWS, Uint8
+                                            args_ptr, BVT_ARG_NEXT_Y_SF_ROWS, Uint8
                                         ),
                                         32,
                                     ),
                                     _flat(
                                         load_arg_ptr(
-                                            args_ptr, BVT33_ARG_NEXT_Y_SF_MMA, Uint8
+                                            args_ptr, BVT_ARG_NEXT_Y_SF_MMA, Uint8
                                         ),
                                         32,
                                     ),
@@ -13183,37 +14025,37 @@ class Bvt33DecodeLayerKernel:
                         if const_expr(self.ffn_only)
                         else (gen_p4_s + Uint32(1))
                     )
-                    shard_p4_s = load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS)
+                    shard_p4_s = load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS)
                     region_b_p4_s = load_arg_i64(
-                        args_ptr, BVT33_ARG_REGION_PACKS
+                        args_ptr, BVT_ARG_REGION_PACKS
                     ) * Int64(16)
-                    ag_off_p4_s = load_arg_i64(args_ptr, BVT33_ARG_AG_OFF_PACKS)
+                    ag_off_p4_s = load_arg_i64(args_ptr, BVT_ARG_AG_OFF_PACKS)
                     slot_table_mlp_s, bank_off_mlp_s = tile_ar_slot_and_bank_offset(
-                        load_arg_ptr(args_ptr, BVT33_ARG_PEER_PTRS, Int64, 8),
+                        load_arg_ptr(args_ptr, BVT_ARG_PEER_PTRS, Int64, 8),
                         ep_mlp_s,
-                        load_arg_i64(args_ptr, BVT33_ARG_BANK_STRIDE_PACKS),
+                        load_arg_i64(args_ptr, BVT_ARG_BANK_STRIDE_PACKS),
                         slot_mode,
                         self.num_banks,
                     )
                     eff_resid_mid_s = (
-                        load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                        load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                         if const_expr(self.ffn_only)
                         else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                     )
                     ffn_post_s = _flat(
                         _sptr(work_ptr, Float32, layout.ffn_post_off)
                         if const_expr(self.run_ffn_fn)
-                        else load_arg_ptr(args_ptr, BVT33_ARG_FFN_POST_IN, Float32, 4),
+                        else load_arg_ptr(args_ptr, BVT_ARG_FFN_POST_IN, Float32, 4),
                         24,
                     )
                     ffn_comb_s = _flat(
                         _sptr(work_ptr, Float32, layout.ffn_comb_off)
                         if const_expr(self.run_ffn_fn)
-                        else load_arg_ptr(args_ptr, BVT33_ARG_FFN_COMB_IN, Float32, 4),
+                        else load_arg_ptr(args_ptr, BVT_ARG_FFN_COMB_IN, Float32, 4),
                         24,
                     )
                     ffn_pre_s = _flat(
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4), 24
+                        load_arg_ptr(args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4), 24
                     )
                     row_packs = Int64(self.hidden_size // 8)
                     mlp_loc_base = Int64(work_ptr.toint()) + Int64(layout.mlp_local_off)
@@ -13247,18 +14089,16 @@ class Bvt33DecodeLayerKernel:
                         )
                         mhc_post_update_contract_tile_warp(
                             eff_resid_mid_s,
-                            load_arg_ptr(args_ptr, BVT33_ARG_RESID_OUT, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_RESID_OUT, BFloat16),
                             _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                             _sptr(work_ptr, Float32, layout.tile_sq_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16),
-                            load_arg_ptr(args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_STREAM_MEAN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16),
                             ffn_post_s,
                             ffn_comb_s,
                             ffn_pre_s,
                             _flat(
-                                load_arg_ptr(
-                                    args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
-                                ),
+                                load_arg_ptr(args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4),
                                 20,
                             ),
                             r,
@@ -13273,6 +14113,7 @@ class Bvt33DecodeLayerKernel:
                             epilogue_mode=self.epilogue_mode,
                             write_stream_mean=self.write_stream_mean,
                             has_token_scale=False,
+                            use_mhc=self.use_mhc,
                         )
                         r += r_stride_p4
                     cute.arch.sync_threads()
@@ -13294,7 +14135,7 @@ class Bvt33DecodeLayerKernel:
                                 )
                                 tile_ar_advance_epoch_direct(
                                     load_arg_ptr(
-                                        args_ptr, BVT33_ARG_SIGNAL_PTRS, Int64, 8
+                                        args_ptr, BVT_ARG_SIGNAL_PTRS, Int64, 8
                                     ),
                                     rank,
                                     smem_flag[9].to(Uint32),
@@ -13316,37 +14157,35 @@ class Bvt33DecodeLayerKernel:
                 ep_mlp_f = (
                     gen_p4_f if const_expr(self.ffn_only) else (gen_p4_f + Uint32(1))
                 )
-                shard_p4_f = load_arg_i64(args_ptr, BVT33_ARG_SHARD_PACKS)
-                region_b_p4_f = load_arg_i64(args_ptr, BVT33_ARG_REGION_PACKS) * Int64(
-                    16
-                )
-                ag_off_p4_f = load_arg_i64(args_ptr, BVT33_ARG_AG_OFF_PACKS)
+                shard_p4_f = load_arg_i64(args_ptr, BVT_ARG_SHARD_PACKS)
+                region_b_p4_f = load_arg_i64(args_ptr, BVT_ARG_REGION_PACKS) * Int64(16)
+                ag_off_p4_f = load_arg_i64(args_ptr, BVT_ARG_AG_OFF_PACKS)
                 slot_table_mlp_f, bank_off_mlp_f = tile_ar_slot_and_bank_offset(
-                    load_arg_ptr(args_ptr, BVT33_ARG_PEER_PTRS, Int64, 8),
+                    load_arg_ptr(args_ptr, BVT_ARG_PEER_PTRS, Int64, 8),
                     ep_mlp_f,
-                    load_arg_i64(args_ptr, BVT33_ARG_BANK_STRIDE_PACKS),
+                    load_arg_i64(args_ptr, BVT_ARG_BANK_STRIDE_PACKS),
                     slot_mode,
                     self.num_banks,
                 )
                 eff_resid_mid_f = (
-                    load_arg_ptr(args_ptr, BVT33_ARG_RESID_IN, BFloat16)
+                    load_arg_ptr(args_ptr, BVT_ARG_RESID_IN, BFloat16)
                     if const_expr(self.ffn_only)
                     else _sptr(work_ptr, BFloat16, layout.resid_mid_off)
                 )
                 ffn_post_f = _flat(
                     _sptr(work_ptr, Float32, layout.ffn_post_off)
                     if const_expr(self.run_ffn_fn)
-                    else load_arg_ptr(args_ptr, BVT33_ARG_FFN_POST_IN, Float32, 4),
+                    else load_arg_ptr(args_ptr, BVT_ARG_FFN_POST_IN, Float32, 4),
                     24,
                 )
                 ffn_comb_f = _flat(
                     _sptr(work_ptr, Float32, layout.ffn_comb_off)
                     if const_expr(self.run_ffn_fn)
-                    else load_arg_ptr(args_ptr, BVT33_ARG_FFN_COMB_IN, Float32, 4),
+                    else load_arg_ptr(args_ptr, BVT_ARG_FFN_COMB_IN, Float32, 4),
                     24,
                 )
                 ffn_pre_f = _flat(
-                    load_arg_ptr(args_ptr, BVT33_ARG_NEXT_PRE_MIX, Float32, 4), 24
+                    load_arg_ptr(args_ptr, BVT_ARG_NEXT_PRE_MIX, Float32, 4), 24
                 )
                 row_packs = Int64(self.hidden_size // 8)
                 mlp_loc_base = Int64(work_ptr.toint()) + Int64(layout.mlp_local_off)
@@ -13381,18 +14220,16 @@ class Bvt33DecodeLayerKernel:
                         )
                         mhc_post_update_contract_tile_warp(
                             eff_resid_mid_f,
-                            load_arg_ptr(args_ptr, BVT33_ARG_RESID_OUT, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_RESID_OUT, BFloat16),
                             _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                             _sptr(work_ptr, Float32, layout.tile_sq_off),
-                            load_arg_ptr(args_ptr, BVT33_ARG_STREAM_MEAN, BFloat16),
-                            load_arg_ptr(args_ptr, BVT33_ARG_HEAD_HIDDEN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_STREAM_MEAN, BFloat16),
+                            load_arg_ptr(args_ptr, BVT_ARG_HEAD_HIDDEN, BFloat16),
                             ffn_post_f,
                             ffn_comb_f,
                             ffn_pre_f,
                             _flat(
-                                load_arg_ptr(
-                                    args_ptr, BVT33_ARG_TOKEN_SCALE, Float32, 4
-                                ),
+                                load_arg_ptr(args_ptr, BVT_ARG_TOKEN_SCALE, Float32, 4),
                                 20,
                             ),
                             r,
@@ -13407,6 +14244,7 @@ class Bvt33DecodeLayerKernel:
                             epilogue_mode=self.epilogue_mode,
                             write_stream_mean=self.write_stream_mean,
                             has_token_scale=False,
+                            use_mhc=self.use_mhc,
                         )
                         r += Int32(self.num_warps)
                     tile_t += grid_ctas
@@ -13436,7 +14274,7 @@ class Bvt33DecodeLayerKernel:
                                 smem_flag[8] + Int32(1),
                             )
                             tile_ar_advance_epoch_direct(
-                                load_arg_ptr(args_ptr, BVT33_ARG_SIGNAL_PTRS, Int64, 8),
+                                load_arg_ptr(args_ptr, BVT_ARG_SIGNAL_PTRS, Int64, 8),
                                 rank,
                                 smem_flag[9].to(Uint32),
                                 ar_delta,
@@ -13461,15 +14299,13 @@ class Bvt33DecodeLayerKernel:
                     rmsnorm_mxfp8_tile_warp(
                         _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                         _sptr(work_ptr, Float32, layout.tile_sq_off),
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_NORM_W, norm_dt),
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_NORM, BFloat16),
-                        _flat(load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_FP8, Uint32), 32),
+                        load_arg_ptr(args_ptr, BVT_ARG_NEXT_NORM_W, norm_dt),
+                        load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_NORM, BFloat16),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_FP8, Uint32), 32),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_SF_ROWS, Uint8), 32
+                            load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_SF_ROWS, Uint8), 32
                         ),
-                        _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_SF_MMA, Uint8), 32
-                        ),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_SF_MMA, Uint8), 32),
                         warp,
                         end_tile_t,
                         lane,
@@ -13494,15 +14330,13 @@ class Bvt33DecodeLayerKernel:
                     rmsnorm_mxfp8_tile_warp(
                         _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                         _sptr(work_ptr, Float32, layout.tile_sq_off),
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_NORM_W, norm_dt),
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_NORM, BFloat16),
-                        _flat(load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_FP8, Uint32), 32),
+                        load_arg_ptr(args_ptr, BVT_ARG_NEXT_NORM_W, norm_dt),
+                        load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_NORM, BFloat16),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_FP8, Uint32), 32),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_SF_ROWS, Uint8), 32
+                            load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_SF_ROWS, Uint8), 32
                         ),
-                        _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_SF_MMA, Uint8), 32
-                        ),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_SF_MMA, Uint8), 32),
                         warp + Int32(4),
                         end_tile_t,
                         lane,
@@ -13558,7 +14392,7 @@ class Bvt33DecodeLayerKernel:
                 if cta == Int32(0) and tid == Int32(0):
                     if const_expr(self.world_size > 1):
                         tile_ar_advance_epoch_direct(
-                            load_arg_ptr(args_ptr, BVT33_ARG_SIGNAL_PTRS, Int64, 8),
+                            load_arg_ptr(args_ptr, BVT_ARG_SIGNAL_PTRS, Int64, 8),
                             rank,
                             smem_flag[9].to(Uint32),
                             ar_delta,
@@ -13581,15 +14415,13 @@ class Bvt33DecodeLayerKernel:
                     rmsnorm_mxfp8_tile_warp(
                         _sptr(work_ptr, BFloat16, layout.y_pre_norm_off),
                         _sptr(work_ptr, Float32, layout.tile_sq_off),
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_NORM_W, norm_dt),
-                        load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_NORM, BFloat16),
-                        _flat(load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_FP8, Uint32), 32),
+                        load_arg_ptr(args_ptr, BVT_ARG_NEXT_NORM_W, norm_dt),
+                        load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_NORM, BFloat16),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_FP8, Uint32), 32),
                         _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_SF_ROWS, Uint8), 32
+                            load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_SF_ROWS, Uint8), 32
                         ),
-                        _flat(
-                            load_arg_ptr(args_ptr, BVT33_ARG_NEXT_Y_SF_MMA, Uint8), 32
-                        ),
+                        _flat(load_arg_ptr(args_ptr, BVT_ARG_NEXT_Y_SF_MMA, Uint8), 32),
                         ot // Int32(self.num_tiles),
                         ot % Int32(self.num_tiles),
                         lane,
@@ -13617,16 +14449,16 @@ class Bvt33DecodeLayerKernel:
                 )
 
 
-class Bvt33DecodeFfnKernel(Bvt33DecodeLayerKernel):
-    """Standalone persistent FFN-only BVT33 decode megakernel (skips invRoPE/WO/Attn-AR)."""
+class BvtDecodeFfnKernel(BvtDecodeLayerKernel):
+    """Standalone persistent FFN-only BVT decode megakernel (skips invRoPE/WO/Attn-AR)."""
 
     def __init__(self, **kwargs) -> None:
         kwargs["ffn_only"] = True
         super().__init__(**kwargs)
 
 
-class _CompiledBvt33DecodeBundle:
-    """Cached rank- and phase-independent compiled BVT33 decode cubin bundle."""
+class _CompiledBvtDecodeBundle:
+    """Cached rank- and phase-independent compiled BVT decode cubin bundle."""
 
     def __init__(self, compiled, kernel, layout, measured_bpsm):
         self.compiled = compiled
@@ -13636,7 +14468,7 @@ class _CompiledBvt33DecodeBundle:
 
 
 @program_cache(scope="preparation")
-def _compile_bvt33_decode_cubin(
+def _compile_bvt_decode_cubin(
     ordinal: int,
     *,
     hidden_size: int = 5120,
@@ -13651,10 +14483,16 @@ def _compile_bvt33_decode_cubin(
     max_tokens: int = 16,
     tile_layout: str = "hyb_n32k64",
     sign_xor_mode: str = "hash_msb_d2",
+    w1_sign_xor_mode: str | None = None,
+    w2_sign_xor_mode: str | None = None,
+    allow_dual2_w1: bool = False,
+    allow_dual2_w2: bool = False,
+    allow_dual2_hi_w1: bool = False,
+    allow_dual2_hi_w2: bool = False,
     lut_entries: int = 4096,
     apply_h128_in: bool = True,
     apply_h128_mid: bool = True,
-    rate_k_step: tuple[int, ...] = _BVT33_N32K64_RATE_K_STEP,
+    rate_k_step: tuple[int, ...] = _BVT_N32K64_RATE_K_STEP,
     rate_s_bits: tuple[int, ...] = N32K64_RATE_SBITS_FLAGSHIP,
     rate_s_bits_packed: int | None = None,
     transport: str | None = None,
@@ -13685,6 +14523,7 @@ def _compile_bvt33_decode_cubin(
     emit_next_mxfp8: bool = True,
     num_banks: int = LAMPORT_NUM_BANKS,
     ffn_only: bool = False,
+    use_mhc: bool = True,
     use_pdl: bool = True,
 ):
     eff_transport, eff_mlp_transport, eff_wire_mode = (
@@ -13697,7 +14536,7 @@ def _compile_bvt33_decode_cubin(
             check_mlp_transport=True,
         )
     )
-    kernel_cls = Bvt33DecodeFfnKernel if ffn_only else Bvt33DecodeLayerKernel
+    kernel_cls = BvtDecodeFfnKernel if ffn_only else BvtDecodeLayerKernel
     kernel = kernel_cls(
         hidden_size=hidden_size,
         inter_local=inter_local,
@@ -13712,6 +14551,12 @@ def _compile_bvt33_decode_cubin(
         max_tokens=max_tokens,
         tile_layout=tile_layout,
         sign_xor_mode=sign_xor_mode,
+        w1_sign_xor_mode=w1_sign_xor_mode,
+        w2_sign_xor_mode=w2_sign_xor_mode,
+        allow_dual2_w1=allow_dual2_w1,
+        allow_dual2_w2=allow_dual2_w2,
+        allow_dual2_hi_w1=allow_dual2_hi_w1,
+        allow_dual2_hi_w2=allow_dual2_hi_w2,
         lut_entries=lut_entries,
         apply_h128_in=apply_h128_in,
         apply_h128_mid=apply_h128_mid,
@@ -13745,14 +14590,15 @@ def _compile_bvt33_decode_cubin(
         swiglu_limit=swiglu_limit,
         emit_next_mxfp8=emit_next_mxfp8,
         num_banks=num_banks,
+        use_mhc=use_mhc,
         use_pdl=use_pdl,
     )
     fake_args = (
         *(
             make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1)
-            for _ in range(BVT33_ARG_NUM_PTRS)
+            for _ in range(BVT_ARG_NUM_PTRS)
         ),
-        *(Int64(0) for _ in range(BVT33_ARG_NUM_SCALARS)),
+        *(Int64(0) for _ in range(BVT_ARG_NUM_SCALARS)),
         make_ptr(
             Uint8, 256, cute.AddressSpace.gmem, assumed_align=256
         ),  # scratch (sync)
@@ -13777,6 +14623,12 @@ def _compile_bvt33_decode_cubin(
         max_tokens,
         kernel.tile_layout,
         kernel.sign_xor_mode,
+        kernel.w1_sign_xor_mode,
+        kernel.w2_sign_xor_mode,
+        kernel.allow_dual2_w1,
+        kernel.allow_dual2_w2,
+        kernel.allow_dual2_hi_w1,
+        kernel.allow_dual2_hi_w2,
         kernel.lut_entries,
         kernel.apply_h128_in,
         kernel.apply_h128_mid,
@@ -13810,19 +14662,24 @@ def _compile_bvt33_decode_cubin(
         emit_next_mxfp8,
         num_banks,
         ffn_only,
+        kernel.use_mhc,
         use_pdl,
     )
+    opt_level = 2 if kernel.is_small_m else 3
     with torch.cuda.device(ordinal):
         compiled = b12x_compile(
             kernel,
             *fake_args,
             current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key(
-                "decode.bvt33_ffn" if ffn_only else "decode.bvt33_layer",
-                7 if not kernel.is_small_m else 4,
+                "decode.bvt_ffn" if ffn_only else "decode.bvt_layer",
+                9 if not kernel.is_small_m else 6,
                 key,
             ),
-            options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
+            options=(
+                f"--opt-level {opt_level} "
+                f"--ptxas-options=--maxrregcount={kernel.max_rregcount}"
+            ),
         )
         measured_bpsm = query_persistent_blocks_per_sm(
             compiled,
@@ -13831,12 +14688,12 @@ def _compile_bvt33_decode_cubin(
             device=ordinal,
         )
     layout = kernel.scratch_layout()
-    bundle = _CompiledBvt33DecodeBundle(compiled, kernel, layout, measured_bpsm)
+    bundle = _CompiledBvtDecodeBundle(compiled, kernel, layout, measured_bpsm)
     return attach_programs(bundle, compiled)
 
 
 @program_cache(scope="preparation")
-def compile_bvt33_decode_layer(
+def compile_bvt_decode_layer(
     ordinal: int = 0,
     *,
     hidden_size: int = 5120,
@@ -13852,10 +14709,16 @@ def compile_bvt33_decode_layer(
     max_tokens: int = 16,
     tile_layout: str = "hyb_n32k64",
     sign_xor_mode: str = "hash_msb_d2",
+    w1_sign_xor_mode: str | None = None,
+    w2_sign_xor_mode: str | None = None,
+    allow_dual2_w1: bool = False,
+    allow_dual2_w2: bool = False,
+    allow_dual2_hi_w1: bool = False,
+    allow_dual2_hi_w2: bool = False,
     lut_entries: int = 4096,
     apply_h128_in: bool = True,
     apply_h128_mid: bool = True,
-    rate_k_step: tuple[int, ...] = _BVT33_N32K64_RATE_K_STEP,
+    rate_k_step: tuple[int, ...] = _BVT_N32K64_RATE_K_STEP,
     rate_s_bits: tuple[int, ...] = N32K64_RATE_SBITS_FLAGSHIP,
     rate_s_bits_packed: int | None = None,
     transport: str | None = None,
@@ -13888,16 +14751,17 @@ def compile_bvt33_decode_layer(
     slot_bias: int = 0,
     num_banks: int = LAMPORT_NUM_BANKS,
     ffn_only: bool = False,
+    use_mhc: bool = True,
     use_pdl: bool = True,
 ) -> Callable:
-    """Compile and cache a single-launch persistent BVT33 HYB-E4M3 decode megakernel."""
+    """Compile and cache a single-launch persistent BVT HYB-E4M3 decode megakernel."""
     if (
         isinstance(rank, bool)
         or not isinstance(rank, int)
         or not 0 <= rank < world_size
     ):
         raise ValueError(f"rank {rank!r} out of [0, {world_size})")
-    bundle = _compile_bvt33_decode_cubin(
+    bundle = _compile_bvt_decode_cubin(
         ordinal,
         hidden_size=hidden_size,
         inter_local=inter_local,
@@ -13911,6 +14775,12 @@ def compile_bvt33_decode_layer(
         max_tokens=max_tokens,
         tile_layout=tile_layout,
         sign_xor_mode=sign_xor_mode,
+        w1_sign_xor_mode=w1_sign_xor_mode,
+        w2_sign_xor_mode=w2_sign_xor_mode,
+        allow_dual2_w1=allow_dual2_w1,
+        allow_dual2_w2=allow_dual2_w2,
+        allow_dual2_hi_w1=allow_dual2_hi_w1,
+        allow_dual2_hi_w2=allow_dual2_hi_w2,
         lut_entries=lut_entries,
         apply_h128_in=apply_h128_in,
         apply_h128_mid=apply_h128_mid,
@@ -13945,6 +14815,7 @@ def compile_bvt33_decode_layer(
         emit_next_mxfp8=emit_next_mxfp8,
         num_banks=num_banks,
         ffn_only=ffn_only,
+        use_mhc=use_mhc,
         use_pdl=use_pdl,
     )
     compiled = bundle.compiled
@@ -13972,6 +14843,7 @@ def compile_bvt33_decode_layer(
         lut_u16: torch.Tensor,
         router_w: torch.Tensor,
         scratch: torch.Tensor,
+        w2_lut_u16: torch.Tensor | None = None,
         work_scratch: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         cos_sin: torch.Tensor | None = None,
@@ -14076,24 +14948,25 @@ def compile_bvt33_decode_layer(
             ):
                 if val is None:
                     missing_tensors.append(name)
-        if kernel.run_ffn_fn:
-            for name, val in (
-                ("ffn_fn", ffn_fn),
-                ("ffn_scale", ffn_scale),
-                ("ffn_bias", ffn_bias),
-            ):
-                if val is None:
-                    missing_tensors.append(name)
-        else:
-            if ffn_post_in is None:
-                missing_tensors.append("ffn_post_in")
-            if ffn_comb_in is None:
-                missing_tensors.append("ffn_comb_in")
-            if (
-                kernel.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
-                and next_pre_mix is None
-            ):
-                missing_tensors.append("next_pre_mix")
+        if kernel.use_mhc:
+            if kernel.run_ffn_fn:
+                for name, val in (
+                    ("ffn_fn", ffn_fn),
+                    ("ffn_scale", ffn_scale),
+                    ("ffn_bias", ffn_bias),
+                ):
+                    if val is None:
+                        missing_tensors.append(name)
+            else:
+                if ffn_post_in is None:
+                    missing_tensors.append("ffn_post_in")
+                if ffn_comb_in is None:
+                    missing_tensors.append("ffn_comb_in")
+                if (
+                    kernel.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
+                    and next_pre_mix is None
+                ):
+                    missing_tensors.append("next_pre_mix")
         if kernel.write_stream_mean and stream_mean is None:
             missing_tensors.append("stream_mean")
         if kernel.epilogue_mode != EPILOGUE_POST_ONLY:
@@ -14119,7 +14992,7 @@ def compile_bvt33_decode_layer(
             missing_tensors.append("head_hidden")
         if missing_tensors:
             raise ValueError(
-                "Bvt33DecodeLayerKernel missing required tensor(s) for compiled features: "
+                "BvtDecodeLayerKernel missing required tensor(s) for compiled features: "
                 + ", ".join(missing_tensors)
             )
         lut_nbytes = int(lut_u16.numel()) * int(lut_u16.element_size())
@@ -14129,6 +15002,13 @@ def compile_bvt33_decode_layer(
                 f"lut_u16 too small: need {req_lut_nbytes} B for "
                 f"lut_entries={kernel.lut_entries}, got {lut_nbytes} B"
             )
+        if w2_lut_u16 is not None:
+            w2_lut_nbytes = int(w2_lut_u16.numel()) * int(w2_lut_u16.element_size())
+            if w2_lut_nbytes < req_lut_nbytes:
+                raise ValueError(
+                    f"w2_lut_u16 too small: need {req_lut_nbytes} B for "
+                    f"lut_entries={kernel.lut_entries}, got {w2_lut_nbytes} B"
+                )
         if work_scratch is None:
             if scratch.numel() * scratch.element_size() < layout.total_bytes:
                 raise ValueError(
@@ -14155,7 +15035,7 @@ def compile_bvt33_decode_layer(
         )
         if kernel.world_size > 1:
             validate_tile_ar_ipc_params(
-                label="Bvt33DecodeLayerKernel",
+                label="BvtDecodeLayerKernel",
                 world_size=kernel.world_size,
                 tokens=m,
                 hidden_size=kernel.hidden_size,
@@ -14204,7 +15084,7 @@ def compile_bvt33_decode_layer(
                 run.measured_blocks_per_sm = measured_bpsm
         if measured_bpsm == 0:
             raise RuntimeError(
-                "Bvt33DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
+                "BvtDecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
             )
         if measured_bpsm is None and torch.cuda.is_initialized():
             with torch.cuda.device(target_dev):
@@ -14224,7 +15104,7 @@ def compile_bvt33_decode_layer(
                     capturing_now = torch.cuda.is_current_stream_capturing()
             if capturing_now:
                 raise RuntimeError(
-                    "Bvt33DecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
+                    "BvtDecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
                     "call load_programs() or run one eager warmup launch before capturing"
                 )
         active_sms = max(1, int(get_active_sm_count(target_dev, stream=eff_stream)))
@@ -14232,9 +15112,7 @@ def compile_bvt33_decode_layer(
             active_sms,
             device=target_dev,
             stream=eff_stream,
-            owner=(
-                "Bvt33DecodeFfnKernel" if kernel.ffn_only else "Bvt33DecodeLayerKernel"
-            ),
+            owner=("BvtDecodeFfnKernel" if kernel.ffn_only else "BvtDecodeLayerKernel"),
         )
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
@@ -14301,6 +15179,7 @@ def compile_bvt33_decode_layer(
             _p(next_pre_mix, fb_pre_mix),
             _p(stream_mean, fb),
             _p(head_hidden, fb),
+            _p(w2_lut_u16, int(lut_u16.data_ptr())),
         )
         stream_int = (
             eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
@@ -14360,12 +15239,12 @@ def compile_bvt33_decode_layer(
 
 
 __all__ = [
-    "Bvt33DecodeFfnKernel",
-    "Bvt33DecodeLayerKernel",
-    "Bvt33DecodeScratchLayout",
-    "_compile_bvt33_decode_cubin",
-    "bvt33_decode_split_k_params",
-    "compile_bvt33_decode_layer",
-    "compute_bvt33_decode_scratch_layout",
-    "init_bvt33_decode_scratch",
+    "BvtDecodeFfnKernel",
+    "BvtDecodeLayerKernel",
+    "BvtDecodeScratchLayout",
+    "_compile_bvt_decode_cubin",
+    "bvt_decode_split_k_params",
+    "compile_bvt_decode_layer",
+    "compute_bvt_decode_scratch_layout",
+    "init_bvt_decode_scratch",
 ]

@@ -10065,6 +10065,131 @@ def _pv_one_vc_cross_glm_next_mg2(
 
 
 @cute.jit
+def _prefetch_glm_rope_u32x8(
+    kv_cache_u8: cute.Tensor,
+    index_base_ptr: Int64,
+    warp_first_cand: Int32,
+    valid_count: Int32,
+    lane: Int32,
+    page_block_size: Int32,
+    stride_kv_block: Int64,
+    base_delta: Int64 = Int64(0),
+    *,
+    coherent_loads: cutlass.Constexpr = False,
+    has_base_delta: cutlass.Constexpr = False,
+):
+    b00 = Uint32(0)
+    b01 = Uint32(0)
+    b10 = Uint32(0)
+    b11 = Uint32(0)
+    b20 = Uint32(0)
+    b21 = Uint32(0)
+    b30 = Uint32(0)
+    b31 = Uint32(0)
+    if warp_first_cand < valid_count:
+        gid = lane >> Int32(2)
+        tid = lane & Int32(3)
+        entry = warp_first_cand + gid
+        idx = _ld_valid_global_index_i32(
+            index_base_ptr, entry, valid_count, coherent_loads=coherent_loads
+        )
+        rope_base = _glm_rope_base_off(idx, page_block_size, stride_kv_block)
+        if cutlass.const_expr(has_base_delta):
+            rope_base = rope_base + base_delta
+        t2 = tid * Int32(2)
+        b00 = _ld_global_glm_rope_u32(
+            kv_cache_u8, rope_base, Int32(0) + t2, coherent_loads=coherent_loads
+        )
+        b01 = _ld_global_glm_rope_u32(
+            kv_cache_u8, rope_base, Int32(8) + t2, coherent_loads=coherent_loads
+        )
+        b10 = _ld_global_glm_rope_u32(
+            kv_cache_u8, rope_base, Int32(16) + t2, coherent_loads=coherent_loads
+        )
+        b11 = _ld_global_glm_rope_u32(
+            kv_cache_u8, rope_base, Int32(24) + t2, coherent_loads=coherent_loads
+        )
+        b20 = _ld_global_glm_rope_u32(
+            kv_cache_u8, rope_base, Int32(32) + t2, coherent_loads=coherent_loads
+        )
+        b21 = _ld_global_glm_rope_u32(
+            kv_cache_u8, rope_base, Int32(40) + t2, coherent_loads=coherent_loads
+        )
+        b30 = _ld_global_glm_rope_u32(
+            kv_cache_u8, rope_base, Int32(48) + t2, coherent_loads=coherent_loads
+        )
+        b31 = _ld_global_glm_rope_u32(
+            kv_cache_u8, rope_base, Int32(56) + t2, coherent_loads=coherent_loads
+        )
+    return b00, b01, b10, b11, b20, b21, b30, b31
+
+
+@cute.jit
+def _s2_qk_rope_mma_prefetched_glm(
+    qk00,
+    qk01,
+    qk02,
+    qk03,
+    qk10,
+    qk11,
+    qk12,
+    qk13,
+    q_rope_regs0,
+    q_rope_regs1,
+    b00,
+    b01,
+    b10,
+    b11,
+    b20,
+    b21,
+    b30,
+    b31,
+    warp_first_cand: Int32,
+    valid_count: Int32,
+    *,
+    n_hg: cutlass.Constexpr = 2,
+    valid_hpb: cutlass.Constexpr = 16,
+):
+    hi0 = cutlass.const_expr(valid_hpb > 8)
+    if warp_first_cand < valid_count:
+        bs = ((b00, b01), (b10, b11), (b20, b21), (b30, b31))
+        for ks in cutlass.range_constexpr(4):
+            b0, b1 = bs[ks]
+            base = Int32(ks) * Int32(4)
+            d0, d1, d2, d3 = mma_m16n8k16_f32_bf16(
+                qk00,
+                qk01,
+                qk02,
+                qk03,
+                q_rope_regs0[base + 0],
+                q_rope_regs0[base + 1],
+                q_rope_regs0[base + 2],
+                q_rope_regs0[base + 3],
+                b0,
+                b1,
+            )
+            qk00 = d0
+            qk01 = d1
+            if cutlass.const_expr(hi0):
+                qk02 = d2
+                qk03 = d3
+            if cutlass.const_expr(n_hg == 2):
+                qk10, qk11, qk12, qk13 = mma_m16n8k16_f32_bf16(
+                    qk10,
+                    qk11,
+                    qk12,
+                    qk13,
+                    q_rope_regs1[base + 0],
+                    q_rope_regs1[base + 1],
+                    q_rope_regs1[base + 2],
+                    q_rope_regs1[base + 3],
+                    b0,
+                    b1,
+                )
+    return qk00, qk01, qk02, qk03, qk10, qk11, qk12, qk13
+
+
+@cute.jit
 def _run_glm_next_fp8_pipelined(
     topk_row: cute.Tensor,
     q_fp8_g0: Int32,
@@ -10105,8 +10230,24 @@ def _run_glm_next_fp8_pipelined(
     valid_hpb: cutlass.Constexpr = 16,
     skip_scale: cutlass.Constexpr = False,
     coherent_loads: cutlass.Constexpr = False,
+    has_rope: cutlass.Constexpr = False,
+    d_rope: cutlass.Constexpr = 0,
+    scale_format: cutlass.Constexpr = 1,
+    fp8_rope: cutlass.Constexpr = False,
+    has_extra: cutlass.Constexpr = False,
+    page_block_size: cutlass.Constexpr = 64,
+    pbs_extra: cutlass.Constexpr = 64,
+    q_rope_regs0=None,
+    q_rope_regs1=None,
+    kv_cache_u8=None,
+    extra_kv_cache_u8=None,
+    extra_row=None,
+    active_main_tiles: Int32 = Int32(0),
+    extra_section_len: Int32 = Int32(0),
+    stride_kv_block: Int64 = Int64(0),
+    stride_extra_kv_block: Int64 = Int64(0),
 ):
-    """Register-recycled, zero-spill GLM_NEXT FP8 prefill loop.
+    """Register-recycled, zero-spill GLM_NEXT / GLM_NSA FP8 prefill loop.
 
     Stacks register recycling and latency hiding onto single-pass FP16 HMMA
     XV-NoPE while preserving a >100% tile IO prefetch window:
@@ -10200,6 +10341,13 @@ def _run_glm_next_fp8_pipelined(
         qsc10_all = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
         qsc11_all = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
 
+    if cutlass.const_expr(has_extra and has_rope):
+        extra_kv_delta = get_ptr_as_int64(
+            extra_kv_cache_u8, Int64(0)
+        ) - get_ptr_as_int64(kv_cache_u8, Int64(0))
+    else:
+        extra_kv_delta = Int64(0)
+
     for lc in cutlass.range(loop_tiles, unroll=1):
         ci = Int32(lc)
         buf = ci & Int32(1)
@@ -10207,18 +10355,89 @@ def _run_glm_next_fp8_pipelined(
         v_lane_base = kv_fp8_b + v_lane_off
 
         split_start = ci * Int32(_CAND_WINDOW)
+        sec_len_now = section_len
+        if cutlass.const_expr(has_extra):
+            if ci >= active_main_tiles:
+                cis = ci - active_main_tiles
+                split_start = cis * Int32(_CAND_WINDOW)
+                sec_len_now = extra_section_len
         split_end = split_start + Int32(_CAND_WINDOW)
-        if split_end > section_len:
-            split_end = section_len
+        if split_end > sec_len_now:
+            split_end = sec_len_now
         idx_ptr = get_ptr_as_int64(topk_row, split_start)
+        if cutlass.const_expr(has_extra):
+            if ci >= active_main_tiles:
+                idx_ptr = get_ptr_as_int64(extra_row, split_start)
 
-        # Prefetch candidate indices before QK so GMEM/L2 latency hides behind QK.
+        # Prefetch candidate indices and K-RoPE BF16 payloads for GLM_NSA
+        # before QK-NoPE so global and L2 latency hides behind FP8 QK MMAs.
         idx0 = Int32(-1)
         if split_start + cand_e0 < split_end:
             idx0 = _ld_global_index_i32(idx_ptr, cand_e0, coherent_loads=coherent_loads)
         idx1 = Int32(-1)
         if split_start + cand_e1 < split_end:
             idx1 = _ld_global_index_i32(idx_ptr, cand_e1, coherent_loads=coherent_loads)
+        if cutlass.const_expr(
+            n_hg == 1
+            and has_rope
+            and scale_format == 1
+            and not fp8_rope
+            and d_rope == 64
+        ):
+            rb00 = Uint32(0)
+            rb01 = Uint32(0)
+            rb10 = Uint32(0)
+            rb11 = Uint32(0)
+            rb20 = Uint32(0)
+            rb21 = Uint32(0)
+            rb30 = Uint32(0)
+            rb31 = Uint32(0)
+            if cutlass.const_expr(has_extra):
+                if ci < active_main_tiles:
+                    rb00, rb01, rb10, rb11, rb20, rb21, rb30, rb31 = (
+                        _prefetch_glm_rope_u32x8(
+                            kv_cache_u8,
+                            idx_ptr,
+                            warp_first_cand,
+                            split_end - split_start,
+                            lane,
+                            Int32(page_block_size),
+                            stride_kv_block,
+                            Int64(0),
+                            coherent_loads=coherent_loads,
+                            has_base_delta=False,
+                        )
+                    )
+                else:
+                    rb00, rb01, rb10, rb11, rb20, rb21, rb30, rb31 = (
+                        _prefetch_glm_rope_u32x8(
+                            kv_cache_u8,
+                            idx_ptr,
+                            warp_first_cand,
+                            split_end - split_start,
+                            lane,
+                            Int32(pbs_extra),
+                            stride_extra_kv_block,
+                            extra_kv_delta,
+                            coherent_loads=coherent_loads,
+                            has_base_delta=True,
+                        )
+                    )
+            else:
+                rb00, rb01, rb10, rb11, rb20, rb21, rb30, rb31 = (
+                    _prefetch_glm_rope_u32x8(
+                        kv_cache_u8,
+                        idx_ptr,
+                        warp_first_cand,
+                        split_end - split_start,
+                        lane,
+                        Int32(page_block_size),
+                        stride_kv_block,
+                        Int64(0),
+                        coherent_loads=coherent_loads,
+                        has_base_delta=False,
+                    )
+                )
 
         # --- S1: pipelined FP8 QK-NoPE + hoisted inline K/V scales ---
         (
@@ -10255,6 +10474,112 @@ def _run_glm_next_fp8_pipelined(
             n_hg=n_hg,
             valid_hpb=valid_hpb,
         )
+
+        if cutlass.const_expr(
+            n_hg == 1
+            and has_rope
+            and scale_format == 1
+            and not fp8_rope
+            and d_rope == 64
+        ):
+            qk00, qk01, qk02, qk03, qk10, qk11, qk12, qk13 = (
+                _s2_qk_rope_mma_prefetched_glm(
+                    qk00,
+                    qk01,
+                    qk02,
+                    qk03,
+                    qk10,
+                    qk11,
+                    qk12,
+                    qk13,
+                    q_rope_regs0,
+                    q_rope_regs1,
+                    rb00,
+                    rb01,
+                    rb10,
+                    rb11,
+                    rb20,
+                    rb21,
+                    rb30,
+                    rb31,
+                    warp_first_cand,
+                    split_end - split_start,
+                    n_hg=n_hg,
+                    valid_hpb=valid_hpb,
+                )
+            )
+        elif cutlass.const_expr(has_rope):
+            qk0_r = [qk00, qk01, qk02, qk03]
+            qk1_r = [qk10, qk11, qk12, qk13]
+            if cutlass.const_expr(has_extra):
+                if ci < active_main_tiles:
+                    qk0_r, qk1_r = s2_qk_rope_regs_mg_glm(
+                        qk0_r,
+                        qk1_r,
+                        q_rope_regs0,
+                        q_rope_regs1,
+                        kv_cache_u8,
+                        idx_ptr,
+                        warp_first_cand,
+                        split_end - split_start,
+                        lane,
+                        Int32(page_block_size),
+                        stride_kv_block,
+                        Int64(0),
+                        d_rope=d_rope,
+                        n_hg=n_hg,
+                        valid_hpb=valid_hpb,
+                        scale_format=scale_format,
+                        fp8_rope=fp8_rope,
+                        coherent_loads=coherent_loads,
+                        has_base_delta=False,
+                    )
+                else:
+                    qk0_r, qk1_r = s2_qk_rope_regs_mg_glm(
+                        qk0_r,
+                        qk1_r,
+                        q_rope_regs0,
+                        q_rope_regs1,
+                        kv_cache_u8,
+                        idx_ptr,
+                        warp_first_cand,
+                        split_end - split_start,
+                        lane,
+                        Int32(pbs_extra),
+                        stride_extra_kv_block,
+                        extra_kv_delta,
+                        d_rope=d_rope,
+                        n_hg=n_hg,
+                        valid_hpb=valid_hpb,
+                        scale_format=scale_format,
+                        fp8_rope=fp8_rope,
+                        coherent_loads=coherent_loads,
+                        has_base_delta=True,
+                    )
+            else:
+                qk0_r, qk1_r = s2_qk_rope_regs_mg_glm(
+                    qk0_r,
+                    qk1_r,
+                    q_rope_regs0,
+                    q_rope_regs1,
+                    kv_cache_u8,
+                    idx_ptr,
+                    warp_first_cand,
+                    split_end - split_start,
+                    lane,
+                    Int32(page_block_size),
+                    stride_kv_block,
+                    Int64(0),
+                    d_rope=d_rope,
+                    n_hg=n_hg,
+                    valid_hpb=valid_hpb,
+                    scale_format=scale_format,
+                    fp8_rope=fp8_rope,
+                    coherent_loads=coherent_loads,
+                    has_base_delta=False,
+                )
+            qk00, qk01, qk02, qk03 = qk0_r[0], qk0_r[1], qk0_r[2], qk0_r[3]
+            qk10, qk11, qk12, qk13 = qk1_r[0], qk1_r[1], qk1_r[2], qk1_r[3]
 
         # --- S3: mask QK, bitwise-zero hoisted K/V scales, zero invalid KV rows ---
         (
@@ -12301,8 +12626,9 @@ class UnifiedPrefillMGKernel:
         dsv41_fp8_pv = cutlass.const_expr(
             t.model_type == ModelType.DSV41 and t.fp8_internal
         )
+        is_glm_next_only = cutlass.const_expr(t.model_type == ModelType.GLM_NEXT)
         is_glm_next_fp8 = cutlass.const_expr(
-            t.model_type == ModelType.GLM_NEXT
+            t.model_type in (ModelType.GLM_NEXT, ModelType.GLM_NSA)
             and not bf16_qk
             and t.scale_format == ScaleFormat.ARBITRARY_FP32
             and t.num_scales == 4
@@ -12565,7 +12891,7 @@ class UnifiedPrefillMGKernel:
         use_240_24_reg_budget = cutlass.const_expr(
             self.use_h32_240_24_reg_budget
             or self.blk320
-            or (is_glm_next_fp8 and t.nt_per_warp_xv == 2 and not has_extra)
+            or (is_glm_next_fp8 and t.nt_per_warp_xv == 2)
         )
 
         if is_io:
@@ -12680,43 +13006,71 @@ class UnifiedPrefillMGKernel:
                             )
 
             if cutlass.const_expr(is_glm_next_fp8):
-                # True double-buffered IO pipeline: prefetch tile 1 into buf 1
-                # immediately after tile 0, then wait on math empty mbarriers
-                # instead of blocking all 384 threads at barrier_id=1.
-                # Only the active producer warps arrive on mbar_base, so idle IO
-                # warps must not execute empty-mbarrier waits (which can miss a
-                # phase wrap 0 -> 1 -> 0 and deadlock once math exits).
                 glm_active_lanes = min(int(t.bi), int(_PREFILL_IO_THREADS))
                 if io_lane < Int32(glm_active_lanes):
                     if loop_tiles > Int32(1):
-                        g_start1 = Int32(_CAND_WINDOW)
-                        g_end1 = g_start1 + Int32(_CAND_WINDOW)
-                        if g_end1 > section_len:
-                            g_end1 = section_len
-                        io_issue_gather_glm_mg(
-                            kv_cache_u8,
-                            topk_row,
-                            kv_fp8_addr + kv_fp8_buf,
-                            mbar_base + Int32(1),
-                            g_start1,
-                            g_end1,
-                            Int32(self.page_block_size),
-                            stride_kv_block,
-                            io_lane,
-                            bi=t.bi,
-                            kv_smem_stride=L.kv_smem_stride,
-                            io_threads=_PREFILL_IO_THREADS,
-                            scale_format=t.scale_format,
-                            fp8_rope=False,
-                            has_rope=False,
-                            per_token_latent_scale=False,
-                            kv_sc_dst_addr=kv_sc_addr,
-                            dsv41=False,
-                            dsv41_fp8=False,
-                            ratio_dst_addr=kv_ratio_addr,
-                            ratio_stride=L.kv_ratio_stride,
-                            coherent_loads=self.use_pdl,
-                        )
+                        if (
+                            cutlass.const_expr(has_extra)
+                            and Int32(1) >= active_main_tiles
+                        ):
+                            cis1 = Int32(1) - active_main_tiles
+                            g_start1 = cis1 * Int32(_CAND_WINDOW)
+                            g_end1 = g_start1 + Int32(_CAND_WINDOW)
+                            if g_end1 > extra_section_len:
+                                g_end1 = extra_section_len
+                            io_issue_gather_glm_mg(
+                                extra_kv_cache_u8,
+                                extra_row,
+                                kv_fp8_addr + kv_fp8_buf,
+                                mbar_base + Int32(1),
+                                g_start1,
+                                g_end1,
+                                Int32(self.pbs_extra),
+                                stride_extra_kv_block,
+                                io_lane,
+                                bi=t.bi,
+                                kv_smem_stride=L.kv_smem_stride,
+                                io_threads=_PREFILL_IO_THREADS,
+                                scale_format=t.scale_format,
+                                fp8_rope=t.fp8_rope,
+                                has_rope=has_rope,
+                                per_token_latent_scale=False,
+                                kv_sc_dst_addr=kv_sc_addr,
+                                dsv41=False,
+                                dsv41_fp8=False,
+                                ratio_dst_addr=kv_ratio_addr,
+                                ratio_stride=L.kv_ratio_stride,
+                                coherent_loads=self.use_pdl,
+                            )
+                        else:
+                            g_start1 = Int32(_CAND_WINDOW)
+                            g_end1 = g_start1 + Int32(_CAND_WINDOW)
+                            if g_end1 > section_len:
+                                g_end1 = section_len
+                            io_issue_gather_glm_mg(
+                                kv_cache_u8,
+                                topk_row,
+                                kv_fp8_addr + kv_fp8_buf,
+                                mbar_base + Int32(1),
+                                g_start1,
+                                g_end1,
+                                Int32(self.page_block_size),
+                                stride_kv_block,
+                                io_lane,
+                                bi=t.bi,
+                                kv_smem_stride=L.kv_smem_stride,
+                                io_threads=_PREFILL_IO_THREADS,
+                                scale_format=t.scale_format,
+                                fp8_rope=t.fp8_rope,
+                                has_rope=has_rope,
+                                per_token_latent_scale=False,
+                                kv_sc_dst_addr=kv_sc_addr,
+                                dsv41=False,
+                                dsv41_fp8=False,
+                                ratio_dst_addr=kv_ratio_addr,
+                                ratio_stride=L.kv_ratio_stride,
+                                coherent_loads=self.use_pdl,
+                            )
                     for lc in cutlass.range(loop_tiles, unroll=1):
                         ci_done = Int32(lc)
                         buf_done = ci_done & Int32(1)
@@ -12726,34 +13080,68 @@ class UnifiedPrefillMGKernel:
                         )
                         next_lc = ci_done + Int32(2)
                         if next_lc < loop_tiles:
-                            g_start = next_lc * Int32(_CAND_WINDOW)
-                            g_end = g_start + Int32(_CAND_WINDOW)
-                            if g_end > section_len:
-                                g_end = section_len
-                            io_issue_gather_glm_mg(
-                                kv_cache_u8,
-                                topk_row,
-                                kv_fp8_addr + buf_done * kv_fp8_buf,
-                                mbar_base + buf_done,
-                                g_start,
-                                g_end,
-                                Int32(self.page_block_size),
-                                stride_kv_block,
-                                io_lane,
-                                bi=t.bi,
-                                kv_smem_stride=L.kv_smem_stride,
-                                io_threads=_PREFILL_IO_THREADS,
-                                scale_format=t.scale_format,
-                                fp8_rope=False,
-                                has_rope=False,
-                                per_token_latent_scale=False,
-                                kv_sc_dst_addr=kv_sc_addr,
-                                dsv41=False,
-                                dsv41_fp8=False,
-                                ratio_dst_addr=kv_ratio_addr,
-                                ratio_stride=L.kv_ratio_stride,
-                                coherent_loads=self.use_pdl,
-                            )
+                            if (
+                                cutlass.const_expr(has_extra)
+                                and next_lc >= active_main_tiles
+                            ):
+                                cis_n = next_lc - active_main_tiles
+                                g_start = cis_n * Int32(_CAND_WINDOW)
+                                g_end = g_start + Int32(_CAND_WINDOW)
+                                if g_end > extra_section_len:
+                                    g_end = extra_section_len
+                                io_issue_gather_glm_mg(
+                                    extra_kv_cache_u8,
+                                    extra_row,
+                                    kv_fp8_addr + buf_done * kv_fp8_buf,
+                                    mbar_base + buf_done,
+                                    g_start,
+                                    g_end,
+                                    Int32(self.pbs_extra),
+                                    stride_extra_kv_block,
+                                    io_lane,
+                                    bi=t.bi,
+                                    kv_smem_stride=L.kv_smem_stride,
+                                    io_threads=_PREFILL_IO_THREADS,
+                                    scale_format=t.scale_format,
+                                    fp8_rope=t.fp8_rope,
+                                    has_rope=has_rope,
+                                    per_token_latent_scale=False,
+                                    kv_sc_dst_addr=kv_sc_addr,
+                                    dsv41=False,
+                                    dsv41_fp8=False,
+                                    ratio_dst_addr=kv_ratio_addr,
+                                    ratio_stride=L.kv_ratio_stride,
+                                    coherent_loads=self.use_pdl,
+                                )
+                            else:
+                                g_start = next_lc * Int32(_CAND_WINDOW)
+                                g_end = g_start + Int32(_CAND_WINDOW)
+                                if g_end > section_len:
+                                    g_end = section_len
+                                io_issue_gather_glm_mg(
+                                    kv_cache_u8,
+                                    topk_row,
+                                    kv_fp8_addr + buf_done * kv_fp8_buf,
+                                    mbar_base + buf_done,
+                                    g_start,
+                                    g_end,
+                                    Int32(self.page_block_size),
+                                    stride_kv_block,
+                                    io_lane,
+                                    bi=t.bi,
+                                    kv_smem_stride=L.kv_smem_stride,
+                                    io_threads=_PREFILL_IO_THREADS,
+                                    scale_format=t.scale_format,
+                                    fp8_rope=t.fp8_rope,
+                                    has_rope=has_rope,
+                                    per_token_latent_scale=False,
+                                    kv_sc_dst_addr=kv_sc_addr,
+                                    dsv41=False,
+                                    dsv41_fp8=False,
+                                    ratio_dst_addr=kv_ratio_addr,
+                                    ratio_stride=L.kv_ratio_stride,
+                                    coherent_loads=self.use_pdl,
+                                )
             elif cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
                 dsv41_active_lanes = min(int(t.bi), int(self.io_threads))
                 io_active = (
@@ -13549,7 +13937,8 @@ class UnifiedPrefillMGKernel:
                     cute.arch.barrier(barrier_id=2, number_of_threads=self.math_threads)
             else:
                 if cutlass.const_expr(
-                    is_glm_next_fp8
+                    is_glm_next_only
+                    and is_glm_next_fp8
                     and self.q_stride_dim == 1
                     and self.q_stride_head % 8 == 0
                 ):
@@ -13591,7 +13980,9 @@ class UnifiedPrefillMGKernel:
                         q_rope_stride=L.q_rope_stride,
                         num_threads=self.math_threads,
                         barrier_id=2,
-                        fused_subgroup_quant=fast_glm_arb,
+                        fused_subgroup_quant=cutlass.const_expr(
+                            fast_glm_arb or is_glm_next_fp8
+                        ),
                         coherent_q_loads=self.use_pdl,
                     )
                     if cutlass.const_expr(n_hg == 2):
@@ -13614,7 +14005,9 @@ class UnifiedPrefillMGKernel:
                             q_rope_stride=L.q_rope_stride,
                             num_threads=self.math_threads,
                             barrier_id=2,
-                            fused_subgroup_quant=fast_glm_arb,
+                            fused_subgroup_quant=cutlass.const_expr(
+                                fast_glm_arb or is_glm_next_fp8
+                            ),
                             coherent_q_loads=self.use_pdl,
                         )
                 if cutlass.const_expr(is_glm and has_rope):
@@ -14302,9 +14695,7 @@ class UnifiedPrefillMGKernel:
                                 acc1_frag[at * 4 + 1] = acc1_ep[at][1]
                                 acc1_frag[at * 4 + 2] = acc1_ep[at][2]
                                 acc1_frag[at * 4 + 3] = acc1_ep[at][3]
-            elif cutlass.const_expr(
-                is_glm_next_fp8 and t.nt_per_warp_xv == 2 and not has_extra
-            ):
+            elif cutlass.const_expr(is_glm_next_fp8 and t.nt_per_warp_xv == 2):
                 if loop_tiles > Int32(0):
                     q_sc_g0_addr = shared_ptr_to_u32(q_sc_g0.iterator)
                     q_sc_g1_addr = shared_ptr_to_u32(q_sc_g1.iterator)
@@ -14347,9 +14738,27 @@ class UnifiedPrefillMGKernel:
                         n_hg=n_hg,
                         valid_hpb=self.valid_hpb,
                         skip_scale=cutlass.const_expr(
-                            self.q_stride_dim == 1 and self.q_stride_head % 8 == 0
+                            is_glm_next_only
+                            and self.q_stride_dim == 1
+                            and self.q_stride_head % 8 == 0
                         ),
                         coherent_loads=self.use_pdl,
+                        has_rope=has_rope,
+                        d_rope=t.d_rope,
+                        scale_format=t.scale_format,
+                        fp8_rope=t.fp8_rope,
+                        has_extra=has_extra,
+                        page_block_size=self.page_block_size,
+                        pbs_extra=self.pbs_extra,
+                        q_rope_regs0=q_rope_regs0,
+                        q_rope_regs1=q_rope_regs1,
+                        kv_cache_u8=kv_cache_u8,
+                        extra_kv_cache_u8=extra_kv_cache_u8,
+                        extra_row=extra_row,
+                        active_main_tiles=active_main_tiles,
+                        extra_section_len=extra_section_len,
+                        stride_kv_block=stride_kv_block,
+                        stride_extra_kv_block=stride_extra_kv_block,
                     )
             else:
                 for lc in cutlass.range(loop_tiles, unroll=1):
@@ -16104,6 +16513,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         )
     pack_hilo_rows = (
         is_glm_model_type(model_type)
+        and int(model_type) not in (int(ModelType.GLM_NEXT), int(ModelType.GLM_NSA))
         and int(scale_format) == int(ScaleFormat.ARBITRARY_FP32)
         and int(mg_n_hg) == 1
         and valid_hpb == 8

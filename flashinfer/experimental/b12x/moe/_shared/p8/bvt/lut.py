@@ -16,7 +16,7 @@ _BVT3_KMIX = 0xCB622CEC
 _BVT3_KADD = 0x85EBCA6B
 
 CODEC_CONTRACT_PAIR_E4M3_V1 = "bvt_pair_e4m3_v1"
-# BVT33-scoped gated ReLU^2 activation (kept out of shared MoE activation sets
+# BVT-scoped gated ReLU^2 activation (kept out of shared MoE activation sets
 # so non-BVT MoE kernels fail closed instead of falling through to SiLU).
 GATED_RELU2 = "gated_relu2"
 MIN_LUT_ENTRIES = 16
@@ -53,8 +53,8 @@ PAIR8K_RATE_ID_NAMES: dict[int, str] = {
     12: "r450_dual2",
 }
 PAIR8K_SUPPORTED_RATE_IDS: frozenset[int] = frozenset({0, 1, 3, 5, 6, 7})
-PAIR8K_DUAL2_RATE_IDS: frozenset[int] = frozenset({8, 12})
-PAIR8K_RESERVED_RATE_IDS: frozenset[int] = frozenset({2, 4, 9, 10, 11})
+PAIR8K_DUAL2_RATE_IDS: frozenset[int] = frozenset({8, 9, 10, 12})
+PAIR8K_RESERVED_RATE_IDS: frozenset[int] = frozenset({2, 4, 11})
 
 
 @functools.lru_cache(maxsize=1)
@@ -217,7 +217,11 @@ def validate_pair8k_expert_rates(
         detail = ", ".join(
             f"{r} ({PAIR8K_RATE_ID_NAMES[r]}, reserved/unimplemented)"
             if r in PAIR8K_RESERVED_RATE_IDS
-            else f"{r} (unknown)"
+            else (
+                f"{r} ({PAIR8K_RATE_ID_NAMES[r]}, dual-plane requires pair_msb_swap/hyb_octant_dual2)"
+                if r in PAIR8K_DUAL2_RATE_IDS
+                else f"{r} (unknown)"
+            )
             for r in bad
         )
         raise ValueError(

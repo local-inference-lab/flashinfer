@@ -20,7 +20,7 @@ from ._tile_ar import (
     validate_tile_ar_bank_policy,
     validate_tile_ar_ipc_params,
 )
-from ._bvt33_layer import init_bvt33_decode_scratch
+from ._bvt_layer import init_bvt_decode_scratch
 from ._trellismx_layer import init_trellismx_decode_scratch
 from ._w4a8_layer import configure_l2_persistence, init_w4a8_decode_scratch
 
@@ -142,7 +142,7 @@ def _validate_raw_ipc_kwargs(
         eff_slot_mode = int(default_slot_mode)
     dev_slot = eff_slot_mode != 0
 
-    ar_kind = "mlp" if state.query.backend in ("w4a8_ffn", "bvt33_ffn") else "attn"
+    ar_kind = "mlp" if state.query.backend in ("w4a8_ffn", "bvt_ffn") else "attn"
     transport, num_banks, bank_stride, _ = _cached_tile_ar_geometry(
         state.query.world_size,
         state.query.max_tokens,
@@ -384,7 +384,7 @@ def _resolve_channel_ipc_kwargs(
     peer_tbl, sig_tbl, shard_packs, region_packs, dev_slot, slot_bias = (
         _peek_sentinel_params(channel, capturing=capturing, slot_offset=slot_offset)
     )
-    ar_kind = "mlp" if state.query.backend in ("w4a8_ffn", "bvt33_ffn") else "attn"
+    ar_kind = "mlp" if state.query.backend in ("w4a8_ffn", "bvt_ffn") else "attn"
     transport, num_banks, bank_stride, ag_off = _cached_tile_ar_geometry(
         state.query.world_size,
         state.query.max_tokens,
@@ -459,7 +459,7 @@ def _channel_is_capturing(channel) -> bool:
     return bool(_is_current_stream_capturing(channel.device))
 
 
-def run_bvt33_decode_layer(
+def run_bvt_decode_layer(
     plan: Plan,
     *,
     scratch: torch.Tensor,
@@ -467,13 +467,13 @@ def run_bvt33_decode_layer(
     channel=None,
     **kwargs,
 ) -> None:
-    """Execute a prepared ``Plan`` for ``Bvt33DecodeLayerKernel`` or ``Bvt33DecodeFfnKernel``."""
+    """Execute a prepared ``Plan`` for ``BvtDecodeLayerKernel`` or ``BvtDecodeFfnKernel``."""
     state: PreparedDecodeState = require_prepared(
         plan, "moe.decode", device=resid_in.device
     )
-    if state.query.backend not in ("bvt33", "bvt33_ffn"):
+    if state.query.backend not in ("bvt", "bvt_ffn"):
         raise ValueError(
-            f"run_bvt33_decode_layer requires backend 'bvt33' or 'bvt33_ffn', got {state.query.backend!r}"
+            f"run_bvt_decode_layer requires backend 'bvt' or 'bvt_ffn', got {state.query.backend!r}"
         )
     m = int(resid_in.shape[0])
     if m == 0:
@@ -481,7 +481,7 @@ def run_bvt33_decode_layer(
     if channel is not None:
         _validate_channel_identity(state, channel, resid_device=resid_in.device)
     use_channel = channel is not None and state.query.world_size > 1
-    dual_ar = state.query.backend == "bvt33"
+    dual_ar = state.query.backend == "bvt"
     resolved_stream, _ = _normalize_stream(kwargs.get("stream"), resid_in.device)
     with _enter_stream_context(resolved_stream, resid_in.device):
         is_capturing = _channel_is_capturing(channel) if use_channel else False
@@ -496,7 +496,7 @@ def run_bvt33_decode_layer(
                 validate_identity=False,
             )
             kwargs = _merge_validated_ipc_kwargs(
-                kwargs, ipc_kwargs, label="run_bvt33_decode_layer"
+                kwargs, ipc_kwargs, label="run_bvt_decode_layer"
             )
         elif state.query.world_size > 1:
             inv = getattr(plan, "invocation", None) or {}
@@ -509,7 +509,7 @@ def run_bvt33_decode_layer(
                 kwargs,
                 dual_ar=dual_ar,
                 default_slot_mode=default_slot_mode,
-                label="run_bvt33_decode_layer",
+                label="run_bvt_decode_layer",
             )
         if resolved_stream is not None:
             kwargs = dict(kwargs)
@@ -797,10 +797,10 @@ def run_trellismx_decode_layer(
 
 __all__ = [
     "configure_l2_persistence",
-    "init_bvt33_decode_scratch",
+    "init_bvt_decode_scratch",
     "init_trellismx_decode_scratch",
     "init_w4a8_decode_scratch",
-    "run_bvt33_decode_layer",
+    "run_bvt_decode_layer",
     "run_trellismx_decode_layer",
     "run_w4a8_decode_layer",
 ]
