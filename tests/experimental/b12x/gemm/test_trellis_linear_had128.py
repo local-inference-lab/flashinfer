@@ -816,11 +816,21 @@ def test_trellis_linear_weight_override_validation() -> None:
     # Verify explicit output_dtype="fp16" on a bf16-compute kernel allocates fp16
     # gemm_output, and invalid output_dtype fails closed.
     if _sm12x_available():
+        from unittest import mock
+
+        from b12x.moe._shared.kernels.w4a16.kernel import execution as w4a16_execution
         from b12x.moe._shared.kernels.w4a16.kernel.execution import (
             _run_trellis256_dense_current_device,
         )
 
         seen_gemm_dtypes: list[torch.dtype] = []
+        orig_dense_buffer = w4a16_execution._trellis_dense_buffer
+
+        def _spy_dense_buffer(name, buf, **kwargs):
+            result = orig_dense_buffer(name, buf, **kwargs)
+            if name == "gemm_output":
+                seen_gemm_dtypes.append(result.dtype)
+            return result
 
         class _StopAfterAlloc(RuntimeError):
             pass
@@ -833,7 +843,6 @@ def test_trellis_linear_weight_override_validation() -> None:
         w_bf16_gpu = _make_weight(params_dtype=torch.bfloat16, device=str(gpu_dev))
         x_gpu = torch.zeros((16, 128), dtype=torch.bfloat16, device=gpu_dev)
         out_gpu = torch.empty((16, 128), dtype=torch.bfloat16, device=gpu_dev)
-        gemm_fp16_gpu = torch.empty((16, 128), dtype=torch.float16, device=gpu_dev)
         c_tmp_gpu = torch.empty((16,), dtype=torch.float32, device=gpu_dev)
         fp16_out_kernel = W4A16GemmCompileResult(
             compiled=object(),
@@ -853,7 +862,14 @@ def test_trellis_linear_weight_override_validation() -> None:
             element_dtype="bf16",
             output_dtype="fp16",
         )
-        with pytest.raises(_StopAfterAlloc):
+        with (
+            mock.patch.object(
+                w4a16_execution,
+                "_trellis_dense_buffer",
+                side_effect=_spy_dense_buffer,
+            ),
+            pytest.raises(_StopAfterAlloc),
+        ):
             _run_trellis256_dense_current_device(
                 x_gpu,
                 w_bf16_gpu,
@@ -861,10 +877,9 @@ def test_trellis_linear_weight_override_validation() -> None:
                 execution_lut=None,
                 grid_cap=1,
                 output=out_gpu,
-                gemm_output=gemm_fp16_gpu,
+                gemm_output=None,
                 hadamard_128=_capture_had,
             )
-        seen_gemm_dtypes.append(gemm_fp16_gpu.dtype)
         assert seen_gemm_dtypes == [torch.float16]
 
         bad_out_kernel = dc_replace(fp16_out_kernel, output_dtype="fp32")
@@ -878,7 +893,7 @@ def test_trellis_linear_weight_override_validation() -> None:
                 execution_lut=None,
                 grid_cap=1,
                 output=out_gpu,
-                gemm_output=gemm_fp16_gpu,
+                gemm_output=None,
                 hadamard_128=_capture_had,
             )
 
