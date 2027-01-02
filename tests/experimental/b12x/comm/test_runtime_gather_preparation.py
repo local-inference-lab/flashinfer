@@ -84,7 +84,12 @@ def test_tp4_transport_race_retains_direct_candidate_and_default(
         setup=FrozenMapping(dict(q.setup, threads_override=0, blocks_override=0)),
     )
     prepared = collective_plan(q, runtime=runtime_for_query(q))
-    assert prepared.contract.collective_bucket(prepared.query) is None
+    bucket = prepared.contract.collective_bucket(prepared.query)
+    if operation == "all_gather_heads":
+        assert bucket is not None
+        assert bucket.varying_knobs == ("blocks",)
+    else:
+        assert bucket is None
     expected_alternatives = (
         {"dcp", "dcp_ring", "dcp_recursive_pix_last", "dcp_switch_push"}
         if operation == "all_gather_heads"
