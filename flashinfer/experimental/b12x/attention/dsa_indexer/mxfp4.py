@@ -2553,15 +2553,6 @@ def _smem_red_i32(base: Int32, idx: Int32, val: Int32):
 
 
 @cute.jit
-def _smem_red_u16(base: Int32, idx: Int32):
-    """Increment one uint16 histogram bin by 1 via packed 2x16-bit red.shared.add.s32."""
-    red_add_shared_i32(
-        base + ((idx >> Int32(1)) << Int32(2)),
-        Int32(1) << ((idx & Int32(1)) << Int32(4)),
-    )
-
-
-@cute.jit
 def _smem_xadd_i32(base: Int32, idx: Int32, val: Int32) -> Int32:
     return atomic_add_shared_i32(base + idx * Int32(4), val)
 
@@ -2583,25 +2574,12 @@ def _warp_suffix_pivot_256(
     target_k: Int32,
     scalars_addr: Int32,
     record_total: cutlass.Constexpr[bool] = False,
-    hist_u16: cutlass.Constexpr[bool] = False,
 ):
-    """Single-warp suffix sum over 256 histogram bins (int32 or uint16) to locate pivot & remainder."""
+    """Single-warp suffix sum over 256 int32 histogram bins to locate pivot & remainder."""
     if tx < Int32(32):
-        if cutlass.const_expr(hist_u16):
-            base = hist_addr + tx * Int32(16)
-            w0, w1, w2, w3 = ld_shared_v4_u32(base)
-            c0 = w0 & Uint32(0xFFFF)
-            c1 = w0 >> Uint32(16)
-            c2 = w1 & Uint32(0xFFFF)
-            c3 = w1 >> Uint32(16)
-            c4 = w2 & Uint32(0xFFFF)
-            c5 = w2 >> Uint32(16)
-            c6 = w3 & Uint32(0xFFFF)
-            c7 = w3 >> Uint32(16)
-        else:
-            base = hist_addr + tx * Int32(32)
-            c0, c1, c2, c3 = ld_shared_v4_u32(base)
-            c4, c5, c6, c7 = ld_shared_v4_u32(base + Int32(16))
+        base = hist_addr + tx * Int32(32)
+        c0, c1, c2, c3 = ld_shared_v4_u32(base)
+        c4, c5, c6, c7 = ld_shared_v4_u32(base + Int32(16))
         s7 = Int32(c7)
         s6 = s7 + Int32(c6)
         s5 = s6 + Int32(c5)
@@ -2650,38 +2628,42 @@ def _radix_select_u16_to_slots(
     priority_index: Int32 | None = None,
     ids_for_priority=None,
     ids_base: Int64 = Int64(0),
-    hist_u16: cutlass.Constexpr[bool] = False,
+    hist_banks: cutlass.Constexpr[int] = 4,
     slots_u16: cutlass.Constexpr[bool] = False,
     packed_u32: cutlass.Constexpr[bool] = False,
 ):
     """Select exact top-k valid (> -inf) slots from BF16 raw uint16 values.
 
-    Uses a 4-bank replicated 256-bin histogram (``hist`` needs 1025 int32s or
-    uint16s when ``n_total < 65536``) and warp-aggregated emits to eliminate
-    SMEM atomic serialization. Returns ``(selected_count, cutoff_ordered_u16)``.
+    Uses a ``hist_banks``-bank (1 or 4) 256-bin int32 histogram with
+    compile-time ``+1`` ``red.shared.add.u32`` (lowering to Blackwell's
+    ``ATOMS.POPC.INC.32`` coalescer) and warp-aggregated emits. Returns
+    ``(selected_count, cutoff_ordered_u16)``.
     """
+    if cutlass.const_expr(hist_banks not in (1, 4)):
+        raise ValueError(f"unsupported hist_banks={hist_banks}; expected 1 or 4")
     hist_addr = shared_ptr_to_u32(hist.iterator)
     scalars_addr = shared_ptr_to_u32(scalars.iterator)
     lane = tx % Int32(32)
-    bank = (tx // Int32(32)) & Int32(3)
-    bank_addr = hist_addr + bank * Int32(512 if hist_u16 else 1024)
+    hist_elems = hist_banks * 256
+    if cutlass.const_expr(hist_banks == 1):
+        bank_addr = hist_addr
+    else:
+        bank = (tx // Int32(32)) & Int32(hist_banks - 1)
+        bank_addr = hist_addr + bank * Int32(1024)
     lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
 
-    for z in cutlass.range_constexpr(1024 // threads):
-        if cutlass.const_expr(hist_u16):
-            hist[tx + Int32(z * threads)] = Uint16(0)
-        else:
+    if cutlass.const_expr(hist_elems <= threads):
+        if tx < Int32(hist_elems):
+            hist[tx] = Int32(0)
+    else:
+        for z in cutlass.range_constexpr(hist_elems // threads):
             hist[tx + Int32(z * threads)] = Int32(0)
     if tx == Int32(0):
-        if cutlass.const_expr(hist_u16):
-            hist[Int32(1024)] = Uint16(0)
-        else:
-            hist[Int32(1024)] = Int32(0)
         _smem_st_i32(scalars_addr, Int32(0), Int32(0))
         _smem_st_i32(scalars_addr, Int32(3), Int32(0))
     cute.arch.sync_threads()
 
-    # Round 1: 4-bank histogram on high byte of valid ordered keys (> 0x007F).
+    # Round 1: histogram on high byte of valid ordered keys (> 0x007F).
     base = Int32(0)
     while base < n_total:
         i = base + tx
@@ -2697,25 +2679,19 @@ def _radix_select_u16_to_slots(
                 elif i == priority_index:
                     key = Uint32(0xFFFF)
             if key > Uint32(0x007F):
-                if cutlass.const_expr(hist_u16):
-                    _smem_red_u16(bank_addr, Int32(key >> Uint32(8)))
-                else:
-                    _smem_red_i32(bank_addr, Int32(key >> Uint32(8)), Int32(1))
+                _smem_red_i32(bank_addr, Int32(key >> Uint32(8)), Int32(1))
         base += Int32(threads)
     cute.arch.sync_threads()
 
-    if tx < Int32(256):
-        merged = (
-            Int32(hist[tx])
-            + Int32(hist[Int32(256) + tx])
-            + Int32(hist[Int32(512) + tx])
-            + Int32(hist[Int32(768) + tx])
-        )
-        if cutlass.const_expr(hist_u16):
-            hist[tx] = Uint16(merged)
-        else:
-            hist[tx] = merged
-    cute.arch.sync_threads()
+    if cutlass.const_expr(hist_banks == 4):
+        if tx < Int32(256):
+            hist[tx] = (
+                Int32(hist[tx])
+                + Int32(hist[Int32(256) + tx])
+                + Int32(hist[Int32(512) + tx])
+                + Int32(hist[Int32(768) + tx])
+            )
+        cute.arch.sync_threads()
 
     _warp_suffix_pivot_256(
         hist_addr,
@@ -2723,7 +2699,6 @@ def _radix_select_u16_to_slots(
         Int32(topk),
         scalars_addr,
         record_total=True,
-        hist_u16=hist_u16,
     )
     cute.arch.sync_threads()
 
@@ -2769,14 +2744,15 @@ def _radix_select_u16_to_slots(
     else:
         pivot_hi = _smem_ld_i32(scalars_addr, Int32(1))
         rem_hi = _smem_ld_i32(scalars_addr, Int32(2))
-        for z in cutlass.range_constexpr(1024 // threads):
-            if cutlass.const_expr(hist_u16):
-                hist[tx + Int32(z * threads)] = Uint16(0)
-            else:
+        if cutlass.const_expr(hist_elems <= threads):
+            if tx < Int32(hist_elems):
+                hist[tx] = Int32(0)
+        else:
+            for z in cutlass.range_constexpr(hist_elems // threads):
                 hist[tx + Int32(z * threads)] = Int32(0)
         cute.arch.sync_threads()
 
-        # Fused Round 1 warp-aggregated emit (hi > pivot_hi) + Round 2 4-bank hist.
+        # Fused Round 1 warp-aggregated emit (hi > pivot_hi) + Round 2 hist.
         base = Int32(0)
         while base < n_total:
             i = base + tx
@@ -2800,12 +2776,7 @@ def _radix_select_u16_to_slots(
                     if hi > pivot_hi:
                         acc_gt = True
                     elif hi == pivot_hi:
-                        if cutlass.const_expr(hist_u16):
-                            _smem_red_u16(bank_addr, Int32(key & Uint32(0xFF)))
-                        else:
-                            _smem_red_i32(
-                                bank_addr, Int32(key & Uint32(0xFF)), Int32(1)
-                            )
+                        _smem_red_i32(bank_addr, Int32(key & Uint32(0xFF)), Int32(1))
             mask = cute.arch.vote_ballot_sync(acc_gt)
             wn = Int32(cute.arch.popc(mask))
             wbase = Int32(0)
@@ -2822,18 +2793,15 @@ def _radix_select_u16_to_slots(
             base += Int32(threads)
         cute.arch.sync_threads()
 
-        if tx < Int32(256):
-            merged = (
-                Int32(hist[tx])
-                + Int32(hist[Int32(256) + tx])
-                + Int32(hist[Int32(512) + tx])
-                + Int32(hist[Int32(768) + tx])
-            )
-            if cutlass.const_expr(hist_u16):
-                hist[tx] = Uint16(merged)
-            else:
-                hist[tx] = merged
-        cute.arch.sync_threads()
+        if cutlass.const_expr(hist_banks == 4):
+            if tx < Int32(256):
+                hist[tx] = (
+                    Int32(hist[tx])
+                    + Int32(hist[Int32(256) + tx])
+                    + Int32(hist[Int32(512) + tx])
+                    + Int32(hist[Int32(768) + tx])
+                )
+            cute.arch.sync_threads()
 
         _warp_suffix_pivot_256(
             hist_addr,
@@ -2841,7 +2809,6 @@ def _radix_select_u16_to_slots(
             rem_hi,
             scalars_addr,
             record_total=False,
-            hist_u16=hist_u16,
         )
         cute.arch.sync_threads()
 
@@ -2913,7 +2880,7 @@ def _trim_smem_u16_512(
     out_slots,
     scalars,
     threads: cutlass.Constexpr[int] = 512,
-    hist_u16: cutlass.Constexpr[bool] = False,
+    hist_banks: cutlass.Constexpr[int] = 4,
     slots_u16: cutlass.Constexpr[bool] = False,
 ):
     """Trim an SMEM BF16 carry buffer in-place to top-512 and return (new_count, cutoff)."""
@@ -2927,7 +2894,7 @@ def _trim_smem_u16_512(
         out_slots,
         scalars,
         threads=threads,
-        hist_u16=hist_u16,
+        hist_banks=hist_banks,
         slots_u16=slots_u16,
     )
     rv = Uint16(0xFF80)
@@ -2954,7 +2921,7 @@ def _trim_smem_packed_u32_512(
     out_slots,
     scalars,
     threads: cutlass.Constexpr[int] = 512,
-    hist_u16: cutlass.Constexpr[bool] = False,
+    hist_banks: cutlass.Constexpr[int] = 4,
     slots_u16: cutlass.Constexpr[bool] = False,
 ):
     """Trim a 4B packed ``(rel_idx_u16 << 16) | bf16_u16`` carry buffer in-place to top-512."""
@@ -2968,7 +2935,7 @@ def _trim_smem_packed_u32_512(
         out_slots,
         scalars,
         threads=threads,
-        hist_u16=hist_u16,
+        hist_banks=hist_banks,
         slots_u16=slots_u16,
         packed_u32=True,
     )
@@ -2994,7 +2961,7 @@ def _trim_smem_5b_512(
     out_slots,
     scalars,
     threads: cutlass.Constexpr[int] = 512,
-    hist_u16: cutlass.Constexpr[bool] = False,
+    hist_banks: cutlass.Constexpr[int] = 4,
     slots_u16: cutlass.Constexpr[bool] = False,
 ):
     """Trim a 5B split carry buffer (u32 ``(rel_lo16 << 16) | bf16`` + u8 ``rel_hi8``) in-place to top-512."""
@@ -3008,7 +2975,7 @@ def _trim_smem_5b_512(
         out_slots,
         scalars,
         threads=threads,
-        hist_u16=hist_u16,
+        hist_banks=hist_banks,
         slots_u16=slots_u16,
         packed_u32=True,
     )
@@ -3538,6 +3505,7 @@ def compute_discrete_waterfill_alloc(
 
 
 _MULTIQUERY_MAX_SMEM_BYTES = 101_376
+_MULTIQUERY_HIST_BANKS = 1
 _MULTIQUERY_VALID_Q_TILES = (2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 _DEFAULT_DSA_INDEXER_MIN_KEYS_PER_CTA = 512
 _DSA_INDEXER_SMALL_GROUP_EFF_CTA_CAP = 64
@@ -3915,7 +3883,7 @@ def _multiquery_dense_smem_bytes(
         + _align16(int(q_tile) * num_ht * 8 * 4)
         + _align16(int(q_tile) * weight_pairs_per_row * 4)
         + carry_bytes
-        + _align16(1025 * 2)
+        + _align16(_MULTIQUERY_HIST_BANKS * 256 * 4)
         + _align16(512 * 2)
         + _align16(scalars_words * 4)
         + _align16(int(q_tile) * 4)
@@ -4767,7 +4735,9 @@ class MultiQueryFusedMXFP4:
                 Int32, cute.make_layout((self.q_tile * carry_cap,)), byte_alignment=16
             )
         hist = smem.allocate_tensor(
-            Uint16, cute.make_layout((1025,)), byte_alignment=16
+            Int32,
+            cute.make_layout((_MULTIQUERY_HIST_BANKS * 256,)),
+            byte_alignment=16,
         )
         out_slots = smem.allocate_tensor(
             Uint16, cute.make_layout((512,)), byte_alignment=16
@@ -5970,7 +5940,7 @@ class MultiQueryFusedMXFP4:
                                                     out_slots,
                                                     scalars,
                                                     threads=self.threads,
-                                                    hist_u16=True,
+                                                    hist_banks=_MULTIQUERY_HIST_BANKS,
                                                     slots_u16=True,
                                                 )
                                             elif cutlass.const_expr(self.pack4b):
@@ -5985,7 +5955,7 @@ class MultiQueryFusedMXFP4:
                                                             out_slots,
                                                             scalars,
                                                             threads=self.threads,
-                                                            hist_u16=True,
+                                                            hist_banks=_MULTIQUERY_HIST_BANKS,
                                                             slots_u16=True,
                                                         )
                                                     )
@@ -6001,7 +5971,7 @@ class MultiQueryFusedMXFP4:
                                                             out_slots,
                                                             scalars,
                                                             threads=self.threads,
-                                                            hist_u16=True,
+                                                            hist_banks=_MULTIQUERY_HIST_BANKS,
                                                             slots_u16=True,
                                                         )
                                                     )
@@ -6016,7 +5986,7 @@ class MultiQueryFusedMXFP4:
                                                     out_slots,
                                                     scalars,
                                                     threads=self.threads,
-                                                    hist_u16=True,
+                                                    hist_banks=_MULTIQUERY_HIST_BANKS,
                                                     slots_u16=True,
                                                 )
                                             if tx == Int32(0):
@@ -6716,7 +6686,7 @@ class MultiQueryFusedMXFP4:
                                         out_slots,
                                         scalars,
                                         threads=self.threads,
-                                        hist_u16=True,
+                                        hist_banks=_MULTIQUERY_HIST_BANKS,
                                         slots_u16=True,
                                     )
                                 elif cutlass.const_expr(self.pack4b):
@@ -6730,7 +6700,7 @@ class MultiQueryFusedMXFP4:
                                             out_slots,
                                             scalars,
                                             threads=self.threads,
-                                            hist_u16=True,
+                                            hist_banks=_MULTIQUERY_HIST_BANKS,
                                             slots_u16=True,
                                         )
                                     else:
@@ -6744,7 +6714,7 @@ class MultiQueryFusedMXFP4:
                                             out_slots,
                                             scalars,
                                             threads=self.threads,
-                                            hist_u16=True,
+                                            hist_banks=_MULTIQUERY_HIST_BANKS,
                                             slots_u16=True,
                                         )
                                 else:
@@ -6758,7 +6728,7 @@ class MultiQueryFusedMXFP4:
                                         out_slots,
                                         scalars,
                                         threads=self.threads,
-                                        hist_u16=True,
+                                        hist_banks=_MULTIQUERY_HIST_BANKS,
                                         slots_u16=True,
                                     )
                                 if tx == Int32(0):
@@ -6795,7 +6765,7 @@ class MultiQueryFusedMXFP4:
                                 out_slots,
                                 scalars,
                                 threads=self.threads,
-                                hist_u16=True,
+                                hist_banks=_MULTIQUERY_HIST_BANKS,
                                 slots_u16=True,
                             )
                         elif cutlass.const_expr(self.pack4b):
@@ -6809,7 +6779,7 @@ class MultiQueryFusedMXFP4:
                                     out_slots,
                                     scalars,
                                     threads=self.threads,
-                                    hist_u16=True,
+                                    hist_banks=_MULTIQUERY_HIST_BANKS,
                                     slots_u16=True,
                                 )
                             else:
@@ -6823,7 +6793,7 @@ class MultiQueryFusedMXFP4:
                                     out_slots,
                                     scalars,
                                     threads=self.threads,
-                                    hist_u16=True,
+                                    hist_banks=_MULTIQUERY_HIST_BANKS,
                                     slots_u16=True,
                                 )
                         else:
@@ -6837,7 +6807,7 @@ class MultiQueryFusedMXFP4:
                                 out_slots,
                                 scalars,
                                 threads=self.threads,
-                                hist_u16=True,
+                                hist_banks=_MULTIQUERY_HIST_BANKS,
                                 slots_u16=True,
                             )
                     if cutlass.const_expr(self.ctas > 1):
@@ -7052,7 +7022,7 @@ class MultiQueryFusedMXFP4:
                                 out_slots,
                                 scalars,
                                 threads=1024,
-                                hist_u16=True,
+                                hist_banks=_MULTIQUERY_HIST_BANKS,
                                 slots_u16=True,
                             )
                             if tx == Int32(0):
@@ -7097,7 +7067,7 @@ class MultiQueryFusedMXFP4:
                             out_slots,
                             scalars,
                             threads=1024,
-                            hist_u16=True,
+                            hist_banks=_MULTIQUERY_HIST_BANKS,
                             slots_u16=True,
                         )
                         if tx == Int32(0):
@@ -7155,7 +7125,7 @@ class MultiQueryFusedMXFP4:
                 out_slots,
                 scalars,
                 threads=1024,
-                hist_u16=True,
+                hist_banks=_MULTIQUERY_HIST_BANKS,
                 slots_u16=True,
             )
         return on
@@ -7187,7 +7157,9 @@ class MultiQueryFusedMXFP4:
                 Int32, cute.make_layout((1024,)), byte_alignment=16
             )
             hist = smem.allocate_tensor(
-                Uint16, cute.make_layout((1025,)), byte_alignment=16
+                Int32,
+                cute.make_layout((_MULTIQUERY_HIST_BANKS * 256,)),
+                byte_alignment=16,
             )
             out_slots = smem.allocate_tensor(
                 Uint16, cute.make_layout((512,)), byte_alignment=16
@@ -7228,12 +7200,9 @@ class MultiQueryFusedMXFP4:
             if on > Int32(512):
                 hist_addr = shared_ptr_to_u32(hist.iterator)
                 scalars_addr = shared_ptr_to_u32(scalars.iterator)
-                bank = (tx // Int32(32)) & Int32(3)
-                bank_addr = hist_addr + bank * Int32(512)
-                hist[tx] = Uint16(0)
-                hist[tx + Int32(512)] = Uint16(0)
+                if tx < Int32(256):
+                    hist[tx] = Int32(0)
                 if tx == Int32(0):
-                    hist[Int32(1024)] = Uint16(0)
                     _smem_st_i32(scalars_addr, Int32(0), Int32(0))
                     _smem_st_i32(scalars_addr, Int32(3), Int32(0))
                 k0 = Uint32(0x007F)
@@ -7249,26 +7218,17 @@ class MultiQueryFusedMXFP4:
                 cute.arch.sync_threads()
 
                 if k0 > Uint32(0x007F):
-                    _smem_red_u16(bank_addr, Int32(k0 >> Uint32(8)))
+                    _smem_red_i32(hist_addr, Int32(k0 >> Uint32(8)), Int32(1))
                 if k1 > Uint32(0x007F):
-                    _smem_red_u16(bank_addr, Int32(k1 >> Uint32(8)))
+                    _smem_red_i32(hist_addr, Int32(k1 >> Uint32(8)), Int32(1))
                 cute.arch.sync_threads()
 
-                if tx < Int32(256):
-                    hist[tx] = Uint16(
-                        Int32(hist[tx])
-                        + Int32(hist[Int32(256) + tx])
-                        + Int32(hist[Int32(512) + tx])
-                        + Int32(hist[Int32(768) + tx])
-                    )
-                cute.arch.sync_threads()
                 _warp_suffix_pivot_256(
                     hist_addr,
                     tx,
                     Int32(512),
                     scalars_addr,
                     record_total=True,
-                    hist_u16=True,
                 )
                 cute.arch.sync_threads()
 
@@ -7299,8 +7259,8 @@ class MultiQueryFusedMXFP4:
                 else:
                     pivot_hi = _smem_ld_i32(scalars_addr, Int32(1))
                     rem_hi = _smem_ld_i32(scalars_addr, Int32(2))
-                    hist[tx] = Uint16(0)
-                    hist[tx + Int32(512)] = Uint16(0)
+                    if tx < Int32(256):
+                        hist[tx] = Int32(0)
                     cute.arch.sync_threads()
 
                     hi0 = Int32(k0 >> Uint32(8))
@@ -7310,9 +7270,9 @@ class MultiQueryFusedMXFP4:
                     eq_hi0 = (k0 > Uint32(0x007F)) & (hi0 == pivot_hi)
                     eq_hi1 = (k1 > Uint32(0x007F)) & (hi1 == pivot_hi)
                     if eq_hi0:
-                        _smem_red_u16(bank_addr, Int32(k0 & Uint32(0xFF)))
+                        _smem_red_i32(hist_addr, Int32(k0 & Uint32(0xFF)), Int32(1))
                     if eq_hi1:
-                        _smem_red_u16(bank_addr, Int32(k1 & Uint32(0xFF)))
+                        _smem_red_i32(hist_addr, Int32(k1 & Uint32(0xFF)), Int32(1))
                     m0 = cute.arch.vote_ballot_sync(gt0)
                     m1 = cute.arch.vote_ballot_sync(gt1)
                     n0 = Int32(cute.arch.popc(m0))
@@ -7332,21 +7292,12 @@ class MultiQueryFusedMXFP4:
                             out_slots[p1] = Uint16(cnt0 + tx)
                     cute.arch.sync_threads()
 
-                    if tx < Int32(256):
-                        hist[tx] = Uint16(
-                            Int32(hist[tx])
-                            + Int32(hist[Int32(256) + tx])
-                            + Int32(hist[Int32(512) + tx])
-                            + Int32(hist[Int32(768) + tx])
-                        )
-                    cute.arch.sync_threads()
                     _warp_suffix_pivot_256(
                         hist_addr,
                         tx,
                         rem_hi,
                         scalars_addr,
                         record_total=False,
-                        hist_u16=True,
                     )
                     cute.arch.sync_threads()
 
@@ -7429,7 +7380,9 @@ class MultiQueryFusedMXFP4:
                 Int32, cute.make_layout((2048,)), byte_alignment=16
             )
             hist = smem.allocate_tensor(
-                Uint16, cute.make_layout((1025,)), byte_alignment=16
+                Int32,
+                cute.make_layout((_MULTIQUERY_HIST_BANKS * 256,)),
+                byte_alignment=16,
             )
             out_slots = smem.allocate_tensor(
                 Uint16, cute.make_layout((512,)), byte_alignment=16
@@ -7582,7 +7535,7 @@ class MultiQueryFusedMXFP4:
                                     out_slots,
                                     scalars,
                                     threads=1024,
-                                    hist_u16=True,
+                                    hist_banks=_MULTIQUERY_HIST_BANKS,
                                     slots_u16=True,
                                 )
                             _bitonic_sort_512_u16_to_out(

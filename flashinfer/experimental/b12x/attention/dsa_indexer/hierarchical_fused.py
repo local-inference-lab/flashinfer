@@ -36,6 +36,7 @@ from .mxfp4 import (
     _DSA_INDEXER_SMALL_GROUP_LONG_CTX_CTA_CAP,
     _DSA_INDEXER_SMALL_GROUP_LONG_CTX_MIN_EXTENT,
     _MAX_WEIGHTED_REQS,
+    _MULTIQUERY_HIST_BANKS,
     _WEIGHTED_REQ_SMEM_BYTES,
     _assign_weighted_req_partition,
     _bf16_bits_to_ordered,
@@ -1205,7 +1206,6 @@ def _radix_select_u16_sorted_slots(
         Int32(topk),
         scalars_addr,
         record_total=True,
-        hist_u16=False,
     )
     cute.arch.sync_threads()
 
@@ -1283,7 +1283,6 @@ def _radix_select_u16_sorted_slots(
             rem_hi,
             scalars_addr,
             record_total=False,
-            hist_u16=False,
         )
         cute.arch.sync_threads()
 
@@ -1530,7 +1529,7 @@ def _multiquery_hierarchical_smem_bytes(
         + _align16(int(q_tile) * carry_cap * 2)
         + _align16(int(q_tile) * carry_cap * 4)
         + _align16(blk_bufs * int(q_tile) * tile_blocks * 2)
-        + _align16(1025 * 2)
+        + _align16(_MULTIQUERY_HIST_BANKS * 256 * 4)
         + _align16(512 * 2)
         + _align16(scalars_words * 4)
         + _align16(int(q_tile) * 4)
@@ -2085,7 +2084,9 @@ class MultiQueryHierarchicalMXFP4:
             byte_alignment=16,
         )
         hist = smem.allocate_tensor(
-            Uint16, cute.make_layout((1025,)), byte_alignment=16
+            Int32,
+            cute.make_layout((_MULTIQUERY_HIST_BANKS * 256,)),
+            byte_alignment=16,
         )
         out_slots = smem.allocate_tensor(
             Uint16, cute.make_layout((512,)), byte_alignment=16
@@ -3289,7 +3290,7 @@ class MultiQueryHierarchicalMXFP4:
                                             out_slots,
                                             scalars,
                                             threads=self.threads,
-                                            hist_u16=True,
+                                            hist_banks=_MULTIQUERY_HIST_BANKS,
                                             slots_u16=True,
                                         )
                                         if tx == Int32(0):
@@ -3412,7 +3413,7 @@ class MultiQueryHierarchicalMXFP4:
                                         out_slots,
                                         scalars,
                                         threads=self.threads,
-                                        hist_u16=True,
+                                        hist_banks=_MULTIQUERY_HIST_BANKS,
                                         slots_u16=True,
                                     )
                                     if tx == Int32(0):
@@ -3451,7 +3452,7 @@ class MultiQueryHierarchicalMXFP4:
                             out_slots,
                             scalars,
                             threads=self.threads,
-                            hist_u16=True,
+                            hist_banks=_MULTIQUERY_HIST_BANKS,
                             slots_u16=True,
                         )
                     if cutlass.const_expr(self.ctas > 1):
