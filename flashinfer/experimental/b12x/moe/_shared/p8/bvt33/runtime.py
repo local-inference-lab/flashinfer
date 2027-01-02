@@ -2461,15 +2461,27 @@ class Bvt33Pair8kNativeTPMoE:
         config=None,
         reserve_sms: int = 0,
         prepacked_input: bool = True,
+        x: torch.Tensor | None = None,
+        route_output: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, bool]:
-        """Stage-2 entry for persistent_decode (returns FP16 [M, topk, H] route_output, True)."""
+        """Stage-2 entry for persistent_decode (returns FP16 [M, topk, H] route_output, True).
+
+        A caller that runs complementary route masks in two calls passes a separate
+        ``route_output`` to each, because a call also writes zeros for its masked routes.
+        Both calls may share ``scratch``. The second can then keep ``prepacked_input=True``,
+        since no stage writes the packed input after it is made.
+        """
         del topk_weights
         validate_reserve_sms(reserve_sms)
+        if not prepacked_input and x is None:
+            raise ValueError("Bvt33 run_routed_fc1_fc2 needs x to pack the input")
+        if route_output is not None:
+            self._validate_route_plane(route_output, topk_ids, scratch)
         route_buf = self._run_chunk(
-            None,
+            x,
             topk_ids,
             None,
-            None,
+            route_output,
             scratch=scratch,
             prepacked_input=prepacked_input,
             per_route_out=True,
@@ -2477,6 +2489,67 @@ class Bvt33Pair8kNativeTPMoE:
             reserve_sms=reserve_sms,
         )
         return route_buf, True
+
+    def _validate_route_plane(
+        self,
+        plane: torch.Tensor,
+        topk_ids: torch.Tensor,
+        scratch: torch.Tensor | None = None,
+    ) -> None:
+        shape = (int(topk_ids.shape[0]), self.topk, self.hidden)
+        if (
+            plane.shape != shape
+            or plane.dtype != torch.float16
+            or not plane.is_contiguous()
+        ):
+            raise ValueError(
+                f"Bvt33 route_output must be contiguous FP16 with shape {shape}"
+            )
+        if plane.data_ptr() % 16:
+            raise ValueError("Bvt33 route_output must be 16-byte aligned")
+        if scratch is not None:
+            first, start = plane.data_ptr(), scratch.data_ptr()
+            if first < start + scratch.nbytes and start < first + plane.nbytes:
+                raise ValueError("Bvt33 route_output must not overlap scratch")
+
+    def reduce_routes(
+        self,
+        route_output: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        accumulate_output: bool = False,
+        config=None,
+    ) -> torch.Tensor:
+        """Reduce a complete FP16 route plane in route order, as a single decode call does."""
+        M = int(topk_ids.shape[0])
+        if M > self.regime1_max_m:
+            raise ValueError(
+                f"Bvt33 reduce_routes supports M <= {self.regime1_max_m}, got M={M}"
+            )
+        self._validate_route_plane(route_output, topk_ids)
+        for name, t, dtype, shape in (
+            ("topk_ids", topk_ids, torch.int32, (M, self.topk)),
+            ("topk_weights", topk_weights, torch.float32, (M, self.topk)),
+            ("output", output, torch.bfloat16, (M, self.hidden)),
+        ):
+            if t.dtype != dtype or t.shape != shape or not t.is_contiguous():
+                raise ValueError(
+                    f"Bvt33 {name} must be contiguous {dtype} with shape {shape}"
+                )
+        progs = self._require_programs(M, spec=self.launch_spec(config))
+        reducer = progs.reduce_topk_accum if accumulate_output else progs.reduce_topk
+        with torch.cuda.device(self.device):
+            reducer(
+                _ptr(route_output),
+                _ptr(topk_ids),
+                _ptr(topk_weights),
+                _ptr(output),
+                Int32(M),
+                current_cuda_stream(),
+            )
+        return output
 
     def __call__(
         self,
