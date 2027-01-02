@@ -1346,6 +1346,10 @@ def test_transactional_slot_post_capture_barrier_alignment_and_lifecycle_errors(
         lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
     )
     monkeypatch.setattr(
+        "b12x.comm.pcie.pcie_oneshot._broadcast_gather_object",
+        lambda local_obj, group=None: [local_obj, ()],
+    )
+    monkeypatch.setattr(
         mod.PCIeOneshotAllReduce,
         "_allocate_shared_buffer",
         staticmethod(

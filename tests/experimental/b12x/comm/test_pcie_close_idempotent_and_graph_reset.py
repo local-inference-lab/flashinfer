@@ -54,6 +54,11 @@ def test_ipc_channel_subclasses_close_is_idempotent(
         "synchronize",
         lambda _dev: events.append("sync"),
     )
+    monkeypatch.setattr(
+        pcie_oneshot_mod,
+        "_broadcast_gather_object",
+        lambda local_obj, group: [local_obj],
+    )
 
     ch = object.__new__(cls)
     shared = SimpleNamespace(remote_ptrs=(0x100, 0x200), local_ptr=0x300)

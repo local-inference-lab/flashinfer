@@ -26,7 +26,7 @@ callers pre-compile required kernel variants via
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
@@ -34,10 +34,10 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
-from b12x._lib.utils.device import get_visible_sm_count
+from b12x._lib.utils.device import cuda_device_context, get_visible_sm_count
 from b12x.preparation.types import CollectiveRequirement, Plan, require_prepared
 
-from ._cuda_ipc import CudaRTLibrary, cuda_runtime_device
+from ._cuda_ipc import CudaRTLibrary
 from ._dcp_cute_common import signal_bytes
 from ._dcp_kv_dedup_compact import (
     DCPDedupCompactResult,
@@ -85,7 +85,6 @@ from ._dcp_kv_gather_cute import (
 )
 from .pcie_dcp_topk import (
     _IPCChannel,
-    _release_failed_allocations,
     _tensor_from_cuda_pointer,
 )
 from .pcie_oneshot import (
@@ -95,6 +94,8 @@ from .pcie_oneshot import (
     _cuda_device_index,
     _current_stream_key,
     _device_guard,
+    _finish_collective_runtime_setup,
+    _ipc_device_scope,
     _is_current_stream_capturing as _raw_is_current_stream_capturing,
     _normalize_device,
     _OwnedSharedBuffer,
@@ -741,13 +742,7 @@ class PCIeDCPKVGather(_IPCChannel):
         ):
             raise ValueError("staging pointers must be positive and 16-byte aligned")
 
-        self._init_channel(
-            device=device,
-            exchange_group=exchange_group,
-            ipc=ipc,
-            owned_buffers=owned_buffers,
-            stream_affine=stream_affine,
-        )
+        device_obj = _normalize_device(device)
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.max_rows = int(max_rows)
@@ -769,21 +764,21 @@ class PCIeDCPKVGather(_IPCChannel):
             tuple[int, bool, bool, bool], Callable
         ] = {}
         if max_resident_blocks is None:
-            if self.device.type == "cuda":
-                resolved_resident = get_visible_sm_count(self.device)
+            if device_obj.type == "cuda":
+                resolved_resident = get_visible_sm_count(device_obj)
             else:
                 resolved_resident = _MAX_BLOCKS
         else:
             resolved_resident = int(max_resident_blocks)
         self._max_resident_blocks = min(_MAX_BLOCKS, max(1, resolved_resident))
         scratch_shape = (self.max_rows, self.topk, self.record_bytes)
-        if self.device.type == "cuda":
+        if device_obj.type == "cuda":
             self._scratch_views = tuple(
                 _tensor_from_cuda_pointer(
                     slot_ptrs[self.rank],
                     scratch_shape,
                     dtype=torch.uint8,
-                    device=self.device,
+                    device=device_obj,
                 )
                 for slot_ptrs in self._staging_ptrs
             )
@@ -800,7 +795,7 @@ class PCIeDCPKVGather(_IPCChannel):
                     self._staging_ptrs[0][self.rank],
                     (2 * self.max_rows, self.topk, self.record_bytes),
                     dtype=torch.uint8,
-                    device=self.device,
+                    device=device_obj,
                 )
                 if slots_contiguous
                 else None
@@ -809,6 +804,13 @@ class PCIeDCPKVGather(_IPCChannel):
             # CPU construction enables layout, validation, and ping-pong unit tests.
             self._scratch_views = ()
             self._contiguous_slab_view = None
+        self._init_channel(
+            device=device_obj,
+            exchange_group=exchange_group,
+            ipc=ipc,
+            owned_buffers=owned_buffers,
+            stream_affine=stream_affine,
+        )
 
     @property
     def group(self) -> Optional[ProcessGroup]:
@@ -840,7 +842,7 @@ class PCIeDCPKVGather(_IPCChannel):
         """Total ``Memory::Peer`` slab bytes including signal header and both slots."""
         return self._layout.slab_bytes
 
-    def _free_ipc_exports(self) -> None:
+    def _clear_export_views(self) -> None:
         prepared_launchers = getattr(self, "_prepared_launchers", None)
         if prepared_launchers is not None:
             prepared_launchers.clear()
@@ -849,25 +851,6 @@ class PCIeDCPKVGather(_IPCChannel):
             prepared_dedup_launchers.clear()
         self._scratch_views = ()
         self._contiguous_slab_view = None
-        super()._free_ipc_exports()
-
-    def close(self) -> None:
-        """Release IPC resources; forbidden while inside an active ``capture()`` context."""
-        if getattr(self, "_capture_context_depth", 0):
-            raise RuntimeError(
-                "cannot close PCIeDCPKVGather inside an active capture() context"
-            )
-        prepared_launchers = getattr(self, "_prepared_launchers", None)
-        if prepared_launchers is not None:
-            prepared_launchers.clear()
-        prepared_dedup_launchers = getattr(self, "_prepared_dedup_launchers", None)
-        if prepared_dedup_launchers is not None:
-            prepared_dedup_launchers.clear()
-        super().close()
-
-    def close_coordinated(self) -> None:
-        """Collectively close peer mappings before freeing exported storage."""
-        self.close()
 
     def query_from_runtime(
         self,
@@ -1065,55 +1048,81 @@ class PCIeDCPKVGather(_IPCChannel):
         device_obj = _normalize_device(device)
         if device_obj.type != "cuda":
             raise ValueError("DCP KV gather requires a CUDA device")
+        target_device = (
+            torch.device("cuda", _cuda_device_index(device_obj))
+            if device_obj.index is None
+            else device_obj
+        )
         ipc = CudaRTLibrary() if ipc is None else ipc
-        with (
-            cuda_runtime_device(device_obj, ipc)
-            if hasattr(ipc, "cudaSetDevice")
-            else nullcontext()
-        ):
-            local_sms = int(get_visible_sm_count(device_obj))
-            gathered_sms = [0] * world_size
-            dist.all_gather_object(gathered_sms, local_sms, group=exchange_group)
-            max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
-            layout = _kv_gather_layout(
-                signal_bytes=_SIGNAL_BYTES,
-                max_rows=max_rows,
-                topk=topk,
-                record_bytes=record_bytes,
-                world_size=world_size,
-            )
-            owned: list[_OwnedSharedBuffer] = []
+        slab: Optional[_OwnedSharedBuffer] = None
+        runtime: Optional[PCIeDCPKVGather] = None
+        init_error: BaseException | None = None
+        with cuda_device_context(target_device):
             try:
-                slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-                    exchange_group,
-                    layout.slab_bytes,
-                    zero_fill=True,
-                    ipc=ipc,
-                )
-                owned.append(slab)
-                return cls(
-                    rank=rank,
-                    world_size=world_size,
-                    device=device_obj,
-                    signal_ptrs=slab.peer_ptrs,
-                    staging0_ptrs=tuple(
-                        ptr + layout.staging0_offset for ptr in slab.peer_ptrs
-                    ),
-                    staging1_ptrs=tuple(
-                        ptr + layout.staging1_offset for ptr in slab.peer_ptrs
-                    ),
-                    max_rows=max_rows,
-                    topk=topk,
-                    record_bytes=record_bytes,
-                    exchange_group=exchange_group,
-                    ipc=ipc,
-                    owned_buffers=owned,
-                    stream_affine=stream_affine,
-                    max_resident_blocks=max_resident_blocks,
-                )
-            except Exception:
-                _release_failed_allocations(owned, ipc, device=device_obj)
-                raise
+                with _ipc_device_scope(target_device, ipc):
+                    local_sms = int(get_visible_sm_count(device_obj))
+                    gathered_sms = [0] * world_size
+                    dist.all_gather_object(
+                        gathered_sms, local_sms, group=exchange_group
+                    )
+                    max_resident_blocks = min(_MAX_BLOCKS, max(1, min(gathered_sms)))
+                    layout = _kv_gather_layout(
+                        signal_bytes=_SIGNAL_BYTES,
+                        max_rows=max_rows,
+                        topk=topk,
+                        record_bytes=record_bytes,
+                        world_size=world_size,
+                    )
+                    slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                        exchange_group,
+                        layout.slab_bytes,
+                        zero_fill=True,
+                        ipc=ipc,
+                    )
+                    try:
+                        runtime = cls(
+                            rank=rank,
+                            world_size=world_size,
+                            device=device_obj,
+                            signal_ptrs=slab.peer_ptrs,
+                            staging0_ptrs=tuple(
+                                ptr + layout.staging0_offset for ptr in slab.peer_ptrs
+                            ),
+                            staging1_ptrs=tuple(
+                                ptr + layout.staging1_offset for ptr in slab.peer_ptrs
+                            ),
+                            max_rows=max_rows,
+                            topk=topk,
+                            record_bytes=record_bytes,
+                            exchange_group=exchange_group,
+                            ipc=ipc,
+                            owned_buffers=[slab],
+                            stream_affine=stream_affine,
+                            max_resident_blocks=max_resident_blocks,
+                        )
+                    except Exception as exc:
+                        init_error = exc
+            except Exception as exc:
+                if slab is None:
+                    raise
+                if init_error is None:
+                    init_error = exc
+
+            def detach_shared_ownership() -> None:
+                if runtime is not None:
+                    runtime._detach_shared_ownership()
+
+            _finish_collective_runtime_setup(
+                owner="PCIeDCPKVGather",
+                exchange_group=exchange_group,
+                ipc=ipc,
+                shared=slab,
+                local_error=init_error,
+                detach_shared_ownership=detach_shared_ownership,
+                device=target_device,
+            )
+            assert runtime is not None
+            return runtime
 
     @classmethod
     def from_process_group(

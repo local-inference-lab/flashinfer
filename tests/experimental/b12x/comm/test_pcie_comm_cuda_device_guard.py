@@ -220,6 +220,10 @@ def test_pcie_dcp_topk_setup_rollback_and_teardown_restore_device(
         "all_gather_object",
         lambda out, obj, group=None: out.__setitem__(slice(None), [obj, obj]),
     )
+    monkeypatch.setattr(
+        "b12x.comm.pcie.pcie_oneshot._broadcast_gather_object",
+        lambda local_obj, group=None: [local_obj, ()],
+    )
 
     def _fake_alloc(*args, **kwargs):
         alloc_devices.append(ipc.current_device)
@@ -279,6 +283,10 @@ def test_pcie_dcp_kv_gather_setup_and_rollback_restore_device(
         pcie_dcp_kv_gather.dist,
         "all_gather_object",
         lambda out, obj, group=None: out.__setitem__(slice(None), [obj, obj]),
+    )
+    monkeypatch.setattr(
+        "b12x.comm.pcie.pcie_oneshot._broadcast_gather_object",
+        lambda local_obj, group=None: [local_obj, ()],
     )
 
     def _fake_alloc(*args, **kwargs):

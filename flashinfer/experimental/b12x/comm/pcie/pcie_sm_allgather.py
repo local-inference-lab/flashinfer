@@ -27,7 +27,7 @@ from b12x.preparation.types import CollectiveRequirement, Plan, require_prepared
 from ._cuda_ipc import CudaRTLibrary
 from ._dcp_cute_common import signal_bytes
 from ._sm_allgather_cute import _MAX_BLOCKS, _get_compiled_sm_p2p_all_gather
-from .pcie_dcp_topk import _IPCChannel, _release_failed_allocations
+from .pcie_dcp_topk import _IPCChannel
 from .pcie_oneshot import (
     IPC_SLAB_ALIGNMENT,
     PCIeOneshotAllReduce,
@@ -36,6 +36,8 @@ from .pcie_oneshot import (
     _cuda_device_index,
     _current_stream_key,
     _device_guard,
+    _finish_collective_runtime_setup,
+    _ipc_device_scope,
     _is_current_stream_capturing,
     _normalize_device,
     _OwnedSharedBuffer,
@@ -191,13 +193,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
         if len(signal_ptrs) != world_size or len(staging_ptrs) != world_size:
             raise ValueError("signal and staging pointers must match world size")
 
-        self._init_channel(
-            device=device,
-            exchange_group=exchange_group,
-            ipc=ipc,
-            owned_buffers=owned_buffers,
-            stream_affine=stream_affine,
-        )
+        device_obj = _normalize_device(device)
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.max_bytes = int(max_bytes)
@@ -206,7 +202,7 @@ class PCIeSmP2PAllGather(_IPCChannel):
         self._staging_ptrs = tuple(int(ptr) for ptr in staging_ptrs)
         self._threads = int(threads)
         if blocks is None:
-            if self.device.type == "cuda":
+            if device_obj.type == "cuda":
                 raise ValueError(
                     "PCIeSmP2PAllGather requires an explicit rank-agreed `blocks` "
                     "on CUDA devices; use from_exchange_group() to negotiate the "
@@ -225,6 +221,13 @@ class PCIeSmP2PAllGather(_IPCChannel):
         self._capture_stream: object = None
         self._prepared_launcher = None
         self._prepared_gated_launcher = None
+        self._init_channel(
+            device=device_obj,
+            exchange_group=exchange_group,
+            ipc=ipc,
+            owned_buffers=owned_buffers,
+            stream_affine=stream_affine,
+        )
 
     @property
     def group(self) -> Optional[ProcessGroup]:
@@ -269,14 +272,19 @@ class PCIeSmP2PAllGather(_IPCChannel):
         device_obj = _normalize_device(device)
         if device_obj.type != "cuda":
             raise ValueError("SM-P2P AllGather requires a CUDA device")
+        target_device = (
+            torch.device("cuda", _cuda_device_index(device_obj))
+            if device_obj.index is None
+            else device_obj
+        )
         supplied_ipc = ipc
         cap = DEFAULT_BLOCK_LIMIT if block_limit is None else int(block_limit)
 
         def _prepare():
             prepared_ipc = CudaRTLibrary() if supplied_ipc is None else supplied_ipc
             with _device_guard(device_obj):
-                prepared_ipc.cudaSetDevice(_cuda_device_index(device_obj))
-                local_sms = int(get_visible_sm_count(device_obj))
+                with _ipc_device_scope(target_device, prepared_ipc):
+                    local_sms = int(get_visible_sm_count(device_obj))
             return prepared_ipc, local_sms
 
         ipc, local_sms = _run_collective_preallocation_setup(
@@ -284,6 +292,9 @@ class PCIeSmP2PAllGather(_IPCChannel):
             exchange_group=exchange_group,
             setup=_prepare,
         )
+        slab: Optional[_OwnedSharedBuffer] = None
+        runtime: Optional[PCIeSmP2PAllGather] = None
+        init_error: BaseException | None = None
         with _device_guard(device_obj):
             _require_collective_contract(
                 owner="PCIeSmP2PAllGather",
@@ -304,34 +315,54 @@ class PCIeSmP2PAllGather(_IPCChannel):
                 world_size=world_size,
                 signal_bytes=_SIGNAL_BYTES,
             )
-            owned: list[_OwnedSharedBuffer] = []
             try:
-                slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-                    exchange_group,
-                    layout.slab_bytes,
-                    zero_fill=True,
-                    ipc=ipc,
-                )
-                owned.append(slab)
-                return cls(
-                    rank=rank,
-                    world_size=world_size,
-                    device=device_obj,
-                    max_bytes=max_bytes,
-                    signal_ptrs=slab.peer_ptrs,
-                    staging_ptrs=tuple(
-                        ptr + layout.staging_offset for ptr in slab.peer_ptrs
-                    ),
-                    exchange_group=exchange_group,
-                    ipc=ipc,
-                    owned_buffers=owned,
-                    threads=threads,
-                    blocks=fixed_blocks,
-                    stream_affine=stream_affine,
-                )
-            except Exception:
-                _release_failed_allocations(owned, ipc)
-                raise
+                with _ipc_device_scope(target_device, ipc):
+                    slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                        exchange_group,
+                        layout.slab_bytes,
+                        zero_fill=True,
+                        ipc=ipc,
+                    )
+                    try:
+                        runtime = cls(
+                            rank=rank,
+                            world_size=world_size,
+                            device=device_obj,
+                            max_bytes=max_bytes,
+                            signal_ptrs=slab.peer_ptrs,
+                            staging_ptrs=tuple(
+                                ptr + layout.staging_offset for ptr in slab.peer_ptrs
+                            ),
+                            exchange_group=exchange_group,
+                            ipc=ipc,
+                            owned_buffers=[slab],
+                            threads=threads,
+                            blocks=fixed_blocks,
+                            stream_affine=stream_affine,
+                        )
+                    except Exception as exc:
+                        init_error = exc
+            except Exception as exc:
+                if slab is None:
+                    raise
+                if init_error is None:
+                    init_error = exc
+
+            def detach_shared_ownership() -> None:
+                if runtime is not None:
+                    runtime._detach_shared_ownership()
+
+            _finish_collective_runtime_setup(
+                owner="PCIeSmP2PAllGather",
+                exchange_group=exchange_group,
+                ipc=ipc,
+                shared=slab,
+                local_error=init_error,
+                detach_shared_ownership=detach_shared_ownership,
+                device=target_device,
+            )
+            assert runtime is not None
+            return runtime
 
     @classmethod
     def from_process_group(
@@ -456,24 +487,9 @@ class PCIeSmP2PAllGather(_IPCChannel):
                 device_index=_cuda_device_index(self.device),
             )
 
-    def _free_ipc_exports(self) -> None:
+    def _clear_export_views(self) -> None:
         self._prepared_launcher = None
         self._prepared_gated_launcher = None
-        super()._free_ipc_exports()
-
-    def close(self) -> None:
-        """Release IPC resources; forbidden while inside an active ``capture()`` context."""
-        if self._capture_context_depth:
-            raise RuntimeError(
-                "cannot close PCIeSmP2PAllGather inside an active capture() context"
-            )
-        self._prepared_launcher = None
-        self._prepared_gated_launcher = None
-        super().close()
-
-    def close_coordinated(self) -> None:
-        """Collectively close peer mappings before freeing exported storage."""
-        self.close()
 
     @contextmanager
     def capture(self, stream: object = None, *, plan: Plan | None = None):

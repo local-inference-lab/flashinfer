@@ -823,11 +823,13 @@ def test_sm_allgather_from_exchange_group_contract_and_device_guard(monkeypatch)
     monkeypatch.setattr("torch.distributed.get_world_size", lambda group=None: 3)
     monkeypatch.setattr(mod, "get_visible_sm_count", lambda _dev: 170)
 
-    # Round 0: preallocation setup status, Round 1: contract check, Round 2: SM count gathering.
+    # Round 0: preallocation setup status, Round 1: contract check,
+    # Round 2: SM count gathering, Round 3: runtime initialization verdict.
     gather_responses = [
         [(), (), ()],
         [(3 * 4096, 256, 128), (3 * 4096, 256, 128), (3 * 4096, 256, 128)],
         [170, 96, 140],
+        [(), (), ()],
     ]
     gather_idx = {"i": 0}
 
@@ -861,7 +863,7 @@ def test_sm_allgather_from_exchange_group_contract_and_device_guard(monkeypatch)
         ipc=FakeIPC(),
     )
     assert guard_devices == [torch.device("cuda", 2), torch.device("cuda", 2)]
-    assert set_devices == [2]
+    assert set_devices == [2, 2]
     assert ch.blocks == 96  # negotiated min(gathered_sms) across heterogeneous peers
     assert ch.rank == 1
     assert ch.world_size == 3

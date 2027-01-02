@@ -52,7 +52,7 @@ from ._dcp_kv_reconstruct_m5_cute import (
     _M5_LOCAL_PAGE_BYTES,
     _get_compiled_dcp_kv_reconstruct_m5,
 )
-from .pcie_dcp_topk import _IPCChannel, _release_failed_allocations
+from .pcie_dcp_topk import _IPCChannel
 from .pcie_oneshot import (
     IPC_SLAB_ALIGNMENT,
     PCIeOneshotAllReduce,
@@ -61,6 +61,8 @@ from .pcie_oneshot import (
     _cuda_device_index,
     _current_stream_key,
     _device_guard,
+    _finish_collective_runtime_setup,
+    _ipc_device_scope,
     _is_current_stream_capturing as _raw_is_current_stream_capturing,
     _normalize_device,
     _OwnedSharedBuffer,
@@ -476,13 +478,7 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         if any(ptr <= 0 or ptr % 16 != 0 for ptr in staging_ints):
             raise ValueError("staging_ptrs must be positive and 16-byte aligned")
 
-        self._init_channel(
-            device=device,
-            exchange_group=exchange_group,
-            ipc=ipc,
-            owned_buffers=owned_buffers,
-            stream_affine=stream_affine,
-        )
+        device_obj = _normalize_device(device)
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.max_shard_bytes = int(max_shard_bytes)
@@ -491,10 +487,10 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         self._staging_ptrs = staging_ints
         self._threads = int(threads)
         if blocks is None:
-            if self.device.type == "cuda":
+            if device_obj.type == "cuda":
                 resolved_blocks = min(
                     DEFAULT_BLOCK_LIMIT,
-                    max(1, int(get_visible_sm_count(self.device))),
+                    max(1, int(get_visible_sm_count(device_obj))),
                 )
             else:
                 resolved_blocks = DEFAULT_BLOCK_LIMIT
@@ -510,6 +506,13 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         self._capture_stream: object = None
         self._prepared_launchers: dict[tuple[bool, bool], Callable] = {}
         self._prepared_m5_launchers: dict[bool, Callable] = {}
+        self._init_channel(
+            device=device_obj,
+            exchange_group=exchange_group,
+            ipc=ipc,
+            owned_buffers=owned_buffers,
+            stream_affine=stream_affine,
+        )
 
     @property
     def group(self) -> Optional[ProcessGroup]:
@@ -571,14 +574,19 @@ class PCIeDCPKVReconstruct(_IPCChannel):
         device_obj = _normalize_device(device)
         if device_obj.type != "cuda":
             raise ValueError("PCIeDCPKVReconstruct requires a CUDA device")
+        target_device = (
+            torch.device("cuda", _cuda_device_index(device_obj))
+            if device_obj.index is None
+            else device_obj
+        )
         supplied_ipc = ipc
         cap = DEFAULT_BLOCK_LIMIT if block_limit is None else int(block_limit)
 
         def _prepare():
             prepared_ipc = CudaRTLibrary() if supplied_ipc is None else supplied_ipc
             with _device_guard(device_obj):
-                prepared_ipc.cudaSetDevice(_cuda_device_index(device_obj))
-                local_sms = int(get_visible_sm_count(device_obj))
+                with _ipc_device_scope(target_device, prepared_ipc):
+                    local_sms = int(get_visible_sm_count(device_obj))
             _validate_launch_config(
                 threads=int(threads),
                 blocks=1,
@@ -596,6 +604,9 @@ class PCIeDCPKVReconstruct(_IPCChannel):
             exchange_group=exchange_group,
             setup=_prepare,
         )
+        slab: Optional[_OwnedSharedBuffer] = None
+        runtime: Optional[PCIeDCPKVReconstruct] = None
+        init_error: BaseException | None = None
         with _device_guard(device_obj):
             gathered_sms = [
                 int(v) for v in _broadcast_gather_object(local_sms, exchange_group)
@@ -619,34 +630,54 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                 blocks=fixed_blocks,
                 world_size=world_size,
             )
-            owned: list[_OwnedSharedBuffer] = []
             try:
-                slab = PCIeOneshotAllReduce._allocate_shared_buffer(
-                    exchange_group,
-                    layout.slab_bytes,
-                    zero_fill=True,
-                    ipc=ipc,
-                )
-                owned.append(slab)
-                return cls(
-                    rank=rank,
-                    world_size=world_size,
-                    device=device_obj,
-                    max_shard_bytes=max_shard_bytes,
-                    signal_ptrs=slab.peer_ptrs,
-                    staging_ptrs=tuple(
-                        ptr + layout.staging_offset for ptr in slab.peer_ptrs
-                    ),
-                    exchange_group=exchange_group,
-                    ipc=ipc,
-                    owned_buffers=owned,
-                    threads=threads,
-                    blocks=fixed_blocks,
-                    stream_affine=stream_affine,
-                )
-            except Exception:
-                _release_failed_allocations(owned, ipc)
-                raise
+                with _ipc_device_scope(target_device, ipc):
+                    slab = PCIeOneshotAllReduce._allocate_shared_buffer(
+                        exchange_group,
+                        layout.slab_bytes,
+                        zero_fill=True,
+                        ipc=ipc,
+                    )
+                    try:
+                        runtime = cls(
+                            rank=rank,
+                            world_size=world_size,
+                            device=device_obj,
+                            max_shard_bytes=max_shard_bytes,
+                            signal_ptrs=slab.peer_ptrs,
+                            staging_ptrs=tuple(
+                                ptr + layout.staging_offset for ptr in slab.peer_ptrs
+                            ),
+                            exchange_group=exchange_group,
+                            ipc=ipc,
+                            owned_buffers=[slab],
+                            threads=threads,
+                            blocks=fixed_blocks,
+                            stream_affine=stream_affine,
+                        )
+                    except Exception as exc:
+                        init_error = exc
+            except Exception as exc:
+                if slab is None:
+                    raise
+                if init_error is None:
+                    init_error = exc
+
+            def detach_shared_ownership() -> None:
+                if runtime is not None:
+                    runtime._detach_shared_ownership()
+
+            _finish_collective_runtime_setup(
+                owner="PCIeDCPKVReconstruct",
+                exchange_group=exchange_group,
+                ipc=ipc,
+                shared=slab,
+                local_error=init_error,
+                detach_shared_ownership=detach_shared_ownership,
+                device=target_device,
+            )
+            assert runtime is not None
+            return runtime
 
     @classmethod
     def from_process_group(
@@ -829,28 +860,13 @@ class PCIeDCPKVReconstruct(_IPCChannel):
                 device_index=_cuda_device_index(self.device),
             )
 
-    def _free_ipc_exports(self) -> None:
-        self._prepared_launchers.clear()
+    def _clear_export_views(self) -> None:
+        prepared_launchers = getattr(self, "_prepared_launchers", None)
+        if prepared_launchers is not None:
+            prepared_launchers.clear()
         m5_launchers = getattr(self, "_prepared_m5_launchers", None)
         if m5_launchers is not None:
             m5_launchers.clear()
-        super()._free_ipc_exports()
-
-    def close(self) -> None:
-        """Release IPC resources; forbidden while inside an active ``capture()`` context."""
-        if self._capture_context_depth:
-            raise RuntimeError(
-                "cannot close PCIeDCPKVReconstruct inside an active capture() context"
-            )
-        self._prepared_launchers.clear()
-        m5_launchers = getattr(self, "_prepared_m5_launchers", None)
-        if m5_launchers is not None:
-            m5_launchers.clear()
-        super().close()
-
-    def close_coordinated(self) -> None:
-        """Collectively close peer mappings before freeing exported storage."""
-        self.close()
 
     @contextmanager
     def capture(self, stream: object = None, *, plan: Plan | None = None):

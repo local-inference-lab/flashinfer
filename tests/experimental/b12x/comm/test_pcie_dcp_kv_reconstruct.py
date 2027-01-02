@@ -1870,7 +1870,7 @@ def test_from_exchange_group_resolves_unspecified_cuda_device_index(monkeypatch)
         device="cuda",
         ipc=FakeIPC(),
     )
-    assert set_devices == [2]
+    assert set_devices == [2, 2]
     assert ch.rank == 1
     assert ch.world_size == 3
 

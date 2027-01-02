@@ -1805,10 +1805,18 @@ def test_direct_cuda_init_keeps_max_resident_blocks_rank_invariant_and_from_exch
         assert local_sms == 188
         output_list[:] = [(raw_geom, 188), (raw_geom, 24), (raw_geom, 128)]
 
-    fake_slab = SimpleNamespace(peer_ptrs=(0x100000, 0x200000, 0x300000))
+    fake_slab = SimpleNamespace(
+        local_ptr=0x100000,
+        peer_ptrs=(0x100000, 0x200000, 0x300000),
+        remote_ptrs=(0x200000, 0x300000),
+    )
     monkeypatch.setattr("torch.distributed.get_rank", lambda group=None: 0)
     monkeypatch.setattr("torch.distributed.get_world_size", lambda group=None: 3)
     monkeypatch.setattr("torch.distributed.all_gather_object", _negotiate_gather)
+    monkeypatch.setattr(
+        "b12x.comm.pcie.pcie_oneshot._broadcast_gather_object",
+        lambda local_obj, group=None: [local_obj, local_obj, local_obj],
+    )
     monkeypatch.setattr(topk_mod, "get_visible_sm_count", lambda _dev: 188)
     monkeypatch.setattr(
         topk_mod.PCIeOneshotAllReduce,
