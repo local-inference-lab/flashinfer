@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from b12x._lib.dense_gemm._prefill_128x256 import (
     split_streamk_workspace,
+    streamk_partial_slots,
     streamk_rem_tiles,
     streamk_required_bytes,
 )
@@ -303,11 +304,13 @@ def test_prefill_128x256_swiglu_quant_single_bar_parity(atom_241, use_sk):
 
     rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
     assert rem_tiles > 0
+    partial_slots = streamk_partial_slots(rem_tiles, sm_count, k // 64)
+    assert partial_slots > 0
     sk_bytes = streamk_required_bytes(m, n_half, 1, k, sm_count, tile_n=128)
     assert sk_bytes > 0
     ws = torch.empty(sk_bytes, device="cuda", dtype=torch.uint8) if use_sk else None
     if use_sk:
-        assert split_streamk_workspace(ws, rem_tiles)[2] == rem_tiles
+        assert split_streamk_workspace(ws, partial_slots)[2] == partial_slots
 
     runner(
         a_vals.squeeze(-1),
@@ -994,6 +997,7 @@ def test_prefill_128x256_streamk_zeroes_locks_on_compute_engine_without_memset_n
     from b12x._lib.dense_gemm._prefill_128x256 import (
         Prefill128x256Mxfp8Kernel,
         split_streamk_workspace,
+        streamk_partial_slots,
         streamk_rem_tiles,
         streamk_required_bytes,
     )
@@ -1004,6 +1008,7 @@ def test_prefill_128x256_streamk_zeroes_locks_on_compute_engine_without_memset_n
     sk_tiles = streamk_rem_tiles(m, n, 1, k, sm)
     if sk_tiles <= 0:
         pytest.skip(f"Shape ({m}, {n}, {k}) has sk_tiles=0 on sm_count={sm}")
+    partial_slots = streamk_partial_slots(sk_tiles, sm, k // 64)
     req = streamk_required_bytes(m, n, 1, k, sm)
 
     a = (
@@ -1039,7 +1044,7 @@ def test_prefill_128x256_streamk_zeroes_locks_on_compute_engine_without_memset_n
     )
     alpha = torch.ones((1,), dtype=torch.float32, device="cuda")
     ws = torch.full((req,), 0x5A, dtype=torch.uint8, device="cuda")
-    sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(ws, sk_tiles)
+    sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(ws, partial_slots)
     assert sk_locks is not None
 
     kern = Prefill128x256Mxfp8Kernel(

@@ -254,10 +254,15 @@ def test_all_b12x_spin_wait_global_modules_enforce_require_min_compute_sms() -> 
         "flashinfer/experimental/b12x/attention/dsa_indexer/fused_indexer.py",
         "flashinfer/experimental/b12x/moe/_shared/kernels/dynamic/kernel.py",
         "flashinfer/experimental/b12x/moe/_shared/kernels/micro/kernel.py",
-        "flashinfer/experimental/b12x/_lib/dense_gemm/_prefill_128x256.py",
     }
     missing = expected_modules - set(checked)
     assert not missing, f"Expected spin-barrier modules not scanned: {sorted(missing)}"
+    # Prefill128x256 Stream-K uses wait-free atomic last-finisher reduction
+    # and must never reintroduce a global spin-wait barrier.
+    assert (
+        "flashinfer/experimental/b12x/_lib/dense_gemm/_prefill_128x256.py"
+        not in set(checked)
+    )
     assert not violations, (
         "Spin-barrier require_min_compute_sms() violation(s) in b12x:\n  "
         + "\n  ".join(msg for _, msg in violations)

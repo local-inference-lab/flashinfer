@@ -3,8 +3,6 @@
 
 """Runtime unit and SM120 GPU tests for b12x cooperative launch SM guards."""
 
-from __future__ import annotations
-
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -1287,11 +1285,11 @@ def test_run_w4a16_moe_direct_dispatch_reuses_outer_sm_probe(
 
 
 @pytest.mark.parametrize("strided_a", [False, True])
-def test_get_compiled_dense_gemm_prefill_128x256_streamk_guard_and_dp_fallback(
+def test_get_compiled_dense_gemm_prefill_128x256_streamk_waitfree_zero_sm_floor(
     monkeypatch: pytest.MonkeyPatch,
     strided_a: bool,
 ) -> None:
-    """_get_compiled_dense_gemm guards Stream-K with a single SM probe and falls back to DP on narrower partitions."""
+    """_get_compiled_dense_gemm runs wait-free Stream-K with 0 SM probes and 0 SM floor across partitions."""
     import cutlass
     from b12x._lib.dense_gemm import _prefill_128x256 as p128
     from b12x._lib.dense_gemm import compile as dense_compile
@@ -1367,39 +1365,33 @@ def test_get_compiled_dense_gemm_prefill_128x256_streamk_guard_and_dp_fallback(
             prefill_streamk=True,
         )
         dev = torch.device("cuda", 0)
-        m = 128  # 1 * 2 = 2 tiles -> rem_tiles = 2 on 188 SMs.
+        m = 128  # 1 * 2 = 2 tiles -> rem_tiles = 2, k_pairs = 4 -> 8 active CTAs -> 9 partial slots.
         a = _FakeCudaTensor(torch.empty((m, 512), dtype=torch.uint8), device=dev)
         b = _FakeCudaTensor(torch.empty((512, 512), dtype=torch.uint8), device=dev)
         sfa = _FakeCudaTensor(torch.empty((m, 16), dtype=torch.uint8), device=dev)
         sfb = _FakeCudaTensor(torch.empty((512, 16), dtype=torch.uint8), device=dev)
         c = _FakeCudaTensor(torch.empty((m, 512, 1), dtype=torch.bfloat16), device=dev)
+        expected_slots = p128.streamk_partial_slots(2, 188, 512 // 64)
+        assert expected_slots == 9
         ws_bytes = p128.streamk_required_bytes(
             m, 512, 1, 512, 188, tile_m=128, tile_n=256
         )
         assert ws_bytes > 0
         ws = _FakeCudaTensor(torch.empty((ws_bytes,), dtype=torch.uint8), device=dev)
 
-        # 1. Full 188-SM partition with workspace -> Stream-K launches, floor=1, 1 SM probe.
-        active_state["sms"] = 188
-        active_state["probes"] = 0
-        launched_slots.clear()
-        with track_capture_min_compute_sms() as tracker:
-            api(a, b, sfa, sfb, c, streamk_workspace_gpu=ws)
-        assert active_state["probes"] == 1
-        assert tracker["min_compute_sms"] == 1
-        assert launched_slots == [2]
+        # 1. Both 188-SM and narrower 110-SM partitions run wait-free Stream-K
+        #    with zero SM probes and min_compute_sms=0 (no DP fallback needed).
+        for sms in (188, 110):
+            active_state["sms"] = sms
+            active_state["probes"] = 0
+            launched_slots.clear()
+            with track_capture_min_compute_sms() as tracker:
+                api(a, b, sfa, sfb, c, streamk_workspace_gpu=ws)
+            assert active_state["probes"] == 0
+            assert tracker["min_compute_sms"] == 0
+            assert launched_slots == [expected_slots]
 
-        # 2. Narrow 110-SM partition -> falls back cleanly to pure DP (max_sk_slots == 0).
-        active_state["sms"] = 110
-        active_state["probes"] = 0
-        launched_slots.clear()
-        with track_capture_min_compute_sms() as tracker:
-            api(a, b, sfa, sfb, c, streamk_workspace_gpu=ws)
-        assert active_state["probes"] == 1
-        assert tracker["min_compute_sms"] == 0
-        assert launched_slots == [0]
-
-        # 3. Pure-DP eager call without workspace -> zero SM driver probes.
+        # 2. Pure-DP eager call without workspace -> zero SM driver probes.
         active_state["probes"] = 0
         launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
@@ -1408,7 +1400,7 @@ def test_get_compiled_dense_gemm_prefill_128x256_streamk_guard_and_dp_fallback(
         assert tracker["min_compute_sms"] == 0
         assert launched_slots == [0]
 
-        # 4. Full-wave shape (94 * 2 = 188 tiles on 188 SMs -> rem_tiles == 0) WITH
+        # 3. Full-wave shape (94 * 2 = 188 tiles on 188 SMs -> rem_tiles == 0) WITH
         #    workspace supplied -> zero SM driver probes and pure DP.
         m_full = 12032
         assert (
@@ -1435,9 +1427,48 @@ def test_get_compiled_dense_gemm_prefill_128x256_streamk_guard_and_dp_fallback(
         dense_compile._get_compiled_dense_gemm.cache_clear()
 
 
+def _compile_tiny_cooperative_noop(device: torch.device):
+    """Compile a minimal cooperative CuTeDSL kernel for testing capture_kernel_sm_scope."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32
+
+    @cute.kernel
+    def _coop_noop_kernel(out_ptr: cute.Pointer):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        if tidx == Int32(0) and bidx == Int32(0):
+            cute.make_tensor(out_ptr, cute.make_layout((1,)))[0] = Int32(1)
+
+    @cute.jit
+    def _launch_coop_noop(
+        out_ptr: cute.Pointer, grid_x: Int32, stream: cuda.CUstream
+    ) -> None:
+        _coop_noop_kernel(out_ptr).launch(
+            grid=[grid_x, 1, 1],
+            block=[32, 1, 1],
+            cluster=[1, 1, 1],
+            cooperative=True,
+            stream=stream,
+        )
+
+    buf = torch.zeros((1,), dtype=torch.int32, device=device)
+    ptr = cute.runtime.make_ptr(
+        cutlass.Int32, buf.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+    )
+    cu_s = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+    compiled = cute.compile(_launch_coop_noop, ptr, Int32(1), cu_s)
+
+    def _run(grid_x: int, stream: torch.cuda.Stream) -> None:
+        compiled(ptr, Int32(grid_x), cuda.CUstream(stream.cuda_stream))
+
+    return _run, buf
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_sm120_prefill_128x256_streamk_clamped_grid_and_green_ctx_dp_fallback() -> None:
-    """Prefill128x256 Stream-K captures clampable cooperative node, replays bit-exact at reduced grids, and falls back to DP on narrower Green Contexts."""
+def test_sm120_prefill_128x256_streamk_noncoop_clamped_grid_and_green_ctx() -> None:
+    """Prefill128x256 Stream-K captures non-cooperatively (min_compute_sms=0), replays at reduced grids, and runs Stream-K on Green Contexts."""
     major, minor = torch.cuda.get_device_capability(0)
     if (major, minor) not in {(12, 0), (12, 1)}:
         pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
@@ -1450,10 +1481,6 @@ def test_sm120_prefill_128x256_streamk_clamped_grid_and_green_ctx_dp_fallback() 
 
     device = torch.device("cuda", 0)
     full_sms = get_active_sm_count(device)
-    if full_sms < 64:
-        pytest.skip(
-            f"requires >= 64 SMs to test Green Context DP fallback, got {full_sms}"
-        )
 
     m, n_half, k = 256, 512, 1024
     torch.manual_seed(0)
@@ -1477,6 +1504,8 @@ def test_sm120_prefill_128x256_streamk_clamped_grid_and_green_ctx_dp_fallback() 
     qsm_sk = torch.empty_like(qsm_dp)
     api(a, b, sfa, sfb, qv_sk, qsm_sk, streamk_workspace_gpu=ws)
     torch.cuda.synchronize()
+    qv_sk_ref = qv_sk.clone()
+    qsm_sk_ref = qsm_sk.clone()
 
     cap_stream = torch.cuda.Stream(device=device)
     graph = torch.cuda.CUDAGraph(keep_graph=True)
@@ -1485,25 +1514,32 @@ def test_sm120_prefill_128x256_streamk_clamped_grid_and_green_ctx_dp_fallback() 
             api(a, b, sfa, sfb, qv_sk, qsm_sk, streamk_workspace_gpu=ws)
     torch.cuda.synchronize()
 
-    assert box["min_compute_sms"] == 1
-    assert len(box["kernel_launches"]) == 1
-    launch_rec = box["kernel_launches"][0]
-    assert launch_rec["policy"] == "clamp_largest_axis"
-    assert launch_rec["min_compute_sms"] == 1
-    assert launch_rec["reserve_sms"] == 0
-
-    coop_node = cuda.CUgraphNode(launch_rec["node"])
-    err, attr = cuda.cuGraphKernelNodeGetAttribute(
-        coop_node, cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
-    )
-    assert err == cuda.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1
-    err, params = cuda.cuGraphKernelNodeGetParams(coop_node)
-    assert err == cuda.CUresult.CUDA_SUCCESS and int(params.gridDimX) == full_sms
+    # Wait-free non-cooperative Stream-K publishes zero SM floor and zero cooperative nodes.
+    assert box["min_compute_sms"] == 0
+    assert box["kernel_launches"] == []
 
     raw_graph = cuda.CUgraph(int(graph.raw_cuda_graph()))
-    for target_grid in tuple(g for g in (170, 110, 48, 40, 1) if g < full_sms):
+    err, _, num_nodes = cuda.cuGraphGetNodes(raw_graph, 0)
+    assert err == cuda.CUresult.CUDA_SUCCESS and num_nodes == 2
+    err, nodes, num_nodes = cuda.cuGraphGetNodes(raw_graph, num_nodes)
+    assert err == cuda.CUresult.CUDA_SUCCESS
+    gemm_node = None
+    for node in nodes:
+        err, attr = cuda.cuGraphKernelNodeGetAttribute(
+            node, cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+        )
+        assert err == cuda.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 0
+        err, params = cuda.cuGraphKernelNodeGetParams(node)
+        assert err == cuda.CUresult.CUDA_SUCCESS
+        if int(params.gridDimX) == full_sms:
+            gemm_node = node
+    assert gemm_node is not None
+
+    err, params = cuda.cuGraphKernelNodeGetParams(gemm_node)
+    assert err == cuda.CUresult.CUDA_SUCCESS
+    for target_grid in tuple(g for g in (170, 110, 48, 40, 16, 1) if g < full_sms):
         params.gridDimX = target_grid
-        (err,) = cuda.cuGraphKernelNodeSetParams(coop_node, params)
+        (err,) = cuda.cuGraphKernelNodeSetParams(gemm_node, params)
         assert err == cuda.CUresult.CUDA_SUCCESS
         err, graph_exec = cuda.cuGraphInstantiate(raw_graph, 0)
         assert err == cuda.CUresult.CUDA_SUCCESS
@@ -1518,67 +1554,44 @@ def test_sm120_prefill_128x256_streamk_clamped_grid_and_green_ctx_dp_fallback() 
         assert (qv_sk.int() - qv_dp.int()).abs().max().item() <= 1
         assert (qsm_sk.int() - qsm_dp.int()).abs().max().item() == 0
 
-    streams, _resources = split_device_green_ctx_by_sm_count(device, [40])
-    gc_stream = streams[0]
-    qv_gc = torch.empty_like(qv_dp)
-    qsm_gc = torch.empty_like(qsm_dp)
-    with track_capture_min_compute_sms() as gc_box:
-        api(
-            a,
-            b,
-            sfa,
-            sfb,
-            qv_gc,
-            qsm_gc,
-            streamk_workspace_gpu=ws,
-            stream_int=gc_stream.cuda_stream,
-        )
-    torch.cuda.synchronize()
-    assert gc_box["min_compute_sms"] == 0
-    assert torch.equal(qv_gc, qv_dp) and torch.equal(qsm_gc, qsm_dp)
+    if full_sms >= 64:
+        streams, _resources = split_device_green_ctx_by_sm_count(device, [40])
+        gc_stream = streams[0]
+        qv_gc = torch.empty_like(qv_dp)
+        qsm_gc = torch.empty_like(qsm_dp)
+        with track_capture_min_compute_sms() as gc_box:
+            api(
+                a,
+                b,
+                sfa,
+                sfb,
+                qv_gc,
+                qsm_gc,
+                streamk_workspace_gpu=ws,
+                stream_int=gc_stream.cuda_stream,
+            )
+        torch.cuda.synchronize()
+        assert gc_box["min_compute_sms"] == 0
+        assert torch.equal(qv_gc, qv_sk_ref) and torch.equal(qsm_gc, qsm_sk_ref)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_sm120_capture_kernel_sm_scope_multi_kernel_and_default_stream(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_sm120_capture_kernel_sm_scope_multi_kernel_and_default_stream() -> None:
     """Real CUDA graph capture attributes every cooperative node across coop->noncoop->coop and stream=None."""
     major, minor = torch.cuda.get_device_capability(0)
     if (major, minor) not in {(12, 0), (12, 1)}:
         pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
 
-    from contextlib import nullcontext
     import cuda.bindings.driver as cuda
-    from b12x._lib.dense_gemm import compile as dense_compile
-    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
     from b12x._lib.utils.device import get_active_sm_count
 
     device = torch.device("cuda", 0)
     full_sms = get_active_sm_count(device)
-    m, n_half, k = 256, 512, 1024
-    a = torch.randint(0, 64, (m, k), dtype=torch.uint8, device=device)
-    b = torch.randint(0, 64, (2 * n_half, k), dtype=torch.uint8, device=device)
-    sfa = torch.full((m * (k // 32),), 127, dtype=torch.uint8, device=device)
-    sfb = torch.full((2 * n_half * (k // 32),), 127, dtype=torch.uint8, device=device)
-    qv = torch.empty((m, n_half), dtype=torch.uint8, device=device)
-    qsm = torch.empty((m * (n_half // 32),), dtype=torch.uint8, device=device)
     scratch = torch.zeros(256, dtype=torch.float32, device=device)
-    ws_bytes = streamk_required_bytes(m, n_half, 1, k, full_sms, tile_n=128)
-    ws = torch.empty((ws_bytes,), dtype=torch.uint8, device=device)
-
-    api = dense_compile._get_compiled_prefill_128x256_swiglu_quant(
-        n_half=n_half, k=k, sm_count=full_sms, use_streamk=True
-    )
-    # Warm up before capture.
-    api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+    run_coop, _buf = _compile_tiny_cooperative_noop(device)
+    run_coop(full_sms, torch.cuda.current_stream(device))
     scratch.add_(1.0)
     torch.cuda.synchronize()
-
-    # Disable inner streamk_launch_sm_scope so only the single outer
-    # capture_kernel_sm_scope attributes nodes across coop1 -> noncoop -> coop2 -> noncoop.
-    monkeypatch.setattr(
-        dense_compile, "streamk_launch_sm_scope", lambda *_a, **_kw: nullcontext()
-    )
 
     cap_stream = torch.cuda.Stream(device=device)
     graph = torch.cuda.CUDAGraph(keep_graph=True)
@@ -1593,9 +1606,9 @@ def test_sm120_capture_kernel_sm_scope_multi_kernel_and_default_stream(
                 cooperative_grid_policy="clamp_largest_axis",
                 min_compute_sms=1,
             ):
-                api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)  # coop1
+                run_coop(full_sms, cap_stream)  # coop1
                 scratch.mul_(2.0)  # interior non-cooperative node
-                api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)  # coop2
+                run_coop(full_sms, cap_stream)  # coop2
                 scratch.add_(3.0)  # trailing non-cooperative node at leaf frontier
     torch.cuda.synchronize()
 
@@ -1615,47 +1628,23 @@ def test_sm120_capture_kernel_sm_scope_multi_kernel_and_default_stream(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_sm120_capture_kernel_sm_scope_two_stream_join(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_sm120_capture_kernel_sm_scope_two_stream_join() -> None:
     """Two-stream CUDA graph join preserves stream-2 B's policy and records stream-1 C once."""
     major, minor = torch.cuda.get_device_capability(0)
     if (major, minor) not in {(12, 0), (12, 1)}:
         pytest.skip(f"requires SM120/SM121, got SM{major}{minor}")
 
-    from contextlib import nullcontext
-    from b12x._lib.dense_gemm import compile as dense_compile
-    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
     from b12x._lib.utils.device import get_active_sm_count
 
     device = torch.device("cuda", 0)
     full_sms = get_active_sm_count(device)
     if full_sms <= 4:
         pytest.skip(f"requires > 4 SMs for reserve_sms test, got {full_sms}")
-    m, n_half, k = 256, 512, 1024
-    a = torch.randint(0, 64, (m, k), dtype=torch.uint8, device=device)
-    b = torch.randint(0, 64, (2 * n_half, k), dtype=torch.uint8, device=device)
-    sfa = torch.full((m * (k // 32),), 127, dtype=torch.uint8, device=device)
-    sfb = torch.full((2 * n_half * (k // 32),), 127, dtype=torch.uint8, device=device)
-    qv1 = torch.empty((m, n_half), dtype=torch.uint8, device=device)
-    qsm1 = torch.empty((m * (n_half // 32),), dtype=torch.uint8, device=device)
-    qv2 = torch.empty((m, n_half), dtype=torch.uint8, device=device)
-    qsm2 = torch.empty((m * (n_half // 32),), dtype=torch.uint8, device=device)
     scratch = torch.zeros(256, dtype=torch.float32, device=device)
-    ws_bytes = streamk_required_bytes(m, n_half, 1, k, full_sms, tile_n=128)
-    ws1 = torch.empty((ws_bytes,), dtype=torch.uint8, device=device)
-    ws2 = torch.empty((ws_bytes,), dtype=torch.uint8, device=device)
-
-    api = dense_compile._get_compiled_prefill_128x256_swiglu_quant(
-        n_half=n_half, k=k, sm_count=full_sms, use_streamk=True
-    )
-    api(a, b, sfa, sfb, qv1, qsm1, streamk_workspace_gpu=ws1)
+    run_coop, _buf = _compile_tiny_cooperative_noop(device)
+    run_coop(full_sms - 2, torch.cuda.current_stream(device))
     scratch.add_(1.0)
     torch.cuda.synchronize()
-
-    monkeypatch.setattr(
-        dense_compile, "streamk_launch_sm_scope", lambda *_a, **_kw: nullcontext()
-    )
 
     s1 = torch.cuda.Stream(device=device)
     s2 = torch.cuda.Stream(device=device)
@@ -1678,16 +1667,7 @@ def test_sm120_capture_kernel_sm_scope_two_stream_join(
                     cooperative_grid_policy="clamp_largest_axis",
                     min_compute_sms=1,
                 ):
-                    api(
-                        a,
-                        b,
-                        sfa,
-                        sfb,
-                        qv2,
-                        qsm2,
-                        streamk_workspace_gpu=ws2,
-                        stream_int=s2.cuda_stream,
-                    )
+                    run_coop(full_sms - 2, s2)
                 ev_join.record(s2)
             with capture_kernel_sm_scope(
                 full_sms - 4,
@@ -1699,16 +1679,7 @@ def test_sm120_capture_kernel_sm_scope_two_stream_join(
                 min_compute_sms=1,
             ):
                 s1.wait_event(ev_join)
-                api(
-                    a,
-                    b,
-                    sfa,
-                    sfb,
-                    qv1,
-                    qsm1,
-                    streamk_workspace_gpu=ws1,
-                    stream_int=s1.cuda_stream,
-                )
+                run_coop(full_sms - 4, s1)
     torch.cuda.synchronize()
 
     assert box["min_compute_sms"] == 5

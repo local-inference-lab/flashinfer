@@ -24,7 +24,6 @@ _GUARD_NAMES = frozenset(
     {
         "require_min_compute_sms",
         "capture_kernel_sm_scope",
-        "streamk_launch_sm_scope",
         "require_dynamic_min_compute_sms",
     }
 )
@@ -33,13 +32,6 @@ _GUARD_NAMES = frozenset(
 # launch to the host launcher function(s) (launcher_relpath, launcher_qualname)
 # responsible for enforcing the SM guard before dispatch.
 _COOPERATIVE_SITE_LAUNCHERS: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
-    ("_lib/dense_gemm/_prefill_128x256.py", "Prefill128x256Mxfp8Kernel.__call__"): (
-        ("_lib/dense_gemm/compile.py", "_get_compiled_dense_gemm"),
-    ),
-    (
-        "_lib/dense_gemm/_prefill_128x256.py",
-        "Prefill128x256SwiGLUQuantKernel.__call__",
-    ): (("_lib/dense_gemm/compile.py", "_get_compiled_prefill_128x256_swiglu_quant"),),
     ("moe/_shared/kernels/dynamic/kernel.py", "MoEDynamicKernelBackend.__call__"): (
         ("moe/fused_moe/_impl.py", "_launch_dynamic_flat"),
     ),
@@ -219,8 +211,8 @@ def test_b12x_all_cooperative_true_launches_have_sm_guards() -> None:
     discovered, violations = scan_sources_for_cooperative_launch_sm_guard_violations(
         sources
     )
-    assert discovered >= 7, (
-        f"expected >= 7 cooperative=True sites in b12x, found {discovered}"
+    assert discovered >= 5, (
+        f"expected >= 5 cooperative=True sites in b12x, found {discovered}"
     )
     assert not violations, (
         "Unprotected cooperative=True launch site(s) in b12x:\n  "

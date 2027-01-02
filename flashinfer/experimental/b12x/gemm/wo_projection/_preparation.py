@@ -784,10 +784,10 @@ def _wo_streamk_bytes(
     """Return transient FP32 Stream-K partial + lock scratch bytes across WO-A and WO-B."""
     from b12x._lib.dense_gemm._prefill_128x256 import (
         STREAMK_2WAVE_MAX_REM,
-        STREAMK_LOCKS_BYTES,
         STREAMK_LOCKS_WORDS,
         STREAMK_MIN_K_TILES,
-        STREAMK_SLOT_BYTES,
+        streamk_bytes_for_slots,
+        streamk_partial_slots,
         streamk_required_bytes,
         streamk_should_auto_enable,
         streamk_tail_max_tiles,
@@ -820,7 +820,8 @@ def _wo_streamk_bytes(
                     streamk_tail_max_tiles(), max(p.sm_count - 1, 0), max_tiles
                 )
             if max_sk > 0:
-                needed = max(needed, max_sk * STREAMK_SLOT_BYTES + STREAMK_LOCKS_BYTES)
+                slots = streamk_partial_slots(max_sk, p.sm_count, p.k // 64)
+                needed = max(needed, streamk_bytes_for_slots(slots))
         else:
             if p.prefill_streamk is None and not streamk_should_auto_enable(
                 p.m, p.n, p.l, p.k, p.sm_count

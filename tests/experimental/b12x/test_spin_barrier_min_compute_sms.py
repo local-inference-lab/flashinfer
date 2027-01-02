@@ -863,9 +863,10 @@ def test_dynamic_moe_and_p8_enforce_and_record_min_compute_sms(
     assert flat_launches == []
 
 
-def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
+def test_prefill_128x256_streamk_is_wait_free_and_records_zero_min_compute_sms(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Wait-free Prefill128x256SwiGLUQuantKernel Stream-K runs non-cooperatively with 0 SM floor."""
     from b12x._lib.dense_gemm import (
         _prefill_128x256 as p128,
         compile as dense_compile,
@@ -873,34 +874,6 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
 
     state = _mock_active_sms(monkeypatch, initial=188)
 
-    # 1. Scoped helper enforcement & clampable capture recording (min_compute_sms=1,
-    #    not full export-host sm_count=188, so smaller-SM SKUs clamp cleanly).
-    with track_capture_min_compute_sms() as tracker:
-        with p128.streamk_launch_sm_scope(
-            188,
-            device=torch.device("cuda", 0),
-            stream=0,
-        ) as req:
-            assert req == 188
-    assert tracker["min_compute_sms"] == 1
-
-    state["sms"] = 110
-    with track_capture_min_compute_sms() as tracker:
-        with pytest.raises(
-            ValueError,
-            match=r"Prefill128x256Mxfp8Kernel \(Stream-K\) requires 188 co-resident SMs.*exposes 110",
-        ):
-            with p128.streamk_launch_sm_scope(
-                188,
-                device=torch.device("cuda", 0),
-                stream=0,
-            ):
-                pass
-    assert tracker["min_compute_sms"] == 0
-
-    # 2. _get_compiled_prefill_128x256_swiglu_quant tensor_api runs cooperative
-    #    clampable Stream-K when active_sms >= sm_count (recording floor 1) and
-    #    falls back cleanly to pure DP (max_sk_slots == 0) when active_sms < sm_count.
     launched_slots: list[int] = []
 
     def _fake_compile(*_args, **_kwargs):
@@ -932,18 +905,19 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
             sm_count=188,
             use_streamk=True,
         )
-        m = 128  # 1 * 2 = 2 tiles -> rem_tiles = 2 on sm_count=188.
+        m = 128  # 1 * 2 = 2 tiles -> rem_tiles = 2, k_pairs = 4 -> 8 active CTAs -> 9 partial slots.
         a = torch.empty((m, 512), dtype=torch.uint8)
         b = torch.empty((512, 512), dtype=torch.uint8)
         sfa = torch.empty((m, 16), dtype=torch.uint8)
         sfb = torch.empty((512, 16), dtype=torch.uint8)
         qv = torch.empty((m, 256), dtype=torch.uint8)
         qsm = torch.empty((m, 8), dtype=torch.uint8)
+        expected_slots = p128.streamk_partial_slots(2, 188, 512 // 64)
+        assert expected_slots == 9
         ws_bytes = p128.streamk_required_bytes(m, 256, 1, 512, 188, tile_n=128)
         assert ws_bytes > 0
         ws = torch.empty((ws_bytes,), dtype=torch.uint8)
 
-        # Track get_active_sm_count probes (no duplicate probe on Stream-K, zero on pure DP).
         probe_count = 0
         orig_get_active = device_utils.get_active_sm_count
 
@@ -955,25 +929,17 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
 
         monkeypatch.setattr(device_utils, "get_active_sm_count", _counting_get_active)
 
-        # With Stream-K workspace on 188-SM host -> launches Stream-K with clampable floor 1.
-        state["sms"] = 188
-        probe_count = 0
-        launched_slots.clear()
-        with track_capture_min_compute_sms() as tracker:
-            api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
-        assert probe_count == 1
-        assert tracker["min_compute_sms"] == 1
-        assert launched_slots == [2]
-
-        # With Stream-K workspace on 110-SM host -> cleanly falls back to pure DP (max_sk_slots == 0).
-        state["sms"] = 110
-        probe_count = 0
-        launched_slots.clear()
-        with track_capture_min_compute_sms() as tracker:
-            api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
-        assert probe_count == 1
-        assert tracker["min_compute_sms"] == 0
-        assert launched_slots == [0]
+        # Wait-free Stream-K needs zero SM driver probes and records min_compute_sms=0
+        # on both full (188-SM) and narrower (110-SM) partitions.
+        for sms in (188, 110):
+            state["sms"] = sms
+            probe_count = 0
+            launched_slots.clear()
+            with track_capture_min_compute_sms() as tracker:
+                api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+            assert probe_count == 0
+            assert tracker["min_compute_sms"] == 0
+            assert launched_slots == [expected_slots]
 
         # Without Stream-K workspace (pure DP, max_sk_slots == 0) -> zero SM driver probes.
         probe_count = 0
