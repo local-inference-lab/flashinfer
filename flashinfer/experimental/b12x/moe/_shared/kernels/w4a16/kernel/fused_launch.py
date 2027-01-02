@@ -32,13 +32,16 @@ import cutlass
 from b12x._lib.quant.iq2_xs import iq2_xs_execution_lut
 from b12x.moe._shared.kernels.activations import is_gated_moe_activation
 from b12x._lib.utils.pointers import make_ptr
-from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    GATED_MOE_ACTIVATIONS,
+    normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.program_cache import register_program_cache
 from contextlib import nullcontext
 from dataclasses import replace
 import torch
-from b12x.moe._shared.kernels.w4a16.host import validate_activation
 from b12x.moe._shared.kernels.w4a16.kernel.buffers import _rot_scales_dummy
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _COMPACT_BLOCK_LAYOUTS,
@@ -135,6 +138,7 @@ def compile_w4a16_fused_moe(
     reserve_sms: int = 0,
     split_fused_sum: bool = False,
     use_pdl: bool = False,
+    relu2_clamp_scale: float | None = None,
 ) -> W4A16FusedMoeCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     scale_format = _normalize_scale_format(scale_format)
@@ -165,12 +169,15 @@ def compile_w4a16_fused_moe(
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     device = int(torch.cuda.current_device()) if torch.cuda.is_available() else None
     activation = normalize_moe_activation(activation)
-    is_gated = validate_activation(activation)
+    is_gated = activation in GATED_MOE_ACTIVATIONS
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
         activation,
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
@@ -562,6 +569,7 @@ def compile_w4a16_fused_moe(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         weight_layout=weight_layout,
         scale_format=scale_format,
         w13_layout=w13_layout,
@@ -706,7 +714,9 @@ def compile_w4a16_fused_moe(
         assumed_align=16,
     )
     fc2_fake = cute.runtime.make_fake_compact_tensor(
-        cutlass.Float32 if kernel.prefill_fused_sum_fp32 else cutlass_dtype,
+        cutlass.Float32
+        if kernel.prefill_fused_sum_fp32
+        else _cutlass_element_dtype(kernel.fc2_output_dtype),
         (
             (compile_size_m if kernel.prefill_fused_sum_fp32 else compile_routed_rows)
             * hidden_size,
@@ -831,7 +841,7 @@ def compile_w4a16_fused_moe(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.fused_moe",
-            10,
+            12,
             compile_key,
         ),
         dsl_compile_options=OptLevel(2),
@@ -852,6 +862,7 @@ def compile_w4a16_fused_moe(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         fc1_tile_n=fc1_tile_n,
         fc1_tile_k=fc1_tile_k,
         fc2_tile_n=fc2_tile_n,
@@ -892,6 +903,7 @@ def compile_w4a16_fused_moe(
         fc1_pipeline_stages=kernel.fc1.stages,
         fc2_pipeline_stages=kernel.fc2.stages,
         cooperative_launch=not kernel.split_noncoop_tiles,
+        fc2_output_dtype=kernel.fc2_output_dtype,
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -970,6 +982,7 @@ def _w4a16_fused_moe_launch_flat(
     launcher: W4A16FusedMoeCompileResult | None = None,
     fc1_compact_span: TrellisCompactSpanBinding | None = None,
     fc2_compact_span: TrellisCompactSpanBinding | None = None,
+    relu2_clamp_scale: float | None = None,
     active_sms: int | None = None,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
@@ -1009,6 +1022,8 @@ def _w4a16_fused_moe_launch_flat(
     activation_amax_arg = (
         activation_amax if activation_amax is not None else w13_global_scale
     ).view(-1)
+    norm_activation = normalize_moe_activation(activation)
+    is_gated = norm_activation in GATED_MOE_ACTIVATIONS
     if intermediate_rotation:
         if rot_scales is None:
             raise ValueError("intermediate_rotation launch requires rot_scales")
@@ -1020,7 +1035,9 @@ def _w4a16_fused_moe_launch_flat(
         ):
             raise ValueError("rot_scales must be contiguous fp16 on the input device")
         rot_rows = int(num_experts) if full_rotation else int(m) * int(topk)
-        rot_width = (6 if intermediate_hadamard else 3) * int(intermediate_size)
+        rot_width = (6 if intermediate_hadamard else (3 if is_gated else 2)) * int(
+            intermediate_size
+        )
         min_rot_elems = rot_rows * rot_width
         if int(rot_scales.numel()) < min_rot_elems:
             raise ValueError(
@@ -1039,12 +1056,18 @@ def _w4a16_fused_moe_launch_flat(
         raise ValueError(
             "exact projection-major trellis_t256 rotation requires a_input_up"
         )
-    if full_rotation and not external_input_boundary and a_input_up is None:
+    if (
+        full_rotation
+        and is_gated
+        and not external_input_boundary
+        and a_input_up is None
+    ):
         raise ValueError("full_rotation launch requires a distinct up A scratch")
     if a_input_up is None:
         a_input_up = a_input
     if (
         full_rotation
+        and is_gated
         and not external_input_boundary
         and not intermediate_hadamard
         and a_input_up.data_ptr() == a_input.data_ptr()
@@ -1062,12 +1085,14 @@ def _w4a16_fused_moe_launch_flat(
         )
     if rotation_input is None:
         rotation_input = a_input
-    norm_activation = normalize_moe_activation(activation)
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
         norm_activation,
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        norm_activation, relu2_clamp_scale
     )
     norm_scale_format = _normalize_scale_format(scale_format)
     norm_w13_layout = (
@@ -1080,25 +1105,35 @@ def _w4a16_fused_moe_launch_flat(
     )
     broadcast_suh = False
     if full_rotation:
-        if suh_gate_table is None or suh_up_table is None:
+        if suh_gate_table is None or (is_gated and suh_up_table is None):
             raise ValueError(
                 "full_rotation launch requires suh_gate_table and suh_up_table"
+                if is_gated
+                else "ungated full_rotation launch requires suh_gate_table"
+            )
+        if not is_gated and suh_up_table is not None:
+            raise ValueError(
+                "ungated full_rotation launch does not accept suh_up_table"
             )
         if suh_gate_table.data_ptr() % 8 != 0:
             raise ValueError(
                 f"full_rotation requires 8-byte-aligned suh_gate_table, got {suh_gate_table.data_ptr():#x}"
             )
-        if suh_up_table.data_ptr() % 8 != 0:
-            raise ValueError(
-                f"full_rotation requires 8-byte-aligned suh_up_table, got {suh_up_table.data_ptr():#x}"
-            )
         suh_gate_arg = suh_gate_table.reshape(-1)
-        suh_up_arg = suh_up_table.reshape(-1)
         broadcast_suh = suh_gate_arg.numel() == hidden_size
-        if broadcast_suh != (suh_up_arg.numel() == hidden_size):
-            raise ValueError(
-                "suh gate/up tables must both be per-expert or both broadcast"
-            )
+        if is_gated:
+            assert suh_up_table is not None
+            if suh_up_table.data_ptr() % 8 != 0:
+                raise ValueError(
+                    f"full_rotation requires 8-byte-aligned suh_up_table, got {suh_up_table.data_ptr():#x}"
+                )
+            suh_up_arg = suh_up_table.reshape(-1)
+            if broadcast_suh != (suh_up_arg.numel() == hidden_size):
+                raise ValueError(
+                    "suh gate/up tables must both be per-expert or both broadcast"
+                )
+        else:
+            suh_up_arg = suh_gate_arg
         rotation_input_dtype = _normalize_element_dtype(rotation_input.dtype)
     else:
         suh_gate_arg = _rot_scales_dummy(w13_global_scale.device)
@@ -1140,6 +1175,7 @@ def _w4a16_fused_moe_launch_flat(
             bool(swiglu_clamp_after_silu),
             float(swiglu_alpha),
             float(swiglu_beta),
+            relu2_clamp_scale,
             int(fc1_tile_k),
             int(fc1_tile_n),
             int(fc2_tile_k),
@@ -1174,6 +1210,7 @@ def _w4a16_fused_moe_launch_flat(
             bool(launcher.swiglu_clamp_after_silu),
             float(launcher.swiglu_alpha),
             float(launcher.swiglu_beta),
+            getattr(launcher, "relu2_clamp_scale", None),
             int(launcher.fc1_tile_k),
             int(launcher.fc1_tile_n),
             int(launcher.fc2_tile_k),
@@ -1234,11 +1271,7 @@ def _w4a16_fused_moe_launch_flat(
     w2_scale_ptr = int(w2_scale_i32.data_ptr())
     _exec_descriptor_keepalive: list[object] = []
     if weight_layout == "trellis_t256":
-        fc1_n = (
-            2 * int(intermediate_size)
-            if is_gated_moe_activation(norm_activation)
-            else int(intermediate_size)
-        )
+        fc1_n = 2 * int(intermediate_size) if is_gated else int(intermediate_size)
         w13_min, w13_max, w13_step = _trellis256_payload_byte_bounds(
             num_experts=int(num_experts),
             size_k=int(hidden_size),
@@ -1399,6 +1432,7 @@ def _w4a16_fused_moe_launch_flat(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         weight_layout=weight_layout,
         scale_format=scale_format,
         w13_layout=w13_layout,
@@ -1461,6 +1495,13 @@ def _w4a16_fused_moe_launch_flat(
             f"launcher: required>={required_ws} int32 words on {a_input.device}, "
             f"got {int(workspace.numel())} {workspace.dtype} on {workspace.device}"
         )
+    if (
+        not prefill_fused_sum_fp32
+        and not tc_decode_fused_sum
+        and getattr(fused, "fc2_output_dtype", element_dtype) == "bf16"
+        and fc2_out.dtype == torch.float16
+    ):
+        fc2_out = fc2_out.view(torch.bfloat16)
     blocks_per_sm = max(1, int(fused.blocks_per_sm))
     uses_cooperative = bool(getattr(fused, "cooperative_launch", True))
     if uses_cooperative:

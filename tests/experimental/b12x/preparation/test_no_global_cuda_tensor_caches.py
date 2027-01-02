@@ -837,10 +837,6 @@ _ALLOWED_MATERIALIZE_EPHEMERAL_HELPERS = frozenset(
             "validate_nvfp4_decode_tc_csf_storage",
         ),
         (
-            "moe/_shared/kernels/w4a16/mixed_trellis.py",
-            "warmup_mixed_trellis_route_pack",
-        ),
-        (
             "moe/fused_moe/_impl.py",
             "_plan_projection_mixed_trellis_launches",
         ),

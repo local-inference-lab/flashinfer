@@ -15,10 +15,11 @@ class ExecutionCapacity:
 
     ``token`` outputs hold weighted [tokens, hidden] values. ``routes`` exposes
     unweighted [tokens, top_k, hidden] GEMM outputs in activation precision for
-    token or expert outer scaling. Invalid route entries are unspecified;
-    consumers must mask them with the route IDs before applying their weights.
-    Expert-outer NVFP4 routes reduce FC2 slices in a fixed FP32 order before
-    the final BF16 conversion.
+    token or expert outer scaling; non-mixed full-rotation Trellis plans also
+    accept FP32 route buffers (projection-mixed plans require the activation
+    dtype). Invalid route entries are unspecified; consumers must mask them with
+    the route IDs before applying their weights. Expert-outer NVFP4 routes
+    reduce FC2 slices in a fixed FP32 order before the final BF16 conversion.
     """
 
     max_tokens: int
@@ -97,6 +98,15 @@ def supports_route_output(
         effective = frozenset({_packed_recipe(experts.plan.source, mode)})
     else:
         effective = impl.quant_modes
+    if (
+        effective == frozenset({"w4a16"})
+        and impl.source_format in ("b12x_trellis", "exl3")
+        and not impl.intermediate_hadamard
+        and impl.trellis_pair_kinds is None
+        and impl.hidden_size % 128 == 0
+        and impl.intermediate_size % 128 == 0
+    ):
+        return True
     return (
         effective == frozenset({"nvfp4"})
         or (
@@ -175,7 +185,8 @@ def plan_execution(
             activation_mode=activation_mode,
         ):
             raise ValueError(
-                "expert-scale route outputs require NVFP4 A4, MXFP4 A8, or MXFP8 A8 preparation"
+                "expert-scale route outputs require NVFP4 A4, MXFP4 A8, MXFP8 A8, "
+                "or full-rotation W4A16 Trellis preparation"
             )
         from ._preparation import plan
 

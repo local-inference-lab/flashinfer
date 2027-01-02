@@ -3573,7 +3573,7 @@ def test_w4a16_topk_sum_discard_input_tiling_and_cache_key(monkeypatch):
     ]
     assert [entry[0].vec8_tiles_h for entry in recorded] == [14, 5, 2, 2]
     assert all(
-        entry[1].kernel_id == "moe.w4a16.topk_sum" and entry[1].version == 13
+        entry[1].kernel_id == "moe.w4a16.topk_sum" and entry[1].version == 15
         for entry in recorded
     )
     assert len({entry[1].hash_key for entry in recorded}) == 4

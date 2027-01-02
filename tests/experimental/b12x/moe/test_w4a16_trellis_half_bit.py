@@ -1278,7 +1278,7 @@ def test_half_bit_fail_closed_regressions_across_all_boundaries() -> None:
         W4A16MixedTrellisKernel(
             driver=mul1_k25_moe, tier0=mul1_k25_moe, tier1=mul1_k25_moe
         )
-    with pytest.raises(ValueError, match="mul1"):
+    with pytest.raises(ValueError, match="match the sum"):
         W4A16MixedTrellis3Kernel(
             driver=mul1_k25_moe,
             tier0=mul1_k25_moe,
@@ -3682,7 +3682,7 @@ def test_preparation_session_mixed_half_and_integer_bitrate_mul1_cuda() -> None:
 @requires_sm12x
 def test_dense_launch_rejects_mismatched_kernel_metadata_cuda() -> None:
     """Verify _run_trellis256_dense_current_device checks weight_layout, dense_route_fast_path,
-    w13_layout, size_k, size_n, and num_experts."""
+    w13_layout, element_dtype, size_k, size_n, and num_experts."""
     from types import SimpleNamespace
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -3703,6 +3703,7 @@ def test_dense_launch_rejects_mismatched_kernel_metadata_cuda() -> None:
         weight_layout="trellis_t256",
         dense_route_fast_path=True,
         w13_layout="packed",
+        element_dtype="fp16",
         size_k=128,
         size_n=128,
         num_experts=1,
@@ -3718,6 +3719,7 @@ def test_dense_launch_rejects_mismatched_kernel_metadata_cuda() -> None:
         {"weight_layout": "packed"},
         {"dense_route_fast_path": False},
         {"w13_layout": "trellis_t256_proj"},
+        {"element_dtype": "bf16"},
         {"size_k": 256},
         {"size_n": 256},
         {"num_experts": 2},
@@ -3780,6 +3782,7 @@ def test_half_bit_gpu_payload_boundaries_and_npk_k5_funnel_cuda() -> None:
             weight_layout="trellis_t256",
             dense_route_fast_path=True,
             w13_layout="packed",
+            element_dtype="fp16",
             size_k=128,
             size_n=128,
             num_experts=1,

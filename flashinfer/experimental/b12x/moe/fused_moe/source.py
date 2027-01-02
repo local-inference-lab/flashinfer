@@ -10,6 +10,7 @@ from .._shared.trellis_codebooks import (
     TRELLIS256_BITS,
     is_canonical_trellis_bits,
     validate_codebook_bits,
+    validate_trellis_tier_bits,
 )
 from .config import RateGranularity, TrellisConfig
 
@@ -120,6 +121,15 @@ class TrellisSource:
     preparation verifies it against the rate tensor. Omitting it retains the
     native config's K3 LUT or K3/K4/K5 projection-tiered MCG contract.
 
+    ``tier_bits`` declares a mixed-rate bundle: two to four distinct canonical
+    bitrates, mutually exclusive with ``uniform_bits``, and requiring
+    ``per_expert`` or ``per_expert_projection`` rate granularity. Entries must
+    pass the codebook's bit validation: MCG requires at least K3, and 2- and
+    3-tier MCG plans are capped at K3/K4/K5 while 4-tier MCG plans may include
+    K6. MUL1 accepts its canonical integer and half-bit rates; two-rate
+    declarations are expanded to a three-tier execution plan, while the
+    dedicated two-tier mixed-Trellis compile API itself rejects MUL1.
+
     ``source_format`` names the *container* the tensors come from. Both values
     describe the same v2 config contract; they select the prepared layout:
     ``b12x_trellis`` produces the W4A16 trellis-native bundle, ``trellismx``
@@ -128,6 +138,7 @@ class TrellisSource:
 
     config: TrellisConfig
     uniform_bits: int | float | None = None
+    tier_bits: tuple[int | float, ...] | None = None
     extent: TrellisExtent | None = None
     source_format: str = "b12x_trellis"
 
@@ -163,6 +174,26 @@ class TrellisSource:
             validate_codebook_bits(self.config.codebook.value, self.uniform_bits)
             if self.config.codebook.value == "mcg" and self.uniform_bits < 3:
                 raise ValueError("MCG trellis execution requires at least K3")
+        if self.tier_bits is not None:
+            if self.uniform_bits is not None:
+                raise ValueError("tier_bits and uniform_bits are mutually exclusive")
+            if not isinstance(self.tier_bits, (tuple, list)):
+                raise TypeError(
+                    "TrellisSource.tier_bits must be a tuple of canonical bitrates"
+                )
+            tier_bits = validate_trellis_tier_bits(
+                self.config.codebook.value,
+                self.tier_bits,
+                require_canonical=True,
+            )
+            if self.config.rate.granularity not in (
+                RateGranularity.PER_EXPERT,
+                RateGranularity.PER_EXPERT_PROJECTION,
+            ):
+                raise ValueError(
+                    "tier_bits requires per_expert or per_expert_projection rate granularity"
+                )
+            object.__setattr__(self, "tier_bits", tier_bits)
         if self.extent is not None and not isinstance(self.extent, TrellisExtent):
             raise TypeError("TrellisSource.extent must be a TrellisExtent or None")
 

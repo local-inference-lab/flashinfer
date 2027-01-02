@@ -22,6 +22,7 @@ class TrellisQuery:
     output_mode: str = "functional"
     c_tmp_mode: str = "internal"
     transform_mode: str = "extension"
+    in_tree_transform: bool = False
     gemm_output_provided: bool = False
     input_f16_provided: bool = False
     rotated_f16_provided: bool = False
@@ -58,11 +59,12 @@ def validate_query(query):
         or query.compute_dtype not in ("float16", "bfloat16")
         or query.output_dtype != query.input_dtype
         or query.output_mode not in ("functional", "provided")
-        or query.c_tmp_mode not in ("internal", "provided")
+        or query.c_tmp_mode not in ("internal", "provided", "call")
         or query.transform_mode not in ("extension", "supplied")
         or any(
             type(value) is not bool
             for value in (
+                query.in_tree_transform,
                 query.gemm_output_provided,
                 query.input_f16_provided,
                 query.rotated_f16_provided,
@@ -414,7 +416,7 @@ def _tuning_parameters(query, device):
 
 TUNING = TuningContract(
     component_id="gemm.trellis_linear",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=22,
     semantic_version=1,
     query_fields=frozenset(field.name for field in fields(TrellisQuery)),

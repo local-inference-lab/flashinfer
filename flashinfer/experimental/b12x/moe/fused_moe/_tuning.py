@@ -17,7 +17,10 @@ from b12x.moe._shared.trellis_codebooks import (
     TRELLIS256_BITS,
     is_canonical_trellis_bits,
     is_half_bit_trellis,
+    mixed_trellis_max_planner_bits,
+    mixed_trellis_max_route_block_size,
     trellis_planner_weight_bits,
+    validate_trellis_tier_bits,
 )
 
 from dataclasses import dataclass, replace
@@ -84,6 +87,7 @@ class MoeDecodeQuery:
     trellis_codebook: str | None = None
     trellis_rate_granularity: str | None = None
     trellis_pair_kinds: tuple[str, ...] | None = None
+    trellis_tier_bits: tuple[int | float, ...] | None = None
     intermediate_hadamard_blocks: tuple[int, int] | None = None
     nrv2_rescale_scales: bool = False
     relu2_clamp_scale: object = None
@@ -151,6 +155,10 @@ class MoeDecodeQuery:
             d["trellis_pair_kinds"] = tuple(
                 sorted(str(v) for v in self.trellis_pair_kinds)
             )
+        if self.trellis_tier_bits is not None:
+            d["trellis_tier_bits"] = tuple(
+                int(v) if type(v) is int else float(v) for v in self.trellis_tier_bits
+            )
         if self.intermediate_hadamard_blocks is not None:
             d["intermediate_hadamard_blocks"] = tuple(
                 int(v) for v in self.intermediate_hadamard_blocks
@@ -160,6 +168,15 @@ class MoeDecodeQuery:
         if self.relu2_clamp_scale is not None:
             d["relu2_clamp_scale"] = self.relu2_clamp_scale
         return d
+
+
+def _resolved_mixed_trellis_tier_bits(query: MoeDecodeQuery) -> tuple[int | float, ...]:
+    """Use the same concrete tiers as mixed-Trellis compilation and workspace planning."""
+    from .trellis import resolve_mixed_trellis_tiers
+
+    return resolve_mixed_trellis_tiers(
+        query.trellis_codebook or "mcg", query.trellis_tier_bits
+    )
 
 
 @dataclass(frozen=True)
@@ -451,6 +468,24 @@ def _split_packed_projections_supported(query):
     )
 
 
+def _trellis_w4a16_tunable_base(query: MoeDecodeQuery) -> bool:
+    """Shared eligibility for tunable full-rotation Trellis W4A16 queries."""
+    return bool(
+        query.source_format in ("b12x_trellis", "exl3")
+        and (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
+        and (
+            is_gated_moe_activation(query.activation)
+            or query.activation in ("relu2", CLAMPED_RELU2)
+        )
+        and query.w4a16_weight_layout in (None, "trellis_t256")
+        and query.w4a16_scale_format in (None, "e4m3_k32")
+        and not query.trellis_pair_kinds
+        and not query.intermediate_hadamard
+        and query.hidden_size % 128 == 0
+        and query.intermediate_size % 128 == 0
+    )
+
+
 def _uniform_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
     """Whether a Trellis query uses uniform 16x16 full-rotation W4A16 storage.
 
@@ -460,16 +495,27 @@ def _uniform_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
     without repacking weights.
     """
     return bool(
-        query.source_format in ("b12x_trellis", "exl3")
-        and (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
-        and is_gated_moe_activation(query.activation)
-        and query.w4a16_weight_layout in (None, "trellis_t256")
-        and query.w4a16_scale_format in (None, "e4m3_k32")
+        _trellis_w4a16_tunable_base(query)
         and query.trellis_rate_granularity in (None, "uniform")
-        and not query.trellis_pair_kinds
-        and not query.intermediate_hadamard
-        and query.hidden_size % 128 == 0
-        and query.intermediate_size % 128 == 0
+        and not query.trellis_tier_bits
+    )
+
+
+def _mixed_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
+    """Whether a Trellis query uses projection-mixed full-rotation W4A16 storage."""
+    if not _trellis_w4a16_tunable_base(query):
+        return False
+    return bool(
+        (
+            query.trellis_tier_bits is not None
+            and query.trellis_rate_granularity
+            in ("per_expert", "per_expert_projection")
+        )
+        or (
+            query.trellis_tier_bits is None
+            and query.trellis_codebook in (None, "mcg")
+            and query.trellis_rate_granularity == "per_expert_projection"
+        )
     )
 
 
@@ -486,13 +532,18 @@ def _validate_w4a16_launch(query, config):
         return
     is_block_codec = query.source_format in (*BLOCK_CODECS, "nrv1", "nrv2")
     is_uniform_trellis = _uniform_trellis_w4a16_tunable(query)
+    is_mixed_trellis = _mixed_trellis_w4a16_tunable(query)
+    is_trellis = is_uniform_trellis or is_mixed_trellis
+    resolved_mixed_tier_bits = (
+        _resolved_mixed_trellis_tier_bits(query) if is_mixed_trellis else None
+    )
     if config.backend != "w4a16" or not (
         is_block_codec
-        or is_uniform_trellis
+        or is_trellis
         or query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
     ):
         raise ValueError(
-            "W4A16 tile tuning requires packed FP4, block-codec, or uniform Trellis weights"
+            "W4A16 tile tuning requires packed FP4, block-codec, or Trellis weights"
         )
     if not is_block_codec and config.w4a16_route_mode != "packed":
         raise ValueError("explicit FP4 W4A16 launch geometry requires packed routing")
@@ -502,9 +553,9 @@ def _validate_w4a16_launch(query, config):
         )
     tiles, block, stages = knobs
     fc1_stages = config.w4a16_fc1_pipeline_stages
-    if is_uniform_trellis and fc1_stages is not None:
+    if is_trellis and fc1_stages is not None:
         raise ValueError(
-            "w4a16_fc1_pipeline_stages is not supported for uniform Trellis W4A16 launches"
+            "w4a16_fc1_pipeline_stages is not supported for Trellis W4A16 launches"
         )
     if fc1_stages is not None and (
         type(fc1_stages) is not int or fc1_stages not in (2, 3, 4, 5)
@@ -528,6 +579,18 @@ def _validate_w4a16_launch(query, config):
         raise ValueError("unsupported W4A16 tile geometry")
     if tiles[0] * tiles[1] != tiles[2] * tiles[3]:
         raise ValueError("fused W4A16 FC1/FC2 thread counts must match")
+    if is_mixed_trellis:
+        if tiles[0] < 128:
+            raise ValueError("mixed Trellis FC1 requires tile_k >= 128")
+        assert resolved_mixed_tier_bits is not None
+        if block > mixed_trellis_max_route_block_size(resolved_mixed_tier_bits):
+            raise ValueError(
+                "mixed Trellis route-block size exceeds cooperative tier budget"
+            )
+        if config.w4a16_small_m_occupancy != 1:
+            raise ValueError(
+                "mixed Trellis W4A16 launches require w4a16_small_m_occupancy == 1"
+            )
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
         _candidate_tile_fits,
         _DEFAULT_MAX_SHARED_MEM,
@@ -537,32 +600,35 @@ def _validate_w4a16_launch(query, config):
     # each gate/up projection width (intermediate_size), not just 2*I.
     fc1_n = (
         query.intermediate_size
-        if is_uniform_trellis
+        if is_trellis
         else moe_activation_w1_rows(query.activation, query.intermediate_size)
     )
     weight_layout = (
         query.source_format
         if is_block_codec
         else "trellis_t256"
-        if is_uniform_trellis
+        if is_trellis
         else (query.w4a16_weight_layout or "packed")
     )
     scale_format = (
-        "e4m3_k32" if is_uniform_trellis else (query.w4a16_scale_format or "e4m3_k16")
+        "e4m3_k32" if is_trellis else (query.w4a16_scale_format or "e4m3_k16")
     )
     weight_bits = (
-        trellis_planner_weight_bits(query.trellis_bits or 3)
+        mixed_trellis_max_planner_bits(resolved_mixed_tier_bits)
+        if is_mixed_trellis
+        else trellis_planner_weight_bits(query.trellis_bits or 3)
         if is_uniform_trellis
         else 4
     )
-    for n, k, tile_k, tile_n, phase_stages in (
-        (fc1_n, query.hidden_size, *tiles[:2], fc1_stages or stages),
-        (query.hidden_size, query.intermediate_size, *tiles[2:], stages),
+    fc2_block = 8 if (is_mixed_trellis and block in (32, 64)) else block
+    for n, k, tile_k, tile_n, phase_stages, phase_block in (
+        (fc1_n, query.hidden_size, *tiles[:2], fc1_stages or stages, block),
+        (query.hidden_size, query.intermediate_size, *tiles[2:], stages, fc2_block),
     ):
         if not _candidate_tile_fits(
             problem_n=n,
             problem_k=k,
-            cta_m_blocks=(block + 15) // 16,
+            cta_m_blocks=(phase_block + 15) // 16,
             tile_n=tile_n,
             tile_k=tile_k,
             cta_threads=tile_n * tile_k // 64,
@@ -570,7 +636,7 @@ def _validate_w4a16_launch(query, config):
             weight_layout=weight_layout,
             scale_format=scale_format,
             weight_bits=weight_bits,
-            uses_m_block_8=block == 8,
+            uses_m_block_8=phase_block == 8,
             pipeline_stages=phase_stages,
             small_m_occupancy=config.w4a16_small_m_occupancy,
         ):
@@ -739,6 +805,16 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
     ):
         raise ValueError(
             "MoE trellis_pair_kinds must be a non-empty tuple of non-empty strings"
+        )
+    if query.trellis_tier_bits is not None:
+        if not isinstance(query.trellis_tier_bits, tuple):
+            raise ValueError(
+                "MoE trellis_tier_bits must be a tuple of 2..4 distinct canonical bitrates"
+            )
+        validate_trellis_tier_bits(
+            query.trellis_codebook or "mcg",
+            query.trellis_tier_bits,
+            require_canonical=True,
         )
     if query.intermediate_hadamard_blocks is not None and (
         not isinstance(query.intermediate_hadamard_blocks, tuple)
@@ -1561,11 +1637,24 @@ def validate_moe_decode_config(
     _device: DeviceIdentity | None,
 ) -> None:
     """Reject a decode config the query's recipe cannot execute."""
-    if (query.output_layout == "routes" or query.split_fc1_scales) and (
-        config.backend != "dynamic"
-        or config.nvfp4_materialize_intermediate
-        or config.packed_m32
-        or config.split_phase_pdl
+    is_trellis_routes = (
+        query.output_layout == "routes"
+        and not query.split_fc1_scales
+        and config.backend == "w4a16"
+        and (
+            _uniform_trellis_w4a16_tunable(query) or _mixed_trellis_w4a16_tunable(query)
+        )
+        and not query.intermediate_hadamard
+    )
+    if (
+        (query.output_layout == "routes" or query.split_fc1_scales)
+        and not is_trellis_routes
+        and (
+            config.backend != "dynamic"
+            or config.nvfp4_materialize_intermediate
+            or config.packed_m32
+            or config.split_phase_pdl
+        )
     ):
         raise ValueError(
             "route outputs and split FC1 gains require the monolithic dynamic backend"
@@ -3117,6 +3206,11 @@ def _tuning_parameters(query, device):
         space = ParameterSpace.create(TUNING.knobs, values=space)
     w4a16_values = {}
     is_uniform_trellis = _uniform_trellis_w4a16_tunable(query)
+    is_mixed_trellis = _mixed_trellis_w4a16_tunable(query)
+    resolved_mixed_tier_bits = (
+        _resolved_mixed_trellis_tier_bits(query) if is_mixed_trellis else None
+    )
+    max_mixed_bsm = mixed_trellis_max_route_block_size(resolved_mixed_tier_bits)
     if (
         query.source_format == "nrv2"
         and query.quant_mode == "multi"
@@ -3166,6 +3260,25 @@ def _tuning_parameters(query, device):
             (query.w4a16_block_size_m,)
             if query.w4a16_block_size_m is not None
             else (8, 16, 32, 48, 64)
+        )
+        w4a16_values = {
+            "w4a16_tile_config": (None, *tiles),
+            "w4a16_block_size_m": (None, *blocks),
+            "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
+        }
+    elif is_mixed_trellis:
+        from itertools import product
+
+        fc1_mixed_tiles = tuple(t for t in _W4A16_MOE_TILES if t[0] >= 128)
+        tiles = tuple(
+            a + b
+            for a, b in product(fc1_mixed_tiles, _W4A16_MOE_TILES)
+            if a[0] * a[1] == b[0] * b[1]
+        )
+        blocks = (
+            (query.w4a16_block_size_m,)
+            if query.w4a16_block_size_m is not None
+            else tuple(b for b in (8, 16, 32, 48) if b <= max_mixed_bsm)
         )
         w4a16_values = {
             "w4a16_tile_config": (None, *tiles),
@@ -3475,6 +3588,51 @@ def _tuning_parameters(query, device):
             (64, 256, 64, 256),
         )
 
+    if is_mixed_trellis:
+        from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+
+        _max_mbsm = max_mixed_bsm
+        _mixed_default_bsm = min(
+            query.w4a16_block_size_m
+            if query.w4a16_block_size_m is not None
+            else select_route_block_size_m(
+                query.num_tokens,
+                query.top_k,
+                query.route_num_experts or query.num_experts,
+            ),
+            _max_mbsm,
+        )
+        if query.w4a16_block_size_m is not None:
+            _mixed_eff_blocks = {query.w4a16_block_size_m}
+        elif _mixed_default_bsm == 8:
+            _mixed_eff_blocks = {8, 16}
+        elif _mixed_default_bsm == 16:
+            _mixed_eff_blocks = {16, 32}
+        else:
+            _mixed_eff_blocks = {b for b in (32, 48) if b <= _max_mbsm}
+    else:
+        _mixed_eff_blocks = set()
+
+    def mixed_trellis_search(p):
+        if not is_mixed_trellis or p["backend"] != "w4a16":
+            return True
+        tile = p["w4a16_tile_config"]
+        block = p["w4a16_block_size_m"]
+        stages = p["w4a16_pipeline_stages"]
+        if tile is None and block is None and stages is None:
+            return True
+        if tile is None or block is None or stages is None:
+            return False
+        if block not in _mixed_eff_blocks:
+            return False
+        if stages not in (3, 4):
+            return False
+        return tile in (
+            (128, 64, 64, 128),
+            (128, 128, 128, 128),
+            (128, 128, 64, 256),
+        )
+
     from b12x.moe._shared.kernels.w4a8_compact_micro import (
         _coalesced_eligible,
         compact_micro_fc1_min_blocks,
@@ -3696,6 +3854,7 @@ def _tuning_parameters(query, device):
             compact_w4a8_search,
             wide_prefill_w4a8_search,
             uniform_trellis_search,
+            mixed_trellis_search,
             compact_small_sm_grid_exact,
             large_prefill_w4a8_guard,
             compact_micro_coalesced_search,

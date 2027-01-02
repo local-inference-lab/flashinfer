@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import math
 import numbers
+from collections.abc import Iterable, Sequence
 from typing import TypeAlias
 
 TrellisBits: TypeAlias = int | float
@@ -177,6 +178,31 @@ def trellis_planner_weight_bits(bits: TrellisBits) -> int:
     """Conservative integer weight-bit width for W4A16 tile-config planning."""
 
     return max(4, (trellis_half_bits(bits) + 1) // 2)
+
+
+def mixed_trellis_max_planner_bits(
+    tier_bits: Sequence[TrellisBits] | None, *, default: int = 5
+) -> int:
+    """Conservative W4A16 tile-planner bit width across a mixed-Trellis tier tuple."""
+
+    if tier_bits:
+        return max(trellis_planner_weight_bits(b) for b in tier_bits)
+    return int(default)
+
+
+MIXED_TRELLIS_DEFAULT_MAX_ROUTE_BLOCK_SIZE = 48
+
+
+def mixed_trellis_max_route_block_size(
+    tier_bits: Sequence[TrellisBits] | None,
+    *,
+    default: int = MIXED_TRELLIS_DEFAULT_MAX_ROUTE_BLOCK_SIZE,
+) -> int:
+    """Maximum packed route block size supported by mixed-Trellis shared memory."""
+
+    if tier_bits is not None and len(tier_bits) == 4 and max(tier_bits) >= 5:
+        return 32
+    return int(default)
 
 
 def encode_trellis_rate_nibble(bits: TrellisBits) -> int:
@@ -329,3 +355,50 @@ def validate_codebook_bits(codebook: str, bits: TrellisBits) -> None:
             f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
             f"got codebook {codebook!r}"
         )
+
+
+def validate_trellis_tier_bits(
+    codebook: str,
+    tier_bits: Iterable[TrellisBits],
+    *,
+    require_canonical: bool = False,
+) -> tuple[int | float, ...]:
+    """Validate and sort a mixed-Trellis tier bitrate tuple.
+
+    A tier bundle contains two to four distinct bitrates, and each bitrate must
+    be defined for ``codebook``.  ``mcg`` requires at least K3, and 2- and
+    3-tier MCG bundles are capped at K3/K4/K5 while 4-tier bundles may include
+    K6.  With ``require_canonical`` each entry must already carry its canonical
+    type before validation; otherwise integer-valued and half-integer numeric
+    forms are normalized first.
+    """
+
+    raw_tiers = tuple(tier_bits)
+    if require_canonical:
+        for bit in raw_tiers:
+            if not is_canonical_trellis_bits(bit):
+                raise ValueError(
+                    f"tier_bits entries must be canonical bitrates in "
+                    f"{TRELLIS256_BITS}, got {bit!r}"
+                )
+    normalized = tuple(normalize_trellis_bits(bit) for bit in raw_tiers)
+    if not 2 <= len(normalized) <= 4:
+        raise ValueError(
+            f"tier_bits must contain 2, 3, or 4 distinct bitrates; got {raw_tiers!r}"
+        )
+    if len(set(normalized)) != len(normalized):
+        raise ValueError(
+            "tier_bits must contain 2, 3, or 4 distinct bitrates and must not "
+            f"contain duplicates; got {raw_tiers!r}"
+        )
+    for bit in normalized:
+        validate_codebook_bits(codebook, bit)
+        if codebook == MCG:
+            if bit < 3:
+                raise ValueError("MCG Trellis weights require trellis_bits>=3")
+            if len(normalized) in (2, 3) and bit > 5:
+                raise ValueError(
+                    "2- and 3-tier mixed MCG Trellis execution supports only "
+                    "K3, K4, and K5"
+                )
+    return tuple(sorted(normalized))

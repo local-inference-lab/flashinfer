@@ -26,6 +26,7 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     _check_descriptor_projection_counts,
     _mixed_route_num_experts,
     _require_capture_safe_descriptor_metadata,
+    _run_bound_mixed_trellis_ntier,
     _validate_mixed_trellis_tier_storage,
     bind_mixed_trellis,
     bind_mixed_trellis3,
@@ -39,7 +40,6 @@ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
     make_mixed_trellis3_buffers,
     run_bound_mixed_trellis,
     run_bound_mixed_trellis3,
-    warmup_mixed_trellis_route_pack,
 )
 from b12x.moe._shared.kernels.w4a16.prepare import (
     prepare_trellis256_moe_weights,
@@ -79,6 +79,9 @@ def test_mixed_kernel_uses_runtime_expert_bounds() -> None:
     emit_source = textwrap.dedent(
         inspect.getsource(W4A16MixedTrellisKernel._emit_tier_tile)
     )
+    dispatch_source = textwrap.dedent(
+        inspect.getsource(W4A16MixedTrellisKernel._emit_tier_dispatch)
+    )
     kernel_source = textwrap.dedent(inspect.getsource(W4A16MixedTrellisKernel.kernel))
     call_parameters = inspect.signature(W4A16MixedTrellisKernel.__call__).parameters
 
@@ -91,14 +94,23 @@ def test_mixed_kernel_uses_runtime_expert_bounds() -> None:
     assert "self.tier1.num_experts" not in emit_source
     assert "self.total_experts" not in emit_source
     assert "self.total_experts" not in kernel_source
+    assert "self.total_experts" not in dispatch_source
     for projection in ("fc2", "gate", "up"):
-        assert f"local_expert < tier0_{projection}_experts" in emit_source
-        assert f"local_expert < tier1_{projection}_experts" in emit_source
+        for tier in range(2):
+            name = f"tier{tier}_{projection}_experts"
+            assert f"local_expert < {name}" not in emit_source
+            assert name in emit_source
+    assert "local_expert < gate_experts" in dispatch_source
+    assert "local_expert < up_experts" in dispatch_source
+    assert "local_expert < fc2_experts" in dispatch_source
 
 
 def test_three_tier_kernel_uses_projection_specific_k3_k4_k5_bounds() -> None:
     emit_source = textwrap.dedent(
         inspect.getsource(W4A16MixedTrellis3Kernel._emit_tier_tile3)
+    )
+    dispatch_source = textwrap.dedent(
+        inspect.getsource(W4A16MixedTrellisKernel._emit_tier_dispatch)
     )
     call_parameters = inspect.signature(W4A16MixedTrellis3Kernel.__call__).parameters
 
@@ -107,7 +119,29 @@ def test_three_tier_kernel_uses_projection_specific_k3_k4_k5_bounds() -> None:
         for projection in ("fc2", "gate", "up"):
             name = f"tier{tier}_{projection}_experts"
             assert name in call_parameters
-            assert f"local_expert < {name}" in emit_source
+            assert name in emit_source
+            assert f"local_expert < {name}" not in emit_source
+    assert "local_expert < gate_experts" in dispatch_source
+    assert "local_expert < up_experts" in dispatch_source
+    assert "local_expert < fc2_experts" in dispatch_source
+
+
+def test_mixed_output_buffer_rejects_wrong_device() -> None:
+    """Raw CUDA top-k-sum pointers are only valid for buffers on binding.device."""
+
+    launch = SimpleNamespace(
+        hidden_size=128,
+        top_k=2,
+        topk_sum=SimpleNamespace(raw_routes=False, output_dtype="bf16"),
+    )
+    buffers = SimpleNamespace(output=torch.zeros((1, 128), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="mixed Trellis output must be on cuda:0"):
+        mixed_trellis_module._validate_mixed_trellis_output_buffer(
+            buffers,
+            launch,
+            m=1,
+            device=torch.device("cuda", 0),
+        )
 
 
 def test_mixed_runtime_rejects_invalid_raw_tier_storage() -> None:
@@ -245,7 +279,7 @@ def test_mixed_kernel_tracks_shared_moe_body_contract(
 def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     """Keep the direct compiled top-k launch aligned with its runtime ABI."""
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(run_bound_mixed_trellis)))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(_run_bound_mixed_trellis_ntier)))
     calls = [
         node
         for node in ast.walk(tree)
@@ -267,7 +301,10 @@ def test_mixed_runtime_tracks_topk_sum_contract() -> None:
     ]
 
 
-@pytest.mark.parametrize("runner", [run_bound_mixed_trellis, run_bound_mixed_trellis3])
+@pytest.mark.parametrize(
+    "runner",
+    [_run_bound_mixed_trellis_ntier, run_bound_mixed_trellis, run_bound_mixed_trellis3],
+)
 def test_bound_mixed_runtime_does_not_revalidate_fixed_artifacts(runner) -> None:
     """Serving validates only request tensors and preallocated capacity."""
 
@@ -808,7 +845,7 @@ def test_mixed_k3_k4_k5_partition_reuses_one_compiled_object() -> None:
 @pytest.mark.parametrize(
     ("codebook", "bits", "message"),
     [
-        ("lut_e4m3", (3, 4, 5), "only the MCG codebook"),
+        ("lut_e4m3", (3, 4, 5), "only the MCG or MUL1 codebook"),
         ("mcg", (3, 4, 6), "one K3, one K4, and one K5 tier"),
         ("mcg", (3, 3, 5), "one K3, one K4, and one K5 tier"),
     ],
@@ -835,6 +872,25 @@ def test_compile_mixed_trellis3_rejects_unqualified_formats(
             tier1_bits=bits[1],
             tier2_bits=bits[2],
             trellis_codebook=codebook,
+        )
+
+
+def test_compile_mixed_trellis_rejects_two_tier_mcg_k6() -> None:
+    with pytest.raises(ValueError, match="supports only K3, K4, and K5"):
+        compile_mixed_trellis(
+            size_m=1,
+            hidden_size=128,
+            intermediate_size=128,
+            tier0_num_experts=1,
+            tier1_num_experts=1,
+            top_k=1,
+            max_m_blocks=3,
+            sms=1,
+            max_shared_mem=1,
+            force_tile_config=(128, 128, 128, 128),
+            tier0_bits=3,
+            tier1_bits=6,
+            trellis_codebook="mcg",
         )
 
 
@@ -865,7 +921,11 @@ def test_projection_padded_launch_uses_exact_route_namespace() -> None:
 
     assert launch.topk_sum.num_experts == 7
     assert launch.topk_sum.route_num_experts == 6
-    assert warmup_mixed_trellis_route_pack(launch, buffers, expert_map=route_map) > 0
+    assert buffers.packed_route_indices.numel() >= max_packed_route_slots(
+        2 * 3,
+        launch.moe_block_size,
+        route_map.numel(),
+    )
 
 
 @pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
@@ -1340,7 +1400,7 @@ def test_build_tiered_maps_repeats_projection_independent_descriptor_row() -> No
     route, descriptor = build_tiered_maps((2, 0), (3, 1), device=torch.device("cpu"))
     assert route.tolist() == [1, 3, 0, 2]
     rows = descriptor.reshape(3, 4)
-    assert rows[0].tolist() == [0, 1, 1 << 8, (1 << 8) | 1]
+    assert rows[0].tolist() == [0, 1, 1 << 16, (1 << 16) | 1]
     assert torch.equal(rows[0], rows[1])
     assert torch.equal(rows[0], rows[2])
 
@@ -1363,11 +1423,11 @@ def test_projection_tiered_maps_pad_each_row_to_slot_stride() -> None:
     rows = descriptor.reshape(3, 257)
     assert torch.equal(rows[:, -1], torch.full((3,), -1, dtype=torch.int32))
     assert rows[0, 128].item() == 128
-    assert rows[0, 129].item() == 1 << 8
+    assert rows[0, 129].item() == 1 << 16
     assert rows[1, 127].item() == 127
-    assert rows[1, 128].item() == 1 << 8
+    assert rows[1, 128].item() == 1 << 16
     assert rows[2, 76].item() == 76
-    assert rows[2, 77].item() == 1 << 8
+    assert rows[2, 77].item() == 1 << 16
 
 
 def test_projection_route_namespace_must_match_the_map() -> None:
@@ -1435,17 +1495,17 @@ def test_projection_tiered_maps_support_an_empty_tier() -> None:
     assert rows[:, 255].tolist() == [255, 255, 255]
 
 
-@pytest.mark.parametrize("slots", [(256,), (256, 0, 0, 0)])
+@pytest.mark.parametrize("slots", [(256,), (256, 0, 0, 0, 0)])
 def test_projection_tiered_maps_reject_wrong_slot_arity(slots) -> None:
-    with pytest.raises(ValueError, match="exactly two or three"):
+    with pytest.raises(ValueError, match="two, three, or four"):
         build_projection_tiered_maps(
             [0], [0], [0], tier_slots=slots, device=torch.device("cpu")
         )
 
 
-@pytest.mark.parametrize("slots", [(-1, 2), (300, -44)])
+@pytest.mark.parametrize("slots", [(-1, 2), (70000, -44)])
 def test_projection_tiered_maps_reject_invalid_slots(slots) -> None:
-    with pytest.raises(ValueError, match=r"\[0, 256\]"):
+    with pytest.raises(ValueError, match=r"\[0, 65536\]"):
         build_projection_tiered_maps(
             [0], [0], [0], tier_slots=slots, device=torch.device("cpu")
         )
@@ -1462,9 +1522,9 @@ def test_projection_tiered_maps_encode_gate_up_and_down_independently() -> None:
 
     assert route.tolist() == [0, 1, 2, 3]
     assert descriptor.view(3, 6).tolist() == [
-        [0, 1 << 8, 1, 2 << 8, -1, -1],
-        [1 << 8, (1 << 8) | 1, 2 << 8, 0, -1, -1],
-        [2 << 8, 0, (2 << 8) | 1, 1 << 8, -1, -1],
+        [0, 1 << 16, 1, 2 << 16, -1, -1],
+        [1 << 16, (1 << 16) | 1, 2 << 16, 0, -1, -1],
+        [2 << 16, 0, (2 << 16) | 1, 1 << 16, -1, -1],
     ]
     assert descriptor._mt_projection_counts == ((2, 1, 1), (1, 2, 1))
 
@@ -1861,3 +1921,136 @@ def test_full_rotation_prefill_capacity_reuses_native_launchers(
         assert tuple(tensor.data_ptr() for tensor in (*scratch, output)) == addresses
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize("pipeline_stages", [None, 3])
+def test_mixed_k3_k4_lut_e4m3_smem_offset_exceeds_driver(
+    pipeline_stages: int | None,
+) -> None:
+    """Two-tier lut_e4m3 kernel must place the shared LUT past tier1's sh_a region."""
+    from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
+    from b12x.moe._shared.kernels.w4a16.mixed_trellis import W4A16MixedTrellisKernel
+
+    def _make(num_experts: int, bits: int) -> W4A16FusedMoeKernel:
+        return W4A16FusedMoeKernel(
+            size_m=2,
+            hidden_size=384,
+            intermediate_size=384,
+            num_experts=num_experts,
+            top_k=2,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            fc1_tile_n=128,
+            fc1_tile_k=128,
+            fc2_tile_n=128,
+            fc2_tile_k=128,
+            moe_block_size=8,
+            max_m_blocks=8,
+            fc2_moe_block_size=8,
+            fc2_schedule_route_block_factor=1,
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj",
+            trellis_bits=bits,
+            trellis_codebook="lut_e4m3",
+            intermediate_rotation=True,
+            full_rotation=True,
+            rotation_input_dtype="bf16",
+            broadcast_suh=False,
+            schedule_whole_tiles=True,
+            pipeline_stages=pipeline_stages,
+            small_m_occupancy=1,
+        )
+
+    kernel = W4A16MixedTrellisKernel(
+        driver=_make(4, 3),
+        tier0=_make(2, 3),
+        tier1=_make(2, 4),
+    )
+    assert kernel.driver.lut_e4m3_smem
+    assert kernel.lut_e4m3_smem_off > kernel.driver.lut_e4m3_smem_off
+    assert kernel.lut_e4m3_smem_off >= kernel.tier1.lut_e4m3_smem_off
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
+@pytest.mark.parametrize(
+    ("hidden", "intermediate", "pipeline_stages"),
+    [
+        (384, 384, None),
+        (128, 128, 3),
+    ],
+)
+def test_mixed_k3_k4_lut_e4m3_large_k_and_stages3_parity(
+    hidden: int,
+    intermediate: int,
+    pipeline_stages: int | None,
+) -> None:
+    """Guard 2-tier lut_e4m3 against tier1 sh_a overwriting the shared LUT."""
+    torch.manual_seed(20261230)
+    device = torch.device("cuda", torch.cuda.current_device())
+    m, topk = 2, 2
+    tier0 = _prepared(
+        experts=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        bits=3,
+        seed=501,
+        device=device,
+        codebook="lut_e4m3",
+    )
+    tier1 = _prepared(
+        experts=2,
+        hidden=hidden,
+        intermediate=intermediate,
+        bits=4,
+        seed=601,
+        device=device,
+        codebook="lut_e4m3",
+    )
+    x = (torch.randn((m, hidden), device=device) * 1.0e-3).to(torch.bfloat16)
+    topk_ids = torch.tensor([[0, 1], [3, 2]], dtype=torch.int32, device=device)
+    topk_weights = torch.tensor(
+        [[0.65, 0.35], [0.2, 0.8]], dtype=torch.float32, device=device
+    )
+    map0 = torch.tensor([1, -1, 0, -1], dtype=torch.int32, device=device)
+    map1 = torch.tensor([-1, 1, -1, 0], dtype=torch.int32, device=device)
+    serial = _serial_tier(x, tier0, topk_weights, topk_ids, map0)
+    serial = serial + _serial_tier(x, tier1, topk_weights, topk_ids, map1)
+    torch.cuda.synchronize(device)
+
+    props = torch.cuda.get_device_properties(device)
+    launch = compile_mixed_trellis(
+        size_m=m,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        tier0_num_experts=2,
+        tier1_num_experts=2,
+        top_k=topk,
+        max_m_blocks=8,
+        sms=int(props.multi_processor_count),
+        max_shared_mem=int(props.shared_memory_per_block_optin),
+        force_tile_config=(128, 128, 128, 128),
+        route_ids_dtype=torch.int32,
+        trellis_codebook="lut_e4m3",
+        pipeline_stages=pipeline_stages,
+    )
+    global_to_combined, descriptor = build_tiered_maps((2, 0), (3, 1), device=device)
+    rotations = combine_trellis_rotations(tier0, tier1)
+    buffers = make_mixed_trellis_buffers(
+        launch, device=device, sms=int(props.multi_processor_count)
+    )
+    binding = bind_mixed_trellis(
+        tier0,
+        tier1,
+        global_to_combined,
+        descriptor,
+        rotations,
+        launch,
+    )
+    actual = run_bound_mixed_trellis(x, topk_weights, topk_ids, binding, buffers)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(actual).all()
+    relative = (actual - serial).norm() / serial.norm().clamp_min(1.0e-12)
+    assert float(relative) < 4.0e-3, f"rel_err={float(relative)}"

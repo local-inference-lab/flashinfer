@@ -230,9 +230,24 @@ class W4A16GemmKernel:
         csf_inline_scales: bool = False,
         pdl_producer: bool = False,
         pdl_consumer: bool = False,
+        output_dtype: str | None = None,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
+        resolved_output_dtype = (
+            element_dtype if output_dtype is None else str(output_dtype).lower()
+        )
+        if resolved_output_dtype not in {"bf16", "fp16"}:
+            raise ValueError(f"unsupported output_dtype {output_dtype!r}")
+        if resolved_output_dtype != element_dtype and (
+            bool(mul_topk_weights)
+            or epilogue_activation is not None
+            or bool(fused_topk_sum)
+        ):
+            raise ValueError(
+                "output_dtype differing from element_dtype requires plain unweighted "
+                "epilogue without fused_topk_sum"
+            )
         if weight_layout not in _WEIGHT_LAYOUTS:
             raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
         if weight_layout == "trellis_t256":
@@ -458,6 +473,8 @@ class W4A16GemmKernel:
         self.moe_block_size = int(moe_block_size)
         self.element_dtype = element_dtype
         self.is_fp16 = element_dtype == "fp16"
+        self.output_dtype = resolved_output_dtype
+        self.output_is_fp16 = resolved_output_dtype == "fp16"
         self.epilogue_relu2 = epilogue_activation == "relu2"
         self.weight_layout = weight_layout
         self.trellis_bits = trellis_bits
@@ -616,8 +633,8 @@ class W4A16GemmKernel:
                 "dual_a is only valid for projection-major trellis_t256 FC1"
             )
         self.route_major_a = bool(route_major_a)
-        if self.route_major_a and not self.dual_a:
-            raise ValueError("route_major_a requires the exact dual-A FC1 path")
+        if self.route_major_a and not self.weight_layout_trellis256:
+            raise ValueError("route_major_a requires trellis_t256 FC1")
         self.fused_topk_sum = bool(fused_topk_sum)
         self.fused_sum_fp32 = bool(fused_sum_fp32)
         self.fused_sum_router_weights_fp32 = bool(fused_sum_fp32 and _FP32_TOPK_WEIGHTS)
@@ -881,66 +898,74 @@ class W4A16GemmKernel:
     @property
     def __cache_key__(self) -> tuple[object, ...]:
         return (
-            self.size_n,
-            self.size_k,
-            self.covered_size_n,
-            self.covered_size_k,
-            self.scale_k_groups,
-            self.has_logical_tail,
-            None if self.dynamic_num_experts else self.num_experts,
-            self.dynamic_num_experts,
-            self.top_k,
-            self.mul_topk_weights,
-            self.tile_n,
-            self.tile_k,
-            self.stages,
-            self.preload_all_tiles,
-            self.cta_threads,
-            self.moe_block_size,
-            self.element_dtype,
-            self.epilogue_relu2,
-            self.weight_layout,
-            self.trellis_bits,
-            self.trellis_codebook,
-            self.trellis_pair_kind,
-            self.trellis_rate_axis,
-            self.scale_format,
-            self.csf_block_inline,
-            self.num_experts if self.csf_block_inline else None,
-            self.native_nvfp4_scales,
-            self.nrv2_native_bf16_cvt,
-            self.nrv1_a16_perm,
-            self.w13_layout,
-            self.source_n_rotation,
-            self.single_token_route_fast_path,
-            self.direct_topk_routes,
-            self.dense_route_fast_path,
-            self.dual_a,
-            self.route_major_a,
-            self.fused_topk_sum,
-            self.fused_sum_fp32,
-            self.fused_sum_router_weights_fp32,
-            self.fused_sum_topk,
-            self.size_m if self.fused_sum_fp32 else None,
-            self.cta_m_blocks,
-            self.uses_m_block_8,
-            self.shared_words,
-            # Launch bounds are part of the compiled kernel.  Keep binaries
-            # planned for different residency targets out of the same cache
-            # entry even when their arithmetic geometry otherwise matches.
-            self.blocks_per_sm,
-            self.schedule_whole_tiles,
-            self.schedule_route_block_factor,
-            self.lut_e4m3_smem,
-            self.trellis_direct_lut,
-            *(
-                (("pdl", self.pdl_producer, self.pdl_consumer),)
-                if (self.pdl_producer or self.pdl_consumer)
+            (
+                self.size_n,
+                self.size_k,
+                self.covered_size_n,
+                self.covered_size_k,
+                self.scale_k_groups,
+                self.has_logical_tail,
+                None if self.dynamic_num_experts else self.num_experts,
+                self.dynamic_num_experts,
+                self.top_k,
+                self.mul_topk_weights,
+                self.tile_n,
+                self.tile_k,
+                self.stages,
+                self.preload_all_tiles,
+                self.cta_threads,
+                self.moe_block_size,
+                self.element_dtype,
+                self.epilogue_relu2,
+                self.weight_layout,
+                self.trellis_bits,
+                self.trellis_codebook,
+                self.trellis_pair_kind,
+                self.trellis_rate_axis,
+                self.scale_format,
+                self.csf_block_inline,
+                self.num_experts if self.csf_block_inline else None,
+                self.native_nvfp4_scales,
+                self.nrv2_native_bf16_cvt,
+                self.nrv1_a16_perm,
+                self.w13_layout,
+                self.source_n_rotation,
+                self.single_token_route_fast_path,
+                self.direct_topk_routes,
+                self.dense_route_fast_path,
+                self.dual_a,
+                self.route_major_a,
+                self.fused_topk_sum,
+                self.fused_sum_fp32,
+                self.fused_sum_router_weights_fp32,
+                self.fused_sum_topk,
+                self.size_m if self.fused_sum_fp32 else None,
+                self.cta_m_blocks,
+                self.uses_m_block_8,
+                self.shared_words,
+                # Launch bounds are part of the compiled kernel.  Keep binaries
+                # planned for different residency targets out of the same cache
+                # entry even when their arithmetic geometry otherwise matches.
+                self.blocks_per_sm,
+                self.schedule_whole_tiles,
+                self.schedule_route_block_factor,
+                self.lut_e4m3_smem,
+                self.trellis_direct_lut,
+                *(
+                    (("pdl", self.pdl_producer, self.pdl_consumer),)
+                    if (self.pdl_producer or self.pdl_consumer)
+                    else ()
+                ),
+                self.small_m_splitk,
+                self.skip_empty_m_blocks,
+            )
+            + (
+                (("output_dtype", self.output_dtype),)
+                if self.output_dtype != self.element_dtype
                 else ()
-            ),
-            self.small_m_splitk,
-            self.skip_empty_m_blocks,
-        ) + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
+            )
+            + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
+        )
 
     @cute.jit
     def _activation_smem_permuted_offset(self, i: Int32) -> Int32:
@@ -1018,7 +1043,7 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _pack_f32x2_to_elem2(self, x0: cutlass.Float32, x1: cutlass.Float32) -> Uint32:
-        if cutlass.const_expr(self.is_fp16):
+        if cutlass.const_expr(self.output_is_fp16):
             return pack_f32x2_to_f16x2(x0, x1)
         return pack_f32x2_to_bfloat2(x0, x1)
 
@@ -1039,7 +1064,7 @@ class W4A16GemmKernel:
 
     @cute.jit
     def _st_shared_elem_from_f32(self, addr: Int32, val: cutlass.Float32):
-        if cutlass.const_expr(self.is_fp16):
+        if cutlass.const_expr(self.output_is_fp16):
             st_shared_f16_from_f32(addr, val)
         else:
             st_shared_bf16_from_f32(addr, val)
