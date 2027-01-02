@@ -90,8 +90,9 @@ def default_pipe_threshold(
 ) -> int:
     """Smallest all-reduce that takes the two-shot path by default.
 
-    Returns ``2 MiB`` for 2 ranks, ``256 KiB`` for non-ring or open-chain 4-rank
-    topologies, ``768 KiB`` for 4-rank closed rings, and ``1 MiB`` otherwise.
+    Returns ``2 MiB`` for 2 ranks, ``1 MiB`` for 3 ranks, ``768 KiB`` for
+    4-rank closed rings, and ``256 KiB`` for 4 or more ranks otherwise
+    (including non-ring or open-chain 4-rank and 8-rank topologies).
     On a 4-rank closed ring (``ring=True, ring_open=False``), 1-hop ``ring2``
     beats two-shot through ``640 KiB`` and crosses over near ``~700 KiB``, so
     this returns ``768 KiB`` for ``ring2``-eligible ``bfloat16`` all-reduces;
@@ -101,9 +102,9 @@ def default_pipe_threshold(
     """
     if world_size == 2:
         return 2 << 20
-    if world_size == 4:
-        if ring and not ring_open:
-            return 768 << 10
+    if world_size == 4 and ring and not ring_open:
+        return 768 << 10
+    if world_size >= 4:
         return 256 << 10
     return 1 << 20
 
